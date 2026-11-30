@@ -95,6 +95,76 @@ const registrations = [
   { id: "task.finish", state: "disabled", note: "事实性字段，禁止代填" },
   { id: "bug.create", state: "disabled" },
   { id: "story.delete", state: "cli-only" },
+  {
+    id: "story.edit.fields",
+    state: "unverified",
+    note: "候选 PUT v1/stories/{id}，title/pri/module/category 待 #29 回读",
+  },
+  {
+    id: "story.change",
+    state: "unverified",
+    note: "候选 POST v2/story/change，正文、验收、版本及状态待 #29 回读",
+  },
+  {
+    id: "story.review",
+    state: "unverified",
+    note: "候选 POST v2/story/review，审核结论及状态待 #29 回读",
+  },
+  {
+    id: "story.reopen",
+    state: "unverified",
+    note: "候选 POST v2/story/activate，关闭后重开待 #29 回读",
+  },
+  {
+    id: "task.create.subtask",
+    state: "unverified",
+    note: "候选 POST v2/task/batchCreate，上次返回 fail，L4 父子关系待 #29 回读",
+  },
+  {
+    id: "task.edit",
+    state: "unverified",
+    note: "候选 PUT v1/tasks/{id}，计划字段和迭代归属待 #29 回读",
+  },
+  {
+    id: "task.assign",
+    state: "unverified",
+    note: "候选 POST v2/task/assignTo，单账号指派待 #29 回读",
+  },
+  {
+    id: "task.start",
+    state: "unverified",
+    note: "候选 POST v2/task/start，状态和服务端事实待 #29 回读",
+  },
+  {
+    id: "task.pause",
+    state: "unverified",
+    note: "候选 POST v2/task/pause，待 #29 回读",
+  },
+  {
+    id: "task.restart",
+    state: "unverified",
+    note: "候选 POST v2/task/restart，待 #29 回读",
+  },
+  {
+    id: "task.cancel",
+    state: "unverified",
+    note: "候选 POST v2/task/cancel，独立取消待 #29 回读，不改变 task.close 的既有复合配方",
+  },
+  {
+    id: "task.activate",
+    state: "unverified",
+    note: "候选 POST v2/task/activate，恢复状态待 #29 回读",
+  },
+  {
+    id: "task.comment",
+    state: "unverified",
+    note: "候选 POST v2/action/comment (task)，动作回读待 #29 验证",
+  },
+  {
+    id: "task.recordEffort",
+    state: "unverified",
+    note: "候选 POST v2/task/recordEstimate，仅人工 CLI，工时明细待 #29 回读",
+  },
 ] as const satisfies readonly Registration[];
 
 export type CapabilityId = (typeof registrations)[number]["id"];

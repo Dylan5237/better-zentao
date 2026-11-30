@@ -13,6 +13,12 @@ const actionReceipt = z
 export const storyLinkExecutionReceiptDto = actionReceipt;
 export const taskCreateReceiptDto = z.object({ id: zId });
 export const taskActionReceiptDto = actionReceipt;
+export const taskCommentReceiptDto = z
+  .object({ data: zId })
+  .transform(({ data }) => ({ id: data }));
+export const subtaskReceiptDto = z
+  .object({ changes: z.object({ objectList: z.tuple([zId]) }) })
+  .transform(({ changes }) => ({ id: changes.objectList[0] }));
 
 export const taskExecutionTeamDto = z
   .object({

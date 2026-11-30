@@ -15,6 +15,10 @@ import {
   listProductStories,
 } from "../../api/story.ts";
 import { getTaskDetail, listExecutionTasks } from "../../api/task.ts";
+import {
+  getTaskExecutionTeam,
+  getTaskProjectProducts,
+} from "../../api/task-write.ts";
 import { checkZentaoVersion } from "../../core/config.ts";
 import { normalizeZentaoBaseUrl } from "../../core/base-url.ts";
 import { BztError } from "../../core/errors.ts";
@@ -64,6 +68,9 @@ export function createZentaoBusinessProvider(
     listExecutionTasks: (executionId) =>
       listExecutionTasks(client, executionId),
     getTaskDetail: (taskId) => getTaskDetail(client, taskId),
+    getExecutionTeam: (id) => getTaskExecutionTeam(client, id),
+    getProjectProducts: (id) =>
+      getTaskProjectProducts(client, id, { includeClosed: true }),
     listProductBugs: (productId) => listProductBugs(client, productId),
     getStoryDetail: (storyId) => getStoryDetail(client, storyId),
     listProductStories: (productId) => listProductStories(client, productId),
@@ -77,6 +84,7 @@ export function createZentaoBusinessProvider(
         client,
         account: gatewayOptions.account,
         instanceVersion: gatewayOptions.instanceVersion,
+        channel: gatewayOptions.channel,
         storyRoles: gatewayOptions.storyRoles,
         ...(gatewayOptions.readStepId === undefined
           ? {}

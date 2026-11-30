@@ -6,8 +6,34 @@ import {
   resolveCapabilitiesForVersion,
 } from "../../src/api/capabilities.ts";
 
+const lifecycleCandidates = [
+  "story.edit.fields",
+  "story.change",
+  "story.review",
+  "story.reopen",
+  "task.create.subtask",
+  "task.edit",
+  "task.assign",
+  "task.start",
+  "task.pause",
+  "task.restart",
+  "task.cancel",
+  "task.activate",
+  "task.comment",
+  "task.recordEffort",
+];
+
 describe("WP-05 能力注册表（06 §7）", () => {
-  it("逐项列出约定的 18 个能力和四种状态", () => {
+  it("保留原 18 项的状态，新增 14 项候选全部待 #29 验证", () => {
+    for (const id of lifecycleCandidates) {
+      expect(getCapability(id)).toMatchObject({
+        state: "unverified",
+        note: expect.stringContaining("#29"),
+      });
+      expect(() => assertCapabilityExecutable(id, { channel: "cli" })).toThrow(
+        expect.objectContaining({ code: "CAPABILITY_UNVERIFIED" }),
+      );
+    }
     expect(
       Object.fromEntries(
         listCapabilities().map(({ id, state }) => [id, state]),
@@ -31,6 +57,9 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "task.finish": "disabled",
       "bug.create": "disabled",
       "story.delete": "cli-only",
+      ...Object.fromEntries(
+        lifecycleCandidates.map((id) => [id, "unverified"]),
+      ),
     });
     const verified = listCapabilities().filter(
       ({ state }) => state === "verified",

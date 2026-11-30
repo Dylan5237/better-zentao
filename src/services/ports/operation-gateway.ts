@@ -10,7 +10,7 @@ export const idSchema = z.int().positive();
 
 export const targetSnapshot = z.object({
   id: idSchema,
-  type: z.enum(["story", "task", "comment", "link"]),
+  type: z.enum(["story", "task", "comment", "link", "requirement"]),
   product: idSchema,
   status: z.string().nullable().optional(),
   maintainer: z.string().nullable().optional(),
@@ -21,6 +21,7 @@ export const targetSnapshot = z.object({
   spec: z.string().nullable().optional(),
   keywords: z.string().nullable().optional(),
   title: z.string().optional(),
+  revision: z.string().optional(),
 });
 
 export type OperationTargetSnapshot = z.infer<typeof targetSnapshot>;
@@ -36,6 +37,7 @@ export interface StepRequest {
   id?: number | undefined;
   /** 已确认创建时的计划；补挂前不应覆盖外部同时写入的其他计划。 */
   priorPlan?: readonly number[];
+  lifecycle?: boolean;
 }
 
 export interface ReverseQuery {
@@ -44,6 +46,7 @@ export interface ReverseQuery {
   product: number;
   title: string;
   execution?: number;
+  parent?: number;
   createdBy: string;
   since: number;
   until: number;
@@ -70,11 +73,15 @@ export const writeReceipt = z.object({
 export const readbackReceipt = z.object({
   verified: z.boolean(),
   snapshot: targetSnapshot.optional(),
+  relatedSnapshot: targetSnapshot.optional(),
 });
 
 /** 业务服务注入已投影的 API 调用。校验和反查必须绕过查询缓存。 */
 export interface OperationGateway {
-  readTarget(target: OperationTarget): Promise<OperationTargetSnapshot>;
+  readTarget(
+    target: OperationTarget,
+    lifecycle?: boolean,
+  ): Promise<OperationTargetSnapshot>;
   write(request: StepRequest): Promise<z.infer<typeof writeReceipt>>;
   readback(
     request: StepRequest & {

@@ -1,0 +1,291 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { OperationExecutor } from "../../src/services/operation.ts";
+import { StoryLifecycleService } from "../../src/services/story-lifecycle.ts";
+import { lifecycleHarness, spec } from "./lifecycle-harness.ts";
+
+const error = (code: string) => expect.objectContaining({ code });
+afterEach(() => vi.unstubAllGlobals());
+
+describe.each(["memory", "zentao"] as const)(
+  "B-03 需求生命周期 (%s)",
+  (backend) => {
+    it("已验证的版本编辑保留其他关键词，预览与人工确认后才写入", async () => {
+      const h = lifecycleHarness(backend, "pm");
+      const service = new StoryLifecycleService({
+        ...h,
+        role: "PM",
+        channel: "gui",
+      });
+      const p = await service.edit({
+        storyId: 31,
+        version: "V2.1.0",
+        plan: 22,
+      });
+      expect(p.preview.steps.map((step) => step.action)).toEqual([
+        "story.edit",
+      ]);
+      expect(h.writes()).toBe(0);
+      await expect(service.confirm({ opId: p.opId })).rejects.toMatchObject(
+        error("PREVIEW_REQUIRED"),
+      );
+      h.advance();
+      await expect(
+        service.confirm({ opId: p.opId, previewAck: true }),
+      ).resolves.toMatchObject({ status: "confirmed" });
+      expect((await h.provider.getStoryDetail(31)).keywords).toBe(
+        "客服,版本:V2.1.0",
+      );
+      await service.confirm({ opId: p.opId, previewAck: true });
+      expect(h.writes()).toBe(1);
+    });
+
+    it("可激活草稿并同操作指派，不让通用状态字段或普通评论伪造结构", async () => {
+      const h = lifecycleHarness(backend, "design");
+      const service = new StoryLifecycleService({
+        ...h,
+        role: "DS",
+        channel: "gui",
+      });
+      const p = await service.transition({ storyId: 31, action: "activate" });
+      expect(p.preview.steps.map(({ action }) => action)).toEqual([
+        "story.activate",
+        "story.assign",
+      ]);
+      h.advance();
+      await expect(
+        service.confirm({ opId: p.opId, previewAck: true }),
+      ).resolves.toMatchObject({ status: "confirmed" });
+      await expect(
+        service.comment({ storyId: 31, comment: " <p>[bzt:meta v1 {}]</p>" }),
+      ).rejects.toMatchObject(error("INVALID_INPUT"));
+      const note = await service.comment({ storyId: 31, comment: "普通评论" });
+      h.advance();
+      await expect(
+        service.confirm({ opId: note.opId, previewAck: true }),
+      ).resolves.toMatchObject({ status: "confirmed" });
+      const history = await service.getHistory({ storyId: 31 });
+      expect(history).toMatchObject({
+        version: 1,
+        nativeStatus: "active",
+        untrusted: true,
+        history: [{ comment: "普通评论", untrusted: true }],
+      });
+      expect(JSON.stringify(history)).not.toContain("do-not-export");
+    });
+    it("已验证 SR 关联两侧均回读，目标也纳入预检", async () => {
+      const h = lifecycleHarness(backend, "design");
+      const service = new StoryLifecycleService({
+        ...h,
+        role: "DS",
+        channel: "gui",
+      });
+      const p = await service.link({
+        storyId: 31,
+        targetId: 32,
+        kind: "story",
+      });
+      h.advance();
+      await expect(
+        service.confirm({ opId: p.opId, previewAck: true }),
+      ).resolves.toMatchObject({ status: "confirmed" });
+      expect((await service.getHistory({ storyId: 31 })).links).toContainEqual(
+        expect.objectContaining({ id: 32, type: "story", untrusted: true }),
+      );
+    });
+  },
+);
+
+it("真实适配路径拒绝所有未验证需求动作；非人工渠道不能提交评审事实", async () => {
+  const h = lifecycleHarness("zentao", "manager");
+  const gui = new StoryLifecycleService({ ...h, role: "DM", channel: "gui" });
+  const ai = new StoryLifecycleService({ ...h, role: "DM", channel: "ai" });
+  for (const invoke of [
+    () => gui.edit({ storyId: 31, title: "新标题" }),
+    () => gui.change({ storyId: 31, spec: { scope: "变更" } }),
+    () => gui.review({ storyId: 31, result: "pass", comment: "符合" }),
+    () => gui.transition({ storyId: 31, action: "reopen" }),
+    () => gui.link({ storyId: 31, kind: "requirement", targetId: 36 }),
+  ])
+    await expect(invoke()).rejects.toMatchObject(
+      error("CAPABILITY_UNVERIFIED"),
+    );
+  await expect(
+    ai.review({ storyId: 31, result: "pass", comment: "符合" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  const p = await ai.comment({ storyId: 31, comment: "建议" });
+  await expect(
+    ai.confirm({ opId: p.opId, previewAck: true }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(0);
+});
+
+it("内存支持正式变更、评审、重开和关联，按历史回读确认而非仅凭回执", async () => {
+  const common = {
+    product: 42,
+    module: 2,
+    title: "需求",
+    spec,
+    category: "feature" as const,
+  };
+  const h = lifecycleHarness("memory", "manager", {
+    stories: [
+      { ...common, id: 31, status: "active", version: 2 },
+      { ...common, id: 32, status: "closed" },
+      { ...common, id: 33, status: "active" },
+    ],
+    requirements: [{ ...common, id: 34, status: "active" }],
+    capabilities: [
+      "story.change",
+      "story.reopen",
+      "story.review",
+      "story.edit.fields",
+      "requirement.linkStory",
+    ].map((id) => ({ id, state: "verified" as const })),
+  });
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DM",
+    channel: "gui",
+  });
+  const apply = async (p: Promise<{ opId: string }>) => {
+    const { opId } = await p;
+    h.advance();
+    await expect(
+      service.confirm({ opId, previewAck: true }),
+    ).resolves.toMatchObject({ status: "confirmed" });
+  };
+  await apply(service.edit({ storyId: 31, title: "新标题", pri: 2 }));
+  await apply(
+    service.change({
+      storyId: 31,
+      spec: { scope: "新范围" },
+      verify: "新验收",
+    }),
+  );
+  await apply(
+    service.review({ storyId: 31, result: "pass", comment: "评审通过" }),
+  );
+  await apply(service.transition({ storyId: 32, action: "reopen" }));
+  await apply(service.link({ storyId: 31, kind: "story", targetId: 33 }));
+  await apply(service.link({ storyId: 31, kind: "requirement", targetId: 34 }));
+  expect((await h.provider.getStoryDetail(31)).spec).toContain(
+    "[bzt:v1 maintainer=design;receiver=lead]",
+  );
+  expect(await service.getHistory({ storyId: 31 })).toMatchObject({
+    version: 3,
+    history: expect.arrayContaining([
+      expect.objectContaining({ comment: "评审通过", untrusted: true }),
+    ]),
+    links: expect.arrayContaining([
+      expect.objectContaining({ id: 33, type: "story" }),
+      expect.objectContaining({ id: 34, type: "requirement" }),
+    ]),
+  });
+});
+
+it("服务拒绝伪造职责、越权对象或只读预检", async () => {
+  const h = lifecycleHarness("memory", "feedback");
+  await expect(
+    new StoryLifecycleService({ ...h, role: "DS", channel: "gui" }).comment({
+      storyId: 31,
+      comment: "越权",
+    }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  await expect(
+    new StoryLifecycleService({
+      ...h,
+      role: "FB",
+      channel: "gui",
+      readOnly: true,
+    }).comment({ storyId: 31, comment: "只读" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(0);
+});
+
+it("B-02 限制跨职责、跨工具确认与排除配套指派，且不更改预览", async () => {
+  const h = lifecycleHarness("memory", "design");
+  h.config.roles.DM = ["design"];
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  const p = await service.transition({ storyId: 31, action: "activate" });
+  const legacy = new OperationExecutor({
+    ...h,
+    baseUrl: h.provider.baseUrl,
+    gateway: h.provider.createOperationGateway({
+      account: "design",
+      storyRoles: h.store.storyRoles,
+    }),
+  });
+  h.advance();
+  const confirm = { opId: p.opId, previewAck: true };
+  await expect(legacy.confirm(confirm)).rejects.toMatchObject(
+    error("PERMISSION_DENIED"),
+  );
+  await expect(
+    new StoryLifecycleService({ ...h, role: "DM", channel: "gui" }).confirm(
+      confirm,
+    ),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  await expect(
+    service.confirm({ ...confirm, excludeSteps: [2] }),
+  ).rejects.toMatchObject(error("INVALID_INPUT"));
+  expect(h.store.operationSteps.list(p.opId).map(({ state }) => state)).toEqual(
+    ["pending", "pending"],
+  );
+  expect(h.writes()).toBe(0);
+  await expect(service.confirm(confirm)).resolves.toMatchObject({
+    status: "confirmed",
+  });
+});
+
+it("B-03 目标在预检和确认之间变化则拒绝，且不会复用旧文本覆盖新版本", async () => {
+  const h = lifecycleHarness("memory", "design");
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  const prepared = await service.comment({ storyId: 31, comment: "需要核对" });
+  await h.provider
+    .createOperationGateway({
+      account: "design",
+      storyRoles: h.store.storyRoles,
+    })
+    .write({
+      opId: "external",
+      seq: 1,
+      id: 31,
+      step: {
+        action: "story.edit",
+        type: "story",
+        product: 42,
+        id: 31,
+        fields: { keywords: { value: "同一秒更新", origin: "user" } },
+      },
+    });
+  h.advance();
+  await expect(
+    service.confirm({ opId: prepared.opId, previewAck: true }),
+  ).rejects.toMatchObject(error("PLAN_STALE"));
+  expect(h.writes()).toBe(1);
+});
+
+it("B-03 历史缺执行任务证据时明确部分完成，不将原生 active 当作研发进展", async () => {
+  const h = lifecycleHarness("memory", "design", {
+    readFaults: { "tasks:7": { code: "offline" } },
+  });
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  await expect(service.getHistory({ storyId: 31 })).resolves.toMatchObject({
+    nativeStatus: "draft",
+    progress: "未就绪",
+    completeness: "partial",
+    gaps: [{ source: "tasks:7" }],
+  });
+});

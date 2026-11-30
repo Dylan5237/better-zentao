@@ -95,6 +95,7 @@ function storySummaryShape(timezone?: string) {
     reviewedDate: dateTime,
     closedReason: nullableText.optional(),
     keywords: nullableText.optional(),
+    version: zNullableId.optional(),
     deleted: zBool.optional(),
     fromStory: zNullableId.optional(),
     linkStories: idList.optional(),

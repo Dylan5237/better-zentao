@@ -41,6 +41,8 @@ export interface BusinessProvider {
   listExecutions(): Promise<PagedList<Execution>>;
   listExecutionTasks(executionId: number): Promise<PagedList<Task>>;
   getTaskDetail(taskId: number): Promise<TaskDetail>;
+  getExecutionTeam(executionId: number): Promise<readonly string[]>;
+  getProjectProducts(projectId: number): Promise<readonly number[]>;
   listProductBugs(productId: number): Promise<PagedList<Bug>>;
   getStoryDetail(storyId: number): Promise<StoryDetail>;
   listProductStories(productId: number): Promise<PagedList<Story>>;
@@ -50,6 +52,7 @@ export interface BusinessProvider {
   createOperationGateway(options: {
     account: string;
     instanceVersion?: string;
+    channel?: "mcp" | "cli";
     storyRoles: {
       get(id: number): {
         maintainer?: string | null;

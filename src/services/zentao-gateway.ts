@@ -14,12 +14,21 @@ import {
   createTask,
   getTaskProjectProducts,
   linkStoryToExecution,
+  writeTaskLifecycle,
 } from "../api/task-write.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
+import { getRequirementDetail } from "../api/requirement.ts";
+import { linkRequirementStory } from "../api/requirement-write.ts";
+import {
+  matchingNewAction,
+  storyCandidateMatches,
+  storyRevision,
+  taskCandidateMatches,
+  taskLifecycleSnapshot,
+} from "./lifecycle-evidence.ts";
 import { writeStory } from "../api/story-write.ts";
 import type { OperationStep } from "../contracts/operation.ts";
 import type { StoryDetail } from "../core/dto/story.ts";
-import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { parseStoryRoleTag } from "../domain/story-html-spec.ts";
@@ -29,6 +38,7 @@ interface GatewayOptions {
   client: ZentaoReadClient;
   account: string;
   instanceVersion: string | undefined;
+  channel?: "mcp" | "cli" | undefined;
   readStepId?: (opId: string, seq: number) => number | null | undefined;
   storyRoles: {
     get: (id: number) => {
@@ -60,24 +70,8 @@ function visibleStage(desc: string | null | undefined) {
   return stage;
 }
 
-function taskSnapshot(
-  task: TaskDetail,
-  product: number,
-): OperationTargetSnapshot {
-  return {
-    id: task.id,
-    type: "task",
-    product,
-    status: task.status,
-    assignedTo: task.assignedTo,
-    executions: [task.execution],
-    lastEditedDate: task.lastEditedDate,
-    spec: task.desc,
-  };
-}
-
 function snapshot(
-  story: StoryDetail,
+  story: Parameters<typeof storyRevision>[0],
   type: OperationStep["type"],
   maintainer: string | null,
 ): OperationTargetSnapshot {
@@ -94,6 +88,7 @@ function snapshot(
     spec: story.spec,
     title: story.title,
     keywords: story.keywords,
+    revision: storyRevision(story),
   };
 }
 
@@ -128,6 +123,27 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
     if (story.deleted || story.id !== id || story.product !== product)
       throw new BztError("NOT_FOUND", "未找到目标产品内的需求。");
     return story;
+  }
+
+  async function readStoryV2(id: number, product: number) {
+    const detail = await getStoryDetailV2(client, id);
+    if (
+      detail.story.deleted ||
+      detail.story.id !== id ||
+      detail.story.product !== product
+    )
+      throw new BztError("NOT_FOUND", "未找到目标产品内的研发需求。");
+    return detail;
+  }
+  async function readRequirement(id: number, product: number) {
+    const detail = await getRequirementDetail(client, id);
+    if (
+      detail.story.deleted ||
+      detail.story.id !== id ||
+      detail.story.product !== product
+    )
+      throw new BztError("NOT_FOUND", "未找到目标产品内的用户需求。");
+    return detail;
   }
 
   async function readTask(id: number, product: number) {
@@ -170,7 +186,10 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
     );
   }
 
-  function storySnapshot(story: StoryDetail, type: OperationStep["type"]) {
+  function storySnapshot(
+    story: Parameters<typeof storyRevision>[0],
+    type: OperationStep["type"],
+  ) {
     let stored;
     try {
       stored = storyRoles.get(story.id);
@@ -186,16 +205,20 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
   }
 
   return {
-    async readTarget({ id, product, type }) {
+    async readTarget({ id, product, type }, lifecycle) {
       if (type === "task")
-        return taskSnapshot(await readTask(id, product), product);
+        return taskLifecycleSnapshot(await readTask(id, product), product);
+      if (type === "requirement")
+        return storySnapshot((await readRequirement(id, product)).story, type);
+      if (type === "story" && lifecycle)
+        return storySnapshot((await readStoryV2(id, product)).story, type);
       if (type !== "story")
         throw new BztError("INVALID_INPUT", "此操作只支持研发需求。");
       return storySnapshot(await readStory(id, product), type);
     },
-    async write({ opId, step, id, priorPlan }) {
+    async write({ opId, step, id, priorPlan, lifecycle }) {
       const capability = {
-        channel: "mcp",
+        channel: options.channel ?? "mcp",
         instanceVersion,
       } satisfies Parameters<typeof assertCapabilityExecutable>[1];
       assertCapabilityExecutable(step.action, capability);
@@ -204,7 +227,16 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       );
       // 通知意图属于操作计划，禅道指派接口只接受账号与原因。
       delete fields.notify;
-      const writeOptions = { opId, instanceVersion };
+      delete fields.priorActionId;
+      delete fields.priorEffortId;
+      delete fields.priorVersion;
+      const expectedStatus = fields.expectedStatus;
+      delete fields.expectedStatus;
+      const writeOptions = {
+        opId,
+        instanceVersion,
+        channel: capability.channel,
+      };
       if (step.type === "task") {
         let receipt;
         if (step.action === "task.create" && id === undefined) {
@@ -220,17 +252,67 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           receipt = await createTask(client, execution, fields, writeOptions);
         } else if (step.action === "task.close") {
           const task = await readTask(requireId(id), step.product);
-          receipt = await closeTask(client, task.id, {
-            ...writeOptions,
-            doneOnly: fields.doneOnly === true,
-          });
+          receipt = await closeTask(
+            client,
+            task.id,
+            { ...writeOptions, doneOnly: fields.doneOnly === true },
+            expectedStatus === "closed",
+          );
+        } else if (step.action === "task.create.subtask" && id === undefined) {
+          const parent = await readTask(requireId(fields.parent), step.product);
+          if (
+            parent.story !== fields.story ||
+            parent.execution !== fields.execution ||
+            (parent.module != null && parent.module !== fields.module) ||
+            parent.parent !== null ||
+            !["wait", "doing", "pause"].includes(parent.status)
+          )
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "任务父级或所属范围已变化。",
+            );
+          delete fields.title;
+          receipt = await writeTaskLifecycle(
+            client,
+            step.action,
+            parent.id,
+            fields,
+            writeOptions,
+          );
         } else {
-          throw new BztError("INVALID_INPUT", "任务类型与操作不匹配。");
+          const task = await readTask(requireId(id), step.product);
+          if (step.action === "task.activate" && expectedStatus !== undefined)
+            fields.status = expectedStatus;
+          receipt = await writeTaskLifecycle(
+            client,
+            step.action,
+            task.id,
+            fields,
+            writeOptions,
+          );
         }
-        return receipt.status === "accepted" ? { id: receipt.data.id } : {};
+        if (receipt.status === "unknown") return {};
+        if (step.action === "task.comment")
+          return { actionId: receipt.data.id };
+        return { id: receipt.data.id };
+      }
+      if (
+        step.type === "requirement" &&
+        step.action === "requirement.linkStory"
+      ) {
+        const target = requireId(id);
+        await readRequirement(target, step.product);
+        await readStoryV2(linkTarget(opId, step), step.product);
+        const receipt = await linkRequirementStory(
+          client,
+          target,
+          fields,
+          writeOptions,
+        );
+        return receipt.status === "accepted" ? { id: target } : {};
       }
 
-      if (fields.category === "design")
+      if (fields.category === "design" && step.action !== "story.edit.fields")
         assertCapabilityExecutable("story.create.design", capability);
       if (fields.feedbackBy !== undefined)
         assertCapabilityExecutable("story.create.feedbackBy", capability);
@@ -248,7 +330,9 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       }
       if (step.action === "story.linkStory") {
         const target = linkTarget(opId, step);
-        const linked = await getStoryDetail(client, target);
+        const linked = lifecycle
+          ? (await readStoryV2(target, step.product)).story
+          : await getStoryDetail(client, target);
         if (linked.id !== target || linked.deleted)
           throw new BztError("NOT_FOUND", "未找到待关联的需求。");
         delete fields.derivesFrom;
@@ -256,7 +340,15 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         fields.stories = [target];
       }
       if (id !== undefined) {
-        const target = await readStory(id, step.product);
+        const target = lifecycle
+          ? (await readStoryV2(id, step.product)).story
+          : await readStory(id, step.product);
+        if (
+          lifecycle &&
+          step.action === "story.activate" &&
+          target.status !== "draft"
+        )
+          throw new BztError("PERMISSION_DENIED", "需求状态已变化，不能激活。");
         if (step.action === "story.assign" && target.status === "closed")
           throw new BztError("RULE_VIOLATION", "已关闭的需求不能重新指派。", {
             phase: "pre_send",
@@ -317,7 +409,8 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       if (step.action === "story.comment") return { actionId: receipt.data.id };
       return { id: receipt.data.id };
     },
-    async readback({ opId, step, zentaoId, actionId, attemptedAt }) {
+    async readback(request) {
+      const { opId, step, zentaoId, actionId, attemptedAt } = request;
       if (zentaoId === undefined) return { verified: false };
       if (step.type === "task") {
         const task = await readTask(zentaoId, step.product);
@@ -329,25 +422,66 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         const verified =
           step.action === "task.close"
             ? task.status === "closed"
-            : step.action === "task.create" &&
-              task.name === fields.name?.value &&
-              task.execution === fields.execution?.value &&
-              task.story === fields.story?.value &&
-              task.assignedTo === fields.assignedTo?.value &&
-              task.deadline === fields.deadline?.value &&
-              stage !== undefined &&
-              visibleStage(task.desc) === stage;
+            : step.action !== "task.create"
+              ? taskCandidateMatches(task, request, account)
+              : task.name === fields.name?.value &&
+                task.execution === fields.execution?.value &&
+                task.story === fields.story?.value &&
+                task.assignedTo === fields.assignedTo?.value &&
+                task.deadline === fields.deadline?.value &&
+                stage !== undefined &&
+                visibleStage(task.desc) === stage;
         return verified
-          ? { verified, snapshot: taskSnapshot(task, step.product) }
+          ? {
+              verified,
+              snapshot: taskLifecycleSnapshot(task, step.product),
+              ...(step.action === "task.create.subtask" && task.parent !== null
+                ? {
+                    relatedSnapshot: taskLifecycleSnapshot(
+                      await readTask(task.parent, step.product),
+                      step.product,
+                    ),
+                  }
+                : {}),
+            }
           : { verified };
       }
-      const story = await readStory(zentaoId, step.product);
+      if (
+        step.type === "requirement" &&
+        step.action === "requirement.linkStory"
+      ) {
+        const [requirement, story] = await Promise.all([
+          readRequirement(zentaoId, step.product),
+          readStoryV2(linkTarget(opId, step), step.product),
+        ]);
+        const verified =
+          (requirement.story.linkStories?.includes(story.story.id) ||
+            requirement.relations.some(
+              ({ id, type }) => id === story.story.id && type === "story",
+            )) &&
+          (story.story.linkRequirements?.includes(zentaoId) ||
+            story.relations.some(
+              ({ id, type }) => id === zentaoId && type === "requirement",
+            ));
+        return verified
+          ? { verified, snapshot: storySnapshot(requirement.story, step.type) }
+          : { verified };
+      }
+      const detail = request.lifecycle
+        ? await readStoryV2(zentaoId, step.product)
+        : undefined;
+      const legacy =
+        detail === undefined
+          ? await readStory(zentaoId, step.product)
+          : undefined;
+      const story = detail?.story ?? legacy;
+      if (story === undefined) return { verified: false };
       let verified: boolean;
       switch (step.action) {
         case "story.create":
         case "story.create.design":
         case "story.create.feedbackBy":
-          verified = createdStoryMatches(story, step);
+          verified = legacy !== undefined && createdStoryMatches(legacy, step);
           break;
         case "story.assign":
           verified = story.assignedTo === step.fields.assignedTo?.value;
@@ -362,6 +496,18 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
             (step.fields.plan === undefined ||
               story.plan?.includes(requireId(step.fields.plan.value)) === true);
           break;
+        case "story.edit.fields":
+        case "story.change":
+        case "story.reopen":
+          verified = storyCandidateMatches(story, step);
+          break;
+        case "story.review": {
+          const view = detail ?? (await readStoryV2(zentaoId, step.product));
+          verified =
+            view.story.status === step.fields.expectedStatus?.value &&
+            matchingNewAction(view.actions, request, account, "reviewed");
+          break;
+        }
         case "story.close":
           verified =
             story.status === "closed" &&
@@ -375,7 +521,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         case "story.linkStory": {
           const target = linkTarget(opId, step);
           const [from, to] = await Promise.all([
-            getStoryDetailV2(client, zentaoId),
+            detail ?? getStoryDetailV2(client, zentaoId),
             getStoryDetailV2(client, target),
           ]);
           verified =
@@ -392,9 +538,18 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           break;
         }
         case "story.comment": {
+          if (step.fields.priorActionId !== undefined) {
+            verified = matchingNewAction(
+              (detail ?? (await readStoryV2(zentaoId, step.product))).actions,
+              request,
+              account,
+              "commented",
+            );
+            break;
+          }
           const comment = step.fields.comment?.value;
           if (typeof comment !== "string") return { verified: false };
-          let actions = story.actions;
+          let actions = legacy?.actions;
           if (actions === undefined) {
             const detail = await getStoryDetailV2(client, zentaoId);
             if (
@@ -437,6 +592,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       since,
       until,
       execution,
+      parent,
     }) {
       if (type === "task" && execution !== undefined) {
         const { items, truncated } = await listExecutionTasks(
@@ -449,6 +605,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           if (
             task.deleted ||
             task.execution !== execution ||
+            (parent !== undefined && task.parent !== parent) ||
             (task.product != null && task.product !== product) ||
             task.name !== title ||
             task.openedBy !== createdBy ||

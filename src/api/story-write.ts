@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  storyActionReceiptDto,
+  storyLinkReceiptDto,
   storyCommentReceiptDto,
   storyWriteReceiptDto,
 } from "../core/dto/story-write.ts";
@@ -54,6 +56,26 @@ const closeBody = z.strictObject({
 });
 const linkBody = z.strictObject({ stories: z.tuple([id]) });
 const commentBody = z.strictObject({ comment: text });
+const editableFields = z
+  .strictObject({
+    title: text.optional(),
+    pri: z.int().min(1).max(4).optional(),
+    module: id.optional(),
+    category: z.enum(["design", "feature"]).optional(),
+  })
+  .refine((fields) =>
+    Object.values(fields).some((value) => value !== undefined),
+  );
+const changeBody = z.strictObject({
+  title: text,
+  spec: text,
+  verify: z.string(),
+  comment: z.string().optional(),
+});
+const reviewBody = z.strictObject({
+  result: z.enum(["pass", "revert", "clarify", "reject"]),
+  comment: text,
+});
 const discardedDeleteReceipt = z.unknown().transform(() => undefined);
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -183,6 +205,47 @@ export async function writeStory(
         },
         storyWriteReceiptDto,
       );
+    case "story.edit.fields":
+      return http.write(
+        {
+          ...target,
+          method: "PUT",
+          pathTemplate: "/api.php/v1/stories/{id}",
+          body: parse(editableFields, fields),
+        },
+        storyWriteReceiptDto,
+      );
+    case "story.change":
+    case "story.review":
+    case "story.reopen": {
+      const suffix =
+        action === "story.change"
+          ? "change"
+          : action === "story.review"
+            ? "review"
+            : "activate";
+      const body =
+        action === "story.change"
+          ? parse(changeBody, fields)
+          : action === "story.review"
+            ? parse(reviewBody, fields)
+            : parse(z.strictObject({}), fields);
+      const receipt = await http.write(
+        {
+          ...opLog,
+          objectId,
+          method: "POST",
+          pathTemplate: `/api.php/v2/story/${suffix}`,
+          query: { storyID: objectId },
+          body,
+          allowReceiptMessage: true,
+        },
+        storyActionReceiptDto,
+      );
+      return receipt.status === "accepted"
+        ? { status: "accepted", data: { id: objectId } }
+        : receipt;
+    }
     case "story.close":
       return http.write(
         {
@@ -208,9 +271,7 @@ export async function writeStory(
           allowReceiptMessage: true,
         },
         // The relation endpoint acknowledges the request without returning an object ID.
-        z
-          .object({ status: z.literal("success") })
-          .transform(() => ({ id: objectId })),
+        storyLinkReceiptDto.transform(() => ({ id: objectId })),
       );
     case "story.comment":
       return http.write(

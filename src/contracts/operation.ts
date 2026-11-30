@@ -15,9 +15,11 @@ const fields = z.record(
   }),
 );
 
+const targetType = z.enum(["story", "task", "comment", "link", "requirement"]);
+
 export const operationStepSchema = z.strictObject({
   action: nonempty,
-  type: z.enum(["story", "task", "comment", "link"]),
+  type: targetType,
   product: seq,
   id: seq.optional(),
   fromStep: seq.optional(),
@@ -38,6 +40,17 @@ export const operationPlanSchema = z.strictObject({
   affects: z.array(nonempty).optional(),
   warnings: z
     .array(z.strictObject({ code: nonempty, message: nonempty }))
+    .optional(),
+  lifecycleRole: nonempty.optional(),
+  lifecycleTargets: z
+    .array(
+      z.strictObject({
+        type: targetType,
+        id: seq,
+        product: seq,
+        revision: z.string(),
+      }),
+    )
     .optional(),
 });
 
