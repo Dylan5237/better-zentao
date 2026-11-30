@@ -628,6 +628,7 @@ function probePreflightFailure(
       "taskParentStatus",
       "storyWriteScope",
       "storyNativeForm",
+      "storyRelation",
     ].includes(String(error.details?.probeGuard))
   )
     return { status: "not_executed", reason: error.message, skipped: true };

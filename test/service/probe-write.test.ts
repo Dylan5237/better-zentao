@@ -1585,8 +1585,13 @@ describe("Issue #12 单一 #29 台账", () => {
           expect.objectContaining({
             capability: "story.unlinkStory",
             status: storyLinkEvidence === "drift" ? "not_executed" : "unknown",
+            ...(storyLinkEvidence === "drift" && {
+              skipped: true,
+              reason: expect.stringContaining("双向关联与本轮记录不一致"),
+            }),
           }),
         );
+        expect(result.ok).toBe(false);
         expect(zen.sends("type=remove")).toHaveLength(
           storyLinkEvidence === "drift" ? 0 : 1,
         );

@@ -546,6 +546,15 @@ function exactStoryPair(
   );
 }
 
+function relationPreflightChanged(linking: boolean): BztError {
+  const reason = linking
+    ? "当前双向关联与本轮基线不一致，或已有一次关联记录，已跳过建立关联。"
+    : "双向关联与本轮记录不一致，或无法确认这条关联仍可由本轮撤销，已保留现场待核对。";
+  return new BztError("PERMISSION_DENIED", reason, {
+    probeGuard: "storyRelation",
+  });
+}
+
 function encodePreflightProof(request: ProbeRequest): string | undefined {
   if (request.action === "story.change") return JSON.stringify(request.basis);
   if (
@@ -714,14 +723,14 @@ async function assertIdPreflight(
         !exactLinks(forward, request.baseline.forward) ||
         !exactLinks(reverse, request.baseline.reverse)
       )
-        throw probeDenied();
+        throw relationPreflightChanged(true);
     } else if (
       !attempt?.accepted ||
       attempt.unlinkAttempted ||
       !exactLinks(forward, [...attempt.baseline.forward, toStory]) ||
       !exactLinks(reverse, [...attempt.baseline.reverse, toRequirement])
     )
-      throw probeDenied();
+      throw relationPreflightChanged(false);
     return;
   }
   if (
@@ -752,7 +761,13 @@ async function assertIdPreflight(
       options.issue12 &&
       (other.status === "closed" || story.status === "closed")
     )
-      throw probeDenied();
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "其中一条需求已关闭，已跳过关联操作。",
+        {
+          probeGuard: "storyRelation",
+        },
+      );
     if (linking && !options.issue12 && request.baseline === undefined) return;
     if (!options.issue12) throw probeDenied();
     const current = await readProbeStoryPair(client, request.id, peer);
@@ -767,7 +782,7 @@ async function assertIdPreflight(
             link.endsWith(":" + request.id) || link.endsWith(":" + peer),
         )
       )
-        throw probeDenied();
+        throw relationPreflightChanged(true);
     } else if (
       !attempt?.accepted ||
       attempt.unlinkAttempted ||
@@ -778,7 +793,7 @@ async function assertIdPreflight(
         reverse: [...attempt.baseline.reverse, "story:" + request.id],
       })
     )
-      throw probeDenied();
+      throw relationPreflightChanged(false);
     return;
   }
   let expected: ProbeStoryIdentity | undefined;
