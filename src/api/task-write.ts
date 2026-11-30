@@ -161,7 +161,16 @@ export async function closeTask(
     return task.status;
   }
 
-  async function apply(pathTemplate: string) {
+  async function apply(
+    pathTemplate: string,
+    expectedStatus: TaskDetail["status"],
+  ) {
+    async function assertCurrent() {
+      if ((await readStatus(true)) !== expectedStatus)
+        throw new BztError("RULE_VIOLATION", "任务状态已变化，请重新预检。", {
+          phase: "pre_send",
+        });
+    }
     try {
       await http.write(
         {
@@ -172,6 +181,7 @@ export async function closeTask(
           objectId,
           body: { comment: "" },
           allowReceiptMessage: true,
+          ...(options?.assertCurrent && { assertCurrent }),
         },
         taskActionReceiptDto,
       );
@@ -207,14 +217,14 @@ export async function closeTask(
         "PERMISSION_DENIED",
         "任务状态已变化，不能执行独立关闭。",
       );
-    status = await apply("/api.php/v2/task/cancel");
+    status = await apply("/api.php/v2/task/cancel", status);
     if (status !== "cancel" && status !== "closed")
       return { status: "unknown" };
     cancelled = status === "cancel";
   }
   if (status === "cancel" || status === "done") {
     try {
-      status = await apply("/api.php/v2/task/close");
+      status = await apply("/api.php/v2/task/close", status);
     } catch (error) {
       // 本步骤已执行取消，撤权只能阻止后续关闭。保留 unknown 供核对，不得记为零派发。
       if (

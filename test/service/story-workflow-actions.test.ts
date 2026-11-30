@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as capabilities from "../../src/api/capabilities.ts";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { storyLifecycleContracts } from "../../src/contracts/lifecycle/story-lifecycle.ts";
 import {
@@ -74,7 +75,110 @@ function memory(
   };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function nativeWorkflow() {
+  const original = capabilities.assertCapabilityExecutable;
+  vi.spyOn(capabilities, "assertCapabilityExecutable").mockImplementation(
+    (id, options) => {
+      const capability = capabilities.getCapability(id);
+      return capability &&
+        (id === "story.submitReview" || id === "story.review")
+        ? { ...capability, state: "verified" }
+        : original(id, options);
+    },
+  );
+  const h = lifecycleHarness("zentao", "manager");
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DM",
+    channel: "gui",
+  });
+  return { ...h, service };
+}
+
+it("B-03 送审回读估算漂移时留待核对，恢复只回读", async () => {
+  const h = nativeWorkflow();
+  const { opId } = await h.service.submitReview({ storyId: 31 });
+  h.patchNativeStoryWrite({ estimate: 0 });
+  h.advance();
+  const query = { opId, previewAck: true };
+  const receipt = await h.service.confirm(query);
+  expect(receipt).toMatchObject({
+    status: "unknown",
+    steps: [{ state: "unknown", zentaoId: 31 }],
+  });
+  await expect(h.service.confirm({ ...query, resume: true })).resolves.toEqual(
+    receipt,
+  );
+  expect(h.writes()).toBe(1);
+});
+
+it.each([
+  ["pass", {}, "active", "confirmed"],
+  ["clarify", {}, "draft", "confirmed"],
+  ["pass", { module: 4 }, "active", "unknown"],
+  ["pass", { spec: "" }, "active", "unknown"],
+] as const)(
+  "B-03 原生审核按已存事实核对 %s %j",
+  async (result, patch, nativeStatus, status) => {
+    const h = nativeWorkflow();
+    h.updateNativeStory({
+      status: "reviewing",
+      reviewer: ["manager"],
+      stage: "planned",
+    });
+    const { opId } = await h.service.review({
+      storyId: 31,
+      result,
+      comment: "人工审核意见",
+    });
+    if (Object.keys(patch).length) h.setReviewHistoryExtra(result);
+    h.patchNativeStoryWrite(patch);
+    h.advance();
+    await expect(
+      h.service.confirm({ opId, previewAck: true }),
+    ).resolves.toMatchObject({ status });
+    expect((await h.provider.getStoryDetailV2(31)).story.status).toBe(
+      nativeStatus,
+    );
+    expect(h.writes()).toBe(1);
+  },
+);
+
+it("B-03 送审前审核人从原生目录撤销后返回未执行，恢复旧预览零写入", async () => {
+  const h = nativeWorkflow();
+  const { opId } = await h.service.submitReview({ storyId: 31 });
+  h.updateNativeReviewers({});
+  h.advance();
+  const query = { opId, previewAck: true };
+  const receipt = await h.service.confirm(query);
+  expect(receipt).toMatchObject({
+    status: "not_executed",
+    steps: [
+      {
+        state: "skipped",
+        error: expect.stringMatching(/审核人资格.*重新预检/u),
+      },
+    ],
+  });
+  expect((await h.provider.getStoryDetailV2(31)).story.status).toBe("draft");
+  h.updateNativeReviewers({ manager: "主管" });
+  await expect(h.service.confirm({ ...query, resume: true })).resolves.toEqual(
+    receipt,
+  );
+  expect(h.writes()).toBe(0);
+
+  const fresh = await h.service.submitReview({ storyId: 31 });
+  h.advance();
+  await expect(
+    h.service.confirm({ ...query, opId: fresh.opId }),
+  ).resolves.toMatchObject({ status: "confirmed" });
+  expect(h.writes()).toBe(1);
+});
 
 describe("B-01 送审和解除关系的内部契约", () => {
   it("从草稿发起送审，参数不接受审核结论、指派或状态", () => {
@@ -588,6 +692,8 @@ it("B-03 禅道适配器只有读到本人新增的草稿送审状态记录才�
     pri: null,
     keywords: null,
     feedbackBy: null,
+    linkStories: "32,33",
+    linkRequirements: "34",
     reviewer: ["manager"],
   };
   const action = {

@@ -6,7 +6,7 @@ import type {
   StoryDetail,
   StoryDetailV2,
 } from "../core/dto/story.ts";
-import type { TaskDetail } from "../core/dto/task.ts";
+import type { Task, TaskDetail } from "../core/dto/task.ts";
 import type { TaskEffort } from "../core/dto/task-write.ts";
 import { BztError } from "../core/errors.ts";
 import {
@@ -49,6 +49,7 @@ export function storyRevision(
 
 export function storyChangeInvariants(
   story: Parameters<typeof storyRevision>[0],
+  preserveStage = true,
 ): string {
   return digest([
     story.id,
@@ -56,7 +57,7 @@ export function storyChangeInvariants(
     story.module,
     story.category,
     story.pri,
-    story.stage,
+    preserveStage ? story.stage : null,
     story.assignedTo,
     story.openedBy,
     story.feedbackBy,
@@ -107,6 +108,53 @@ export function taskLifecycleSnapshot(
       task.children.map(({ id }) => id).sort((a, b) => a - b),
     ]),
   };
+}
+
+export function taskStartReadbackBasis(task: Omit<Task, symbol>): string {
+  return digest([
+    task.id,
+    task.product ?? null,
+    task.project ?? null,
+    task.execution,
+    task.story,
+    task.parent,
+    task.module ?? null,
+    task.fromBug ?? null,
+    task.isParent,
+  ]);
+}
+
+export function taskCloseReadbackBasis(task: Omit<Task, symbol>): string {
+  const reason =
+    task.status === "closed"
+      ? task.closedReason
+      : task.status === "done"
+        ? "done"
+        : "cancel";
+  // The approved R14 cancellation clears finishedBy before closing a B-class task.
+  const cancelsFirst = !["closed", "done", "cancel"].includes(task.status);
+  return digest([
+    taskStartReadbackBasis(task),
+    reason,
+    cancelsFirst ? null : (task.finishedBy ?? null),
+    task.finishedDate ?? null,
+    task.realStarted ?? null,
+    task.consumed,
+  ]);
+}
+
+export function assertTaskCloseReadbackBasis(
+  task: TaskDetail,
+  step: OperationStep,
+): void {
+  if (taskCloseReadbackBasis(task) !== step.readbackBasis)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "任务归属或关单事实已变化，请重新预检。",
+      {
+        phase: "pre_send",
+      },
+    );
 }
 
 export function taskEditFactsRevision(task: TaskDetail): string {
@@ -220,16 +268,34 @@ export function matchingNewAction(
   );
 }
 
-export function storySubmissionInvariants(
-  story: StoryDetailV2["story"],
+export function storyReviewReadbackBasis(
+  story: Parameters<typeof storyRevision>[0],
+  action: "story.submitReview" | "story.review",
 ): string {
   return digest([
-    storyChangeInvariants(story),
+    // Approval can recalculate the native stage.
+    storyChangeInvariants(story, action === "story.submitReview"),
     story.title,
     story.spec,
     story.verify,
     story.version,
+    story.estimate,
+    story.isParent,
+    story.fromStory,
+    story.linkStories,
+    story.linkRequirements,
   ]);
+}
+
+export function assertStoryReviewReadbackBasis(
+  story: Parameters<typeof storyRevision>[0],
+  step: OperationStep,
+  action: "story.submitReview" | "story.review",
+): void {
+  if (storyReviewReadbackBasis(story, action) !== step.readbackBasis)
+    throw new BztError("PLAN_STALE", "需求归属或审核保留的字段已变化。", {
+      phase: "pre_send",
+    });
 }
 
 export function matchesStoryReviewConclusion(
@@ -245,6 +311,8 @@ export function matchesStoryReviewConclusion(
     story.assignedTo === fields.assignedTo?.value &&
     story.pri === fields.pri?.value &&
     story.estimate === fields.estimate?.value &&
+    storyReviewReadbackBasis(story, "story.review") ===
+      request.step.readbackBasis &&
     matchingNewAction(actions, request, account, "reviewed")
   );
 }
@@ -268,8 +336,8 @@ export function matchesStoryReviewSubmission(
     detail.story.status !== "reviewing" ||
     detail.reviewers.length !== 1 ||
     detail.reviewers[0] !== step.fields.reviewer?.value ||
-    storySubmissionInvariants(detail.story) !==
-      step.fields.priorInvariant?.value ||
+    storyReviewReadbackBasis(detail.story, "story.submitReview") !==
+      step.readbackBasis ||
     typeof prior !== "number"
   )
     return false;
@@ -402,7 +470,7 @@ export function taskCandidateMatches(
   efforts?: readonly TaskEffort[],
 ): boolean {
   const {
-    step: { action, fields },
+    step: { action, fields, readbackBasis },
   } = request;
   const sameFacts = () =>
     (task.realStarted ?? null) === fields.expectedRealStartedAt?.value &&
@@ -431,6 +499,8 @@ export function taskCandidateMatches(
     case "task.restart":
     case "task.activate":
       return (
+        (action === "task.activate" ||
+          taskStartReadbackBasis(task) === readbackBasis) &&
         task.status === fields.expectedStatus?.value &&
         task.assignedTo === fields.assignedTo?.value &&
         task.left === fields.left?.value &&
@@ -438,8 +508,13 @@ export function taskCandidateMatches(
       );
     case "task.pause":
     case "task.cancel":
-    case "task.close":
       return task.status === fields.expectedStatus?.value && sameFacts();
+    case "task.close":
+      return (
+        task.status === "closed" &&
+        task.closedBy === account &&
+        taskCloseReadbackBasis(task) === readbackBasis
+      );
     case "task.comment":
       return matchingNewAction(task.actions, request, account, "commented");
     case "task.recordEffort": {

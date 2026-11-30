@@ -56,6 +56,7 @@ import type { RuleInput } from "../rules/types.ts";
 import * as r04 from "../rules/r04-premature-assignment.ts";
 import * as r14 from "../rules/r14-stale-tasks.ts";
 import type { DirectoryService } from "./directory.ts";
+import { taskCloseReadbackBasis } from "./lifecycle-evidence.ts";
 import {
   lifecycleCandidateFilters,
   lifecycleCandidates,
@@ -89,7 +90,7 @@ type ScopedStory = Pick<
   "id" | "product" | "module" | "openedBy" | "status" | "category"
 >;
 type Assignee = { readonly account: string; readonly roles: readonly string[] };
-type FlowTask = Omit<Task, symbol>;
+type FlowTask = Omit<Task, symbol> & { inheritedStory?: true };
 type Warnings = PreparedOperation["warnings"];
 type Cleanup = Extract<
   z.output<typeof closeStoriesInputSchema>,
@@ -430,6 +431,9 @@ function taskClose(
     type: "task",
     product,
     id: task.id,
+    readbackBasis: taskCloseReadbackBasis(
+      task.inheritedStory ? { ...task, story: null } : task,
+    ),
     fields: {
       ...(reason && { comment: field(reason, "user") }),
       ...(doneOnly && { doneOnly: field(true) }),
@@ -3076,7 +3080,8 @@ export class FlowService {
         visited.add(id);
         const parent = tasks.get(id);
         if (!parent || parent.deleted) break;
-        if (parent.story !== null) return { ...task, story: parent.story };
+        if (parent.story !== null)
+          return { ...task, story: parent.story, inheritedStory: true };
         id = parent.parent;
       }
       return task;

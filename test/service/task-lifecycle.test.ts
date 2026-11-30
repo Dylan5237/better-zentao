@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as capabilities from "../../src/api/capabilities.ts";
+import { FlowService } from "../../src/services/flow.ts";
+import { OperationExecutor } from "../../src/services/operation.ts";
 import { TaskLifecycleService } from "../../src/services/task-lifecycle.ts";
 import { lifecycleHarness } from "./lifecycle-harness.ts";
 
@@ -483,6 +485,142 @@ describe("B-03 普通任务流转事实", () => {
       gui.createSubtasks({ parentId: 11, subtasks: [child] }),
     ).rejects.toMatchObject(error("RULE_VIOLATION"));
     expect(h.writes()).toBe(0);
+  });
+
+  it.each([
+    ["关闭人", { closedBy: "other" }],
+    ["关闭原因", { closedReason: "cancel" }],
+    ["完成账号", { finishedBy: null }],
+    ["完成日期", { finishedDate: null }],
+    ["所属模块", { module: 4 }],
+  ] as const)(
+    "独立关单回读的%s与预览不一致时保持 unknown",
+    async (_field, patch) => {
+      const h = lifecycleHarness("zentao", "dev");
+      h.updateNativeTask({
+        finishedBy: "dev",
+        finishedDate: "2026-11-24 11:30:00",
+      });
+      h.patchNativeTaskWrite(patch);
+      const gui = new TaskLifecycleService({
+        ...h,
+        role: "RD",
+        channel: "gui",
+      });
+      const { opId } = await gui.transition({ taskId: 11, action: "close" });
+      h.advance();
+      const query = { opId, previewAck: true };
+      const receipt = await gui.confirm(query);
+      expect(receipt).toMatchObject({
+        status: "unknown",
+        steps: [
+          {
+            state: "unknown",
+            zentaoId: 11,
+            url: expect.stringContaining("task-view-11.html"),
+          },
+        ],
+      });
+      await expect(gui.confirm({ ...query, resume: true })).resolves.toEqual(
+        receipt,
+      );
+      expect(h.nativeTaskWrites()).toEqual([
+        {
+          path: "/api.php/v2/task/close?taskID=11",
+          body: { comment: "" },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    ["A", {}, {}, "confirmed", ["close"]],
+    ["A", { closedBy: "other" }, {}, "unknown", ["close"]],
+    ["B", {}, {}, "confirmed", ["cancel", "close"]],
+    ["B", { closedReason: "done" }, {}, "unknown", ["cancel", "close"]],
+    ["B", {}, { execution: 9 }, "unknown", ["cancel"]],
+  ] as const)(
+    "AC-52 批量关单按原归属和当前事实核对 %s %j %j",
+    async (category, closePatch, cancelPatch, status, sends) => {
+      const h = lifecycleHarness("zentao", "dev");
+      h.updateNativeStory({ status: "closed" });
+      h.updateNativeTask({
+        status: category === "A" ? "done" : "doing",
+        openedDate: "2026-08-01 09:00:00",
+        ...(category === "A" && {
+          finishedBy: "other",
+          finishedDate: "2026-08-02 09:00:00",
+        }),
+      });
+      h.patchNativeTaskWrite(closePatch);
+      h.patchNativeTaskCancel(cancelPatch);
+      const gateway = h.provider.createOperationGateway({
+        account: "dev",
+        instanceVersion: "22.6",
+        storyRoles: h.store.storyRoles,
+      });
+      const executor = new OperationExecutor({
+        ...h,
+        baseUrl: h.provider.baseUrl,
+        gateway,
+        instanceVersion: "22.6",
+      });
+      const flow = new FlowService({
+        provider: h.provider,
+        config: h.config,
+        clock: h.clock,
+        baseUrl: h.provider.baseUrl,
+        executor,
+        directory: { resolveContext: vi.fn() },
+      });
+      const { opId } = await flow.closeStories({
+        mode: "cleanup",
+        cleanup: {
+          scope: { beforeMonth: "2026-10" },
+          classes: [category],
+          reason: "需求已关闭",
+        },
+      });
+      expect(opId).not.toBe("");
+      h.advance();
+      const query = { opId, previewAck: true };
+      await expect(executor.confirm(query)).resolves.toMatchObject({ status });
+      await expect(
+        executor.confirm({ ...query, resume: true }),
+      ).resolves.toMatchObject({ status });
+      expect(h.nativeTaskWrites().map(({ path }) => path)).toEqual(
+        sends.map((action) => "/api.php/v2/task/" + action + "?taskID=11"),
+      );
+    },
+  );
+
+  it("任务开始后的回读不能把同产品另一执行当作原归属", async () => {
+    enableNativeTaskFixtures("task.start");
+    const h = lifecycleHarness("zentao", "dev", {
+      tasks: [{ ...parent, consumed: 0, left: 2 }],
+    });
+    h.updateNativeStory({
+      executions: [
+        { id: 7, name: "原迭代" },
+        { id: 9, name: "同产品迭代" },
+      ],
+    });
+    h.patchNativeTaskWrite({ execution: 9 });
+    const gui = new TaskLifecycleService({ ...h, role: "RD", channel: "gui" });
+    const { opId } = await gui.transition({
+      taskId: 11,
+      action: "start",
+      realStarted: startedAt,
+    });
+    h.advance();
+    const query = { opId, previewAck: true };
+    await expect(gui.confirm(query)).resolves.toMatchObject({
+      status: "unknown",
+    });
+    await expect(
+      gui.confirm({ ...query, resume: true }),
+    ).resolves.toMatchObject({ status: "unknown" });
+    expect(h.nativeTaskWrites()).toHaveLength(1);
   });
 
   it("原生普通开始和激活发送真实字段与显式状态", async () => {

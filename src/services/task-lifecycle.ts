@@ -35,6 +35,8 @@ import {
 import {
   latestId,
   lifecycleHistory,
+  taskCloseReadbackBasis,
+  taskStartReadbackBasis,
   taskEffortRevision,
   taskEditFactsRevision,
   taskLifecycleSnapshot,
@@ -709,11 +711,12 @@ export class TaskLifecycleService extends LifecycleSession {
       typeof fields.assignedTo?.value === "string"
     )
       await this.assignees(target, [fields.assignedTo.value]);
-    return executor.prepare(
-      this.plan("task_transition", target, [
-        this.step(target, ability, fields),
-      ]),
-    );
+    const step = this.step(target, ability, fields);
+    if (action === "close")
+      step.readbackBasis = taskCloseReadbackBasis(target.task);
+    if (action === "start" || action === "restart")
+      step.readbackBasis = taskStartReadbackBasis(target.task);
+    return executor.prepare(this.plan("task_transition", target, [step]));
   }
 
   async recordEffort(raw: unknown) {

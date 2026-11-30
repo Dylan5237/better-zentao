@@ -125,7 +125,7 @@ function fakeZentao(lifecycle = false, createTask = false) {
   }[] = [];
   const faults = new Map<string, number>();
   const unexpected: string[] = [];
-  const lifecycleTasks = new Map<InstanceId, string>();
+  const taskClosers = new Map<InstanceId, Account>();
   const createdTasks = new Map<InstanceId, Record<string, unknown>>();
   const lifecycleActions = new Map<
     InstanceId,
@@ -299,7 +299,7 @@ function fakeZentao(lifecycle = false, createTask = false) {
       if (method === "POST" && path === "/api.php/v2/task/close") {
         if (url.searchParams.get("taskID") !== "117")
           return rejectRequest(path);
-        lifecycleTasks.set(instanceId, "closed");
+        taskClosers.set(instanceId, account);
         return Response.json({ status: "success" });
       }
       if (
@@ -371,6 +371,7 @@ function fakeZentao(lifecycle = false, createTask = false) {
           executions: [execution],
           actions: lifecycleActions.get(instanceId) ?? [],
         };
+        const closedBy = taskClosers.get(instanceId);
         const task = {
           id: 117,
           execution: 7,
@@ -380,8 +381,15 @@ function fakeZentao(lifecycle = false, createTask = false) {
           parent: 0,
           isParent: false,
           name: "【研发】合成任务",
-          status: lifecycleTasks.get(instanceId) ?? "done",
-          assignedTo: "bob",
+          status: closedBy ? "closed" : "done",
+          assignedTo: closedBy ? "closed" : "bob",
+          finishedBy: "bob",
+          finishedDate: "2026-11-25 09:00:00",
+          ...(closedBy && {
+            closedBy,
+            closedReason: "done",
+            closedDate: "2026-11-26 09:00:00",
+          }),
           type: "devel",
           mode: "single",
           estimate: 3,
@@ -389,7 +397,20 @@ function fakeZentao(lifecycle = false, createTask = false) {
           left: 0,
           estStarted: "2026-11-24",
           deadline: "2026-11-28",
-          actions: [],
+          actions: closedBy
+            ? [
+                {
+                  id: 100,
+                  actor: closedBy,
+                  action: "Closed",
+                  date: "2026-11-26 09:00:00",
+                  history: [
+                    { field: "status", old: "done", new: "closed" },
+                    { field: "assignedTo", old: "bob", new: "closed" },
+                  ],
+                },
+              ]
+            : [],
           children: [],
           team: [],
         };

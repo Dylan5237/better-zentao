@@ -120,6 +120,13 @@ const createsObject = new Set([
   "task.create",
   "task.create.subtask",
 ]);
+const requiresReadbackBasis = new Set([
+  "story.submitReview",
+  "story.review",
+  "task.start",
+  "task.restart",
+  "task.close",
+]);
 const repeatable = new Set([
   "story.assign",
   "story.close",
@@ -737,6 +744,15 @@ export class OperationExecutor {
     if (current.some(({ state }) => state === "unknown"))
       return this.finish(record, plan);
     const eligible = current.filter((row) => canResume(row, plan));
+    if (
+      eligible.some(({ seq }) => {
+        const step = plan.steps[seq - 1];
+        return (
+          step && requiresReadbackBasis.has(step.action) && !step.readbackBasis
+        );
+      })
+    )
+      throw new BztError("PLAN_STALE", "原预览缺少回读依据，请重新预检。");
     // CR-008 §4.4：同一实例同目标「预检 → 写入 → 回读」串行化，
     // 防止账号 A 与 B 同时通过预检后互相覆盖（F-08）。
     const dispatch = async () => {
@@ -1007,6 +1023,26 @@ export class OperationExecutor {
           error: null,
         });
         throw error;
+      }
+      if (
+        request.lifecycle &&
+        (step.action === "story.submitReview" ||
+          step.action === "story.review") &&
+        error instanceof BztError &&
+        error.details?.phase === "pre_send" &&
+        [
+          "PLAN_STALE",
+          "RULE_VIOLATION",
+          "CAPABILITY_DISABLED",
+          "PERMISSION_DENIED",
+        ].includes(error.code)
+      ) {
+        this.store.operationSteps.update(opId, seq, {
+          state: "skipped",
+          readbackJson: null,
+          error: error.message + "请重新预检。",
+        });
+        return false;
       }
       if (
         rejectWrite(error) ||

@@ -34,7 +34,7 @@ import {
   lifecycleHistory,
   storyChangeInvariants,
   storyRevision,
-  storySubmissionInvariants,
+  storyReviewReadbackBasis,
   storyUnlinkEvidence,
 } from "./lifecycle-evidence.ts";
 import {
@@ -518,21 +518,23 @@ export class StoryLifecycleService extends LifecycleSession {
     const { module, version } = this.workflowTarget(story);
     return executor.prepare(
       this.plan("story_submit_review", "提交草稿需求审核。", story, [
-        this.step(story, "story.submitReview", {
-          reviewer: lifecycleField(
-            selected,
-            reviewer === undefined ? "default" : "user",
-          ),
-          expectedStatus: lifecycleField("reviewing", "derived"),
-          priorModule: lifecycleField(module, "derived"),
-          priorVersion: lifecycleField(version, "derived"),
-          priorAssignedTo: lifecycleField(story.assignedTo ?? null, "derived"),
-          priorInvariant: lifecycleField(
-            storySubmissionInvariants(story),
-            "derived",
-          ),
-          priorActionId: lifecycleField(latestId(actions), "derived"),
-        }),
+        {
+          ...this.step(story, "story.submitReview", {
+            reviewer: lifecycleField(
+              selected,
+              reviewer === undefined ? "default" : "user",
+            ),
+            expectedStatus: lifecycleField("reviewing", "derived"),
+            priorModule: lifecycleField(module, "derived"),
+            priorVersion: lifecycleField(version, "derived"),
+            priorAssignedTo: lifecycleField(
+              story.assignedTo ?? null,
+              "derived",
+            ),
+            priorActionId: lifecycleField(latestId(actions), "derived"),
+          }),
+          readbackBasis: storyReviewReadbackBasis(story, "story.submitReview"),
+        },
       ]),
     );
   }
@@ -569,7 +571,10 @@ export class StoryLifecycleService extends LifecycleSession {
     };
     return executor.prepare(
       this.plan("story_review", "登记人工审核结论。", story, [
-        this.step(story, "story.review", fields),
+        {
+          ...this.step(story, "story.review", fields),
+          readbackBasis: storyReviewReadbackBasis(story, "story.review"),
+        },
       ]),
     );
   }

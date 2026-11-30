@@ -132,13 +132,15 @@ export function lifecycleHarness(
   const row = {
     ...story,
     type: "story",
+    estimate: 4.25,
+    changedBy: null,
     deleted: false,
     twins: "",
     parent: 0,
     isParent: 0,
     linkStories: "",
     executions: [execution],
-    reviewer: [],
+    reviewer: [] as string[],
     plan: "",
   };
   const peer = { ...row, id: 32, title: "配对需求", status: "active" };
@@ -148,7 +150,9 @@ export function lifecycleHarness(
     actor: string;
     action: string;
     date: string;
-    comment: string;
+    comment?: string;
+    extra?: string;
+    history?: { field: string; old: string; new: string }[];
   }[] = [];
   const events: string[] = [];
   const taskRow = {
@@ -167,6 +171,11 @@ export function lifecycleHarness(
     programStatus?: string;
   } = {};
   let taskEditFactFault = false;
+  let taskWritePatch: Record<string, unknown> = {};
+  let taskCancelPatch: Record<string, unknown> = {};
+  let reviewHistoryExtra: string | undefined;
+  let storyWritePatch: Record<string, unknown> = {};
+  let reviewerOptions: Record<string, string> = { manager: "主管" };
   let createdTask: Record<string, unknown> | undefined;
   let taskCreatePatch:
     ((body: Record<string, unknown>) => Record<string, unknown>) | undefined;
@@ -222,13 +231,123 @@ export function lifecycleHarness(
           });
           return Response.json({ status: "success", data: 100 });
         }
+        if (path === "/api.php/v2/story/submitReview") {
+          if (method === "GET")
+            return Response.json({
+              story: row,
+              reviewers: reviewerOptions,
+              needReview: "",
+              actions,
+            });
+          const { reviewer } = JSON.parse(String(init?.body)) as {
+            reviewer: string[];
+          };
+          Object.assign(
+            row,
+            { status: "reviewing", reviewer },
+            storyWritePatch,
+          );
+          actions.push({
+            id: 101,
+            actor: account,
+            action: "submitReview",
+            date: "2026-11-24 12:00:00",
+            history: [{ field: "status", old: "draft", new: "reviewing" }],
+          });
+          return Response.json({ status: "success" });
+        }
+        if (path === "/api.php/v2/story/review") {
+          if (method === "GET")
+            return Response.json({
+              story: row,
+              reviewers: Object.fromEntries(
+                row.reviewer.map((name) => [name, ""]),
+              ),
+              isLastOne: row.reviewer.length === 1,
+              fields: {
+                result: { options: { pass: "通过", clarify: "有待明确" } },
+                reviewedDate: { required: false },
+                assignedTo: { default: row.assignedTo },
+                pri: { default: row.pri },
+                estimate: { default: row.estimate },
+              },
+            });
+          const { result, comment } = JSON.parse(String(init?.body)) as {
+            result: "pass" | "clarify";
+            comment: string;
+          };
+          Object.assign(
+            row,
+            {
+              status:
+                result === "pass"
+                  ? "active"
+                  : row.changedBy
+                    ? "changing"
+                    : "draft",
+              stage: result === "pass" ? "wait" : "",
+            },
+            storyWritePatch,
+          );
+          actions.push({
+            id: 101,
+            actor: account,
+            action: "Reviewed",
+            date: "2026-11-24 12:00:00",
+            comment,
+            extra:
+              reviewHistoryExtra ?? (result === "pass" ? "Pass" : "Clarify"),
+          });
+          return Response.json({ status: "success" });
+        }
         if (method === "POST" && path === "/api.php/v2/story/linkStory") {
           relations.set(31, [32]);
           relations.set(32, [31]);
           return Response.json({ status: "success" });
         }
+        if (method === "POST" && path === "/api.php/v2/task/cancel") {
+          const body: unknown = JSON.parse(String(init?.body));
+          taskRequests.push({ path: path + url.search, body });
+          Object.assign(
+            taskRow,
+            {
+              status: "cancel",
+              assignedTo: taskRow.openedBy,
+              finishedBy: null,
+              canceledBy: account,
+              canceledDate: "2026-11-24 12:00:00",
+            },
+            taskCancelPatch,
+          );
+          return Response.json({ status: "success" });
+        }
         if (method === "POST" && path === "/api.php/v2/task/close") {
-          Object.assign(taskRow, { status: "closed" });
+          const body: unknown = JSON.parse(String(init?.body));
+          taskRequests.push({ path: path + url.search, body });
+          const { status, assignedTo } = taskRow;
+          Object.assign(
+            taskRow,
+            {
+              status: "closed",
+              assignedTo: "closed",
+              closedBy: account,
+              closedReason: status,
+              closedDate: "2026-11-24 12:00:00",
+              actions: [
+                {
+                  id: 101,
+                  actor: account,
+                  action: "Closed",
+                  date: "2026-11-24 12:00:00",
+                  history: [
+                    { field: "status", old: status, new: "closed" },
+                    { field: "assignedTo", old: assignedTo, new: "closed" },
+                  ],
+                },
+              ],
+            },
+            taskWritePatch,
+          );
           return Response.json({ status: "success" });
         }
         if (method === "PUT" && path === "/api.php/v1/tasks/11") {
@@ -263,7 +382,7 @@ export function lifecycleHarness(
           } else if (path.endsWith("/activate")) {
             Object.assign(taskRow, body, { finishedDate: null });
           } else {
-            Object.assign(taskRow, body, { status: "doing" });
+            Object.assign(taskRow, body, { status: "doing" }, taskWritePatch);
           }
           return path.startsWith("/api.php/v1")
             ? Response.json({ id: task.id })
@@ -435,7 +554,24 @@ export function lifecycleHarness(
     setNativeStoryTwins: (twins: string) => {
       row.twins = twins;
     },
+    updateNativeStory: (patch: Record<string, unknown>) =>
+      Object.assign(row, patch),
+    patchNativeStoryWrite: (patch: Record<string, unknown>) => {
+      storyWritePatch = patch;
+    },
+    updateNativeReviewers: (reviewers: Record<string, string>) => {
+      reviewerOptions = reviewers;
+    },
+    setReviewHistoryExtra: (extra: string) => {
+      reviewHistoryExtra = extra;
+    },
     nativeTaskWrites: () => taskRequests,
+    patchNativeTaskCancel: (patch: Record<string, unknown>) => {
+      taskCancelPatch = patch;
+    },
+    patchNativeTaskWrite: (patch: Record<string, unknown>) => {
+      taskWritePatch = patch;
+    },
     updateNativeTask: (patch: Record<string, unknown>) =>
       Object.assign(taskRow, patch),
     updateNativeTaskScope: (scope: typeof workScope) => {

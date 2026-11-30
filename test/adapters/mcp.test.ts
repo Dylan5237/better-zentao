@@ -316,10 +316,20 @@ function fakeZentao(
         route === "/api.php/v2/task/cancel"
       ) {
         const id = Number(url.searchParams.get("taskID"));
-        tasks.set(id, {
-          ...tasks.get(id),
-          status: route.endsWith("/close") ? "closed" : "cancel",
-        });
+        const task = tasks.get(id);
+        tasks.set(
+          id,
+          route.endsWith("/close")
+            ? {
+                ...task,
+                status: "closed",
+                assignedTo: "closed",
+                closedBy: "alice",
+                closedReason: task?.status === "done" ? "done" : "cancel",
+                closedDate: zentaoTimestamp(now),
+              }
+            : { ...task, status: "cancel", finishedBy: null },
+        );
         return Response.json({ status: "success" });
       }
       if (route.endsWith("/assign")) {

@@ -348,6 +348,7 @@ export async function writeStory(
     case "story.reopen": {
       let pathTemplate = "/api.php/v2/story/activate";
       let body;
+      let assertReviewCurrent: (() => Promise<void>) | undefined;
       if (action === "story.change") {
         const { priorModule, priorVersion, priorEditedAt, ...content } = parse(
           changePlan,
@@ -366,29 +367,31 @@ export async function writeStory(
           submitReviewPlan,
           fields,
         );
-        const [form, directory] = await Promise.all([
-          readStorySubmissionForm(client, objectId),
-          listUsers(client),
-        ]);
-        assertNativeStoryWorkflowTarget(form, {
-          id: objectId,
-          product,
-          module: priorModule,
-          version: priorVersion,
-        });
-        if (
-          form.status !== "draft" ||
-          form.assignedTo !== priorAssignedTo ||
-          !form.reviewByDefault ||
-          !form.availableReviewers.includes(reviewer) ||
-          directory.truncated ||
-          !directory.items.some(
-            (user) => !user.deleted && user.account === reviewer,
-          )
-        )
-          throw new BztError("PLAN_STALE", "草稿状态或审核人资格已变化。", {
-            phase: "pre_send",
+        assertReviewCurrent = async () => {
+          const [form, directory] = await Promise.all([
+            readStorySubmissionForm(client, objectId),
+            listUsers(client),
+          ]);
+          assertNativeStoryWorkflowTarget(form, {
+            id: objectId,
+            product,
+            module: priorModule,
+            version: priorVersion,
           });
+          if (
+            form.status !== "draft" ||
+            form.assignedTo !== priorAssignedTo ||
+            !form.reviewByDefault ||
+            !form.availableReviewers.includes(reviewer) ||
+            directory.truncated ||
+            !directory.items.some(
+              (user) => !user.deleted && user.account === reviewer,
+            )
+          )
+            throw new BztError("PLAN_STALE", "草稿状态或审核人资格已变化。", {
+              phase: "pre_send",
+            });
+        };
         pathTemplate = nativeStorySubmissionPath;
         body = { reviewer: [reviewer] };
       } else if (action === "story.review") {
@@ -396,36 +399,34 @@ export async function writeStory(
           reviewPlan,
           fields,
         );
-        const form = await readStoryReviewForm(client, objectId);
-        assertNativeStoryWorkflowTarget(form, {
-          id: objectId,
-          product,
-          module: priorModule,
-          version: priorVersion,
-        });
-        const retained = assertStoryReviewForm(
-          form,
-          getReadClient(client).account,
-        );
-        if (
-          !form.results.includes(planned.result) ||
-          priorChanged !== Boolean(form.changedBy) ||
-          retained.assignedTo !== planned.assignedTo ||
-          retained.pri !== planned.pri ||
-          retained.estimate !== planned.estimate ||
-          storyMentionedAccounts(planned.comment).size > 0
-        )
-          throw new BztError(
-            "PLAN_STALE",
-            "审核结论、保留字段或通知范围已变化。",
-            { phase: "pre_send" },
+        assertReviewCurrent = async () => {
+          const form = await readStoryReviewForm(client, objectId);
+          assertNativeStoryWorkflowTarget(form, {
+            id: objectId,
+            product,
+            module: priorModule,
+            version: priorVersion,
+          });
+          const retained = assertStoryReviewForm(
+            form,
+            getReadClient(client).account,
           );
-        pathTemplate = nativeStoryReviewPath;
-        body = {
-          result: planned.result,
-          comment: planned.comment,
-          ...retained,
+          if (
+            !form.results.includes(planned.result) ||
+            priorChanged !== Boolean(form.changedBy) ||
+            retained.assignedTo !== planned.assignedTo ||
+            retained.pri !== planned.pri ||
+            retained.estimate !== planned.estimate ||
+            storyMentionedAccounts(planned.comment).size > 0
+          )
+            throw new BztError(
+              "PLAN_STALE",
+              "审核结论、保留字段或通知范围已变化。",
+              { phase: "pre_send" },
+            );
         };
+        pathTemplate = nativeStoryReviewPath;
+        body = planned;
       } else {
         body = parse(z.strictObject({}), fields);
       }
@@ -438,7 +439,8 @@ export async function writeStory(
           query: { storyID: objectId },
           body,
           allowReceiptMessage: true,
-          ...(action === "story.reopen" ? { assertCurrent } : {}),
+          ...(action === "story.reopen" && { assertCurrent }),
+          ...(assertReviewCurrent && { assertCurrent: assertReviewCurrent }),
         },
         storyActionReceiptDto,
       );

@@ -36,8 +36,14 @@ const change = z.object({
   old: changeValue,
   new: changeValue,
 });
+// ZenTao 22.6 records ordinary reviews with ucfirst(result).
 const reviewResult = z
-  .enum(["pass", "revert", "clarify", "reject"])
+  .enum(["pass", "revert", "clarify", "reject", "Pass", "Clarify"])
+  .transform((result) => {
+    if (result === "Pass") return "pass";
+    if (result === "Clarify") return "clarify";
+    return result;
+  })
   .optional()
   .catch(undefined);
 

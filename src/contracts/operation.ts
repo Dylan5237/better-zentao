@@ -25,6 +25,11 @@ export const operationStepSchema = z.strictObject({
   id: seq.optional(),
   fromStep: seq.optional(),
   fields,
+  // Stored server-side with the approved step and excluded from write payloads.
+  readbackBasis: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
   cacheKeys: z
     .array(
       nonempty.regex(

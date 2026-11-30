@@ -123,4 +123,6 @@ it("projects only exact singleton creation receipts and allowlisted action evide
   expect(
     dto.parse({ ...row, action: "commented", extra: "reject", history: [] }),
   ).not.toHaveProperty("reviewResult");
+  for (const extra of ["Pass|superReviewer", "Clarify|superReviewer", "PASS"])
+    expect(dto.parse({ ...row, extra })).not.toHaveProperty("reviewResult");
 });

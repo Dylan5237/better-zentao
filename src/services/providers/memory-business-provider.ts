@@ -45,7 +45,9 @@ import type {
   PagedList,
 } from "../ports/business-provider.ts";
 import {
+  assertStoryReviewReadbackBasis,
   assertStoryUnlinkUnchanged,
+  assertTaskCloseReadbackBasis,
   assertTaskEffortWriteBasis,
   assertTaskWriteBasis,
   matchesStoryReviewConclusion,
@@ -136,7 +138,11 @@ export interface MemoryTaskSeed {
   readonly openedDate?: string | null;
   readonly product?: number | null;
   readonly realStarted?: string | null;
+  readonly finishedBy?: string | null;
   readonly finishedDate?: string | null;
+  readonly closedBy?: string | null;
+  readonly closedDate?: string | null;
+  readonly closedReason?: string | null;
   readonly module?: number | null;
   readonly type?: string;
   readonly mode?: Task["mode"];
@@ -789,10 +795,11 @@ export function createMemoryBusinessProvider(
       if (
         step.type === "task" &&
         id !== undefined &&
-        fields.priorTaskRevision !== undefined
+        (fields.priorTaskRevision !== undefined || action === "task.close")
       ) {
         const task = readTask(id, step.product);
         assertTaskWriteBasis(task, step);
+        if (action === "task.close") assertTaskCloseReadbackBasis(task, step);
         if (needsRunningTaskScope(action)) {
           try {
             assertTaskWorkStarted(task, taskWorkState(task.execution));
@@ -863,12 +870,13 @@ export function createMemoryBusinessProvider(
       }
       if (action === "story.submitReview" || action === "story.review") {
         const evidence = { phase: "pre_send" };
-        if (!request.lifecycle || id === undefined)
+        if (!request.lifecycle || !target || id === undefined)
           throw new BztError(
             "PERMISSION_DENIED",
             "审核须使用人工生命周期操作。",
             evidence,
           );
+        assertStoryReviewReadbackBasis(storyV2(target).story, step, action);
         const intended = {
           id,
           product: step.product,
@@ -881,6 +889,7 @@ export function createMemoryBusinessProvider(
           const reviewer = accountText.parse(fields.reviewer?.value);
           if (
             form.status !== "draft" ||
+            form.assignedTo !== fields.priorAssignedTo?.value ||
             !form.reviewByDefault ||
             !form.availableReviewers.includes(reviewer) ||
             !users.some((user) => user.account === reviewer && !user.deleted)
@@ -966,18 +975,14 @@ export function createMemoryBusinessProvider(
       const { step } = request;
       if (step.type === "task") {
         const task = readTask(zentaoId, step.product);
-        const verified =
-          step.action === "task.close" &&
-          step.fields.priorTaskRevision === undefined
-            ? task.status === "closed"
-            : taskCandidateMatches(
-                task,
-                request,
-                currentAccount(),
-                step.action === "task.recordEffort"
-                  ? readEfforts(zentaoId)
-                  : undefined,
-              );
+        const verified = taskCandidateMatches(
+          task,
+          request,
+          currentAccount(),
+          step.action === "task.recordEffort"
+            ? readEfforts(zentaoId)
+            : undefined,
+        );
         if (!verified) return { verified };
         return {
           verified,
@@ -1744,8 +1749,13 @@ export function createMemoryBusinessProvider(
         break;
       case "task.close": {
         const { assignedTo, status } = task;
+        if (status === "closed") break;
+        if (status !== "done" && status !== "cancel") task.finishedBy = null;
         task.status = "closed";
         task.assignedTo = "closed";
+        task.closedBy = currentAccount();
+        task.closedDate = stamp;
+        task.closedReason = status === "done" ? "done" : "cancel";
         const actionId = addAction(taskActions, id, "closed", "");
         const action = taskActions.get(id)?.find((row) => row.id === actionId);
         if (action && assignedTo)

@@ -28,6 +28,7 @@ import {
   unlinkRequirementStory,
 } from "../api/requirement-write.ts";
 import {
+  assertStoryReviewReadbackBasis,
   assertStoryUnlinkUnchanged,
   matchesStoryReviewConclusion,
   matchesStoryReviewSubmission,
@@ -35,6 +36,7 @@ import {
   storyCandidateMatches,
   storyRevision,
   storyUnlinkEvidence,
+  assertTaskCloseReadbackBasis,
   assertTaskEffortWriteBasis,
   assertTaskWriteBasis,
   taskCandidateMatches,
@@ -305,14 +307,18 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           receipt = await createTask(client, execution, fields, writeOptions);
         } else if (step.action === "task.close") {
           const task = await readTask(requireId(id), step.product);
-          assertTaskWriteBasis(task, step);
+          const assertCurrent = (current: typeof task) => {
+            assertTaskWriteBasis(current, step);
+            assertTaskCloseReadbackBasis(current, step);
+          };
+          assertCurrent(task);
           receipt = await closeTask(
             client,
             task.id,
             {
               ...writeOptions,
               doneOnly: fields.doneOnly === true,
-              assertCurrent: (current) => assertTaskWriteBasis(current, step),
+              assertCurrent,
             },
             expectedStatus === "closed",
           );
@@ -491,6 +497,11 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           ? (await readStoryV2(id, step.product)).story
           : await readStory(id, step.product);
         if (
+          step.action === "story.submitReview" ||
+          step.action === "story.review"
+        )
+          assertStoryReviewReadbackBasis(target, step, step.action);
+        if (
           lifecycle &&
           step.action === "story.activate" &&
           target.status !== "draft"
@@ -572,27 +583,25 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
             ? await getTaskEfforts(client, task.id)
             : undefined;
         const verified =
-          step.action === "task.close" && fields.priorTaskRevision === undefined
-            ? task.status === "closed"
-            : step.action !== "task.create"
-              ? taskCandidateMatches(task, request, account, efforts)
-              : task.name === fields.name?.value &&
-                task.execution === fields.execution?.value &&
-                task.story === fields.story?.value &&
-                task.module === fields.module?.value &&
-                task.type === fields.type?.value &&
-                task.assignedTo === fields.assignedTo?.value &&
-                task.pri === fields.pri?.value &&
-                task.estStarted === fields.estStarted?.value &&
-                task.deadline === fields.deadline?.value &&
-                (estimate === undefined || task.estimate === estimate) &&
-                task.parent === null &&
-                task.mode !== "multi" &&
-                task.mode !== "linear" &&
-                task.openedBy === account &&
-                (task.product == null || task.product === step.product) &&
-                stage !== undefined &&
-                visibleStage(task.desc) === stage;
+          step.action !== "task.create"
+            ? taskCandidateMatches(task, request, account, efforts)
+            : task.name === fields.name?.value &&
+              task.execution === fields.execution?.value &&
+              task.story === fields.story?.value &&
+              task.module === fields.module?.value &&
+              task.type === fields.type?.value &&
+              task.assignedTo === fields.assignedTo?.value &&
+              task.pri === fields.pri?.value &&
+              task.estStarted === fields.estStarted?.value &&
+              task.deadline === fields.deadline?.value &&
+              (estimate === undefined || task.estimate === estimate) &&
+              task.parent === null &&
+              task.mode !== "multi" &&
+              task.mode !== "linear" &&
+              task.openedBy === account &&
+              (task.product == null || task.product === step.product) &&
+              stage !== undefined &&
+              visibleStage(task.desc) === stage;
         return verified
           ? {
               verified,
