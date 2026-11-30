@@ -534,17 +534,22 @@ describe("B-03 普通任务流转事实", () => {
   );
 
   it.each([
-    ["A", {}, {}, "confirmed", ["close"]],
-    ["A", { closedBy: "other" }, {}, "unknown", ["close"]],
-    ["B", {}, {}, "confirmed", ["cancel", "close"]],
-    ["B", { closedReason: "done" }, {}, "unknown", ["cancel", "close"]],
-    ["B", {}, { execution: 9 }, "unknown", ["cancel"]],
+    ["A", {}, {}, "confirmed", ["close"], 42],
+    ["A", {}, {}, "confirmed", ["close"], null],
+    ["A", { closedBy: "other" }, {}, "unknown", ["close"], 42],
+    ["B", {}, {}, "confirmed", ["cancel", "close"], 42],
+    ["B", { closedReason: "done" }, {}, "unknown", ["cancel", "close"], 42],
+    ["B", {}, { execution: 9 }, "unknown", ["cancel"], 42],
+    ["B", {}, { product: 43 }, "unknown", ["cancel"], 42],
   ] as const)(
     "AC-52 批量关单按原归属和当前事实核对 %s %j %j",
-    async (category, closePatch, cancelPatch, status, sends) => {
+    async (category, closePatch, cancelPatch, status, sends, listedProduct) => {
       const h = lifecycleHarness("zentao", "dev");
       h.updateNativeStory({ status: "closed" });
+      // 22.6 执行任务列表可带产品编号，同一任务详情可能省略该字段。
+      h.setListedTaskProduct(listedProduct);
       h.updateNativeTask({
+        product: listedProduct === null ? 42 : undefined,
         status: category === "A" ? "done" : "doing",
         openedDate: "2026-08-01 09:00:00",
         ...(category === "A" && {

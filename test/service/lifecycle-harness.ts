@@ -155,6 +155,7 @@ export function lifecycleHarness(
     history?: { field: string; old: string; new: string }[];
   }[] = [];
   const events: string[] = [];
+  const listTaskProduct: { product?: number | null } = {};
   const taskRow = {
     ...task,
     ...seed?.tasks?.find(({ id }) => id === task.id),
@@ -485,7 +486,10 @@ export function lifecycleHarness(
           },
           "/api.php/v1/executions": { executions: [execution] },
           "/api.php/v1/executions/7/tasks": {
-            tasks: createdTask ? [taskRow, createdTask] : [taskRow],
+            tasks: [
+              { ...taskRow, ...listTaskProduct },
+              ...(createdTask ? [createdTask] : []),
+            ],
             total: createdTask ? 2 : 1,
           },
           "/api.php/v2/project/view": {
@@ -574,6 +578,9 @@ export function lifecycleHarness(
     },
     updateNativeTask: (patch: Record<string, unknown>) =>
       Object.assign(taskRow, patch),
+    setListedTaskProduct: (product: number | null) => {
+      listTaskProduct.product = product;
+    },
     updateNativeTaskScope: (scope: typeof workScope) => {
       workScope = scope;
     },

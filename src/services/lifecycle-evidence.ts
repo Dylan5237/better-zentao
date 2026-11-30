@@ -143,11 +143,22 @@ export function taskCloseReadbackBasis(task: Omit<Task, symbol>): string {
   ]);
 }
 
+function matchesTaskCloseReadbackBasis(task: TaskDetail, step: OperationStep) {
+  if (task.product != null && task.product !== step.product) return false;
+  // 网关已通过关联需求或项目核实产品。兼容来自列表或详情的已存预览，
+  // 只允许产品字段为该产品或缺省，其他归属和关单事实须逐项相同。
+  return (
+    taskCloseReadbackBasis({ ...task, product: step.product }) ===
+      step.readbackBasis ||
+    taskCloseReadbackBasis({ ...task, product: null }) === step.readbackBasis
+  );
+}
+
 export function assertTaskCloseReadbackBasis(
   task: TaskDetail,
   step: OperationStep,
 ): void {
-  if (taskCloseReadbackBasis(task) !== step.readbackBasis)
+  if (!matchesTaskCloseReadbackBasis(task, step))
     throw new BztError(
       "RULE_VIOLATION",
       "任务归属或关单事实已变化，请重新预检。",
@@ -513,7 +524,7 @@ export function taskCandidateMatches(
       return (
         task.status === "closed" &&
         task.closedBy === account &&
-        taskCloseReadbackBasis(task) === readbackBasis
+        matchesTaskCloseReadbackBasis(task, request.step)
       );
     case "task.comment":
       return matchingNewAction(task.actions, request, account, "commented");
