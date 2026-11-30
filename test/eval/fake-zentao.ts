@@ -1,13 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { createMcpServer as serverFactory } from "../../src/adapters/mcp/server.ts";
 import { instanceHashOf } from "../../src/core/store/location.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -233,23 +233,27 @@ export function fakeZentao() {
 }
 
 async function openSession() {
-  // Reuse the compiled MCP entry without requiring TypeScript transforms in Node.
-  const load = createRequire(import.meta.url);
-  const entry: unknown = load("../../dist/adapters/mcp/server.js");
-  const { createMcpServer } = z
-    .object({
-      createMcpServer: z.custom<typeof serverFactory>(
-        (value) => typeof value === "function",
-      ),
-    })
-    .parse(entry);
   const dir = await mkdtemp(join(tmpdir(), "bzt-offline-eval-"));
   const config = join(dir, "team.json");
-  const fake = fakeZentao();
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = fake.fake;
+  const clockFile = join(dir, "clock");
+  const counterFile = join(dir, "requests.json");
+  const counters = z.strictObject({
+    writes: z.int().nonnegative(),
+    unexpected: z.boolean(),
+  });
+  const readCounters = () =>
+    counters.parse(JSON.parse(readFileSync(counterFile, "utf8")));
   let now = time;
-  const server = createMcpServer({
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      "--import",
+      new URL("./stdio-preload.ts", import.meta.url).href,
+      fileURLToPath(new URL("../../dist/adapters/cli/bzt.js", import.meta.url)),
+      "mcp",
+    ],
+    cwd: dir,
+    stderr: "ignore",
     env: {
       BZT_HOME: dir,
       BZT_CONFIG: config,
@@ -257,23 +261,21 @@ async function openSession() {
       ZENTAO_ACCOUNT: "alice",
       ZENTAO_PASSWORD: password,
     },
-    homeDir: dir,
-    clock: () => now,
-    logSink: () => undefined,
   });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "bzt-offline-eval", version: "1" });
   const dispose = async () => {
     try {
       await client.close();
-      await server.close();
     } finally {
-      globalThis.fetch = originalFetch;
       await rm(dir, { recursive: true, force: true });
     }
   };
   try {
+    await writeFile(clockFile, String(now));
+    await writeFile(
+      counterFile,
+      JSON.stringify({ writes: 0, unexpected: false }),
+    );
     await writeFile(
       config,
       JSON.stringify({
@@ -289,8 +291,7 @@ async function openSession() {
         },
       }),
     );
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
+    await client.connect(transport);
   } catch (error) {
     await dispose();
     throw error;
@@ -308,13 +309,14 @@ async function openSession() {
         .record(z.string(), z.json())
         .parse(JSON.parse(content[0].text));
       assertNoSensitiveData(value, [password, token, hash, directoryKey]);
-      if (fake.unexpected()) throw new Error("评测发现意外请求。");
+      if (readCounters().unexpected) throw new Error("评测发现意外请求。");
       return { value, isError: isError ?? false };
     },
     advance: () => {
       now += 3_001;
+      writeFileSync(clockFile, String(now));
     },
-    writes: fake.writes,
+    writes: () => readCounters().writes,
     restrictPlan(opId: string, action: "task.finish" | "bug.create") {
       // Legacy plans are deliberately seeded to exercise the executor's deny list.
       using db = new DatabaseSync(
@@ -331,21 +333,13 @@ async function openSession() {
   };
 }
 
-// The scoped fetch replacement is only available in the evaluation harness.
-let active = false;
 export async function withOfflineMcp<T>(
   run: (session: Awaited<ReturnType<typeof openSession>>) => Promise<T>,
 ): Promise<T> {
-  if (active) throw new Error("离线评测必须顺序运行。");
-  active = true;
+  const session = await openSession();
   try {
-    const session = await openSession();
-    try {
-      return await run(session);
-    } finally {
-      await session.dispose();
-    }
+    return await run(session);
   } finally {
-    active = false;
+    await session.dispose();
   }
 }

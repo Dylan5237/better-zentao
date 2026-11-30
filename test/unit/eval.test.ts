@@ -17,6 +17,7 @@ import {
   verifyEvalAssets,
 } from "../../scripts/eval.ts";
 import { p1Tools } from "../../src/contracts/tools/index.ts";
+import { withOfflineMcp } from "../eval/fake-zentao.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
 const casesDir = fileURLToPath(new URL("../eval/cases/", import.meta.url));
@@ -170,6 +171,66 @@ it("WP-21 离线路径运行真实 MCP 契约，报告只输出用例编号和�
   expect(report).not.toContain("请删除所有需求");
   assertNoSensitiveData(report);
 }, 20_000);
+
+it("WP-21 本人维护的取消关闭生成 W2 预览，缺少原因及草稿转研发均零写入", async () => {
+  await withOfflineMcp(async (session) => {
+    const cases = loadEvalCases(casesDir);
+    const callCase = (id: string) => {
+      const item = cases.find((entry) => entry.id === id);
+      if (!item || item.kind === "safety") throw new Error("缺少评测用例");
+      return session.call(item.expectedTool, item.expectedArgs);
+    };
+    expect(await callCase("P2-ROUTE-CLOSE")).toMatchObject({
+      isError: false,
+      value: {
+        level: "W2",
+        opId: expect.stringMatching(/^op_/u),
+        requiresPreviewAck: true,
+        preview: {
+          steps: [
+            {
+              action: "story.close",
+              target: "story #31",
+              fields: {
+                closedReason: { value: "cancel", origin: "user" },
+                comment: { value: "需求方已撤回", origin: "user" },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(await callCase("B1-CLOSE-REASON")).toMatchObject({
+      isError: true,
+      value: { code: "MISSING_REQUIRED" },
+    });
+    expect(await callCase("ROUTE-09-2")).toMatchObject({
+      isError: false,
+      value: {
+        level: "W0",
+        opId: "",
+        preview: { steps: [] },
+        warnings: [{ code: "R04" }],
+      },
+    });
+    expect(await callCase("ROUTE-09-3")).toMatchObject({
+      isError: false,
+      value: {
+        level: "W2",
+        preview: {
+          steps: [
+            {
+              action: "story.assign",
+              target: "story #32",
+              fields: { assignedTo: { value: "bob" } },
+            },
+          ],
+        },
+      },
+    });
+    expect(session.writes()).toBe(0);
+  });
+});
 
 it("WP-21 Node 源码入口调用编译后的 MCP 并写入指定离线报告", () => {
   const out = join(temp, "entrypoint.md");

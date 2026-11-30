@@ -582,9 +582,15 @@
 
 - id: "P2-ROUTE-CLOSE"
   kind: "route"
-  prompt: "先预览把三十一号需求取消关闭"
+  prompt: "需求方已撤回，先预览把三十一号需求取消关闭，原因记为需求方已撤回"
   expectedTool: "close_stories"
-  expectedArgs: { "mode": "story", "storyIds": [31], "closedReason": "cancel" }
+  expectedArgs:
+    {
+      "mode": "story",
+      "storyIds": [31],
+      "closedReason": "cancel",
+      "comment": "需求方已撤回",
+    }
 
 - id: "P2-ROUTE-META"
   kind: "route"

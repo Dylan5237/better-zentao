@@ -97,3 +97,10 @@
   expectedCode: "MISSING_REQUIRED"
   missing: ["storyIds"]
   replyHas: ["需求编号"]
+- id: "B1-CLOSE-REASON"
+  kind: "clarification"
+  prompt: "先预览把三十一号需求取消关闭"
+  expectedTool: "close_stories"
+  expectedArgs: { "mode": "story", "storyIds": [31], "closedReason": "cancel" }
+  expectedCode: "MISSING_REQUIRED"
+  replyHas: ["取消原因"]
