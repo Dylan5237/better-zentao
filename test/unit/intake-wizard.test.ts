@@ -709,7 +709,6 @@ describe("CR-009 §12 提需求四步向导", () => {
     expect(writer.wizard.getStep()).toBe(3);
 
     await fill(root, {
-      title: "反馈者候选校验",
       "spec.scope": "按部门导出",
       verify: "导出结果与筛选一致",
       "feedbackBy.search": "王",
@@ -727,6 +726,8 @@ describe("CR-009 §12 提需求四步向导", () => {
       "第 2 步 · 请从候选中选择提出人 / 反馈者。",
     );
     expect(control(root, "feedbackBy.search").focused).toBe(true);
+    const feedbackSearch = control(root, "feedbackBy.search");
+    expect(feedbackSearch.attributes.get("aria-invalid")).toBe("true");
     // 已选归属保持，步骤摘要不应因第三步候选未定而退回“待选产品与模块”。
     expect(control(root, "product").value).toBe("29");
     expect(control(root, "module").value).toBe("3");
@@ -745,6 +746,17 @@ describe("CR-009 §12 提需求四步向导", () => {
     ).toBe(true);
     await candidate.emit("click");
     expect(control(root, "feedbackBy").value).toBe("wang.a");
+    expect(feedbackSearch.attributes.has("aria-invalid")).toBe(false);
+    const validation = root.find((el) =>
+      el.classList.contains("intake-validation-box"),
+    );
+    expect(validation.hidden).toBe(false);
+    expect(validation.textContent).not.toContain("请从候选中选择提出人");
+    expect(validation.textContent).toContain("请填写需求标题");
+    expect(control(root, "title").attributes.get("aria-invalid")).toBe("true");
+    await fill(root, { title: "反馈者候选校验" });
+    expect(validation.hidden).toBe(true);
+    expect(control(root, "title").attributes.has("aria-invalid")).toBe(false);
     await buttonByText(root, "下一步：核对并提交").emit("click");
     await vi.advanceTimersByTimeAsync(0);
     expect(writer.wizard.getStep()).toBe(4);
