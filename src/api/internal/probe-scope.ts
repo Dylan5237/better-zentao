@@ -1,7 +1,13 @@
 import { z } from "zod";
 import { PROBE_PRODUCT_ID } from "../../core/config.ts";
 import { bugDtoFor } from "../../core/dto/bug.ts";
-import { zId } from "../../core/dto/common.ts";
+import {
+  dateTimeSchema,
+  zAccount,
+  zBool,
+  zCollection,
+  zId,
+} from "../../core/dto/common.ts";
 import {
   probeExecutionDto,
   probeProjectDto,
@@ -12,13 +18,18 @@ import {
   requirementDetailDtoFor,
   storyDetailV2DtoFor,
 } from "../../core/dto/story.ts";
-import { taskDetailDtoFor } from "../../core/dto/task.ts";
+import type { StoryDetail } from "../../core/dto/story.ts";
+import {
+  taskDetailDtoFor,
+  taskDtoFor,
+  type TaskDetail,
+} from "../../core/dto/task.ts";
 import { BztError } from "../../core/errors.ts";
 import type { ZentaoReadClient } from "../client.ts";
 import { listProductPlans } from "../plan.ts";
 import { getProductModules } from "../product.ts";
 import { getStoryDetailV2 } from "../story.ts";
-import { getTaskDetail } from "../task.ts";
+import { getTaskDetail, getTaskEfforts } from "../task.ts";
 import { normalizeZentaoBaseUrl } from "./base-url.ts";
 import type { ReadRequest } from "./http.ts";
 import { paginate } from "./paginate.ts";
@@ -199,6 +210,61 @@ export async function assertProbeStoryOwnership(
   return story;
 }
 
+const emptyStoryRelation = z.literal(["", "0", 0, null]);
+const standaloneStory = z.object({
+  story: z.object({
+    id: zId,
+    type: z.literal("story"),
+    product: zId.refine((id) => id === PROBE_PRODUCT_ID),
+    module: zId.refine((id) => id === ISSUE_12_PROBE_SCOPE.module),
+    title: z.string(),
+    status: z.string(),
+    version: zId,
+    openedBy: zAccount,
+    deleted: zBool.optional(),
+    parent: emptyStoryRelation,
+    isParent: zBool.refine((value) => !value),
+    twins: emptyStoryRelation,
+    children: zCollection(z.object({ id: zId }), true).refine(
+      (rows) => rows.length === 0,
+    ),
+  }),
+});
+
+export async function assertIsolatedProbeStoryClose(
+  client: ZentaoReadClient,
+  current: StoryDetail,
+): Promise<void> {
+  const blocked = () =>
+    new BztError(
+      "PERMISSION_DENIED",
+      "无法证明关闭仅影响本轮需求，需核对原生孪生和父子关系。",
+      { probeGuard: "storyCloseScope" },
+    );
+  const native = await getReadClient(client)
+    .http.read(
+      {
+        pathTemplate: "/api.php/v2/story/view",
+        query: { storyID: current.id },
+        objectId: current.id,
+        schemaFields: ["story"],
+      },
+      standaloneStory,
+    )
+    .catch(() => {
+      throw blocked();
+    });
+  if (
+    native.story.id !== current.id ||
+    native.story.title !== current.title ||
+    native.story.openedBy !== current.openedBy ||
+    native.story.status !== current.status ||
+    native.story.version !== current.version ||
+    native.story.deleted
+  )
+    throw blocked();
+}
+
 function assertProbeProducts(products: readonly number[]): void {
   if (
     !products.includes(PROBE_PRODUCT_ID) ||
@@ -224,6 +290,15 @@ async function readScopePage<T>(
   );
   if (truncated) throw invalidOwnership();
   return items;
+}
+
+// The supported 22.6 catalog is ACL-filtered, including its reported total.
+export function assertProbeStatisticsEnumeration(): void {
+  throw new BztError(
+    "PERMISSION_DENIED",
+    "账号可见的执行目录无法证明原生统计涵盖的项目执行全集，已跳过可能重算统计的动作。",
+    { probeGuard: "taskStatsScope" },
+  );
 }
 
 export async function readProbeExecutions(
@@ -486,26 +561,101 @@ export async function readProbeTask(
   return task;
 }
 
-export async function readProbeOpenBugs(client: ZentaoReadClient) {
+export async function assertProbeTaskEditFacts(
+  client: ZentaoReadClient,
+  task: TaskDetail,
+): Promise<number> {
+  const failure = () =>
+    new BztError(
+      "RULE_VIOLATION",
+      "已有实际开始、完成、取消、关闭或工时事实，或回读不全，已跳过编辑。",
+      {
+        probeGuard: "taskEditFacts",
+      },
+    );
+  if (
+    task.isParent ||
+    task.children.length ||
+    task.team.length ||
+    task.mode !== null ||
+    task.status !== "wait" ||
+    task.realStarted !== null ||
+    task.finishedBy !== null ||
+    task.finishedDate !== null ||
+    task.closedDate !== null ||
+    task.consumed !== 0 ||
+    typeof task.estimate !== "number" ||
+    typeof task.left !== "number"
+  )
+    throw failure();
   const { http, timezone } = getReadClient(client);
+  const schema = z.object({
+    id: zId,
+    execution: zId,
+    canceledBy: zAccount,
+    canceledDate: dateTimeSchema(timezone),
+    closedBy: zAccount,
+  });
+  const [facts, efforts] = await Promise.all([
+    http
+      .read(
+        {
+          pathTemplate: "/api.php/v1/tasks/{id}",
+          params: { id: task.id },
+          objectId: task.id,
+          schemaFields: Object.keys(schema.shape),
+        },
+        schema,
+      )
+      .catch(() => undefined),
+    getTaskEfforts(client, task.id).catch(() => undefined),
+  ]);
+  if (
+    !facts ||
+    facts.id !== task.id ||
+    facts.execution !== task.execution ||
+    facts.canceledBy !== null ||
+    facts.canceledDate !== null ||
+    facts.closedBy !== null ||
+    !efforts ||
+    efforts.length !== 0
+  )
+    throw failure();
+  return task.estimate;
+}
+
+async function readCompleteProbePage<T extends { id: number }>(
+  client: ZentaoReadClient,
+  request: ReadRequest,
+  schema: z.ZodType<{ items: readonly T[]; total?: number }>,
+) {
   let expectedTotal: number | undefined;
-  const schema = pageSchema("bugs", bugDtoFor(timezone)).superRefine(
-    ({ total }, context) => {
-      if (
-        total === undefined ||
-        (expectedTotal !== undefined && total !== expectedTotal)
-      ) {
-        context.addIssue({
-          code: "custom",
-          message: "无法确认缺陷列表的完整总数。",
-        });
-        return;
-      }
-      expectedTotal = total;
-    },
-  );
-  const { items, truncated } = await paginate(
-    http,
+  const complete = schema.superRefine(({ total }, context) => {
+    if (
+      total === undefined ||
+      (expectedTotal !== undefined && total !== expectedTotal)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "无法确认专项列表的完整总数。",
+      });
+      return;
+    }
+    expectedTotal = total;
+  });
+  const items = await readScopePage(client, request, complete);
+  if (
+    items.length !== expectedTotal ||
+    new Set(items.map(({ id }) => id)).size !== items.length
+  )
+    throw probeDenied();
+  return items;
+}
+
+export async function readProbeOpenBugs(client: ZentaoReadClient) {
+  const { timezone } = getReadClient(client);
+  const items = await readCompleteProbePage(
+    client,
     {
       pathTemplate: "/api.php/v1/products/{id}/bugs",
       params: { id: PROBE_PRODUCT_ID },
@@ -513,14 +663,27 @@ export async function readProbeOpenBugs(client: ZentaoReadClient) {
       query: { status: "unclosed" },
       schemaFields: ["bugs", "total", "pager"],
     },
-    { mode: "v1", pageSize: 100, schema },
+    pageSchema("bugs", bugDtoFor(timezone)),
   );
-  if (
-    truncated ||
-    items.length !== expectedTotal ||
-    new Set(items.map(({ id }) => id)).size !== items.length ||
-    items.some(({ product }) => product !== PROBE_PRODUCT_ID)
-  )
+  if (items.some(({ product }) => product !== PROBE_PRODUCT_ID))
     throw probeDenied();
   return items.filter(({ deleted, status }) => !deleted && status !== "closed");
+}
+
+export async function readProbeScopedTasks(client: ZentaoReadClient) {
+  const { timezone } = getReadClient(client);
+  const { execution } = ISSUE_12_PROBE_SCOPE;
+  const items = await readCompleteProbePage(
+    client,
+    {
+      pathTemplate: "/api.php/v1/executions/{id}/tasks",
+      params: { id: execution },
+      query: { status: "all" },
+      objectId: execution,
+      schemaFields: ["tasks", "total", "pager"],
+    },
+    pageSchema("tasks", taskDtoFor(timezone)),
+  );
+  if (items.some((task) => task.execution !== execution)) throw probeDenied();
+  return items;
 }

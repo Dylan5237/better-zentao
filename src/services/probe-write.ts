@@ -177,7 +177,10 @@ interface ProbeReport {
     readonly plannedAtMost: { stories: number; tasks: number };
     readonly requirementId?: number;
     readonly manualFacts: boolean;
-    readonly completionValidation?: { enabledForAccount: boolean };
+    readonly completionValidation?: {
+      enabledForAccount: boolean;
+      scopeReason?: string;
+    };
     readonly recovery?: Awaited<ReturnType<typeof inspectIssue12Ledger>>;
   };
 }
@@ -307,21 +310,24 @@ const ledgerResult = z.object({
 });
 
 function recoveryReservations(rows: unknown[], reference: string) {
+  const reservations = rows.flatMap((row, index) => {
+    const parsed = ledgerReservation.safeParse(row);
+    return parsed.success && parsed.data.name.includes(reference)
+      ? [{ ...parsed.data, index }]
+      : [];
+  });
   const results = rows.flatMap((row) => {
     const parsed = ledgerResult.safeParse(row);
     return parsed.success ? parsed.data.attempts : [];
   });
-  return rows.flatMap((row, index) => {
-    const parsed = ledgerReservation.safeParse(row);
-    if (!parsed.success || !parsed.data.name.includes(reference)) return [];
-    const entry = parsed.data;
+  return reservations.map(({ index, ...entry }) => {
     const create =
       entry.kind === "story"
         ? "story.create"
         : entry.parent === undefined
           ? "task.create"
           : "task.create.subtask";
-    // 旧台账按连续的预留、创建回执绑定。新回执还携带创建时的预留名称。
+    // 派发回执以预留顺序和名称绑定；有编号时不合并同需求的其他创建操作。
     const next = ledgerCreateReceipt.safeParse(rows[index + 1]);
     const ids = new Set<number>();
     if (
@@ -334,17 +340,19 @@ function recoveryReservations(rows: unknown[], reference: string) {
         for (const id of next.data.taskIds ?? []) ids.add(id);
       } else if (next.data.storyId !== undefined) ids.add(next.data.storyId);
     }
-    // 新台账的回执按预留名称区分不同用途的同类需求。旧汇总仅用于补足未知编号。
-    const hasNamedStoryReceipt =
-      entry.kind === "story" &&
-      next.success &&
-      next.data.reservation === entry.name &&
-      next.data.storyId !== undefined;
+    if (ids.size > 0) return { ...entry, ids: [...ids] };
+    const uniqueLegacyTaskReservation =
+      entry.kind === "task" &&
+      reservations.filter(
+        (candidate) =>
+          candidate.kind === "task" &&
+          candidate.storyId === entry.storyId &&
+          (candidate.parent === undefined) === (entry.parent === undefined),
+      ).length === 1;
     for (const result of results) {
       if (result.status !== "confirmed") continue;
       if (
         entry.kind === "story" &&
-        !hasNamedStoryReceipt &&
         result.storyId !== undefined &&
         (result.capability === "story.create" ||
           result.capability.startsWith("story.create.")) &&
@@ -352,14 +360,14 @@ function recoveryReservations(rows: unknown[], reference: string) {
       )
         ids.add(result.storyId);
       if (
-        entry.kind === "task" &&
+        uniqueLegacyTaskReservation &&
         result.capability === create &&
         result.storyId === entry.storyId &&
         result.taskId !== undefined
       )
         ids.add(result.taskId);
     }
-    return [{ ...entry, ids: [...ids] }];
+    return { ...entry, ids: [...ids] };
   });
 }
 const ledgerRelationKey = z
@@ -429,9 +437,7 @@ async function inspectIssue12Ledger(
       ? listProductStories(client, PROBE_PRODUCT_ID).catch(() => undefined)
       : undefined,
     reservations.some(({ kind, ids }) => kind === "task" && ids.length === 0)
-      ? listExecutionTasks(client, ISSUE_12_PROBE_SCOPE.execution).catch(
-          () => undefined,
-        )
+      ? session.readScopedTasks().catch(() => undefined)
       : undefined,
   ]);
   const objects: {
@@ -454,37 +460,22 @@ async function inspectIssue12Ledger(
       story.product === PROBE_PRODUCT_ID &&
       story.module === ISSUE_12_PROBE_SCOPE.module &&
       !story.deleted;
-    const taskMatches = (
-      task: Pick<
-        Task,
-        | "name"
-        | "openedBy"
-        | "execution"
-        | "module"
-        | "story"
-        | "parent"
-        | "deleted"
-        | "project"
-        | "product"
-      >,
-    ) =>
-      matchName(task.name) &&
-      task.openedBy === account &&
-      task.execution === ISSUE_12_PROBE_SCOPE.execution &&
-      task.module === ISSUE_12_PROBE_SCOPE.module &&
-      task.story === storyId &&
-      task.parent === (parent ?? null) &&
-      !task.deleted &&
-      (task.project == null || task.project === ISSUE_12_PROBE_SCOPE.project) &&
-      (task.product == null || task.product === PROBE_PRODUCT_ID);
+    const taskIdentity = {
+      name,
+      alternateName: `${name} 字段探查`,
+      openedBy: account,
+      execution: ISSUE_12_PROBE_SCOPE.execution,
+      story: storyId ?? null,
+      parent: parent ?? null,
+    };
     const listed =
       kind === "story"
         ? stories?.truncated === false
           ? stories.items.filter(storyMatches)
           : []
-        : tasks?.truncated === false
-          ? tasks.items.filter(taskMatches)
-          : [];
+        : (tasks?.filter((task) =>
+            matchesTaskReservation(task, taskIdentity),
+          ) ?? []);
     const candidates = ids.length > 0 ? ids : listed.map(({ id }) => id);
     const id = candidates.length === 1 ? candidates[0] : undefined;
     let status: string | undefined;
@@ -493,7 +484,12 @@ async function inspectIssue12Ledger(
       if (current && storyMatches(current)) status = current.status;
     } else if (id !== undefined && kind === "task") {
       const current = await session.readTask(id).catch(() => undefined);
-      if (current?.id === id && taskMatches(current)) status = current.status;
+      if (
+        current?.id === id &&
+        current.project === ISSUE_12_PROBE_SCOPE.project &&
+        matchesTaskReservation(current, taskIdentity)
+      )
+        status = current.status;
     }
     objects.push(
       status === undefined
@@ -625,7 +621,13 @@ function taskProbePreflightFailure(
 ): Pick<Attempt, "status" | "reason" | "skipped"> {
   if (
     error instanceof BztError &&
-    error.details?.probeGuard === "taskStatsScope"
+    [
+      "taskStatsScope",
+      "taskSubtask",
+      "taskEditFacts",
+      "taskParentStatus",
+      "storyCloseScope",
+    ].includes(String(error.details?.probeGuard))
   )
     return { status: "not_executed", reason: error.message, skipped: true };
   return { status: "not_executed", reason: errorCode(error) };
@@ -778,10 +780,12 @@ async function createDraft(
             status: "unknown",
             reason: "反查尚未找到唯一需求，请按探查编号核对。",
           };
-    // 回执误指其他需求时，仍按探查标题反查真实的新对象。清理前复核身份。
+    // 专项回执误指其他需求时保留原编号，防止改用另一个对象进行收尾。
     const story = await ownedStory(state.client, id);
     if (!isRunDraft(story, body)) {
-      const found = await findCreatedStory(state.client, body, state.startedAt);
+      const found = state.ledger
+        ? undefined
+        : await findCreatedStory(state.client, body, state.startedAt);
       if (found !== undefined) state.created.set(found, body);
       return {
         ...report,
@@ -802,11 +806,12 @@ async function createDraft(
       status: confirmed ? "confirmed" : "unknown",
     };
   } catch (error) {
-    const found = await findCreatedStory(
-      state.client,
-      body,
-      state.startedAt,
-    ).catch(() => undefined);
+    const found =
+      state.ledger && id !== undefined
+        ? undefined
+        : await findCreatedStory(state.client, body, state.startedAt).catch(
+            () => undefined,
+          );
     const target = found ?? id;
     if (target !== undefined && !state.created.has(target))
       state.created.set(target, body);
@@ -830,8 +835,10 @@ interface ProbeRun {
   readonly timezone: string;
   readonly cleanup: Attempt[];
   readonly confirmedFinishes: Set<number>;
-  readonly holdStoryCleanup: Set<number>;
+  readonly holdStoryCleanup: Map<number, string>;
   readonly operator: string;
+  readonly testLead?: string;
+  readonly clock: Clock;
   readonly canValidateCompletion: boolean;
   readonly approvalByPhase: Map<ProbeCompletionPhase, string>;
   readonly ledger?: Awaited<ReturnType<typeof beginIssue12Ledger>>;
@@ -902,10 +909,7 @@ async function probeExisting(
     }
     return attempts;
   } catch (error) {
-    return [
-      ...attempts,
-      { ...report, status: "not_executed", reason: errorCode(error) },
-    ];
+    return [...attempts, { ...report, ...taskProbePreflightFailure(error) }];
   }
 }
 
@@ -922,6 +926,10 @@ async function closeStory(
         productId: PROBE_PRODUCT_ID,
         id,
         body: { closedReason: "cancel" },
+        identity:
+          state.ledger && expectedDraft
+            ? { title: expectedDraft.title, openedBy: expectedDraft.assignedTo }
+            : undefined,
       },
     ],
     (story) => story.status === "closed",
@@ -931,12 +939,13 @@ async function closeStory(
 }
 
 async function cleanupDraft(state: ProbeRun, id: number): Promise<boolean> {
-  if (state.holdStoryCleanup.has(id)) {
+  const hold = state.holdStoryCleanup.get(id);
+  if (hold !== undefined) {
     state.cleanup.push({
       capability: "story.close",
       storyId: id,
       status: "unknown",
-      reason: "完成关闭回读未确认，保留专项回执并等待复核。",
+      reason: hold,
     });
     return false;
   }
@@ -1185,6 +1194,32 @@ function sameTask(
   );
 }
 
+function matchesTaskReservation(
+  task: Pick<
+    Task,
+    | "name"
+    | "openedBy"
+    | "execution"
+    | "story"
+    | "deleted"
+    | "parent"
+    | "module"
+    | "project"
+    | "product"
+  >,
+  identity: TaskIdentity,
+): boolean {
+  const { module, project, execution } = ISSUE_12_PROBE_SCOPE;
+  return (
+    sameTask(task, identity) &&
+    task.parent === identity.parent &&
+    task.module === module &&
+    task.execution === execution &&
+    (task.project == null || task.project === project) &&
+    (task.product == null || task.product === PROBE_PRODUCT_ID)
+  );
+}
+
 async function probeTask(
   state: ProbeRun,
   execution: number,
@@ -1223,6 +1258,19 @@ async function probeTask(
   };
   let response: ProbeWriteResponse;
   try {
+    if (parent !== undefined) {
+      const source = await state.session.readTask(parent, true);
+      const registered = state.tasks.get(parent);
+      if (
+        !registered ||
+        !sameTask(source, registered) ||
+        source.execution !== execution ||
+        source.story !== storyId ||
+        source.parent !== null
+      )
+        throw new BztError("PERMISSION_DENIED", "父任务的本轮归属已变化。");
+      await state.session.checkSubtaskScope(source);
+    }
     await state.ledger?.reserve("task", fields.name, { storyId, parent });
     const target = {
       action: capability,
@@ -1281,7 +1329,7 @@ async function probeTask(
   } as const;
   const ids = response.taskIds ?? [];
   const matched: TaskDetail[] = [];
-  for (const id of ids) {
+  for (const id of state.ledger && ids.length > 1 ? [] : ids) {
     // 回执若误指本次已登记的其他任务，保留原任务的清理凭据。
     if (state.tasks.has(id)) continue;
     // 先登记回执 ID，清理阶段独立重读并核对创建人和标题。
@@ -1289,8 +1337,15 @@ async function probeTask(
     const task = await state.session
       .readTask(id, parent !== undefined)
       .catch(() => undefined);
-    if (task && sameTask(task, identity)) matched.push(task);
-    else if (task) state.tasks.delete(id);
+    if (
+      task &&
+      (state.ledger
+        ? task.project === ISSUE_12_PROBE_SCOPE.project &&
+          matchesTaskReservation(task, identity)
+        : sameTask(task, identity))
+    )
+      matched.push(task);
+    else if (task || state.ledger) state.tasks.delete(id);
   }
   if (ids.length === 1 && matched.length === 1 && response.accepted) {
     const task = matched[0];
@@ -1310,12 +1365,60 @@ async function probeTask(
       return { ...report, status: "confirmed", taskId: task.id };
     }
   }
+  if (state.ledger && ids.length > 0) {
+    if (matched.length !== 1)
+      state.holdStoryCleanup.set(
+        storyId,
+        "任务创建回执编号缺少唯一归属证据，保留专项回执并等待复核。",
+      );
+    return {
+      ...report,
+      status: "unknown",
+      taskId: ids.length === 1 ? ids[0] : undefined,
+      reason: "按创建回执编号复核，不使用列表中的其他任务替代。",
+    };
+  }
   // 结果不明时只反查并收尾，禁止重发创建请求。
-  const found = await listExecutionTasks(state.client, execution).catch(
-    () => undefined,
-  );
+  const found = await (
+    state.ledger
+      ? state.session
+          .readScopedTasks()
+          .then((items) => ({ items, truncated: false }))
+      : listExecutionTasks(state.client, execution)
+  ).catch(() => undefined);
   const recovered =
-    found?.items.filter((task) => sameTask(task, identity)) ?? [];
+    found?.items.filter((task) =>
+      state.ledger
+        ? matchesTaskReservation(task, identity)
+        : sameTask(task, identity),
+    ) ?? [];
+  if (state.ledger) {
+    const candidate = recovered.length === 1 ? recovered[0] : undefined;
+    if (candidate !== undefined && !state.tasks.has(candidate.id)) {
+      const detail = await state.session
+        .readTask(candidate.id, true)
+        .catch(() => undefined);
+      if (
+        detail &&
+        detail.project === ISSUE_12_PROBE_SCOPE.project &&
+        matchesTaskReservation(detail, identity)
+      ) {
+        state.tasks.set(candidate.id, identity);
+        return {
+          ...report,
+          status: "unknown",
+          taskId: candidate.id,
+          reason: "反查已核对唯一任务，保留创建结果供复核。",
+        };
+      }
+    }
+    if (response.clearlyRejected && found && recovered.length === 0)
+      return { ...report, status: "failed" };
+    const reason =
+      "不能从完整回读确认唯一的本轮任务，保留预留与原回执，停止该需求收尾。";
+    state.holdStoryCleanup.set(storyId, reason);
+    return { ...report, status: "unknown", reason };
+  }
   for (const task of recovered) {
     if (!state.tasks.has(task.id)) state.tasks.set(task.id, identity);
   }
@@ -1512,6 +1615,15 @@ async function closeTask(
     }
     return report;
   } catch (error) {
+    if (
+      state.ledger &&
+      error instanceof BztError &&
+      error.details?.probeGuard === "taskCleanupAncestor"
+    ) {
+      if (identity.story !== null)
+        state.holdStoryCleanup.set(identity.story, error.message);
+      return { ...report, status: "not_executed", reason: error.message };
+    }
     return { ...report, reason: errorCode(error) };
   }
 }
@@ -1902,6 +2014,36 @@ async function probeTaskLifecycle(
       evidence,
     );
   if (action === "task.edit") {
+    const facts = (task: TaskDetail) => [
+      task.project,
+      task.parent,
+      task.path,
+      task.type,
+      task.mode,
+      task.fromBug,
+      task.status,
+      task.assignedTo,
+      task.assignedDate,
+      task.openedDate,
+      task.realStarted,
+      task.finishedBy,
+      task.finishedDate,
+      task.closedDate,
+      task.closedReason,
+      task.consumed,
+      task.left,
+    ];
+    let estimate: number;
+    try {
+      estimate = await state.session.checkTaskEditFacts(initial);
+    } catch (error) {
+      attempts.push({
+        capability: action,
+        ...evidence,
+        ...taskProbePreflightFailure(error),
+      });
+      return;
+    }
     const date = formatLocalDate(state.startedAt, state.timezone);
     const name = `${initial.name} 字段探查`;
     state.tasks.set(taskId, { ...identity, alternateName: name });
@@ -1909,7 +2051,7 @@ async function probeTaskLifecycle(
       name,
       estStarted: date,
       deadline: date,
-      estimate: 2,
+      estimate,
       pri: 2,
       module: draft.module,
       execution: initial.execution,
@@ -1928,7 +2070,11 @@ async function probeTaskLifecycle(
             task.deadline === keys.deadline &&
             task.estimate === keys.estimate &&
             task.pri === keys.pri &&
-            task.module === keys.module
+            task.module === keys.module &&
+            facts(task).every(
+              (value, index) => value === facts(initial)[index],
+            ) &&
+            (await state.session.checkTaskEditFacts(task)) === estimate
           );
         },
         evidence,
@@ -2126,6 +2272,23 @@ async function probeManual(
       skipped: true,
     };
   }
+  if (action === "task.recordEffort" || action === "task.finish") {
+    try {
+      await state.session.checkCompletionScope();
+    } catch (error) {
+      const failure = taskProbePreflightFailure(error);
+      return {
+        ...notExecuted(
+          action,
+          failure.skipped
+            ? (failure.reason ?? "未核定统计范围。")
+            : "缺少已开始的上级或可核对的项目统计范围。",
+        ),
+        ...target,
+        skipped: true,
+      };
+    }
+  }
   const bodyInput = await manual.read(action, id);
   const request = parseManualProbeRequest({
     action,
@@ -2315,11 +2478,7 @@ function maintainsProbeStory(story: StoryDetail, operator: string): boolean {
   );
 }
 
-async function readClosureTasks(
-  client: ZentaoReadClient,
-  session: Session,
-  story: StoryDetail,
-) {
+async function readClosureTasks(session: Session, story: StoryDetail) {
   const { plan, execution, project, module } = ISSUE_12_PROBE_SCOPE;
   if (
     story.category !== "feature" ||
@@ -2339,16 +2498,15 @@ async function readClosureTasks(
   )
     return { reason: "无法完整确认需求只关联专项执行。" };
 
-  const page = await listExecutionTasks(client, execution);
-  const tasks = page.items.filter(
+  const tasks = (await session.readScopedTasks()).filter(
     (task) => task.story === story.id && !task.deleted,
   );
   const byId = new Map(tasks.map((task) => [task.id, task]));
+  const details = new Map<number, TaskDetail>();
   const children = Map.groupBy(tasks, (task) => task.parent);
   const storyTaskIds = new Set(story.tasks?.map(({ id }) => id));
   const incomplete = { reason: "需求任务、父子关系或归属回读不完整。" };
   if (
-    page.truncated ||
     byId.size !== tasks.length ||
     !story.tasks ||
     storyTaskIds.size !== story.tasks.length ||
@@ -2383,6 +2541,7 @@ async function readClosureTasks(
       !detail.children.every((child) => childIds.delete(child.id))
     )
       return incomplete;
+    details.set(task.id, detail);
   }
   const summary = summarizeStages(
     tasks.map((task) => ({
@@ -2390,7 +2549,68 @@ async function readClosureTasks(
       isParent: children.has(task.id),
     })),
   );
-  return { tasks, byId, summary };
+  return { tasks, byId, details, summary };
+}
+
+type CompletionFactContext = Pick<
+  ProbeRun,
+  "client" | "operator" | "testLead" | "clock" | "timezone"
+>;
+
+async function hasCompletionFacts(
+  context: CompletionFactContext,
+  details: ReadonlyMap<number, TaskDetail>,
+  phase?: "dev" | ProbeCompletionPhase,
+): Promise<boolean> {
+  const now = context.clock();
+  let verified = 0;
+  for (const task of selectLeafTasks([...details.values()])) {
+    const parent = task.parent === null ? undefined : details.get(task.parent);
+    const inherited = parent && detectStage(parent).stage;
+    const stage =
+      inherited && inherited !== "unknown"
+        ? inherited
+        : detectStage(task).stage;
+    if (phase !== undefined && phase !== stage) continue;
+    const finisher =
+      stage === "test"
+        ? context.testLead
+        : stage === "acceptance"
+          ? context.operator
+          : task.finishedBy;
+    const { realStarted, finishedDate, consumed } = task;
+    if (
+      stage === "unknown" ||
+      !finisher ||
+      task.finishedBy !== finisher ||
+      !["done", "closed"].includes(task.status) ||
+      isCancelledTask(task) ||
+      task.left !== 0 ||
+      realStarted == null ||
+      finishedDate == null ||
+      realStarted > finishedDate ||
+      finishedDate > now ||
+      consumed == null ||
+      consumed <= 0
+    )
+      return false;
+    const started = formatLocalDate(realStarted, context.timezone);
+    const finished = formatLocalDate(finishedDate, context.timezone);
+    const efforts = await getTaskEfforts(context.client, task.id).catch(
+      () => undefined,
+    );
+    if (
+      !efforts ||
+      !efforts.some((row) => row.account === finisher && row.consumed > 0) ||
+      efforts.some(({ date }) => date < started || date > finished) ||
+      Math.abs(
+        efforts.reduce((total, row) => total + row.consumed, 0) - consumed,
+      ) >= 0.005
+    )
+      return false;
+    verified++;
+  }
+  return verified > 0;
 }
 
 async function readCompletionDefects(
@@ -2414,16 +2634,13 @@ async function readCompletionDefects(
 }
 
 async function readDoneClosureEvidence(
-  context: Pick<
-    ProbeRun,
-    "client" | "session" | "operator" | "confirmedFinishes" | "approvalByPhase"
-  >,
+  context: CompletionFactContext &
+    Pick<ProbeRun, "session" | "confirmedFinishes" | "approvalByPhase">,
   story: StoryDetail,
 ): Promise<
   { reason: string } | { leafTasks: { id: number; status: string }[] }
 > {
-  const { client, session, operator, confirmedFinishes, approvalByPhase } =
-    context;
+  const { session, operator, confirmedFinishes, approvalByPhase } = context;
   if (confirmedFinishes.size === 0)
     return { reason: "本轮没有本人确认且已回读的任务完成事实。" };
   if (!maintainsProbeStory(story, operator))
@@ -2434,9 +2651,9 @@ async function readDoneClosureEvidence(
     )
   )
     return { reason: "需求版本或验收内容在测试、验收准备后发生变化。" };
-  const read = await readClosureTasks(client, session, story);
+  const read = await readClosureTasks(session, story);
   if (read.reason !== undefined) return { reason: read.reason };
-  const { tasks, byId, summary } = read;
+  const { tasks, byId, details, summary } = read;
   if (
     !tasks.some(
       ({ id, status }) => confirmedFinishes.has(id) && status === "done",
@@ -2450,18 +2667,10 @@ async function readDoneClosureEvidence(
     return {
       reason: `缺少阶段完成证据（${missing.map(({ name }) => name).join("、")}）。`,
     };
-  const leaves = selectLeafTasks(tasks);
-  const completed =
-    leaves.length > 0 &&
-    leaves.every(
-      (task) =>
-        task.status === "done" ||
-        (task.status === "closed" &&
-          !isCancelledTask(task) &&
-          (task.closedReason === "done" || task.finishedDate != null)),
-    );
-  if (summary.hasUnknownTasks || !completed)
-    return { reason: "尚有未完成、取消或阶段不可核对的叶子任务。" };
+  if (summary.hasUnknownTasks || !(await hasCompletionFacts(context, details)))
+    return {
+      reason: "叶子任务缺少与阶段角色及对象匹配的实际开始、完成和工时证据。",
+    };
   const defects = await readCompletionDefects(session, story, byId);
   if (defects.reason !== undefined) return { reason: defects.reason };
   if (
@@ -2473,7 +2682,9 @@ async function readDoneClosureEvidence(
     }).progress !== "可关闭"
   )
     return { reason: "尚有未关闭的严重缺陷，测试门禁未满足。" };
-  return { leafTasks: leaves.map(({ id, status }) => ({ id, status })) };
+  return {
+    leafTasks: selectLeafTasks(tasks).map(({ id, status }) => ({ id, status })),
+  };
 }
 
 async function probeCompletionStages(
@@ -2521,19 +2732,25 @@ async function probeCompletionStages(
       completionSubject(current) !== subject
     )
       return { reason: "无法确认状态维护人，或者需求版本与验收内容已变化。" };
-    const read = await readClosureTasks(state.client, state.session, current);
+    const read = await readClosureTasks(state.session, current);
     if (read.reason !== undefined) return { reason: read.reason };
-    const { tasks, byId, summary } = read;
+    const { tasks, byId, details, summary } = read;
     if (
       summary.stages.dev?.status !== "completed" ||
       !tasks.some(
         ({ id, status }) =>
           state.confirmedFinishes.has(id) && status === "done",
-      )
+      ) ||
+      !(await hasCompletionFacts(state, details, "dev"))
     )
       return { reason: "先核对研发叶子任务的实际完成回执。" };
     if (summary.stages[phase]?.status === "completed")
-      return { complete: true };
+      return (await hasCompletionFacts(state, details, phase))
+        ? { complete: true }
+        : {
+            reason:
+              "已有阶段只有完成状态或缺少真实时间、对应角色与可核对的工时，请核对已有任务。",
+          };
     if (summary.stages[phase] !== undefined || summary.hasUnknownTasks)
       return {
         reason: "同一需求已有该阶段任务或任务阶段不明，请按现有对象核对。",
@@ -2542,6 +2759,7 @@ async function probeCompletionStages(
       const defects = await readCompletionDefects(state.session, current, byId);
       if (
         summary.stages.test?.status !== "completed" ||
+        !(await hasCompletionFacts(state, details, "test")) ||
         defects.reason !== undefined ||
         defects.related?.some(
           (bug) => !bug.deleted && (bug.severity === 1 || bug.severity === 2),
@@ -2644,7 +2862,11 @@ async function probeDoneClosure(
     },
     { storyId },
   );
-  if (result.status === "unknown") state.holdStoryCleanup.add(storyId);
+  if (result.status === "unknown")
+    state.holdStoryCleanup.set(
+      storyId,
+      "完成关闭回读未确认，保留专项回执并等待复核。",
+    );
   return result;
 }
 
@@ -3146,11 +3368,34 @@ async function probeIssue12(
     cli.assignee,
   );
   if (halted()) return;
-  const taskId = attempts.find(
-    ({ capability, status }) =>
-      capability === selectedTask && status === "confirmed",
-  )?.taskId;
+  const taskSample = attempts.find(
+    ({ capability }) => capability === selectedTask,
+  );
+  const taskId =
+    taskSample?.status === "confirmed"
+      ? taskSample.taskId
+      : selectedTask === "task.create.subtask" &&
+          taskSample?.skipped &&
+          taskSample.status === "not_executed" &&
+          taskSample.route === undefined
+        ? attempts.find(
+            ({ capability, status }) =>
+              capability === "task.create" && status === "confirmed",
+          )?.taskId
+        : undefined;
   if (taskId !== undefined) {
+    if (!unavailable("task.edit")) {
+      await probeTaskLifecycle(
+        state,
+        "task.edit",
+        taskId,
+        draft,
+        disabled,
+        attempts,
+        cli.assignee,
+      );
+      if (halted()) return;
+    }
     if (!unavailable("task.start")) {
       attempts.push(
         await probeManual(
@@ -3165,7 +3410,6 @@ async function probeIssue12(
       if (halted()) return;
     }
     for (const action of [
-      "task.edit",
       "task.comment",
       "task.pause",
       "task.restart",
@@ -3632,6 +3876,9 @@ export async function runProbeWrite({
     const completion = {
       client,
       operator: account,
+      testLead,
+      clock,
+      timezone: config.timezone,
       confirmedFinishes,
       approvalByPhase,
     };
@@ -3696,7 +3943,16 @@ export async function runProbeWrite({
       !alreadyRecorded
     )
       await session.readStoryRelationSet(fixed.requirement, "requirement");
-    if (dryRun && homeDir && version)
+    if (dryRun && homeDir && version) {
+      const scopeReason = await session.checkCompletionScope().then(
+        () => undefined,
+        (cause: unknown) => {
+          const failure = taskProbePreflightFailure(cause);
+          return failure.skipped
+            ? failure.reason
+            : "缺少可核对的任务上级或完整统计写入范围。";
+        },
+      );
       return {
         ok: error === undefined,
         productId: PROBE_PRODUCT_ID,
@@ -3716,13 +3972,16 @@ export async function runProbeWrite({
                   !disabled.includes("story.reopen")
                 ? 3
                 : 2,
-            tasks: canValidateCompletion ? 4 : 2,
+            tasks: scopeReason
+              ? 1
+              : (disabled.includes("task.create.subtask") ? 1 : 2) +
+                (canValidateCompletion ? 2 : 0),
           },
           requirementId:
             cli.requirement === undefined ? undefined : fixed.requirement,
           manualFacts: cli.manualFacts === true,
           completionValidation: cli.completeValidation
-            ? { enabledForAccount: canValidateCompletion }
+            ? { enabledForAccount: canValidateCompletion, scopeReason }
             : undefined,
           recovery: alreadyRecorded
             ? await inspectIssue12Ledger(
@@ -3735,6 +3994,7 @@ export async function runProbeWrite({
             : undefined,
         },
       };
+    }
     if (error) return emptyReport(error);
     const startedAt = clock();
     const ledger =
@@ -3786,8 +4046,10 @@ export async function runProbeWrite({
       timezone: config.timezone,
       cleanup,
       confirmedFinishes,
-      holdStoryCleanup: new Set(),
+      holdStoryCleanup: new Map(),
       operator: account,
+      testLead,
+      clock,
       canValidateCompletion,
       approvalByPhase,
       recordFixture(action, id, response) {

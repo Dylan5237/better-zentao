@@ -25,7 +25,10 @@ import { getTaskExecutionTeam } from "../task-write.ts";
 import { getTaskEfforts, listExecutionTasks } from "../task.ts";
 import { assertNoBusinessError } from "./business-error.ts";
 import {
+  assertIsolatedProbeStoryClose,
   assertProbeStoryOwnership,
+  assertProbeStatisticsEnumeration,
+  assertProbeTaskEditFacts,
   hasOpenProbePlan,
   hasProbeOwnership,
   ISSUE_12_PROBE_SCOPE,
@@ -33,6 +36,7 @@ import {
   probeDenied,
   readProbeExecutions,
   readProbeExecutionStories,
+  readProbeScopedTasks,
   readProbeRelationSet,
   readProbeTask,
 } from "./probe-scope.ts";
@@ -244,6 +248,9 @@ const writeRequest = z.union([
     action: z.literal("story.close"),
     ...storyRef,
     body: z.strictObject({ closedReason: z.literal("cancel"), comment }),
+    identity: z
+      .strictObject({ title: requiredText, openedBy: requiredText })
+      .optional(),
   }),
   z.strictObject({
     action: z.literal("story.close.done"),
@@ -546,7 +553,10 @@ function encodePreflightProof(request: ProbeRequest): string | undefined {
     (request.action === "story.linkStory" && request.baseline !== undefined)
   )
     return JSON.stringify(request.baseline);
-  if (request.action === "task.close" && request.identity)
+  if (
+    (request.action === "task.close" || request.action === "story.close") &&
+    request.identity
+  )
     return JSON.stringify(request.identity);
   if (request.action === "task.create" && "phase" in request)
     return request.phase;
@@ -658,6 +668,19 @@ async function assertIdPreflight(
     const current = await assertRunStory(client, baseUrl, request.id, true);
     if ((await options.preflight?.isStoryDoneEligible?.(current)) !== true)
       throw probeDenied();
+    await assertIsolatedProbeStoryClose(client, current);
+    return;
+  }
+  if (request.action === "story.close" && options.issue12) {
+    if (!client || request.identity?.openedBy !== getReadClient(client).account)
+      throw probeDenied();
+    const story = await assertProbeStoryOwnership(
+      client,
+      baseUrl,
+      request.id,
+      request.identity,
+    );
+    await assertIsolatedProbeStoryClose(client, story);
     return;
   }
   if (
@@ -965,12 +988,65 @@ async function assertTaskStatsScope(
     throw deny(
       "原生执行统计路径包含本轮未批准的上级，已跳过可能重算其统计的动作。",
     );
+  assertProbeStatisticsEnumeration();
+}
+
+export async function assertProbeSubtaskScope(
+  client: ZentaoReadClient,
+  parent: Pick<TaskDetail, "id" | "project" | "execution">,
+) {
+  const { http } = getReadClient(client);
+  const deny = (message: string) =>
+    new BztError("RULE_VIOLATION", message, { probeGuard: "taskSubtask" });
+  const execution = await http
+    .read(
+      {
+        pathTemplate: "/api.php/v1/executions/{id}",
+        params: { id: parent.execution },
+      },
+      leafExecution.extend({ type: z.string().min(1) }),
+    )
+    .catch(() => undefined);
+  if (
+    !execution ||
+    execution.id !== parent.execution ||
+    execution.project !== parent.project ||
+    execution.deleted ||
+    !["wait", "doing"].includes(execution.status)
+  )
+    throw deny("缺少当前原生执行类型、状态或归属，已跳过拆分。");
+  if (execution.type === "kanban") throw deny("原生看板执行不允许拆分父任务。");
+  if (execution.type !== "sprint" && execution.type !== "stage")
+    throw deny("当前执行类型尚无合法拆分证据。");
+  const menu = await http
+    .read(
+      {
+        pathTemplate: "/api.php/v1/tasks/{id}",
+        params: { id: parent.id },
+        objectId: parent.id,
+        schemaFields: ["id", "execution", "operateMenu"],
+      },
+      z.object({ id: zId, execution: zId, operateMenu: z.array(z.string()) }),
+    )
+    .catch(() => undefined);
+  if (
+    !menu ||
+    menu.id !== parent.id ||
+    menu.execution !== parent.execution ||
+    !menu.operateMenu.some((action) => action.toLowerCase() === "batchcreate")
+  )
+    throw deny("当前父任务未证明允许原生拆分，已跳过。");
+  await assertTaskStatsScope(client, parent);
 }
 
 async function assertTaskParentsAlreadyStarted(
   client: ZentaoReadClient,
   task: Pick<TaskDetail, "project" | "execution">,
 ) {
+  const deny = (message: string) =>
+    new BztError("PERMISSION_DENIED", message, {
+      probeGuard: "taskParentStatus",
+    });
   const { http } = getReadClient(client);
   const execution = await http.read(
     {
@@ -982,10 +1058,11 @@ async function assertTaskParentsAlreadyStarted(
   if (
     execution.id !== task.execution ||
     execution.project !== task.project ||
-    execution.status !== "doing" ||
     execution.deleted
   )
-    throw probeDenied();
+    throw deny("原生执行归属已变化，未派发同步上级状态的动作。");
+  if (execution.status !== "doing")
+    throw deny("原生执行未处于进行中，已跳过可能推进其状态的动作。");
   const { project } = await http.read(
     {
       pathTemplate: "/api.php/v2/project/view",
@@ -993,16 +1070,14 @@ async function assertTaskParentsAlreadyStarted(
     },
     projectStatus,
   );
-  if (
-    project.id !== execution.project ||
-    project.status !== "doing" ||
-    project.deleted
-  )
-    throw probeDenied();
+  if (project.id !== execution.project || project.deleted)
+    throw deny("原生项目归属已变化，未派发同步上级状态的动作。");
+  if (project.status !== "doing")
+    throw deny("原生项目未处于进行中，已跳过可能推进其状态的动作。");
   if (project.parent === null) return;
   // syncProgramStatus consumes the DB path, so verify that exact ancestry and every status.
   if (!project.path || !/^(?:,[1-9]\d*)+,$/u.test(project.path))
-    throw probeDenied();
+    throw deny("缺少可核对的项目集归属，已跳过可能推进上级状态的动作。");
   const path = project.path.slice(1, -1).split(",").map(Number);
   if (
     path.length > 16 ||
@@ -1010,7 +1085,7 @@ async function assertTaskParentsAlreadyStarted(
     path.pop() !== project.id ||
     path.at(-1) !== project.parent
   )
-    throw probeDenied();
+    throw deny("原生项目集路径不一致，已跳过可能推进上级状态的动作。");
   for (const [position, id] of path.entries()) {
     const program = await http.read(
       {
@@ -1025,7 +1100,7 @@ async function assertTaskParentsAlreadyStarted(
       !["doing", "suspended", "closed", "done"].includes(program.status) ||
       program.deleted
     )
-      throw probeDenied();
+      throw deny("项目集归属或状态不允许在本轮同步上级，已跳过。");
   }
 }
 
@@ -1042,20 +1117,13 @@ async function assertTaskActionFacts(
 ) {
   const { action } = request;
   if (action === "task.edit") {
+    if (!isSingleLeaf(task)) throw probeDenied();
+    const estimate = await assertProbeTaskEditFacts(client, task);
     if (
-      !["wait", "doing", "pause"].includes(task.status) ||
-      (task.status === "wait" && task.consumed !== 0)
-    )
-      throw probeDenied();
-    if (
-      request.body.estimate !== task.estimate ||
-      (task.status === "wait" &&
-        request.body.estimate > 0 &&
-        task.left !== request.body.estimate)
+      request.body.estimate !== estimate ||
+      (request.body.estimate > 0 && task.left !== request.body.estimate)
     )
       await assertTaskStatsScope(client, task);
-    if (task.status === "doing")
-      await assertTaskParentsAlreadyStarted(client, task);
     return;
   }
   if (action === "task.activate") {
@@ -1405,10 +1473,10 @@ async function assertExecutionPreflight(
       children.length === registered.size &&
       new Set(children.map(({ id }) => id)).size === children.length &&
       children.every(matchesChild);
-    const page = await listExecutionTasks(client, identity.execution);
-    const active = page.items.filter((task) => !task.deleted);
+    const active = (await readProbeScopedTasks(client)).filter(
+      (task) => !task.deleted,
+    );
     if (
-      page.truncated ||
       !active.some(({ id }) => id === request.id) ||
       !onlyRegisteredChildren(
         active.filter(({ parent }) => parent === request.id),
@@ -1416,19 +1484,84 @@ async function assertExecutionPreflight(
       active.some(({ parent }) => parent != null && registered.has(parent))
     )
       throw probeDenied();
+    if (identity.parent !== null) {
+      const parentId = identity.parent;
+      const registry = currentProbeTasks.get(client)?.get(parentId);
+      const listed = active.find(({ id }) => id === parentId);
+      const ancestor = await readProbeTask(client, parentId, true).catch(
+        () => undefined,
+      );
+      const child = ancestor?.children[0];
+      const directChildren = active.filter(({ parent }) => parent === parentId);
+      if (
+        !registry ||
+        !listed ||
+        !ancestor ||
+        !ancestor.isParent ||
+        !["wait", "doing", "pause", "done", "cancel"].includes(
+          ancestor.status,
+        ) ||
+        ancestor.status !== listed.status ||
+        registry.parent !== null ||
+        ancestor.parent !== null ||
+        listed.parent !== null ||
+        ancestor.path !== `,${parentId},` ||
+        registry.story !== identity.story ||
+        ancestor.story !== identity.story ||
+        listed.story !== identity.story ||
+        registry.execution !== identity.execution ||
+        ancestor.execution !== identity.execution ||
+        ancestor.project !== identity.project ||
+        (listed.project != null && listed.project !== identity.project) ||
+        ancestor.module !== identity.module ||
+        listed.module !== identity.module ||
+        ancestor.openedBy !== registry.openedBy ||
+        listed.openedBy !== registry.openedBy ||
+        ancestor.name !== registry.name ||
+        listed.name !== registry.name ||
+        directChildren.length !== 1 ||
+        directChildren[0]?.id !== request.id ||
+        ancestor.children.length !== 1 ||
+        child?.id !== request.id ||
+        child.deleted ||
+        child.parent !== parentId ||
+        child.story !== identity.story ||
+        child.execution !== identity.execution ||
+        child.module !== identity.module ||
+        child.status !== identity.status ||
+        child.openedBy !== identity.openedBy ||
+        (child.name !== identity.name && child.name !== identity.alternateName)
+      ) {
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "无法核对本轮任务祖先的身份、归属、路径或可收尾状态。",
+          { probeGuard: "taskCleanupAncestor" },
+        );
+      }
+    }
     for (const id of registered.keys()) {
       const child = await readProbeTask(client, id, true);
-      if (!matchesChild(child) || child.children.some((task) => !task.deleted))
+      if (
+        !matchesChild(child) ||
+        child.path !== `,${request.id},${id},` ||
+        child.project !== identity.project ||
+        child.children.some((task) => !task.deleted)
+      )
         throw probeDenied();
     }
     // 在所有其他归属检查之后重读任务，避免回读取消与关闭发送之间改挂对象。
     const latest = await readProbeTask(client, request.id, true);
+    const path =
+      identity.parent === null
+        ? `,${request.id},`
+        : `,${identity.parent},${request.id},`;
     if (
       latest.story !== identity.story ||
       latest.parent !== identity.parent ||
       latest.execution !== identity.execution ||
       latest.module !== identity.module ||
-      (latest.project != null && latest.project !== identity.project) ||
+      latest.project !== identity.project ||
+      latest.path !== path ||
       latest.openedBy !== identity.openedBy ||
       latest.status !== identity.status ||
       latest.isParent !== registered.size > 0 ||
@@ -1534,7 +1667,6 @@ async function assertExecutionPreflight(
         (await getTaskEfforts(client, parent.id)).length !== 0
       )
         throw probeDenied();
-      await assertTaskStatsScope(client, parent);
       const latest = await readProbeTask(client, parent.id, true);
       if (
         !isSingleLeaf(latest) ||
@@ -1550,6 +1682,7 @@ async function assertExecutionPreflight(
         latest.name !== parent.name
       )
         throw probeDenied();
+      await assertProbeSubtaskScope(client, latest);
     }
   }
 }

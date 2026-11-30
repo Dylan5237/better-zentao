@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { runCli } from "../../src/adapters/cli/run-cli.ts";
+import * as nativeProbeScope from "../../src/api/internal/probe-scope.ts";
 import { runProbeWrite } from "../../src/services/probe-write.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -25,6 +26,8 @@ const env = {
   ZENTAO_PASSWORD: password,
 };
 const clock = () => 1_800_000_000_000;
+const assertNativeStatistics =
+  nativeProbeScope.assertProbeStatisticsEnumeration;
 const runtime = { env, homeDir: tmpdir(), clock, logSink: vi.fn() };
 
 const directoryUser = (value: string, deleted = false) => ({
@@ -88,6 +91,10 @@ function fakeZentao(
     normalizeSpec?: (spec: string) => string;
     executionProducts?: number[];
     projectProducts?: number[];
+    executionType?: "sprint" | "kanban";
+    omitBatchMenu?: boolean;
+    statsAuthority?: boolean;
+    editResetsStart?: boolean;
     linkStatus?: number;
     prelinkedExecution?: boolean;
     requirementProduct?: number;
@@ -124,14 +131,32 @@ function fakeZentao(
       | "other-kind-drift";
     taskCloseRejected?: boolean;
     taskCloseIdentityDrift?: boolean;
+    cleanupAncestorDrift?: "before-cancel" | "after-cancel";
+    ambiguousTaskCreate?: boolean;
+    storyCloseScope?: "twin" | "child" | "parent" | "missing";
     cleanupDescendants?: "foreign" | "grandchild" | "incomplete" | "reopened";
-    doneClose?: "ready" | "blocker" | "bad-readback" | "wrong-reason";
+    doneClose?:
+      | "ready"
+      | "blocker"
+      | "bad-readback"
+      | "wrong-reason"
+      | "factless"
+      | "wrong-finisher"
+      | "missing-effort";
     validationBlocker?: boolean;
     validationParentsDrift?: boolean;
     validationChildrenOmitted?: boolean;
     validationRiskMissingTotal?: boolean;
   } = {},
 ) {
+  // Positive substitutes model an isolated native project. The ACL regression exercises
+  // the production guard unchanged, even though the visible catalog says total=1.
+  vi.spyOn(
+    nativeProbeScope,
+    "assertProbeStatisticsEnumeration",
+  ).mockImplementation(
+    options.statsAuthority === false ? assertNativeStatistics : () => {},
+  );
   const entries: Entry[] = [];
   const stories = new Map<number, FakeStory>();
   const tasks = new Map<number, Record<string, unknown>>();
@@ -162,6 +187,12 @@ function fakeZentao(
     mode: "",
     fromBug: 0,
     realStarted: null,
+    finishedBy: null,
+    finishedDate: null,
+    closedDate: null,
+    canceledBy: null,
+    canceledDate: null,
+    closedBy: null,
     estimate: 0,
     consumed: 0,
     left: 0,
@@ -306,6 +337,7 @@ function fakeZentao(
       id: executionId,
       project: projectId,
       status: options.taskScopeStatus === "execution-wait" ? "wait" : "doing",
+      type: options.executionType ?? "sprint",
       products: options.executionProducts,
       teamMembers: [account, alternate],
       path:
@@ -427,6 +459,10 @@ function fakeZentao(
         status: "wait",
         openedBy: account,
       });
+      if (options.ambiguousTaskCreate) {
+        tasks.set(150, { ...tasks.get(id), id: 150 });
+        return respond({}, 201);
+      }
       return respond(options.unreportedTasks ? {} : { id, token }, 201);
     }
     if (path === "/api.php/v2/task/batchCreate") {
@@ -459,6 +495,10 @@ function fakeZentao(
       });
       if (options.extraChildAfterSplit)
         tasks.set(72, { ...tasks.get(71), id: 72, name: "合成额外子任务" });
+      if (options.cleanupAncestorDrift === "before-cancel") {
+        const ancestor = tasks.get(70);
+        if (ancestor) ancestor.story = 995;
+      }
       return respond({
         status: "success",
         changes: options.unreportedTasks
@@ -518,6 +558,10 @@ function fakeZentao(
       const task = tasks.get(Number(url.searchParams.get("taskID")));
       if (!task) return respond({}, 404);
       task.status = "cancel";
+      if (task.id === 71 && options.cleanupAncestorDrift === "after-cancel") {
+        const ancestor = tasks.get(70);
+        if (ancestor) ancestor.story = 995;
+      }
       return respond({ status: "success", password });
     }
     if (path === "/api.php/v2/task/close" && method === "POST") {
@@ -579,6 +623,8 @@ function fakeZentao(
           [900, "【测试】阶段"],
           [901, "【验收】阶段"],
         ] as const) {
+          const finisher = stageTaskId === 900 ? alternate : account;
+          const hasFacts = options.doneClose !== "factless";
           // 合成替身把既有阶段证据同时投影到需求和任务回读。
           tasks.set(stageTaskId, {
             ...taskDefaults,
@@ -593,10 +639,23 @@ function fakeZentao(
             status: "done",
             type: "devel",
             openedBy: alternate,
-            assignedTo: alternate,
+            assignedTo: finisher,
+            finishedBy: hasFacts
+              ? options.doneClose === "wrong-finisher"
+                ? "synthetic_unrelated"
+                : finisher
+              : null,
+            realStarted: hasFacts ? "2027-01-15 14:00:00" : null,
+            finishedDate: hasFacts ? "2027-01-15 15:00:00" : null,
+            consumed: hasFacts ? 0.5 : 0,
             estStarted: null,
             deadline: null,
           });
+          if (hasFacts && options.doneClose !== "missing-effort") {
+            addEffort(stageTaskId, "2027-01-15", 0.5, 0, "合成阶段核验");
+            const evidence = efforts.get(stageTaskId)?.[0];
+            if (evidence) evidence.account = finisher;
+          }
         }
       }
       return respond({ id: task.id });
@@ -636,13 +695,24 @@ function fakeZentao(
         task.status === "cancel" &&
         options.taskCloseIdentityDrift &&
         entries
-          .at(-2)
-          ?.path.startsWith(`/api.php/v1/executions/${executionId}/tasks`)
+          .slice(
+            entries.findLastIndex(
+              ({ method, path }) =>
+                method === "POST" &&
+                path === "/api.php/v2/task/cancel?taskID=71",
+            ) + 1,
+          )
+          .some(({ path }) =>
+            path.startsWith(`/api.php/v1/executions/${executionId}/tasks`),
+          )
       ) {
         stories.set(991, makeStory(991));
         Object.assign(task, { story: 991, parent: 992 });
       }
-      if (method === "PUT") Object.assign(task, body);
+      if (method === "PUT") {
+        Object.assign(task, body);
+        if (options.editResetsStart) task.realStarted = null;
+      }
       if (
         method === "POST" &&
         !options.v1TaskCloseNoop &&
@@ -669,6 +739,9 @@ function fakeZentao(
           : `,${task.id},`;
       return respond({
         ...task,
+        operateMenu: options.omitBatchMenu
+          ? ["edit", "close"]
+          : ["batchCreate", "edit", "close"],
         path,
         isParent: children.length > 0,
         ...(incomplete ? {} : { children }),
@@ -823,11 +896,20 @@ function fakeZentao(
       ) {
         storyLinks.set(id, [...(storyLinks.get(id) ?? []), 950]);
       }
+      const closeScope = id === 101 ? options.storyCloseScope : undefined;
       return respond({
         story: {
           ...(id === requirementId ? requirement : stories.get(id)),
           linkStories: (storyLinks.get(id) ?? []).join(","),
           linkRequirements: (requirementLinks.get(id) ?? []).join(","),
+          ...(closeScope === "missing"
+            ? {}
+            : {
+                parent: closeScope === "parent" ? 995 : 0,
+                isParent: closeScope === "child" ? "1" : "0",
+                children: closeScope === "child" ? [{ id: 995 }] : [],
+                twins: closeScope === "twin" ? "995" : "",
+              }),
         },
         actions: stories.get(id)?.actions ?? [],
         ...(id === requirementId && options.omitRequirementRelations
@@ -1030,7 +1112,10 @@ function fakeZentao(
   };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 it("B-04 #29 新增字段和子任务候选显式单项探查，回读后仅关闭本次对象", async () => {
   const zen = fakeZentao({ executionProducts: [29], includeOtherStory: true });
@@ -1902,14 +1987,16 @@ describe("Issue #12 单一 #29 台账", () => {
   ] as const)(
     "按需建立真实完成阶段：$mode",
     async ({ mode, phaseTasks, doneWrites, prompts }) => {
-      const zen = fakeZentao({
+      const options = {
         issue12: true,
         executionProducts: [29],
+        omitTaskList: false,
         validationBlocker: mode === "blocker",
         validationParentsDrift: mode === "parents-changed",
         validationChildrenOmitted: mode === "children-incomplete",
         validationRiskMissingTotal: mode === "risk-incomplete",
-      });
+      };
+      const zen = fakeZentao(options);
       const homeDir = await makeIssue12Home();
       try {
         const config = join(homeDir, "probe-team.json");
@@ -2046,6 +2133,36 @@ describe("Issue #12 单一 #29 台账", () => {
         ).toHaveLength(2 + phaseTasks);
         expect(zen.sends("/executions/315/tasks")).toHaveLength(1 + phaseTasks);
         expect(zen.sends("/task/batchCreate")).toHaveLength(1);
+        if (mode === "approved") {
+          options.omitTaskList = true;
+          const before = zen.entries.length;
+          const preview = await runProbeWrite({
+            ...runtime,
+            homeDir,
+            cli: { ...cli, dryRun: true },
+          });
+          expect(
+            preview.preview?.recovery?.objects.filter(
+              ({ kind }) => kind === "task",
+            ),
+          ).toEqual(
+            [70, 71, 72, 73].map((id) => ({
+              kind: "task",
+              id,
+              status: "closed",
+            })),
+          );
+          const reads = zen.entries.slice(before);
+          expect(
+            reads.some(({ path }) => path.includes("/executions/315/tasks")),
+          ).toBe(false);
+          expect(
+            reads.filter(
+              ({ method, path }) =>
+                method !== "GET" && path !== "/api.php/v1/tokens",
+            ),
+          ).toEqual([]);
+        }
       } finally {
         await rm(homeDir, { recursive: true, force: true });
       }
@@ -2154,6 +2271,131 @@ describe("Issue #12 单一 #29 台账", () => {
     }
   });
 
+  it.each(["before-cancel", "after-cancel"] as const)(
+    "本轮子任务收尾发现祖先变更归属：%s",
+    async (cleanupAncestorDrift) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        cleanupAncestorDrift,
+      });
+      const homeDir = await makeIssue12Home();
+      try {
+        const config = join(homeDir, "probe-team.json");
+        await writeFile(
+          config,
+          JSON.stringify({
+            write: {
+              disableCapabilities: [
+                "task.assign",
+                "task.edit",
+                "task.cancel",
+                "task.activate",
+                "task.comment",
+              ],
+            },
+          }),
+        );
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: { ...defaults, config },
+        });
+        expect(zen.sends("/task/batchCreate")).toHaveLength(1);
+        expect(zen.sends("/task/cancel?taskID=71")).toHaveLength(
+          cleanupAncestorDrift === "before-cancel" ? 0 : 1,
+        );
+        expect(zen.sends("/task/close?taskID=71")).toHaveLength(0);
+        expect(zen.sends("/task/close?taskID=70")).toHaveLength(0);
+        expect(result.cleanup).toContainEqual(
+          expect.objectContaining({
+            taskId: 71,
+            reason: expect.stringContaining("祖先"),
+          }),
+        );
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("创建回执丢失且存在两个同名候选时保留台账，零任务收尾", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      ambiguousTaskCreate: true,
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: defaults,
+      });
+      expect(zen.sends("/executions/315/tasks")).toHaveLength(1);
+      for (const id of [70, 150]) {
+        expect(zen.sends(`/task/close?taskID=${id}`)).toEqual([]);
+        expect(zen.sends(`/task/cancel?taskID=${id}`)).toEqual([]);
+        expect(zen.tasks.get(id)?.status).toBe("wait");
+      }
+      expect(zen.sends("/stories/101/close")).toEqual([]);
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "task.create",
+          storyId: 101,
+          status: "unknown",
+        }),
+      );
+      const preview = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: { ...defaults, dryRun: true },
+      });
+      expect(
+        preview.preview?.recovery?.objects.filter(
+          ({ kind }) => kind === "task",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          status: "unknown",
+          name: expect.stringContaining(" 父任务"),
+        }),
+      ]);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["twin", "child", "parent", "missing"] as const)(
+    "取消收尾不关闭原生关联范围不明的需求：%s",
+    async (storyCloseScope) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        storyCloseScope,
+      });
+      const homeDir = await makeIssue12Home();
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: defaults,
+        });
+        expect(zen.sends("/stories/101/close")).toEqual([]);
+        expect(zen.stories.get(101)?.status).not.toBe("closed");
+        expect(result.cleanup).toContainEqual(
+          expect.objectContaining({
+            capability: "story.close",
+            storyId: 101,
+            status: "not_executed",
+          }),
+        );
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each([
     {
       name: "完整阶段",
@@ -2185,85 +2427,119 @@ describe("Issue #12 单一 #29 台账", () => {
       expected: "not_executed",
       doneWrites: 0,
     },
-  ] as const)(
-    "完成关闭须有可信证据：$name",
-    async ({ doneClose, expected, doneWrites }) => {
-      const zen = fakeZentao({
-        issue12: true,
-        executionProducts: [29],
-        doneClose,
-      });
-      const homeDir = await makeIssue12Home();
-      try {
-        const result = await runProbeWrite({
-          ...runtime,
-          homeDir,
-          cli: { ...defaults, manualFacts: true },
-          manual: {
-            read: async (
-              action,
-            ): Promise<
-              Readonly<Record<string, string | number>> | undefined
-            > => {
-              if (action === "story.review")
-                return { result: "pass", comment: "脱敏测试用确认意见" };
-              if (action === "task.start")
-                return {
-                  realStarted: "2027-01-15 14:00:00",
-                  consumed: 0,
-                  left: 2,
-                };
-              if (action === "task.finish")
-                return {
-                  realStarted: "2027-01-15 14:00:00",
-                  finishedDate: "2027-01-15 15:00:00",
-                  currentConsumed: 0.5,
-                };
-              return undefined;
-            },
-            confirm: async () => true,
-          },
-        });
-        expect(result.attempts).toContainEqual(
-          expect.objectContaining({
-            capability: "task.finish",
-            taskId: 71,
-            status: "confirmed",
-          }),
-        );
-        expect(result.attempts).toContainEqual(
-          expect.objectContaining({
-            capability: "story.close.done",
-            storyId: 101,
-            status: expected,
-          }),
-        );
-        const mainCloses = zen.sends("/stories/101/close");
-        expect(
-          mainCloses.filter(({ body }) => body?.closedReason === "done"),
-        ).toHaveLength(doneWrites);
-        expect(mainCloses).toHaveLength(1);
-        if (expected === "confirmed")
-          expect(zen.stories.get(101)).toMatchObject({
-            status: "closed",
-            closedReason: "done",
-          });
-        if (doneClose === "bad-readback")
-          expect(zen.stories.get(101)?.status).toMatch(/^(active|changing)$/u);
-        if (doneClose === "wrong-reason")
-          expect(zen.stories.get(101)).toMatchObject({
-            status: "closed",
-            closedReason: "cancel",
-          });
-        expect(zen.sends("/executions/315/tasks")).toHaveLength(1);
-        expect(zen.sends("/task/batchCreate")).toHaveLength(1);
-        expect(zen.sends("/task/close?taskID=900")).toHaveLength(0);
-        expect(zen.sends("/task/close?taskID=901")).toHaveLength(0);
-      } finally {
-        await rm(homeDir, { recursive: true, force: true });
-      }
+    {
+      name: "测试和验收仅有 done 状态",
+      doneClose: "factless",
+      expected: "not_executed",
+      doneWrites: 0,
     },
-  );
+    {
+      name: "测试或验收由错误角色完成",
+      doneClose: "wrong-finisher",
+      expected: "not_executed",
+      doneWrites: 0,
+    },
+    {
+      name: "测试或验收没有实际工时回执",
+      doneClose: "missing-effort",
+      expected: "not_executed",
+      doneWrites: 0,
+    },
+    {
+      name: "有真实阶段但原生孪生关联漂移",
+      doneClose: "ready",
+      storyCloseScope: "twin",
+      expected: "not_executed",
+      doneWrites: 0,
+    },
+  ] as const)("完成关闭须有可信证据：$name", async (testCase) => {
+    const { doneClose, expected, doneWrites } = testCase;
+    const storyCloseScope =
+      "storyCloseScope" in testCase ? testCase.storyCloseScope : undefined;
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      doneClose,
+      storyCloseScope,
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const config = join(homeDir, "probe-team.json");
+      await writeFile(
+        config,
+        JSON.stringify({
+          products: {
+            29: { name: "专项产品", state: "runtime", probeOnly: true },
+          },
+          modules: { "29:564": { name: "专项模块", testLead: alternate } },
+        }),
+      );
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: { ...defaults, config, manualFacts: true },
+        manual: {
+          read: async (
+            action,
+          ): Promise<Readonly<Record<string, string | number>> | undefined> => {
+            if (action === "story.review")
+              return { result: "pass", comment: "脱敏测试用确认意见" };
+            if (action === "task.start")
+              return {
+                realStarted: "2027-01-15 14:00:00",
+                consumed: 0,
+                left: 2,
+              };
+            if (action === "task.finish")
+              return {
+                realStarted: "2027-01-15 14:00:00",
+                finishedDate: "2027-01-15 15:00:00",
+                currentConsumed: 0.5,
+              };
+            return undefined;
+          },
+          confirm: async () => true,
+        },
+      });
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "task.finish",
+          taskId: 71,
+          status: "confirmed",
+        }),
+      );
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "story.close.done",
+          storyId: 101,
+          status: expected,
+        }),
+      );
+      const mainCloses = zen.sends("/stories/101/close");
+      expect(
+        mainCloses.filter(({ body }) => body?.closedReason === "done"),
+      ).toHaveLength(doneWrites);
+      expect(mainCloses).toHaveLength(storyCloseScope ? 0 : 1);
+      if (expected === "confirmed")
+        expect(zen.stories.get(101)).toMatchObject({
+          status: "closed",
+          closedReason: "done",
+        });
+      if (doneClose === "bad-readback")
+        expect(zen.stories.get(101)?.status).toMatch(/^(active|changing)$/u);
+      if (doneClose === "wrong-reason")
+        expect(zen.stories.get(101)).toMatchObject({
+          status: "closed",
+          closedReason: "cancel",
+        });
+      expect(zen.sends("/executions/315/tasks")).toHaveLength(1);
+      expect(zen.sends("/task/batchCreate")).toHaveLength(1);
+      expect(zen.sends("/task/close?taskID=900")).toHaveLength(0);
+      expect(zen.sends("/task/close?taskID=901")).toHaveLength(0);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
 
   it("拆分未确认时不把预定父任务转作生命周期探查", async () => {
     const zen = fakeZentao({
@@ -2291,6 +2567,85 @@ describe("Issue #12 单一 #29 台账", () => {
         ),
       ).toBe(false);
       expect(zen.sends("/task/activate?taskID=70")).toHaveLength(0);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [{ statsAuthority: false }, "账号可见"],
+    [{ executionType: "kanban" }, "看板"],
+    [{ omitBatchMenu: true }, "原生拆分"],
+  ] as const)(
+    "未经独立统计证明或原生执行不允许时零拆分 %#",
+    async (overrides, reason) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        ...overrides,
+      });
+      const homeDir = await makeIssue12Home();
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: defaults,
+        });
+        expect(zen.sends("/task/batchCreate")).toHaveLength(0);
+        expect(result.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "task.create.subtask",
+            status: "not_executed",
+            skipped: true,
+            reason: expect.stringContaining(reason),
+          }),
+        );
+        expect(result.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "task.comment",
+            taskId: 70,
+            status: "confirmed",
+          }),
+        );
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("专项编辑先于人工开始，原生清空字段的默认不能覆盖本人真实开始", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      editResetsStart: true,
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: { ...defaults, manualFacts: true },
+        manual: {
+          read: async (action) =>
+            action === "task.start"
+              ? { realStarted: "2027-01-15 14:00:00", consumed: 0, left: 2 }
+              : undefined,
+          confirm: async () => true,
+        },
+      });
+      const taskWrites = zen.entries.filter(
+        ({ method, path }) =>
+          (method === "PUT" && path === "/api.php/v1/tasks/71") ||
+          (method === "POST" && path === "/api.php/v1/tasks/71/start"),
+      );
+      expect(taskWrites.map(({ method }) => method)).toEqual(["PUT", "POST"]);
+      expect(zen.tasks.get(71)?.realStarted).toBe("2027-01-15 14:00:00");
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "task.edit",
+          status: "confirmed",
+        }),
+      );
     } finally {
       await rm(homeDir, { recursive: true, force: true });
     }

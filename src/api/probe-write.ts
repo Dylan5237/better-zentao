@@ -6,7 +6,7 @@ import type { Bug } from "../core/dto/bug.ts";
 import type { RequiredFieldsMap } from "../core/dto/metadata.ts";
 import { zCount, zId } from "../core/dto/common.ts";
 import type { StoryDetail } from "../core/dto/story.ts";
-import type { TaskDetail } from "../core/dto/task.ts";
+import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { createCaptureFixtures } from "./internal/capture-fixture.ts";
@@ -16,13 +16,16 @@ import {
   readProbeExecutionStories,
   readProbeExecutions,
   readProbeOpenBugs,
+  readProbeScopedTasks,
   readProbeOwnership,
   readProbeRelationSet,
   readProbeStoryLinks,
   readProbeTask,
+  assertProbeTaskEditFacts,
 } from "./internal/probe-scope.ts";
 import {
   assertProbeCompletionScope,
+  assertProbeSubtaskScope,
   createProbeWriteApproval,
   getProbeWriteRoute,
   readProbeWriteResponse,
@@ -106,7 +109,11 @@ export type ProbeRequest =
       | { action: "story.create"; body: ProbeDraft }
       | ({ id: number } & (
           | { action: "story.assign"; body: { assignedTo: string } }
-          | { action: "story.close"; body: { closedReason: "cancel" } }
+          | {
+              action: "story.close";
+              body: { closedReason: "cancel" };
+              identity?: { title: string; openedBy: string };
+            }
           | { action: "story.close.done"; body: { closedReason: "done" } }
           | {
               action: "story.edit";
@@ -295,8 +302,13 @@ export async function createProbeWriteSession(
     type: "story" | "requirement",
   ) => Promise<readonly string[]>;
   readTask: (id: number, requireChildren?: boolean) => Promise<TaskDetail>;
+  readScopedTasks: () => Promise<readonly Task[]>;
   readOpenBugs: () => Promise<readonly Bug[]>;
   checkCompletionScope: () => Promise<void>;
+  checkTaskEditFacts: (task: TaskDetail) => Promise<number>;
+  checkSubtaskScope: (
+    task: Pick<TaskDetail, "id" | "project" | "execution">,
+  ) => Promise<void>;
   readStoryPair: (
     id: number,
     peer: number,
@@ -379,8 +391,11 @@ export async function createProbeWriteSession(
     readStoryRelationSet: (id, type) => readProbeRelationSet(client, id, type),
     readTask: (id, requireChildren) =>
       readProbeTask(client, id, requireChildren),
+    readScopedTasks: () => readProbeScopedTasks(client),
     readOpenBugs: () => readProbeOpenBugs(client),
     checkCompletionScope: () => assertProbeCompletionScope(client),
+    checkTaskEditFacts: (task) => assertProbeTaskEditFacts(client, task),
+    checkSubtaskScope: (task) => assertProbeSubtaskScope(client, task),
     readStoryPair: (id, peer) => readProbeStoryPair(client, id, peer),
     async readStorySubmission(id, reviewer) {
       const form = await readProbeStorySubmission(client, id, reviewer);
