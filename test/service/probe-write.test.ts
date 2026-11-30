@@ -1,4 +1,12 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -656,6 +664,19 @@ function phaseA(capability?: string, out?: string) {
   });
 }
 
+async function makeIssue12Home() {
+  const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+  const directory = join(homeDir, ".better-zentao");
+  await mkdir(directory);
+  const binding = createHash("sha256")
+    .update("http://probe.invalid/zentao/")
+    .update("\0")
+    .update(account)
+    .digest("base64url");
+  await writeFile(join(directory, "probe-issue-12-identity.sha256"), binding);
+  return homeDir;
+}
+
 describe("Issue #12 单一 #29 台账", () => {
   const defaults = {
     action: "write",
@@ -664,13 +685,44 @@ describe("Issue #12 单一 #29 台账", () => {
     assignee: alternate,
   } as const;
 
+  it.each(["missing", "different", "account"] as const)(
+    "没有匹配的独立实例与账号绑定时零外部请求：%s",
+    async (kind) => {
+      const homeDir = await makeIssue12Home();
+      const zen = fakeZentao({ issue12: true, executionProducts: [29] });
+      try {
+        const candidateEnv = { ...env };
+        if (kind === "missing")
+          await rm(
+            join(homeDir, ".better-zentao", "probe-issue-12-identity.sha256"),
+          );
+        if (kind === "different")
+          candidateEnv.ZENTAO_BASE_URL = "http://other.invalid/zentao";
+        if (kind === "account") candidateEnv.ZENTAO_ACCOUNT = alternate;
+        const result = await runProbeWrite({
+          ...runtime,
+          env: candidateEnv,
+          homeDir,
+          cli: { ...defaults, dryRun: true },
+        });
+        expect(zen.entries).toHaveLength(0);
+        expect(result).toMatchObject({
+          ok: false,
+          error: expect.stringContaining("绑定"),
+        });
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("重复预演只读固定范围，告知实跑后已登记的台账", async () => {
     const zen = fakeZentao({
       issue12: true,
       executionProducts: [29],
       requirementProduct: 29,
     });
-    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    const homeDir = await makeIssue12Home();
     const stdout = vi.fn();
     const runtimeCli = {
       ...runtime,
@@ -754,7 +806,7 @@ describe("Issue #12 单一 #29 台账", () => {
       executionProducts: [29],
       taskCloseRejected: true,
     });
-    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    const homeDir = await makeIssue12Home();
     try {
       const run = await runProbeWrite({ ...runtime, homeDir, cli: defaults });
       expect(run.ok).toBe(false);
@@ -786,7 +838,7 @@ describe("Issue #12 单一 #29 台账", () => {
 
   it("复用固定对象，逐项回读，只关不删并跳过未确认的 UR 与人工事实", async () => {
     const zen = fakeZentao({ issue12: true, executionProducts: [29] });
-    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    const homeDir = await makeIssue12Home();
     try {
       const result = await runProbeWrite({
         ...runtime,
@@ -855,7 +907,7 @@ describe("Issue #12 单一 #29 台账", () => {
       executionProducts: [29],
       uncertainCreate: true,
     });
-    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    const homeDir = await makeIssue12Home();
     try {
       const first = await runProbeWrite({ ...runtime, homeDir, cli: defaults });
       expect(first.attempts).toContainEqual(
@@ -907,7 +959,7 @@ describe("Issue #12 单一 #29 台账", () => {
         requirementProduct: 29,
         unlinkRejected,
       });
-      const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+      const homeDir = await makeIssue12Home();
       try {
         const result = await runProbeWrite({
           ...runtime,
@@ -962,7 +1014,7 @@ describe("Issue #12 单一 #29 台账", () => {
     "只发送终端录入并逐项确认的审核与实际工时 %s",
     async (confirm) => {
       const zen = fakeZentao({ issue12: true, executionProducts: [29] });
-      const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+      const homeDir = await makeIssue12Home();
       const review = { result: "pass", comment: "本轮人工录入的审核意见" };
       const effort = {
         date: "2027-01-15",

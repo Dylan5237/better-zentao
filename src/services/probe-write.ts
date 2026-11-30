@@ -2352,6 +2352,22 @@ export async function runProbeWrite({
         "Issue #12 本机已登记探查台账。请按原编号回读收尾，禁止重新创建。",
       );
     const config = await loadConfig({ env, homeDir, cli });
+    const identityHash = createHash("sha256")
+      .update(config.zentao.baseUrl)
+      .update("\0")
+      .update(config.zentao.account)
+      .digest("base64url");
+    if (issue12 && homeDir) {
+      // 登录会发送凭据。本轮批准的实例与账号须在任何请求之前独立核对。
+      const binding = await readFile(
+        join(homeDir, ".better-zentao", "probe-issue-12-identity.sha256"),
+        "utf8",
+      ).catch(() => undefined);
+      if (binding?.trim() !== identityHash)
+        return emptyReport(
+          "PERMISSION_DENIED 专项实例与账号绑定缺失或不匹配，未发起登录。",
+        );
+    }
     const disabled = config.write.disableCapabilities;
     if (
       capability &&
@@ -2417,11 +2433,6 @@ export async function runProbeWrite({
       issue12 && !validScope
         ? "PERMISSION_DENIED 无法验证专项模块、开放计划、项目与执行归属，或基础创建、关闭能力已禁用。"
         : undefined;
-    const identityHash = createHash("sha256")
-      .update(config.zentao.baseUrl)
-      .update("\0")
-      .update(account)
-      .digest("base64url");
     if (
       issue12 &&
       cli.requirement !== undefined &&
