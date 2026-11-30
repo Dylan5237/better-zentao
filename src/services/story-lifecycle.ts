@@ -16,6 +16,7 @@ import {
 import {
   assertStoryEditable,
   storyLifecycleState,
+  storyNativeStatuses,
   storyReviewStatus,
   storySubmitReviewStatus,
   storyTransition,
@@ -97,14 +98,23 @@ export class StoryLifecycleService extends LifecycleSession {
   }
 
   private raised(story: StoryScope) {
-    if (story.openedBy === this.account || story.feedbackBy === this.account)
-      return true;
+    return (
+      story.openedBy === this.account ||
+      story.feedbackBy === this.account ||
+      this.hasIntakeSource(story.id, "feedbackByAccount")
+    );
+  }
+
+  private hasIntakeSource(
+    storyId: number,
+    field: "createdBy" | "feedbackByAccount",
+  ) {
     const { sourceLinks, intake } = this.options.store;
-    return sourceLinks.listTo("story", String(story.id)).some((link) => {
+    return sourceLinks.listTo("story", String(storyId)).some((link) => {
       if (link.fromType !== "intake" || link.relation !== "source")
         return false;
       try {
-        return intake.get(link.fromId).feedbackByAccount === this.account;
+        return intake.get(link.fromId)[field] === this.account;
       } catch (error) {
         if (error instanceof BztError && error.code === "NOT_FOUND")
           return false;
@@ -611,9 +621,18 @@ export class StoryLifecycleService extends LifecycleSession {
   async inspect(raw: unknown) {
     const { storyId } = parseLifecycle(contract.story_history, raw);
     await this.authorize();
-    const detail = await this.story(storyId);
+    let detail: StoryDetailV2;
+    try {
+      detail = await this.story(storyId);
+      this.access(detail.story, "read");
+    } catch (error) {
+      if (error instanceof BztError && error.code === "PERMISSION_DENIED") {
+        const creation = await this.createdStoryDetail(storyId);
+        if (creation) return creation;
+      }
+      throw error;
+    }
     const { story } = detail;
-    this.access(story, "read");
     const [history, actions] = await Promise.all([
       this.history(detail),
       this.availableActions(story, detail.relations),
@@ -629,6 +648,43 @@ export class StoryLifecycleService extends LifecycleSession {
       spec: story.spec ?? "",
       verify: story.verify ?? "",
       actions,
+    };
+  }
+
+  private async createdStoryDetail(storyId: number) {
+    // Intake records this source link only after the creation step was read back.
+    if (!this.hasIntakeSource(storyId, "createdBy")) return undefined;
+    const story = await this.provider.getStoryDetail(storyId);
+    if (
+      story.id !== storyId ||
+      story.type !== "story" ||
+      story.deleted ||
+      story.openedBy !== this.account ||
+      !this.productAllowed(story.product)
+    )
+      return undefined;
+    // Read the current native plan field from the same endpoint used to verify the attachment.
+    const plan = story.plan ?? null;
+    return {
+      access: "created" as const,
+      id: story.id,
+      title: story.title,
+      nativeStatus:
+        storyNativeStatuses.find((status) => status === story.status) ?? null,
+      plan,
+      actions: [],
+      completeness:
+        plan === null ? ("partial" as const) : ("complete" as const),
+      gaps:
+        plan === null
+          ? [
+              {
+                source: `story:${story.id}:plan`,
+                reason: "未读到需求的计划字段。",
+              },
+            ]
+          : [],
+      untrusted: true as const,
     };
   }
 

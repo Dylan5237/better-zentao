@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
+import { z } from "zod";
 import type { startServer } from "../../src/adapters/server/http.ts";
 import type { ServerConfig } from "../../src/core/server-config.ts";
 import type { ModelTransport } from "../../src/services/ai/model-gateway.ts";
@@ -74,7 +75,11 @@ function fakeInstance(id: InstanceId) {
     openedDate: "2026-11-25 09:00:00",
     spec: `<h3>本次实现范围</h3><p>${initialTitle}</p>`,
   };
-  return { baseUrl, initialTitle, people, story };
+  const createdStories = new Map<
+    number,
+    typeof story & { plan?: string; verify?: string; keywords?: string }
+  >();
+  return { baseUrl, initialTitle, people, story, createdStories };
 }
 
 function fakeZentao(lifecycle = false) {
@@ -205,6 +210,40 @@ function fakeZentao(lifecycle = false) {
       return Response.json({ id: 101 }, { status: 200 });
     }
     if (lifecycle) {
+      const idPath = /^\/api\.php\/v1\/stories\/(\d+)$/u.exec(path);
+      const created = instance.createdStories.get(Number(idPath?.[1]));
+      if (method === "POST" && path === "/api.php/v2/stories") {
+        const body = z
+          .object({
+            product: z.literal(29),
+            module: z.literal(3),
+            title: z.string(),
+            category: z.literal("feature"),
+            status: z.literal("draft"),
+            assignedTo: z.string(),
+            spec: z.string(),
+            verify: z.string(),
+            keywords: z.string().optional(),
+          })
+          .parse(JSON.parse(String(init?.body)));
+        const id = 201 + instance.createdStories.size;
+        instance.createdStories.set(id, {
+          ...instance.story,
+          ...body,
+          id,
+          openedBy: account,
+          plan: "",
+        });
+        return Response.json({ id }, { status: 201 });
+      }
+      if (created && method === "PUT") {
+        const { plan } = z
+          .object({ plan: z.literal(81) })
+          .parse(JSON.parse(String(init?.body)));
+        created.plan = String(plan);
+        return Response.json({ id: created.id });
+      }
+      if (created && method === "GET") return Response.json(created);
       if (method === "POST" && path === "/api.php/v2/action/comment") {
         if (
           url.searchParams.get("objectType") !== "story" ||
@@ -282,6 +321,22 @@ function fakeZentao(lifecycle = false) {
           return readWithPause(path, Response.json(story));
         if (path === "/api.php/v1/stories/102") return Response.json(peer);
         const storyId = url.searchParams.get("storyID");
+        const opened = instance.createdStories.get(Number(storyId));
+        if (path === "/api.php/v2/story/view" && opened)
+          return Response.json({
+            story: { ...opened, plan: undefined },
+            actions: [
+              {
+                id: 1,
+                actor: "bob",
+                action: "commented",
+                date: "2026-11-26 09:00:00",
+                comment: "管理历史中的合成内容",
+              },
+            ],
+            relations: { story: [{ id: 102, title: "合成关联对象" }] },
+          });
+
         if (
           path === "/api.php/v2/story/view" &&
           (storyId === "101" || storyId === "102")
