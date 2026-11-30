@@ -63,6 +63,11 @@ const story = {
   id: 31,
   type: "story",
   product: 29,
+  deleted: false,
+  twins: "",
+  parent: 0,
+  isParent: 0,
+  linkStories: "",
   title: "查询能力",
   module: 3,
   status: "draft",
@@ -278,6 +283,14 @@ function fakeZentao(
         relations.set(from, [...(relations.get(from) ?? []), ...targets]);
         for (const target of targets)
           relations.set(target, [...(relations.get(target) ?? []), from]);
+        for (const id of [from, ...targets]) {
+          const story = stories.get(id);
+          if (story)
+            stories.set(id, {
+              ...story,
+              linkStories: relations.get(id)?.join(",") ?? "",
+            });
+        }
         return Response.json({ status: "success" });
       }
       if (route === "/api.php/v2/execution/linkStory") {
@@ -1445,13 +1458,19 @@ it.each([true, false])(
   },
 );
 
-it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回读", async () => {
-  const { writes } = fakeZentao({ pairedProducts: true });
-  const { call } = await connect(configuredEnv());
+it("WP-38 / AC-06 提需中的激活、配对和衍生关联同时完成并回读", async () => {
+  const { writes, stories } = fakeZentao({ pairedProducts: true });
+  const env = configuredEnv();
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.products[30] = { name: "产品乙", state: "runtime" };
+  config.moduleDefaults[30] = { designLead: "alice", devLead: "bob" };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  const { call } = await connect(env);
   const prepared = await call("create_story", {
     ...create,
     category: "feature",
     derivesFrom: 31,
+    states: { activate: true },
     pair: { product: "产品乙", module: "审批", title: "审批同步筛选" },
   });
   expect(prepared).toMatchObject({ isError: false, value: { level: "W2" } });
@@ -1468,6 +1487,16 @@ it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回�
       .filter(({ route }) => route.startsWith("/api.php/v2/story/linkStory?"))
       .map(({ body }) => body),
   ).toEqual([{ stories: [33] }, { stories: [31] }, { stories: [31] }]);
+  expect(stories.get(32)).toMatchObject({
+    status: "active",
+    assignedTo: "bob",
+    linkStories: "33,31",
+  });
+  expect(stories.get(33)).toMatchObject({
+    status: "active",
+    assignedTo: "bob",
+    linkStories: "32,31",
+  });
   using db = new DatabaseSync(
     join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
     { readOnly: true },

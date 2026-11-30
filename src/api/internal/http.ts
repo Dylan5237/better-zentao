@@ -197,6 +197,7 @@ interface WriteRequest extends ReadRequest {
   readonly method: z.infer<typeof writeMethod>;
   readonly body?: Readonly<Record<string, unknown>>;
   readonly allowReceiptMessage?: boolean;
+  readonly assertCurrent?: () => Promise<void>;
 }
 
 interface PreparedRequest extends HttpLogIds {
@@ -638,6 +639,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       if (isRevoked?.()) throw preSendAuthFailure(authFailed());
       let session;
       try {
+        if (request.assertCurrent) await request.assertCurrent();
         session = await auth.getSession();
       } catch (error) {
         // 发送前认证失败（含 Token 失效重登被拒）是明确的 pre_send 拒绝。

@@ -100,6 +100,34 @@ describe.each(["memory", "zentao"] as const)(
   },
 );
 
+it("预览后发现孪生需求，激活确认说明原因并且零写入", async () => {
+  const h = lifecycleHarness("zentao", "design");
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  const preview = await service.transition({ storyId: 31, action: "activate" });
+  expect(preview).toMatchObject({ level: "W2", requiresPreviewAck: true });
+  h.setNativeStoryTwins(",32,");
+  h.advance();
+  await expect(
+    service.confirm({ opId: preview.opId, previewAck: true }),
+  ).resolves.toMatchObject({
+    status: "failed",
+    steps: [
+      {
+        action: "story.activate",
+        state: "failed",
+        error: expect.stringContaining("孪生需求"),
+      },
+      { action: "story.assign", state: "pending" },
+    ],
+  });
+  expect(h.writes()).toBe(0);
+  expect((await h.provider.getStoryDetail(31)).status).toBe("draft");
+});
+
 it("真实适配路径拒绝所有未验证需求动作；非人工渠道不能提交评审事实", async () => {
   const h = lifecycleHarness("zentao", "manager");
   const gui = new StoryLifecycleService({ ...h, role: "DM", channel: "gui" });

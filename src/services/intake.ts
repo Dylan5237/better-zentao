@@ -98,6 +98,7 @@ type Group = {
 type Draft = {
   step: OperationStep;
   plan?: Field;
+  activate: boolean;
   follows: Array<Pick<OperationStep, "action" | "fields">>;
   affects: string[];
 };
@@ -471,6 +472,17 @@ export class IntakeService {
           cacheKeys: draft.step.cacheKeys,
         });
     }
+    // docs/06 §6.4 原生激活走普通编辑，先完成双方激活再建立互链。
+    for (const [index, draft] of drafts.entries()) {
+      if (draft.activate)
+        steps.push({
+          action: "story.activate",
+          fields: { status: { value: "active", origin: "user" } },
+          fromStep: offset + index + 1,
+          product: draft.step.product,
+          type: "story",
+        });
+    }
     for (const [index, draft] of drafts.entries()) {
       const fromStep = offset + index + 1;
       const follow = (action: string, fields: OperationStep["fields"]) => {
@@ -636,13 +648,10 @@ export class IntakeService {
       );
     const follows: Draft["follows"] = [];
     const affects = [assignTo];
+    const activate =
+      input.states?.activate === true && this.verified("story.activate");
     if (input.states?.activate && receiver) {
-      if (this.verified("story.activate"))
-        follows.push({
-          action: "story.activate",
-          fields: { status: { value: "active", origin: "user" } },
-        });
-      else
+      if (!activate)
         warnings.push({
           code: "CAPABILITY_UNVERIFIED",
           message: "激活能力当前不可用，请手动激活。",
@@ -700,6 +709,7 @@ export class IntakeService {
               : "user",
         },
       }),
+      activate,
       follows,
       affects,
     };

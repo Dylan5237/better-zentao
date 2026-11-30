@@ -412,6 +412,8 @@ it("SRV-OP-03 Workbench 重放已确认操作时保持回执且不再通知", as
   const responseStory = {
     ...story,
     status: "active",
+    deleted: false,
+    twins: "",
     lastEditedDate: "2026-11-24 09:00:00",
     title: "测试需求",
     module: 3,

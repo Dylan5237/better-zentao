@@ -490,6 +490,27 @@ it("AC-08 跨模块由发起人维护，接收人为目标模块研发主管", a
   );
 });
 
+it("AC-06 两条配对需求的激活均安排在原生互链之前", async () => {
+  const { service } = setup();
+  const prepared = await service.createStory({
+    ...input,
+    category: "feature",
+    states: { activate: true },
+    pair: { product: "产品乙", module: "权限" },
+  });
+  expect(
+    prepared.preview.steps
+      .filter(({ action }) =>
+        ["story.activate", "story.linkStory"].includes(action),
+      )
+      .map(({ action, target }) => [action, target]),
+  ).toEqual([
+    ["story.activate", "步骤 1 的story"],
+    ["story.activate", "步骤 2 的story"],
+    ["story.linkStory", "步骤 1 的story"],
+  ]);
+});
+
 it("AC-09 补录只记录调用人提供的实际开工时间，草稿交设计维护", async () => {
   const { service, store } = setup({ account: "bob" });
   const prepared = await service.createStory({

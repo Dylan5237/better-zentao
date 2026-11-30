@@ -1093,6 +1093,20 @@ it("扩展需求写入配方并投影互链回执", async () => {
       const url = new URL(String(request));
       if (url.pathname.endsWith("/tokens"))
         return Response.json({ token: "fixture-session" }, { status: 201 });
+      if (
+        init?.method === "GET" &&
+        url.pathname === "/zentao/api.php/v1/stories/9"
+      )
+        return Response.json({
+          id: 9,
+          type: "story",
+          product: 29,
+          deleted: false,
+          twins: "",
+          parent: 0,
+          isParent: 0,
+          linkStories: "",
+        });
       calls.push([
         init?.method,
         url.pathname + url.search,

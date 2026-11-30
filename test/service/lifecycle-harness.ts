@@ -132,6 +132,11 @@ export function lifecycleHarness(
   const row = {
     ...story,
     type: "story",
+    deleted: false,
+    twins: "",
+    parent: 0,
+    isParent: 0,
+    linkStories: "",
     executions: [execution],
     reviewer: [],
     plan: "",
@@ -427,6 +432,9 @@ export function lifecycleHarness(
       typeof provider.upstreamWriteCount === "function"
         ? Number(provider.upstreamWriteCount())
         : events.length,
+    setNativeStoryTwins: (twins: string) => {
+      row.twins = twins;
+    },
     nativeTaskWrites: () => taskRequests,
     updateNativeTask: (patch: Record<string, unknown>) =>
       Object.assign(taskRow, patch),

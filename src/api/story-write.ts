@@ -4,6 +4,7 @@ import {
   storyLinkReceiptDto,
   storyCommentReceiptDto,
   storyWriteReceiptDto,
+  storyWriteTargetDto,
 } from "../core/dto/story-write.ts";
 import { storyChangeContentSchema } from "../core/dto/story-change.ts";
 import {
@@ -115,6 +116,91 @@ function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   return result.data;
 }
 
+async function assertSingleStoryWriteTarget(
+  client: ZentaoReadClient,
+  { id, product, ...opLog }: { id: number; product: number; opId?: string },
+  action: string,
+): Promise<void> {
+  const details = { phase: "pre_send" };
+  const {
+    id: currentId,
+    product: currentProduct,
+    deleted,
+    twins: hasTwins,
+    parent: hasParent,
+    isParent,
+    linkStories: hasStoryLinks,
+  } = await getReadClient(client)
+    .http.read(
+      {
+        ...opLog,
+        pathTemplate: "/api.php/v1/stories/{id}",
+        params: { id },
+        objectId: id,
+        schemaFields: Object.keys(storyWriteTargetDto.shape),
+      },
+      storyWriteTargetDto,
+    )
+    .catch((error: unknown) => {
+      if (!(error instanceof BztError) || error.code === "AUTH_FAILED")
+        throw error;
+      throw new BztError(
+        "RULE_VIOLATION",
+        "无法读取禅道需求及其关系，已停止写入。",
+        details,
+      );
+    });
+  if (currentId !== id || currentProduct !== product || deleted)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "禅道返回的需求与目标产品或编号不一致，或需求已删除。已停止写入。",
+      details,
+    );
+  if (hasTwins === undefined)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "无法核实孪生关系，已停止写入。",
+      details,
+    );
+  if (hasTwins)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "禅道会同步孪生需求，请在禅道核对影响后处理。",
+      details,
+    );
+  if (action === "story.assign") return;
+  if (hasParent || isParent)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "禅道可能联动父子需求，请在禅道核对影响后处理。",
+      details,
+    );
+  if (hasParent === undefined || isParent === undefined)
+    throw new BztError(
+      "RULE_VIOLATION",
+      "无法核实父子关系，已停止写入。",
+      details,
+    );
+  if (
+    action === "story.edit" ||
+    action === "story.edit.fields" ||
+    action === "story.activate"
+  ) {
+    if (hasStoryLinks === undefined)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "无法核实需求互链，已停止写入。",
+        details,
+      );
+    if (hasStoryLinks)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "原生编辑会解除需求互链，请在禅道核对影响后处理。",
+        details,
+      );
+  }
+}
+
 // docs/06 §6.4: deletion never enters the MCP write dispatcher.
 export async function deleteStory(
   client: ZentaoReadClient,
@@ -204,6 +290,13 @@ export async function writeStory(
 
   const objectId = parse(id, storyId);
   const target = { params: { id: objectId }, objectId, ...opLog };
+  // docs/06 §6.4：写锁内读取原生关系，避免使用排队前的详情。
+  const assertCurrent = () =>
+    assertSingleStoryWriteTarget(
+      client,
+      { id: objectId, product, ...opLog },
+      action,
+    );
   switch (action) {
     case "story.assign":
       return http.write(
@@ -212,6 +305,7 @@ export async function writeStory(
           method: "POST",
           pathTemplate: "/api.php/v1/stories/{id}/assign",
           body: parse(assignBody, fields),
+          assertCurrent,
         },
         storyWriteReceiptDto,
       );
@@ -222,6 +316,7 @@ export async function writeStory(
           method: "PUT",
           pathTemplate: "/api.php/v1/stories/{id}",
           body: parse(activateBody, fields),
+          assertCurrent,
         },
         storyWriteReceiptDto,
       );
@@ -232,6 +327,7 @@ export async function writeStory(
           method: "PUT",
           pathTemplate: "/api.php/v1/stories/{id}",
           body: parse(editBody, fields),
+          assertCurrent,
         },
         storyWriteReceiptDto,
       );
@@ -242,6 +338,7 @@ export async function writeStory(
           method: "PUT",
           pathTemplate: "/api.php/v1/stories/{id}",
           body: parse(editableFields, fields),
+          assertCurrent,
         },
         storyWriteReceiptDto,
       );
@@ -341,6 +438,7 @@ export async function writeStory(
           query: { storyID: objectId },
           body,
           allowReceiptMessage: true,
+          ...(action === "story.reopen" ? { assertCurrent } : {}),
         },
         storyActionReceiptDto,
       );
@@ -360,6 +458,7 @@ export async function writeStory(
           method: "POST",
           pathTemplate: "/api.php/v1/stories/{id}/close",
           body,
+          assertCurrent,
         },
         storyWriteReceiptDto,
       );

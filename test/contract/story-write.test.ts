@@ -12,6 +12,201 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const singleStory = {
+  id: 31,
+  type: "story",
+  product: 29,
+  deleted: false,
+  twins: "",
+  parent: 0,
+  isParent: 0,
+  linkStories: "",
+};
+
+function scopeClient(fetcher: typeof fetch) {
+  vi.stubGlobal("fetch", fetcher);
+  return createZentaoReadClient({
+    baseUrl: "https://write.fixture.test/",
+    account: "alice",
+    token: "synthetic-story-scope-session",
+    clock: () => 0,
+    logSink: () => {},
+  });
+}
+
+const ordinaryWrites: {
+  action: string;
+  fields: Parameters<typeof writeStory>[4];
+}[] = [
+  { action: "story.edit", fields: { keywords: "示例" } },
+  { action: "story.activate", fields: { status: "active" } },
+  { action: "story.assign", fields: { assignedTo: "alice" } },
+  { action: "story.close", fields: { closedReason: "cancel" } },
+];
+
+it.each(ordinaryWrites)(
+  "普通写入 $action 在禅道确认有孪生需求时不派发",
+  async ({ action, fields }) => {
+    const fetcher = vi.fn<typeof fetch>(async (_request, init) =>
+      Response.json(
+        init?.method === "GET" ? { ...singleStory, twins: ",32," } : { id: 31 },
+      ),
+    );
+    await expect(
+      writeStory(scopeClient(fetcher), action, 29, 31, fields),
+    ).rejects.toMatchObject({
+      code: "RULE_VIOLATION",
+      message: expect.stringContaining("孪生需求"),
+      details: { phase: "pre_send" },
+    });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+  },
+);
+
+it.each([
+  { detail: { ...singleStory, twins: undefined }, reason: "无法核实孪生关系" },
+  { detail: { ...singleStory, twins: [] }, reason: "无法核实孪生关系" },
+  { detail: { ...singleStory, parent: undefined }, reason: "无法核实父子关系" },
+  {
+    detail: { ...singleStory, isParent: undefined },
+    reason: "无法核实父子关系",
+  },
+  { detail: { ...singleStory, parent: 32 }, reason: "父子需求" },
+  { detail: { ...singleStory, parent: "-1" }, reason: "父子需求" },
+  { detail: { ...singleStory, isParent: "1" }, reason: "父子需求" },
+  { detail: { ...singleStory, product: 42 }, reason: "目标产品" },
+  { detail: { ...singleStory, id: 32 }, reason: "目标产品" },
+  { detail: { ...singleStory, deleted: true }, reason: "目标产品" },
+])("普通关闭在 $reason 时不派发", async ({ detail, reason }) => {
+  const fetcher = vi.fn<typeof fetch>(async (_request, init) =>
+    Response.json(init?.method === "GET" ? detail : { id: 31 }),
+  );
+  await expect(
+    writeStory(scopeClient(fetcher), "story.close", 29, 31, {
+      closedReason: "cancel",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining(reason),
+    details: { phase: "pre_send" },
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+});
+
+it("真实 v1 脱敏详情缺少孪生字段，不能作为普通指派的范围依据", async () => {
+  const { body } = z
+    .object({ body: z.json() })
+    .parse(
+      JSON.parse(
+        readFileSync(
+          new URL("../fixtures/zentao-22.6/story-detail.json", import.meta.url),
+          "utf8",
+        ),
+      ),
+    );
+  const fetcher = vi.fn<typeof fetch>(async (_request, init) =>
+    Response.json(init?.method === "GET" ? body : { id: 4837 }),
+  );
+  await expect(
+    writeStory(scopeClient(fetcher), "story.assign", 42, 4837, {
+      assignedTo: "alice",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining("无法核实孪生关系"),
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+});
+
+it("原生详情读取失败时明确告知普通指派已停止", async () => {
+  const fetcher = vi.fn<typeof fetch>(async () =>
+    Response.json({}, { status: 404 }),
+  );
+  await expect(
+    writeStory(scopeClient(fetcher), "story.assign", 29, 31, {
+      assignedTo: "alice",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: "无法读取禅道需求及其关系，已停止写入。",
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+});
+
+it.each([
+  { linkStories: ",33,", reason: "会解除需求互链" },
+  { linkStories: undefined, reason: "无法核实需求互链" },
+])("普通激活在 $reason 时停止写入", async ({ linkStories, reason }) => {
+  const fetcher = vi.fn<typeof fetch>(async (_request, init) =>
+    Response.json(
+      init?.method === "GET" ? { ...singleStory, linkStories } : { id: 31 },
+    ),
+  );
+  await expect(
+    writeStory(scopeClient(fetcher), "story.activate", 29, 31, {
+      status: "active",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining(reason),
+    details: { phase: "pre_send" },
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+});
+
+it("普通指派允许没有孪生关系的子需求", async () => {
+  const fetcher = vi.fn<typeof fetch>(async (_request, init) =>
+    Response.json(
+      init?.method === "GET"
+        ? { ...singleStory, parent: 32, linkStories: "33" }
+        : { id: 31 },
+    ),
+  );
+  await expect(
+    writeStory(scopeClient(fetcher), "story.assign", 29, 31, {
+      assignedTo: "alice",
+    }),
+  ).resolves.toEqual({ status: "accepted", data: { id: 31 } });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
+    "GET",
+    "POST",
+  ]);
+});
+
+it("排队中的普通指派在取得写锁后使用最新需求关系", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const detail = { ...singleStory };
+  const fetcher = vi.fn<typeof fetch>(async (request, init) => {
+    if (new URL(String(request)).pathname.endsWith("/action/comment")) {
+      entered.resolve();
+      await release.promise;
+      return Response.json({ data: 101 });
+    }
+    return Response.json(init?.method === "GET" ? detail : { id: 31 });
+  });
+  const client = scopeClient(fetcher);
+  const first = writeStory(client, "story.comment", 29, 31, {
+    comment: "更新说明",
+  });
+  await entered.promise;
+  const second = writeStory(client, "story.assign", 29, 31, {
+    assignedTo: "alice",
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  detail.twins = ",32,";
+  release.resolve();
+  await expect(first).resolves.toMatchObject({ status: "accepted" });
+  await expect(second).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining("孪生需求"),
+  });
+  expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
+    "POST",
+    "GET",
+  ]);
+});
+
 it.each(["ready", "twin", "stale", "new-mention"] as const)(
   "原生正式变更保留既有审核和颜色，拒绝孪生、旧版本时点和新增提及：%s",
   async (scenario) => {
@@ -384,6 +579,8 @@ it.each([
       expect(url.origin).toBe("https://write.fixture.test");
       if (url.pathname.endsWith("/tokens"))
         return Response.json({ token: "fixture-session" }, { status: 201 });
+      if (init?.method === "GET" && url.pathname === "/api.php/v1/stories/4850")
+        return Response.json({ ...singleStory, id: 4850 });
       writes.push(`${init?.method} ${url.pathname}${url.search}`);
       expect(JSON.parse(String(init?.body))).toEqual(body.request);
       return Response.json({ ...body.response, password: secret }, { status });

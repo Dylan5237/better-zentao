@@ -218,6 +218,8 @@ function buildZentaoHarness(
       plan: string;
       executions: (typeof execution)[];
       openedDate: string;
+      deleted: boolean;
+      twins: string;
     }
   >([
     [
@@ -227,6 +229,8 @@ function buildZentaoHarness(
         type: "story",
         executions: [execution],
         plan: "22",
+        deleted: false,
+        twins: "",
       },
     ],
     [
@@ -236,6 +240,8 @@ function buildZentaoHarness(
         type: "story",
         executions: [execution],
         plan: "22",
+        deleted: false,
+        twins: "",
       },
     ],
   ]);
