@@ -698,6 +698,81 @@ describe("CR-009 §12 提需求四步向导", () => {
     expect(writer.wizard.getStep()).toBe(3);
   });
 
+  it("IW-05: 第三步目录候选未选定只回第三步并聚焦实际控件，已选归属保留", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root, writer } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    expect(writer.wizard.getStep()).toBe(3);
+
+    await fill(root, {
+      title: "反馈者候选校验",
+      "spec.scope": "按部门导出",
+      verify: "导出结果与筛选一致",
+      "feedbackBy.search": "王",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "feedbackBy").value).toBe("");
+
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    // 第三步的候选未选定必须回到第三步与实际控件，而不是第二步。
+    expect(writer.wizard.getStep()).toBe(3);
+    expect(root.textContent).toContain(
+      "第 3 步 · 请从候选中选择提出人 / 反馈者。",
+    );
+    expect(root.textContent).not.toContain(
+      "第 2 步 · 请从候选中选择提出人 / 反馈者。",
+    );
+    expect(control(root, "feedbackBy.search").focused).toBe(true);
+    // 已选归属保持，步骤摘要不应因第三步候选未定而退回“待选产品与模块”。
+    expect(control(root, "product").value).toBe("29");
+    expect(control(root, "module").value).toBe("3");
+    expect(root.textContent).toContain("协同平台 / 报表中心");
+    // 第二步自身已完成，顶部步骤条不应仍标为未完成。
+    expect(stepBtn(root, 2).parent?.classList.contains("is-done")).toBe(true);
+
+    // 重选反馈者后继续预检，已选归属随同一草稿保留。
+    await root
+      .find((el) => el.dataset.candidateAccount === "wang.a")
+      .emit("click");
+    expect(control(root, "feedbackBy").value).toBe("wang.a");
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.wizard.getStep()).toBe(4);
+    expect(call).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({
+        product: "29",
+        module: "3",
+        feedbackBy: "wang.a",
+      }),
+    );
+  });
+
+  it("IW-05: 第二步目录候选未选定留在第二步并聚焦实际控件", async () => {
+    const { root, writer } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+    );
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, { "maintainer.search": "王" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "maintainer").value).toBe("");
+
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    expect(writer.wizard.getStep()).toBe(2);
+    expect(root.textContent).toContain("第 2 步 · 请从候选中选择状态维护人。");
+    expect(control(root, "maintainer.search").focused).toBe(true);
+    expect(control(root, "product").value).toBe("29");
+    expect(control(root, "module").value).toBe("3");
+  });
+
   it("IW-06: AI 原位协作共享同一向导草稿，不覆盖手写标题并支持精准撤销", async () => {
     const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
     const { root, writer } = mountWizard(call, "DS");

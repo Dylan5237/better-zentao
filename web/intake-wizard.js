@@ -660,11 +660,16 @@ export function buildIntakeWizard({
     const mode = getIntakeMode();
     const issues = [];
     const val = (name) => String(locate(name)?.control.value ?? "").trim();
+    // 目录候选错误按字段自身所在步骤归类，避免第三步的反馈者候选把用户送回第二步。
+    const directory = directoryIssue?.();
+    if (directory && stepForField(directory.fieldName) === step)
+      issues.push({
+        step,
+        field: directory.fieldName,
+        message: directory.message,
+      });
 
     if (step === 2) {
-      const issue = directoryIssue?.();
-      if (issue)
-        issues.push({ step, field: issue.fieldName, message: issue.message });
       if (!val("product"))
         issues.push({
           step: 2,
