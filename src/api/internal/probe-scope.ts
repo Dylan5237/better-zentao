@@ -225,6 +225,14 @@ const standaloneStory = z.object({
     parent: emptyStoryRelation,
     isParent: zBool.refine((value) => !value),
     twins: emptyStoryRelation,
+    linkStories: z
+      .unknown()
+      .transform(
+        (value) =>
+          emptyStoryRelation.safeParse(value).success ||
+          (Array.isArray(value) && value.length === 0),
+      )
+      .optional(),
     children: zCollection(z.object({ id: zId }), true).refine(
       (rows) => rows.length === 0,
     ),
@@ -234,6 +242,7 @@ const standaloneStory = z.object({
 export async function assertIsolatedProbeStory(
   client: ZentaoReadClient,
   current: StoryDetail,
+  method?: "POST" | "PUT",
 ): Promise<void> {
   const blocked = () =>
     new BztError(
@@ -263,6 +272,17 @@ export async function assertIsolatedProbeStory(
     native.story.deleted
   )
     throw blocked();
+  // 22.6 v1 编辑对省略的 linkStories 传空串，会同时移除对端的反向关联。
+  if (
+    method === "PUT" &&
+    (!native.story.linkStories || current.linkStories?.length)
+  ) {
+    throw new BztError(
+      "PERMISSION_DENIED",
+      "原生编辑可能清除需求互链，未能确认互链为空，本次编辑已跳过。",
+      { probeGuard: "storyWriteScope" },
+    );
+  }
 }
 
 function assertProbeProducts(products: readonly number[]): void {

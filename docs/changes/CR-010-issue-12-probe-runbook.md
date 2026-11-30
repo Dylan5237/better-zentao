@@ -42,6 +42,8 @@ node --env-file='<私有环境文件路径>' dist/adapters/cli/bzt.js probe writ
 2. 核对 #4878 与台账所列研发需求的准确一条关系。只有原双向快照均无该边、台账记录本轮成功关联、当前双方完整关系集合都精确多出这一条边时，才撤销并从两端回读集合恢复原状。撤销使用 `POST v2/requirement/linkStory` 的 `type=remove` 分支。若单侧有边、回复不明、字段缺失或其他关系有变化，保留回执并先复核关系历史。 [禅道 22.6 用户需求关联控制器](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/requirement/control.php#L113-L126) · [禅道 22.6 撤销关联分支](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/control.php#L1604-L1635)
 3. 只处理已核实由本轮创建且没有关闭的任务。按照子任务、父任务顺序处理。已完成或已取消的任务直接关闭。待开始、进行中或暂停的本轮任务先取消并回读，再关闭并回读。每次发送前重核叶子和整条祖先链的创建回执、需求、项目、执行、模块、原生路径和状态。父任务只在完整回读证明所有直接子任务都属于本轮、已关闭且没有更深后代时收尾。遇到祖先改挂、子任务新增或重开、孙辈、详情缺失或其他漂移时保留回执，停止对应收尾。
 4. 激活、编辑、指派、变更、送审、审核、重开、关联执行及关闭需求时，每次发送前用原生 `GET v2/story/view` 对照当前 ID、产品、模块、标题、创建人、状态和版本。原生详情须明确显示该需求没有孪生和父子关系，例如 `story.parent=0`、`story.isParent="0"`、`story.children=[]`、`story.twins=""`。如果关系发生变化或字段缺失，跳过该次写入并保留台账。激活的两个候选接口以及按取消或完成关闭，都执行同一检查。
+
+   普通编辑及经编辑接口激活还须读到空的 `linkStories`。22.6 会把编辑表单省略的互链列表置空并更新对端关系。发现已有互链或无法读取列表时，该次 PUT 跳过。关联执行、变更或评审因发送前关系校验而跳过时，回执说明原因。已发出请求却无法核对结果时，回执保留为 `unknown`。[原生编辑表单](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/zen.php#L1482-L1492) · [双向关系更新](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/tao.php#L924-L948)
 5. 重跑预演核对对象都处于 `closed`，专项关系回读 `absent`，并记录无法消除的不明项。保留台账和脱敏回执。
 
 实际 22.6 仍需取得正式变更、送审与审核、重开、子任务、任务流转、工时、人工完成及两类关联撤销的回读证据。L4 与关系撤销等请求采用固定的候选配方。候选失败按回执状态处理，等待实际路由和权限复核。`release.read` 的非空样本仍是独立缺口。

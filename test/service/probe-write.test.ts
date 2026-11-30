@@ -117,6 +117,7 @@ function fakeZentao(
     v1TaskCloseNoop?: boolean;
     issue12?: boolean;
     nativeReview?: "ready" | "twin" | "wrong-history" | "exempt" | "self";
+    driftForm?: "change" | "submitReview" | "review";
     requireReviewDate?: boolean;
     nativeChange?:
       "ready" | "no-reviewer" | "twin" | "drift" | "approved-review";
@@ -134,7 +135,8 @@ function fakeZentao(
     cleanupAncestorDrift?: "before-cancel" | "after-cancel";
     ambiguousTaskCreate?: boolean;
     storyCloseScope?: "twin" | "child" | "parent" | "missing";
-    storyScopeAfter?: "plan" | "finish";
+    storyScopeAfter?: "plan" | "activation" | "finish";
+    nativePutLinks?: "linked" | "missing";
     cleanupDescendants?: "foreign" | "grandchild" | "incomplete" | "reopened";
     doneClose?:
       | "ready"
@@ -246,6 +248,13 @@ function fakeZentao(
     const body: Record<string, unknown> | undefined =
       typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     entries.push({ method, path: path + url.search, body });
+    const lateForm =
+      options.driftForm !== undefined &&
+      path === "/api.php/v2/story/" + options.driftForm &&
+      method === "GET" &&
+      entries.filter(
+        (entry) => entry.path === path + url.search && entry.method === "GET",
+      ).length >= 2;
     expect(url.origin).toBe("http://probe.invalid");
     expect(init?.redirect).toBe("error");
     if (path === "/api.php/v1/tokens") return respond({ token }, 201);
@@ -767,7 +776,7 @@ function fakeZentao(
       return respond({
         story: {
           ...story,
-          twins: options.nativeChange === "twin" ? "951" : "",
+          twins: options.nativeChange === "twin" || lateForm ? "951" : "",
           color: "#336699",
           lastEditedDate:
             options.nativeChange === "drift" ? "2027-01-15 16:00:01" : date,
@@ -804,7 +813,7 @@ function fakeZentao(
         story: {
           ...story,
           parent: 0,
-          twins: "",
+          twins: lateForm ? "951" : "",
           changedBy: "",
           pri: 3,
           estimate: 0,
@@ -845,7 +854,10 @@ function fakeZentao(
       return respond({
         story: {
           ...story,
-          twins: options.nativeReview === "twin" ? "951" : "",
+          twins:
+            options.nativeReview === "twin" || (lateForm && id === 103)
+              ? "951"
+              : "",
           reviewer: nativeReviewers.get(id) ?? [],
         },
         reviewers: { [reviewer]: "具备专项权限的测试审核人" },
@@ -900,6 +912,8 @@ function fakeZentao(
       const closeScope =
         id === 101 &&
         (!options.storyScopeAfter ||
+          (options.storyScopeAfter === "activation" &&
+            stories.get(id)?.status === "active") ||
           (options.storyScopeAfter === "plan" &&
             stories.get(id)?.plan === 771) ||
           (options.storyScopeAfter === "finish" &&
@@ -912,7 +926,11 @@ function fakeZentao(
       return respond({
         story: {
           ...(id === requirementId ? requirement : stories.get(id)),
-          linkStories: (storyLinks.get(id) ?? []).join(","),
+          ...(id === 101 && options.nativePutLinks
+            ? options.nativePutLinks === "linked"
+              ? { linkStories: "995" }
+              : {}
+            : { linkStories: (storyLinks.get(id) ?? []).join(",") }),
           linkRequirements: (requirementLinks.get(id) ?? []).join(","),
           ...(closeScope === "missing"
             ? {}
@@ -2377,6 +2395,112 @@ describe("Issue #12 单一 #29 台账", () => {
       await rm(homeDir, { recursive: true, force: true });
     }
   });
+
+  it.each(["linked", "missing"] as const)(
+    "原生编辑保留已有关联，互链字段为 %s 时跳过 PUT",
+    async (nativePutLinks) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        nativePutLinks,
+      });
+      const homeDir = await makeIssue12Home();
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: defaults,
+        });
+        expect(
+          zen.sends("/stories/101").filter(({ method }) => method === "PUT"),
+        ).toEqual([]);
+        expect(result.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "story.edit",
+            storyId: 101,
+            skipped: true,
+            reason: expect.stringContaining("互链"),
+          }),
+        );
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("激活后关联执行前关系变化，回执写明跳过原因", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      storyCloseScope: "twin",
+      storyScopeAfter: "activation",
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: defaults,
+      });
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "story.linkExecution",
+          status: "not_executed",
+          skipped: true,
+          reason: expect.stringContaining("孪生"),
+        }),
+      );
+      expect(zen.sends("/execution/linkStory")).toEqual([]);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["change", "submitReview", "review"] as const)(
+    "原生 %s 表单在准备后变化，保留发送前跳过回执",
+    async (driftForm) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        nativeReview: "self",
+        nativeChange: "approved-review",
+        driftForm,
+      });
+      const homeDir = await makeIssue12Home();
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: { ...defaults, manualFacts: true },
+          manual: {
+            read: async (
+              action,
+            ): Promise<
+              Readonly<Record<string, string | number>> | undefined
+            > => {
+              if (action === "story.submitReview") return { reviewer: account };
+              if (action === "story.review")
+                return { result: "pass", comment: "合成业务回归" };
+              return undefined;
+            },
+            confirm: async () => true,
+          },
+        });
+        expect(result.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "story." + driftForm,
+            storyId: 103,
+            status: "not_executed",
+            skipped: true,
+            reason: expect.stringContaining("原生表单"),
+          }),
+        );
+        expect(zen.sends("/story/" + driftForm)).toEqual([]);
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("本轮挂接计划后关系变化，激活前重新核对原生详情", async () => {
     const zen = fakeZentao({

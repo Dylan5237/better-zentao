@@ -817,7 +817,7 @@ async function assertIdPreflight(
     throw probeDenied();
   if (options.issue12 && request.action !== "story.comment") {
     if (!client) throw probeDenied();
-    await assertIsolatedProbeStory(client, story);
+    await assertIsolatedProbeStory(client, story, routeFor(request).method);
   }
 }
 
@@ -1207,6 +1207,23 @@ async function assertTaskActionFacts(
     await assertTaskStatsScope(client, task);
 }
 
+// 仅标记发送前的表单读取。请求发出后的同类回读错误仍应进入 unknown。
+function unavailableStoryForm(error: unknown): never {
+  if (
+    error instanceof BztError &&
+    ["ZENTAO_SCHEMA_MISMATCH", "PERMISSION_DENIED", "RULE_VIOLATION"].includes(
+      error.code,
+    )
+  ) {
+    throw new BztError(
+      error.code,
+      "发送前无法核对原生表单的孪生关系、字段或审核资格，本次操作已跳过。",
+      { probeGuard: "storyNativeForm" },
+    );
+  }
+  throw error;
+}
+
 async function assertLifecyclePreflight(
   options: ProbeWriteContext,
   client: ZentaoReadClient,
@@ -1223,7 +1240,9 @@ async function assertLifecyclePreflight(
   ) {
     const story = await assertRunStory(client, baseUrl, id, options.issue12);
     if (action === "story.change") {
-      const form = await getStoryChangeForm(client, id);
+      const form = await getStoryChangeForm(client, id).catch(
+        unavailableStoryForm,
+      );
       if (
         story.module === null ||
         story.module === undefined ||
@@ -1257,7 +1276,9 @@ async function assertLifecyclePreflight(
         !options.preflight?.isAssigneeActive(baseUrl.href, reviewer)
       )
         throw probeDenied();
-      const form = await readProbeStorySubmission(client, id, reviewer);
+      const form = await readProbeStorySubmission(client, id, reviewer).catch(
+        unavailableStoryForm,
+      );
       if (form.status !== "draft" || !form.reviewerAllowed) throw probeDenied();
     }
     if (action === "story.review") {
@@ -1268,7 +1289,9 @@ async function assertLifecyclePreflight(
       )
         throw probeDenied();
       const account = getReadClient(client).account;
-      const form = await readProbeStorySubmission(client, id);
+      const form = await readProbeStorySubmission(client, id).catch(
+        unavailableStoryForm,
+      );
       const submitted = form.actions.reduce(
         (max, entry) =>
           entry.actor === account &&
@@ -1299,7 +1322,7 @@ async function assertLifecyclePreflight(
         id,
         request.body.result,
         request.body.comment,
-      );
+      ).catch(unavailableStoryForm);
       if (encodeBody({ ...request, body }) !== encodeBody(request))
         throw probeDenied();
     }
@@ -1316,7 +1339,8 @@ async function assertLifecyclePreflight(
         ))
     )
       throw probeDenied();
-    if (options.issue12) await assertIsolatedProbeStory(client, story);
+    if (options.issue12)
+      await assertIsolatedProbeStory(client, story, routeFor(request).method);
     return;
   }
   const task = await assertRunTask(client, baseUrl, id, options.issue12);

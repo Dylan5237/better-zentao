@@ -616,7 +616,7 @@ function errorCode(error: unknown): string {
   return error instanceof BztError ? error.code : "ZENTAO_UNAVAILABLE";
 }
 
-function taskProbePreflightFailure(
+function probePreflightFailure(
   error: unknown,
 ): Pick<Attempt, "status" | "reason" | "skipped"> {
   if (
@@ -627,6 +627,7 @@ function taskProbePreflightFailure(
       "taskEditFacts",
       "taskParentStatus",
       "storyWriteScope",
+      "storyNativeForm",
     ].includes(String(error.details?.probeGuard))
   )
     return { status: "not_executed", reason: error.message, skipped: true };
@@ -909,7 +910,7 @@ async function probeExisting(
     }
     return attempts;
   } catch (error) {
-    return [...attempts, { ...report, ...taskProbePreflightFailure(error) }];
+    return [...attempts, { ...report, ...probePreflightFailure(error) }];
   }
 }
 
@@ -1172,7 +1173,9 @@ async function probeRelation(
       return { ...result, status: "failed" };
     return result;
   } catch (error) {
-    return { ...result, reason: errorCode(error) };
+    return result.status === "not_executed"
+      ? { ...result, ...probePreflightFailure(error) }
+      : { ...result, reason: errorCode(error) };
   }
 }
 
@@ -1311,7 +1314,7 @@ async function probeTask(
     return {
       capability,
       storyId,
-      ...taskProbePreflightFailure(error),
+      ...probePreflightFailure(error),
     };
   }
   if (response.missingFields)
@@ -1743,7 +1746,7 @@ async function probeCandidate(
   try {
     response = await state.session.send(request);
   } catch (error) {
-    return { ...initial, ...taskProbePreflightFailure(error) };
+    return { ...initial, ...probePreflightFailure(error) };
   }
   if (response.missingFields)
     return {
@@ -2040,7 +2043,7 @@ async function probeTaskLifecycle(
       attempts.push({
         capability: action,
         ...evidence,
-        ...taskProbePreflightFailure(error),
+        ...probePreflightFailure(error),
       });
       return;
     }
@@ -2276,7 +2279,7 @@ async function probeManual(
     try {
       await state.session.checkCompletionScope();
     } catch (error) {
-      const failure = taskProbePreflightFailure(error);
+      const failure = probePreflightFailure(error);
       return {
         ...notExecuted(
           action,
@@ -3947,7 +3950,7 @@ export async function runProbeWrite({
       const scopeReason = await session.checkCompletionScope().then(
         () => undefined,
         (cause: unknown) => {
-          const failure = taskProbePreflightFailure(cause);
+          const failure = probePreflightFailure(cause);
           return failure.skipped
             ? failure.reason
             : "缺少可核对的任务上级或完整统计写入范围。";
