@@ -232,22 +232,57 @@ export function createInContextCopilotController({
     notify();
   }
 
-  function applyExternalProposal(
+  async function applyToCurrentDraft(proposal, draft, sequence) {
+    const bridge = boundBridge;
+    if (!bridge || !draft) return { stale: true };
+    await bridge.prepareAiProposal?.(proposal);
+    if (bridge !== boundBridge || sequence !== requestSeq) return null;
+    const current = bridge.getDraftSnapshot();
+    if (
+      current.formId !== draft.formId ||
+      current.revision !== draft.revision ||
+      current.targetObjectId !== draft.targetObjectId
+    )
+      return { stale: true };
+    return bridge.applyAiPatch(proposal);
+  }
+
+  async function applyExternalProposal(
     proposal,
     summary = "已按自然语言预填正式表单",
   ) {
     if (!boundBridge || !proposal) return null;
     const snap = boundBridge.getDraftSnapshot();
     if (!snap || snap.tool !== proposal.tool) return null;
-    const applied = boundBridge.applyAiPatch({
-      ...proposal,
-      formId: snap.formId,
-      ...(snap.targetObjectId === undefined
-        ? {}
-        : { targetObjectId: snap.targetObjectId }),
-      baseRevision: snap.revision,
-    });
-    if (applied.stale) return { stale: true };
+    cancelInflight();
+    const sequence = requestSeq;
+    let applied;
+    try {
+      applied = await applyToCurrentDraft(
+        {
+          ...proposal,
+          formId: snap.formId,
+          ...(snap.targetObjectId === undefined
+            ? {}
+            : { targetObjectId: snap.targetObjectId }),
+          baseRevision: snap.revision,
+        },
+        snap,
+        sequence,
+      );
+    } catch (error) {
+      if (sequence === requestSeq) {
+        lastError = error?.message || "候选目录读取失败，请重试。";
+        notify();
+      }
+      return null;
+    }
+    if (!applied || sequence !== requestSeq) return null;
+    if (applied.stale) {
+      lastError = "草稿已修改，请重新生成建议。";
+      notify();
+      return { stale: true };
+    }
     boundBridge.onExternalPrefill?.();
     pendingConflicts = applied.conflicts;
     lastError = "";
@@ -273,9 +308,6 @@ export function createInContextCopilotController({
     activeAbort = abort;
     const meta = getContextMeta();
     const formSnapshot = boundBridge?.getDraftSnapshot?.() ?? undefined;
-    const baseRevision = formSnapshot?.revision;
-    const baseFormId = formSnapshot?.formId;
-    const baseTargetId = formSnapshot?.targetObjectId;
     busy = true;
     lastError = "";
     notify();
@@ -301,20 +333,12 @@ export function createInContextCopilotController({
       if (mySeq !== requestSeq || abort.signal.aborted) return null;
 
       if (response.kind === "form_patch" && response.proposal) {
-        const current = boundBridge?.getDraftSnapshot?.();
-        if (
-          !boundBridge ||
-          !current ||
-          current.formId !== baseFormId ||
-          current.targetObjectId !== baseTargetId ||
-          current.revision !== baseRevision
-        ) {
-          lastError =
-            "在等待 AI 响应期间您修改了表单或切换了页面，已自动拦截迟到建议，未覆盖您的输入。";
-          lastTurn = null;
-          return { stale: true };
-        }
-        const applied = boundBridge.applyAiPatch(response.proposal);
+        const applied = await applyToCurrentDraft(
+          response.proposal,
+          formSnapshot,
+          mySeq,
+        );
+        if (!applied || mySeq !== requestSeq) return null;
         if (applied.stale) {
           lastError = "草稿版本已更新，已拦截过期建议。";
           return { stale: true };
@@ -356,7 +380,7 @@ export function createInContextCopilotController({
 
   function acceptConflict(index) {
     const item = pendingConflicts[index];
-    if (!item || !boundBridge) return false;
+    if (!item || item.blocked || !boundBridge) return false;
     // P1-7：传入原始类型值（如复选框的 boolean true/false），绝不把展示文案写回控件。
     const writeVal = Object.hasOwn(item, "rawProposedValue")
       ? item.rawProposedValue
@@ -683,19 +707,27 @@ export function mountInContextCopilot({
           doc,
           "strong",
           "",
-          `待采纳建议 · ${conflict.label || conflict.field}（已保护手工输入）`,
+          conflict.blocked
+            ? `${conflict.label || conflict.field} · 请从表单候选中选择`
+            : `待采纳建议 · ${conflict.label || conflict.field}（已保护手工输入）`,
         ),
         el(doc, "div", "ai-diff-current", `当前值：${conflict.currentValue}`),
         el(doc, "div", "ai-diff-proposed", `建议值：${conflict.proposedValue}`),
         el(doc, "div", "page-sub", conflict.rationale),
       );
       const actions = el(doc, "div", "ai-actions-row");
+      if (!conflict.blocked)
+        actions.append(
+          btn(doc, "btn-primary btn-sm", "采纳该建议", () =>
+            controller.acceptConflict(idx),
+          ),
+        );
       actions.append(
-        btn(doc, "btn-primary btn-sm", "采纳该建议", () =>
-          controller.acceptConflict(idx),
-        ),
-        btn(doc, "btn-secondary btn-sm", "保留手工内容", () =>
-          controller.ignoreConflict(idx),
+        btn(
+          doc,
+          "btn-secondary btn-sm",
+          conflict.blocked ? "忽略建议" : "保留手工内容",
+          () => controller.ignoreConflict(idx),
         ),
       );
       card.append(actions);

@@ -28,6 +28,11 @@ interface Connection {
     acknowledge?: string,
     section?: string,
   ): Promise<unknown>;
+  intakeCandidates?(
+    role: string,
+    input: unknown,
+    month?: string,
+  ): Promise<unknown>;
   readRoles(): Promise<Connection["identity"]["roles"]>;
   readIdentity?(): Promise<Connection["identity"]>;
   readRoleSetup?(): Promise<RoleSetup | undefined>;
@@ -36,6 +41,7 @@ interface Connection {
     revision: string,
   ): Promise<Connection["identity"]>;
   projectError(error: unknown): ReturnType<typeof projectToolError>;
+  revoke?(): void;
   close(): void;
 }
 interface RoleSetup {
@@ -90,6 +96,11 @@ const updateRequest = z.strictObject({
     .string()
     .regex(/^[0-9a-f]{64}$/u)
     .optional(),
+});
+const candidateRequest = z.strictObject({
+  month: portalMonthSchema.optional(),
+  role: z.string().min(1).max(16),
+  input: z.record(z.string(), z.unknown()),
 });
 const empty = z.strictObject({});
 const assets = new Map<string, readonly [string, string]>([
@@ -197,6 +208,7 @@ export async function startPortal({
   let stopping = false;
   const idleMs = 8 * 60 * 60 * 1000;
   function forget() {
+    session?.connection.revoke?.();
     if (session?.busy === 0) session.connection.close();
     session = undefined;
   }
@@ -241,6 +253,7 @@ export async function startPortal({
         "/api/call",
         "/api/updates",
         "/api/roles",
+        "/api/intake/candidates",
       ].includes(path)
     )
       return failure(res, 404, "NOT_FOUND", "页面不存在。");
@@ -406,6 +419,18 @@ export async function startPortal({
           await active.connection.saveRoles(
             fields.data.roles,
             fields.data.revision,
+          ),
+        );
+      }
+      if (path === "/api/intake/candidates") {
+        const fields = candidateRequest.safeParse(body);
+        if (!fields.success || !active.connection.intakeCandidates)
+          return failure(res, 400, "INVALID_INPUT", "提需目录参数不合法。");
+        return respond(
+          await active.connection.intakeCandidates(
+            fields.data.role,
+            fields.data.input,
+            fields.data.month,
           ),
         );
       }

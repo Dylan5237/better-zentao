@@ -727,6 +727,17 @@ export function createPortalSession(send = fetch) {
             throw error;
           }
         },
+        async intakeCandidates(input, month) {
+          check();
+          const result = await requestJson(send, "/api/intake/candidates", {
+            account: accountAtOpen,
+            csrfToken: liveCsrf(),
+            signal,
+            body: { role: roleAtOpen.id, input, month },
+          });
+          check();
+          return result;
+        },
         async checkUpdates(section, acknowledge) {
           check();
           const result = await requestJson(send, "/api/updates", {
@@ -1781,7 +1792,9 @@ function mountPortal(
           name,
           input,
           mode ?? (batch ? "sync" : undefined),
-          Object.hasOwn(reads, name) ? month : undefined,
+          Object.hasOwn(reads, name) || name === "create_story"
+            ? month
+            : undefined,
         );
         if (scope.current()) {
           if (pageView && result.snapshot?.savedAt !== undefined) {
@@ -1842,7 +1855,6 @@ function mountPortal(
         showSession();
         if (view && view !== "workbench") openSection(view, initial);
       },
-      intakeCatalog: session.identity.intakeCatalog,
       current: scope.current,
       signal,
       call,
@@ -1897,6 +1909,12 @@ function mountPortal(
           initial,
           {
             ...options,
+            ...(["create_story", "import_stories"].includes(tool) && {
+              month,
+              intakePolicy: role.intake,
+              loadCandidates: (input, context) =>
+                scope.intakeCandidates(input, context?.month ?? month),
+            }),
             instanceId: session.identity.instanceId,
             signal,
             onDraftBridge: (bridge) => {
@@ -1955,6 +1973,11 @@ function mountPortal(
 
   function openTool(tool, initial = {}, options = {}) {
     if (!session.role?.actions.includes(tool)) return;
+    if (tool === "create_story") {
+      closeOverlay();
+      openSection("intake", initial);
+      return;
+    }
     const action = reads[tool] ?? writes[tool];
     if (!action) return;
     const fromStory = activeStory;

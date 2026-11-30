@@ -232,7 +232,11 @@ function feedbackTabs(ctx, { work, feedback }) {
       ],
     ],
     footer: "当前账号登记的诉求与需求进展。",
-    action: ["+ 极简提诉求", allowed(ctx, "create_story") && go(ctx, "intake")],
+    action: [
+      "+ 极简提诉求",
+      allowed(ctx, "create_story") &&
+        (() => ctx.navigate("intake", { mode: "simple" })),
+    ],
   }));
 }
 

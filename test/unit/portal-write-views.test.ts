@@ -270,13 +270,39 @@ describe("CR-002 WEB-04 门户写入", () => {
       "FB",
       "user_demo",
       {},
-      { intakePage: true },
+      {
+        intakePage: true,
+        loadCandidates: async ({ kind }: { kind: string }) => ({
+          ok: true,
+          kind,
+          completeness: "complete",
+          gaps: [],
+          items:
+            kind === "product"
+              ? [{ kind, id: 4, name: "业务平台" }]
+              : kind === "module"
+                ? [{ kind, id: 81, path: "权限管理" }]
+                : [],
+          ...(kind === "resolve"
+            ? {
+                resolve: {
+                  planState: "missing",
+                  maintainer: "user_demo",
+                  assignTo: "user_demo",
+                },
+              }
+            : {}),
+        }),
+      },
     );
+    await vi.advanceTimersByTimeAsync(0);
+    await fill(root, { "product.picker": "4" });
+    await vi.advanceTimersByTimeAsync(0);
+    await fill(root, { "module.picker": "81" });
+    await vi.advanceTimersByTimeAsync(0);
     expect(root.textContent).toContain("一句话诉求简述");
     expect(root.textContent).not.toContain("设计态+运行态双建");
     await fill(root, {
-      product: "4",
-      module: "权限管理",
       title: "按部门筛选",
       "spec.background": "角色列表难定位",
       "intake.channel": "meeting",
@@ -301,10 +327,34 @@ describe("CR-002 WEB-04 门户写入", () => {
     const call = vi
       .fn<Call>()
       .mockResolvedValue(prepared("import_stories", "W2"));
-    const root = view("import_stories", call, "DM");
+    const candidates = vi.fn(
+      async (input: { kind: string; product?: string }) => ({
+        items:
+          input.kind === "product"
+            ? [
+                { id: 4, name: "业务平台" },
+                { id: 5, name: "协作平台" },
+              ]
+            : [{ id: input.product === "4" ? 81 : 90, path: "权限管理" }],
+        completeness: "complete",
+      }),
+    );
+    const root = view(
+      "import_stories",
+      call,
+      "DM",
+      "user_demo",
+      {},
+      { loadCandidates: candidates },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "row.0.product").tagName).toBe("select");
+    expect(control(root, "row.0.module").tagName).toBe("select");
+    await fill(root, { "row.0.product": "5", "row.0.module": "90" });
+    await fill(root, { "row.0.product": "4" });
+    expect(control(root, "row.0.module").value).toBe("");
     await fill(root, {
-      "row.0.product": "4",
-      "row.0.module": "权限管理",
+      "row.0.module": "81",
       "row.0.title": "筛选一",
       "row.0.scope": "按部门筛选",
       "row.0.verify": "筛选结果正确",
@@ -322,6 +372,8 @@ describe("CR-002 WEB-04 门户写入", () => {
         rows: [
           {
             title: "筛选一",
+            product: "4",
+            module: "81",
             spec: { scope: "按部门筛选" },
             verify: "筛选结果正确",
           },
@@ -499,6 +551,8 @@ describe("CR-002 WEB-04 门户写入", () => {
     for (const [tool, role, values, expected] of cases) {
       const call = vi.fn<Call>().mockResolvedValue(prepared(tool));
       const root = view(tool, call, role);
+      if (tool === "create_story" && role === "RD")
+        await button(root, "急事先做后补录").emit("click");
       await fill(root, values);
       await submit(root);
       expect(call).toHaveBeenCalledExactlyOnceWith(

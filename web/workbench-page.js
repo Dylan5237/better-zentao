@@ -330,7 +330,11 @@ function feedbackForm(parent, ctx) {
     event.preventDefault();
     const text = field.value.trim();
     if (text)
-      ctx.navigate("intake", { title: text, spec: { background: text } });
+      ctx.navigate("intake", {
+        mode: "simple",
+        title: text,
+        spec: { background: text },
+      });
   });
 }
 
@@ -1762,7 +1766,14 @@ export async function renderWorkbench(container, ctx) {
         : ctx.role.id === "FB"
           ? "极简提诉求"
           : "提需求",
-      intake(ctx, developer ? { mode: "backfilled" } : undefined),
+      intake(
+        ctx,
+        developer
+          ? { mode: "backfilled" }
+          : ctx.role.id === "FB"
+            ? { mode: "simple" }
+            : undefined,
+      ),
       "btn-primary",
       developer ? "GitPullRequestDraft" : "Plus",
     );

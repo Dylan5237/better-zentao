@@ -146,12 +146,14 @@ export function buildIntakeWizard({
   setIntakeMode,
   isLocked,
   locate,
-  catalog,
   matchingModule,
-  account,
-  appendCatalogInto,
   appendFieldInto,
-  appendOverrideInto,
+  appendCandidateSelectInto,
+  appendCandidateSearchInto,
+  appendCandidateVersionInto,
+  directoryIssue,
+  getCandidateSelection,
+  canManageAssignment,
   specByName,
   markManualEdit,
   updateForm,
@@ -319,11 +321,10 @@ export function buildIntakeWizard({
   primaryGroup.append(make("div", "主需求业务归属", "intake-group-title"));
   const primaryGrid = make("div", "", "form-grid");
   primaryGroup.append(primaryGrid);
-  if (catalog.length) appendCatalogInto("", "产品与模块", null, primaryGrid);
-  appendFieldInto(specByName("product"), primaryGrid);
-  appendFieldInto(specByName("module"), primaryGrid);
-  appendOverrideInto(specByName("plan"), primaryGrid);
-  appendOverrideInto(specByName("version"), primaryGrid);
+  appendCandidateSelectInto(specByName("product"), "product", primaryGrid, "");
+  appendCandidateSelectInto(specByName("module"), "module", primaryGrid, "");
+  appendCandidateSelectInto(specByName("plan"), "plan", primaryGrid, "");
+  appendCandidateVersionInto(specByName("version"), primaryGrid, "");
 
   // 自动解析的角色与计划摘要条
   const resolvedStrip = make("div", "", "intake-resolved-strip");
@@ -332,6 +333,7 @@ export function buildIntakeWizard({
     ["计划匹配", "自动匹配本月 L3"],
     ["状态维护人", "按规范带出"],
     ["研发接收人", "按模块配置"],
+    ["草稿指派给", "待解析"],
   ].map(([label, initVal]) => {
     const cell = make("div", "", "intake-resolved-cell");
     const k = make("span", label, "intake-resolved-k");
@@ -349,16 +351,20 @@ export function buildIntakeWizard({
   );
   const pairGrid = make("div", "", "form-grid");
   pairGroup.append(pairGrid);
-  if (catalog.length)
-    appendCatalogInto(
-      "pair.",
-      "配对产品与模块",
-      ({ intakeMode }) => intakeMode === "pair",
-      pairGrid,
-    );
-  appendFieldInto(specByName("pair.product"), pairGrid);
-  appendFieldInto(specByName("pair.module"), pairGrid);
-  appendOverrideInto(specByName("pair.plan"), pairGrid);
+  appendCandidateSelectInto(
+    specByName("pair.product"),
+    "product",
+    pairGrid,
+    "pair.",
+  );
+  appendCandidateSelectInto(
+    specByName("pair.module"),
+    "module",
+    pairGrid,
+    "pair.",
+  );
+  appendCandidateSelectInto(specByName("pair.plan"), "plan", pairGrid, "pair.");
+
   const pairSameProductWarn = make(
     "p",
     "双建配对需求须属于两个不同的产品，请重新选择配对产品。",
@@ -371,13 +377,14 @@ export function buildIntakeWizard({
     "field-warn",
   );
   pairPlanWarn.hidden = true;
-  pairGroup.append(pairSameProductWarn, pairPlanWarn);
+  const pairDefaults = make("p", "", "intake-inline-hint");
+  pairGroup.append(pairDefaults, pairSameProductWarn, pairPlanWarn);
 
   // 跨模块触发源
   const crossGroup = make("div", "", "intake-group-box intake-conditional-box");
   crossGroup.append(make("div", "跨模块追溯信息", "intake-group-title"));
   const crossGrid = make("div", "", "form-grid");
-  appendFieldInto(specByName("derivesFrom"), crossGrid);
+  appendCandidateSearchInto(specByName("derivesFrom"), "story", crossGrid);
   crossGroup.append(crossGrid);
 
   // 补录实际开工日期
@@ -399,9 +406,23 @@ export function buildIntakeWizard({
     make("summary", "按需指定维护人、指派对象或关联用户需求"),
   );
   const step2AdvGrid = make("div", "", "form-grid");
-  appendFieldInto(specByName("maintainer"), step2AdvGrid);
-  appendFieldInto(specByName("assignTo"), step2AdvGrid);
-  appendFieldInto(specByName("requirementId"), step2AdvGrid);
+  if (canManageAssignment !== false) {
+    appendCandidateSearchInto(specByName("maintainer"), "person", step2AdvGrid);
+    appendCandidateSearchInto(specByName("assignTo"), "person", step2AdvGrid);
+  } else {
+    step2Advanced.append(
+      make(
+        "p",
+        "状态维护人与指派对象由服务端按模块规范自动推断，本职责不可手工指定。",
+        "intake-inline-hint",
+      ),
+    );
+  }
+  appendCandidateSearchInto(
+    specByName("requirementId"),
+    "requirement",
+    step2AdvGrid,
+  );
   step2Advanced.append(step2AdvGrid);
 
   step2.append(
@@ -431,7 +452,10 @@ export function buildIntakeWizard({
   const contentGrid = make("div", "", "form-grid");
   appendFieldInto(specByName("title"), contentGrid);
   appendFieldInto(specByName("pair.title"), contentGrid);
-  appendFieldInto(specByName("feedbackBy"), contentGrid);
+  appendCandidateSearchInto(specByName("feedbackBy"), "person", contentGrid, {
+    external: true,
+    placeholder: "内部人员可搜索姓名/账号；外部反馈者可直接输入原文",
+  });
   appendFieldInto(specByName("intake.channel"), contentGrid);
   appendFieldInto(specByName("spec.background"), contentGrid);
   appendFieldInto(specByName("spec.scope"), contentGrid);
@@ -637,30 +661,33 @@ export function buildIntakeWizard({
     const val = (name) => String(locate(name)?.control.value ?? "").trim();
 
     if (step === 2) {
+      const issue = directoryIssue?.();
+      if (issue)
+        issues.push({ step, field: issue.fieldName, message: issue.message });
       if (!val("product"))
         issues.push({
           step: 2,
           field: "product",
-          message: "请选择或填写归属产品",
+          message: "请选择归属产品",
         });
       if (!val("module"))
         issues.push({
           step: 2,
           field: "module",
-          message: "请选择或填写功能模块",
+          message: "请选择功能模块",
         });
       if (mode === "pair") {
         if (!val("pair.product"))
           issues.push({
             step: 2,
             field: "pair.product",
-            message: "请填写配对产品",
+            message: "请选择配对产品",
           });
         if (!val("pair.module"))
           issues.push({
             step: 2,
             field: "pair.module",
-            message: "请填写配对模块",
+            message: "请选择配对模块",
           });
         const p1 = matchingModule("")?.product.id ?? val("product");
         const p2 = matchingModule("pair.")?.product.id ?? val("pair.product");
@@ -674,7 +701,8 @@ export function buildIntakeWizard({
         if (
           val("plan") &&
           !isMonthPlanQuery(val("plan")) &&
-          !val("pair.plan")
+          !val("pair.plan") &&
+          !getCandidateSelection("pair.").resolve?.plan
         ) {
           issues.push({
             step: 2,
@@ -725,27 +753,13 @@ export function buildIntakeWizard({
       if (targetStep === 2) step2Advanced.open = true;
       if (targetStep === 3) step3Advanced.open = true;
     }
-    // 若原始 product/module 控件处于目录选择模式被隐藏，则高亮并聚焦可见的目录选择器。
-    if (
-      entry.wrapper.hidden &&
-      ["product", "module", "pair.product", "pair.module"].includes(fieldName)
-    ) {
-      const pickerName = fieldName.startsWith("pair.")
-        ? "pair.catalog"
-        : "catalog";
-      const picker = root.querySelector?.(`select[name="${pickerName}"]`);
-      if (picker) {
-        picker.parentElement?.classList?.add?.("is-invalid");
-        picker.setAttribute?.("aria-invalid", "true");
-        picker.scrollIntoView?.({ block: "nearest" });
-        picker.focus?.();
-        return;
-      }
-    }
     entry.wrapper.classList?.add?.("is-invalid");
-    entry.control.setAttribute?.("aria-invalid", "true");
+    (entry.focusControl ?? entry.control).setAttribute?.(
+      "aria-invalid",
+      "true",
+    );
     entry.wrapper.scrollIntoView?.({ block: "nearest" });
-    entry.control.focus?.();
+    (entry.focusControl ?? entry.control).focus?.();
   }
 
   function showStepValidation(issues) {
@@ -784,7 +798,7 @@ export function buildIntakeWizard({
             if (item.step === 3) step3Advanced.open = true;
           }
           entry.wrapper.classList?.add?.("is-invalid");
-          entry.control.focus?.();
+          (entry.focusControl ?? entry.control).focus?.();
         }
       });
       li.append(jump);
@@ -950,6 +964,10 @@ export function buildIntakeWizard({
     // 1. 顶部四步进度条
     const entry1 = matchingModule("");
     const entry2 = matchingModule("pair.");
+    const selection = getCandidateSelection("");
+    const resolved = selection.resolve;
+    const selectedProduct = selection.product?.name ?? entry1?.product?.name;
+    const selectedModule = selection.module?.path ?? entry1?.module?.path;
     const modeTitle = MODE_DETAILS[mode]?.title ?? mode;
     const catShort =
       cat === "design"
@@ -961,8 +979,8 @@ export function buildIntakeWizard({
       1: `${modeTitle} · ${catShort}`,
       2: step2Done
         ? mode === "pair"
-          ? `${entry1?.product.name ?? locate("product").control.value} + ${entry2?.product.name ?? locate("pair.product").control.value}`
-          : `${entry1?.product.name ?? locate("product").control.value} / ${entry1?.module.path ?? locate("module").control.value}`
+          ? `${selectedProduct ?? locate("product").control.value} + ${entry2?.product?.name ?? locate("pair.product").control.value}`
+          : `${selectedProduct ?? locate("product").control.value} / ${selectedModule ?? locate("module").control.value}`
         : "待选产品与模块",
       3: step3Done
         ? locate("title").control.value.trim().slice(0, 14) || "已填写"
@@ -1044,33 +1062,59 @@ export function buildIntakeWizard({
     backfillGroup.hidden = mode !== "backfilled";
 
     const rawProduct = locate("product").control.value.trim();
-    const rawPlan = locate("plan").control.value.trim();
+    const rawPlan = locate("plan")?.control.value.trim() ?? "";
     const rawPairPlan = locate("pair.plan")?.control.value.trim() ?? "";
-    const [cellProduct, cellPlan, cellMaintainer, cellReceiver] = resolvedCells;
+    const [cellProduct, cellPlan, cellMaintainer, cellReceiver, cellAssignee] =
+      resolvedCells;
     cellProduct.v.textContent =
-      entry1?.product.name ?? (rawProduct || "待选择");
-    cellProduct.tag.textContent = entry1
-      ? "目录解析"
+      selection.product?.name ??
+      entry1?.product?.name ??
+      (rawProduct || "待选择");
+    cellProduct.tag.textContent = selection.product
+      ? "目录已选"
       : rawProduct
-        ? "手动填写"
+        ? "已填写"
         : "待补充";
-    cellPlan.v.textContent = rawPlan || "本月 L3 计划";
-    cellPlan.tag.textContent = rawPlan ? "指定计划" : "自动匹配";
+    if (selection.plan) {
+      cellPlan.v.textContent = selection.plan.title;
+      cellPlan.tag.textContent = "手动指定";
+    } else if (resolved?.plan) {
+      cellPlan.v.textContent = resolved.plan.title;
+      cellPlan.tag.textContent = "服务端已解析";
+    } else if (resolved?.planState === "missing") {
+      cellPlan.v.textContent = "待挂接（所选月份无 L3 计划）";
+      cellPlan.tag.textContent = "待挂接";
+    } else if (rawPlan) {
+      cellPlan.v.textContent = "已指定候选计划";
+      cellPlan.tag.textContent = "已指定";
+    } else {
+      cellPlan.v.textContent = "自动匹配本月 L3 计划";
+      cellPlan.tag.textContent = "待解析";
+    }
+    const explicitMaintainer = locate("maintainer")?.control.value.trim();
     cellMaintainer.v.textContent =
-      locate("maintainer")?.control.value.trim() ||
-      (mode === "crossModule"
-        ? account || "当前本人"
-        : mode === "backfilled" && entry1?.module.designLead
-          ? entry1.module.designLead
-          : entry1?.module.designLead || "见预览");
-    cellMaintainer.tag.textContent = locate("maintainer")?.control.value.trim()
-      ? "手动覆盖"
-      : "规范推导";
-    cellReceiver.v.textContent = entry1?.module.devLead ?? "见预览";
-    cellReceiver.tag.textContent = entry1?.module.devLead
-      ? "模块配置"
+      explicitMaintainer || resolved?.maintainer || "待解析";
+    cellMaintainer.tag.textContent = explicitMaintainer
+      ? "手动指定"
+      : resolved?.maintainer
+        ? resolved.maintainerSource === "self"
+          ? "按规则取当前账号"
+          : "按模块设计主管"
+        : "待解析";
+    cellReceiver.v.textContent =
+      resolved?.receiver ?? (resolved ? "未配置研发接收人" : "待解析");
+    cellReceiver.tag.textContent = resolved?.receiver
+      ? "按模块研发主管"
       : "待解析";
 
+    const explicitAssignee = locate("assignTo")?.control.value.trim();
+    cellAssignee.v.textContent =
+      explicitAssignee || explicitMaintainer || resolved?.assignTo || "待解析";
+    cellAssignee.tag.textContent = explicitAssignee
+      ? "手动指定"
+      : resolved || explicitMaintainer
+        ? "随状态维护人"
+        : "待解析";
     if (mode === "pair") {
       const p1 = entry1?.product.id ?? rawProduct;
       const p2 =
@@ -1079,8 +1123,14 @@ export function buildIntakeWizard({
       pairPlanWarn.hidden = !(
         rawPlan &&
         !isMonthPlanQuery(rawPlan) &&
-        !rawPairPlan
+        !rawPairPlan &&
+        !getCandidateSelection("pair.").resolve?.plan
       );
+      const paired = getCandidateSelection("pair.");
+      const route = paired.resolve;
+      pairDefaults.textContent = route
+        ? `配对计划：${route.plan?.title ?? "所选月份无匹配"} · 状态维护人：${route.maintainer ?? "未配置"} · 草稿指派给：${route.assignTo ?? "未配置"} · 研发接收人：${route.receiver ?? "未配置"}`
+        : "请选择配对产品和模块以解析归属。";
     } else {
       pairSameProductWarn.hidden = true;
       pairPlanWarn.hidden = true;

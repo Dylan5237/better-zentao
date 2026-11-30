@@ -557,3 +557,66 @@ describe("ADR-28 前端原位协作共享草稿闭环", () => {
     ).toBe(true);
   });
 });
+
+describe("候选解析与 AI 草稿的并发修改", () => {
+  it("目录未确认的建议只能忽略或由用户在原字段重新选择", async () => {
+    const draft = { formId: "f1", tool: "create_story", revision: 0 };
+    const bridge = {
+      getDraftSnapshot: () => draft,
+      applyAiPatch: () => ({
+        applied: 0,
+        conflicts: [
+          { field: "assignTo", proposedValue: "同名人员", blocked: true },
+        ],
+      }),
+      acceptAiSuggestion: vi.fn(() => true),
+    };
+    const controller = createInContextCopilotController({
+      invokeCopilot: async () => ({
+        kind: "form_patch",
+        proposal: { ...draft, patches: [] },
+      }),
+      getContextMeta: () => ({ role: "DM", view: "intake" }),
+    });
+    controller.bindForm(bridge);
+    await controller.sendPrompt("填写指派人");
+    expect(controller.acceptConflict(0)).toBe(false);
+    expect(bridge.acceptAiSuggestion).not.toHaveBeenCalled();
+    controller.ignoreConflict(0);
+    expect(controller.snapshot().pendingConflicts).toEqual([]);
+  });
+
+  it.each(["in-form", "open-form"])(
+    "%s 在读取候选期间有人工修改时保留人工草稿",
+    async (entry) => {
+      const started = Promise.withResolvers<void>();
+      const loaded = Promise.withResolvers<void>();
+      const draft = { formId: "f1", tool: "create_story", revision: 0 };
+      const bridge = {
+        getDraftSnapshot: () => ({ ...draft }),
+        prepareAiProposal: () => {
+          started.resolve();
+          return loaded.promise;
+        },
+        applyAiPatch: vi.fn(() => ({ applied: 1, conflicts: [] })),
+      };
+      const proposal = { ...draft, baseRevision: 0, patches: [] };
+      const controller = createInContextCopilotController({
+        invokeCopilot: async () => ({ kind: "form_patch", proposal }),
+        getContextMeta: () => ({ role: "DM", view: "intake" }),
+      });
+      controller.bindForm(bridge);
+      const pending =
+        entry === "open-form"
+          ? controller.applyExternalProposal(proposal)
+          : controller.sendPrompt("帮我选状态维护人");
+      // 已进入候选读取，尚未将建议写入草稿。
+      await Promise.race([started.promise, Promise.resolve(pending)]);
+      expect(bridge.applyAiPatch).not.toHaveBeenCalled();
+      draft.revision++;
+      loaded.resolve();
+      await expect(pending).resolves.toMatchObject({ stale: true });
+      expect(bridge.applyAiPatch).not.toHaveBeenCalled();
+    },
+  );
+});

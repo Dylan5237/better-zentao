@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { BztError } from "../../core/errors.ts";
-import { portalRolePage, type PortalRole } from "../portal-policy.ts";
+import {
+  createStoryModes,
+  createStoryPolicy,
+  portalRolePage,
+  type PortalRole,
+} from "../portal-policy.ts";
 
 /**
  * CR-009 §11.2 / ADR-28：AI 原位协作（In-context Copilot）契约与受控表单变更校验器。
@@ -42,6 +47,7 @@ export const targetBoundPatchTools = new Set<SupportedPatchTool>([
 export const formDraftSnapshotSchema = z.strictObject({
   formId: shortText,
   tool: supportedPatchToolSchema,
+  intakeMode: z.enum(["minimal", ...createStoryModes]).optional(),
   targetObjectId: z.int().positive().optional(),
   revision: z.int().nonnegative(),
   fields: z.record(z.string().min(1).max(64), z.union([longText, z.boolean()])),
@@ -145,20 +151,13 @@ const fbCreateStoryFields = new Set<string>([
   "verify",
 ]);
 
-const fullCreateStoryFields = new Set<string>([
+const baseCreateStoryFields = new Set<string>([
   ...fbCreateStoryFields,
   "category",
   "plan",
   "version",
   "feedbackBy",
   "requirementId",
-  "pair.product",
-  "pair.module",
-  "pair.title",
-  "pair.plan",
-  "derivesFrom",
-  "maintainer",
-  "assignTo",
   "spec.notInScope",
   "spec.designRef.doc",
   "spec.designRef.section",
@@ -167,10 +166,21 @@ const fullCreateStoryFields = new Set<string>([
   "intake.rawText",
 ]);
 
+const pairCreateStoryFields = new Set<string>([
+  "pair.product",
+  "pair.module",
+  "pair.title",
+  "pair.plan",
+]);
+
+const crossModuleCreateStoryFields = new Set<string>(["derivesFrom"]);
+
+/** 维护人/指派对象属于设计侧原有主管权限，新职责不得由 AI 代填。 */
+const assignmentCreateStoryFields = new Set<string>(["maintainer", "assignTo"]);
+
 const toolFieldAllowlist: Readonly<
-  Record<SupportedPatchTool, ReadonlySet<string>>
+  Record<Exclude<SupportedPatchTool, "create_story">, ReadonlySet<string>>
 > = {
-  create_story: fullCreateStoryFields,
   assign_story: new Set(["storyIds", "to", "comment"]),
   reschedule_story: new Set(["storyIds", "toMonth", "reason", "moveTasks"]),
   handoff_story: new Set([
@@ -203,9 +213,26 @@ const monthPattern = /^\d{4}-(?:0[1-9]|1[0-2])$/u;
 export function allowedFieldsForForm(
   tool: SupportedPatchTool,
   role: PortalRole,
+  intakeMode?: FormDraftSnapshot["intakeMode"],
 ): ReadonlySet<string> {
-  if (tool === "create_story" && role === "FB") return fbCreateStoryFields;
-  return toolFieldAllowlist[tool];
+  if (tool !== "create_story") {
+    if (intakeMode !== undefined)
+      throw new BztError("INVALID_INPUT", "当前表单没有提需场景。");
+    return toolFieldAllowlist[tool];
+  }
+  const policy = createStoryPolicy(role);
+  const mode = intakeMode ?? (policy.minimalPath ? "minimal" : "standard");
+  if (mode === "minimal" && policy.minimalPath) return fbCreateStoryFields;
+  if (mode === "minimal" || !policy.modes.includes(mode))
+    throw new BztError("PERMISSION_DENIED", "当前职责无权使用该提需场景。");
+  const allowed = new Set(baseCreateStoryFields);
+  if (mode === "pair")
+    for (const field of pairCreateStoryFields) allowed.add(field);
+  if (mode === "crossModule")
+    for (const field of crossModuleCreateStoryFields) allowed.add(field);
+  if (policy.canManageAssignment)
+    for (const field of assignmentCreateStoryFields) allowed.add(field);
+  return allowed;
 }
 
 /**
@@ -218,8 +245,9 @@ export function projectOutboundFormFields(
   role: PortalRole,
   fields: Readonly<Record<string, string | boolean>>,
   targetObjectId?: number,
+  intakeMode?: FormDraftSnapshot["intakeMode"],
 ): Record<string, string | boolean> {
-  const allowed = allowedFieldsForForm(tool, role);
+  const allowed = allowedFieldsForForm(tool, role, intakeMode);
   const projected: Record<string, string | boolean> = {};
   for (const [key, value] of Object.entries(fields)) {
     if (!allowed.has(key) || forbiddenFactualFields.has(key)) continue;
@@ -364,7 +392,11 @@ export function validateFormPatchProposal(options: {
     );
   }
 
-  const allowed = allowedFieldsForForm(targetTool, role);
+  const allowed = allowedFieldsForForm(
+    targetTool,
+    role,
+    currentForm.intakeMode,
+  );
   const edited = new Set(currentForm.userEditedFields);
   const patches: FormFieldPatch[] = [];
   const warnings: string[] = [];
@@ -459,8 +491,8 @@ export function validateFormPatchProposal(options: {
       : { targetObjectId: currentForm.targetObjectId }),
     ...(contextBinding === undefined ? {} : { contextBinding }),
     patches,
-    warnings,
-    missingFields: missing,
+    warnings: warnings.slice(0, 16),
+    missingFields: missing.slice(0, 16),
   });
 }
 

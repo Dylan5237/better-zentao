@@ -2,6 +2,7 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  allowedFieldsForForm,
   parseModelPatchOutput,
   projectOutboundFormFields,
   validateFormPatchProposal,
@@ -25,6 +26,47 @@ const tokenBob = "synthetic-bob-model-token-654321";
 const masterKeyHex = "ab".repeat(32);
 
 describe("ADR-28 validateFormPatchProposal 纯契约校验", () => {
+  it("八职责的常规表单可建议常规字段，特殊字段只随已授权场景出站", () => {
+    for (const role of [
+      "FB",
+      "PM",
+      "PJ",
+      "DM",
+      "DS",
+      "RM",
+      "RD",
+      "QA",
+    ] as const) {
+      const allowed = allowedFieldsForForm("create_story", role, "standard");
+      expect(allowed.has("plan")).toBe(true);
+      expect(allowed.has("pair.product")).toBe(false);
+      expect(allowed.has("derivesFrom")).toBe(false);
+      expect(allowed.has("backfilled.actualStartedAt")).toBe(false);
+    }
+    expect(
+      allowedFieldsForForm("create_story", "FB", "minimal").has("plan"),
+    ).toBe(false);
+    expect(
+      allowedFieldsForForm("create_story", "DM", "pair").has("pair.module"),
+    ).toBe(true);
+    expect(
+      allowedFieldsForForm("create_story", "RD", "crossModule").has(
+        "derivesFrom",
+      ),
+    ).toBe(true);
+    expect(() => allowedFieldsForForm("create_story", "QA", "pair")).toThrow(
+      /无权/u,
+    );
+    expect(
+      projectOutboundFormFields(
+        "create_story",
+        "DS",
+        { "pair.product": "31", title: "正文" },
+        undefined,
+        "standard",
+      ),
+    ).toEqual({ title: "正文" });
+  });
   it("空字段走 fill_empty、已手工编辑字段走 propose_replace、事实字段与越权字段被拦截", () => {
     const proposal = validateFormPatchProposal({
       proposalId: "prop_1",
@@ -115,6 +157,7 @@ describe("ADR-28 validateFormPatchProposal 纯契约校验", () => {
       validateFormPatchProposal({
         ...base,
         role: "RM",
+        currentForm: { ...base.currentForm, intakeMode: "pair" },
         readOnly: false,
         baseRevision: 3,
       }),
@@ -218,6 +261,8 @@ describe("集中端 /api/ai/* 个人网关隔离与原位协作端到端闭环",
           text: JSON.stringify({
             summary: "已为您补全范围与验收标准",
             patches: [
+              { field: "product", value: "999999", rationale: "无权产品" },
+              { field: "plan", value: "31", rationale: "未选择产品" },
               { field: "title", value: "AI 建议新标题", rationale: "提炼标题" },
               {
                 field: "spec.scope",
@@ -343,8 +388,11 @@ describe("集中端 /api/ai/* 个人网关隔离与原位协作端到端闭环",
     expect(proposal.warnings.some((w) => w.includes("actualStartedAt"))).toBe(
       true,
     );
+    expect(proposal.patches.map((p) => p.field)).not.toContain("product");
+    expect(proposal.patches.map((p) => p.field)).not.toContain("plan");
+    expect(proposal.warnings.some((w) => w.includes("product"))).toBe(true);
 
-    // 5. RM 职责无 create_story 权限：在调用模型前即被 403 拒绝（零模型出站）。
+    // RM 可常规提需，跨产品双建在模型调用前拦截。
     const callsBeforeRm = seenTokens.length;
     const rmBlocked = await alice.send("/api/ai/copilot", {
       role: "RM",
@@ -354,6 +402,7 @@ describe("集中端 /api/ai/* 个人网关隔离与原位协作端到端闭环",
         form: {
           formId: "create_story",
           tool: "create_story",
+          intakeMode: "pair",
           revision: 1,
           fields: {},
           userEditedFields: [],

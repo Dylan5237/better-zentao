@@ -642,7 +642,7 @@
 
 .intake-resolved-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px;
 }
 
@@ -673,6 +673,51 @@
 
 .intake-resolved-cell .bzt-badge {
   align-self: flex-start;
+}
+
+.intake-candidate-field {
+  min-width: 0;
+  align-content: start;
+}
+.intake-candidate-field label {
+  display: grid;
+  gap: 4px;
+}
+.intake-candidate-field .bzt-input {
+  width: 100%;
+  min-width: 0;
+}
+.intake-candidate-status {
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.intake-candidate-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+.intake-candidate-result-btn {
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  text-align: start;
+  color: var(--ink-primary);
+  background: var(--bg-surface);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.intake-candidate-result-btn:hover,
+.intake-candidate-result-btn:focus-visible {
+  background: var(--bg-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.intake-candidate-field > button {
+  justify-self: start;
 }
 
 .intake-recommend-bar {

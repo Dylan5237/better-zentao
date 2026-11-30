@@ -611,6 +611,27 @@ describe("v11 评审与说明抽屉", () => {
     expect(readonly.textContent).toContain("17 条协作规范速查");
   });
 
+  it.each([
+    ["我要提个常规需求", "打开提需表单", { rawText: "我要提个常规需求" }],
+    [
+      "我想反馈一个诉求",
+      "前往极简提诉求",
+      { mode: "simple", title: "我想反馈一个诉求" },
+    ],
+  ])(
+    "反馈者的一句话入口保留用户所选路径：%s",
+    async (prompt, label, initial) => {
+      const root = new ElementStub("div");
+      const ctx = context("FB", ["create_story"], () => undefined);
+      renderShortcuts(root, ctx);
+      root.get((node) => node.tagName === "input").value = String(prompt);
+      root.get((node) => node.tagName === "form").emit("submit");
+      await Promise.resolve();
+      root.button(String(label)).emit("click");
+      expect(ctx.navigate).toHaveBeenCalledWith("intake", initial);
+    },
+  );
+
   it("评审说明包含四段走查，一句话示例走真实入口而不执行写入", () => {
     const guide = new ElementStub("div");
     const ctx = context("FB", ["get_my_work", "create_story"], () => undefined);

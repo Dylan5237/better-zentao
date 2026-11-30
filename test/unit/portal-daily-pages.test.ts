@@ -259,6 +259,19 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     const root = new ElementStub("main");
     await renderIntake(root, ctx);
     expect(root.textContent).toContain("极简提诉求");
+    expect(ctx.renderWrite).toHaveBeenCalledWith(
+      expect.anything(),
+      "create_story",
+      {},
+      expect.objectContaining({ intakeVariant: "standard" }),
+    );
+    await button(root, "极简提诉求").emit("click");
+    expect(ctx.renderWrite).toHaveBeenLastCalledWith(
+      expect.anything(),
+      "create_story",
+      {},
+      expect.objectContaining({ intakeVariant: "simple" }),
+    );
     expect(root.textContent).toContain("我反馈的诉求与进展");
     expect(
       root.find((node) => node.className === "intake-split vp-fill"),

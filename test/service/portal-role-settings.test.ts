@@ -283,7 +283,6 @@ describe("CR-003 INIT-02 至 INIT-04 本地门户职责设置", () => {
       await session.call("FB", "create_story", {
         ...draft,
         title: "本人的待办体验",
-        assignTo: "alice",
       }),
     );
     const saved = await saveRoles(["FB"], roleSetup.revision);

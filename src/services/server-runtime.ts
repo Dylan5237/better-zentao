@@ -72,7 +72,11 @@ import {
   runPortalAction,
   type PortalRole,
 } from "./portal.ts";
-import { createServerWorkbench, projectToolError } from "./workbench.ts";
+import {
+  createServerWorkbench,
+  projectToolError,
+  type PortalIntakeGrant,
+} from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
 
 /** CR-008 §4.1：面向 Web 与未来内置 AI 助手复用的不可伪造主体边界。 */
@@ -104,6 +108,7 @@ interface UserContext {
 interface PreviewGrant {
   readonly role: PortalRole;
   readonly configVersion: string;
+  readonly intake?: PortalIntakeGrant;
 }
 
 interface ServerSession {
@@ -507,9 +512,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         : {}),
       ...(roles.some((role) => ["DM", "PM", "PJ", "RM"].includes(role.id))
         ? { developmentTeams: teams.developmentTeams }
-        : {}),
-      ...(roles.some((role) => role.actions.includes("create_story"))
-        ? { intakeCatalog: wb.intakeCatalog() }
         : {}),
       ...(config.ai.enabled
         ? {
@@ -935,6 +937,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.writeGuards.set(opId, verifyConfirmDispatch);
           let result: unknown;
           try {
+            if (grant.intake) {
+              await wb.checkIntakeGrant(grant.intake, page.id);
+              await verifyDispatchAllowed();
+            }
             result = allTools.confirm_operation.output.parse(
               await wb.confirmOperation(parsed.data),
             );
@@ -956,6 +962,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         }
 
         const sessionPreviews = new Map<string, PortalRole>();
+        let intakeGrant: PortalIntakeGrant | undefined;
         for (const [opId, grant] of session.previews) {
           sessionPreviews.set(opId, grant.role);
         }
@@ -963,7 +970,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           (tool, raw, role, _fresh, month) =>
             // Gate A 边界 1（授权优先于缓存）：Server 模式在快照未命中或直读详情时
             // 始终经 freshTracking 向上游实时验证，避免读回 store.cache 中陈旧对象。
-            dispatchPortalTool(wb, tool, raw, role, true, month),
+            dispatchPortalTool(
+              wb,
+              tool,
+              raw,
+              role,
+              true,
+              month,
+              (_id, grant) => {
+                intakeGrant = grant;
+              },
+            ),
           session.account,
           () => Promise.resolve(roles),
           sessionPreviews,
@@ -1008,6 +1025,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.previews.set(prepared.data.opId, {
             role: page.id,
             configVersion: team.version,
+            ...(intakeGrant ? { intake: intakeGrant } : {}),
           });
         }
         const projected =
@@ -1024,12 +1042,70 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             "上游权限已变更，请重新读取。",
           );
         }
+        if (request.tool === "create_story") await verifyDispatchAllowed();
         return projected;
       } catch (error) {
         if (session.revoked) {
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
         }
         throw error;
+      } finally {
+        session.busy -= 1;
+        if (session.busy === 0 && session.revoked) {
+          releaseUserContext(session.userContext);
+        }
+      }
+    },
+
+    /**
+     * CR-009 §12：当前认证会话的受信提需目录（只读枚举/搜索）。
+     * 职责与字段授权由 portal-policy 与 IntakeCatalogService 双重校验；不新增 MCP 工具。
+     */
+    async intakeCandidates(
+      sessionId: string,
+      request: {
+        readonly role: string;
+        readonly input: unknown;
+        readonly month?: string | undefined;
+      },
+    ) {
+      const session = getActiveSession(sessionId, true);
+      session.busy += 1;
+      try {
+        const team = await loadInstanceTeamConfig(session.instanceId);
+        if (session.revoked)
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const page = portalRoles(team.config.roles, session.account).find(
+          (entry) => entry.id === request.role,
+        );
+        if (config.readOnly || !page?.actions.includes("create_story"))
+          throw new BztError("PERMISSION_DENIED", "当前职责无权读取提需目录。");
+        const wb = createServerWorkbench({
+          client: session.client,
+          viewer: session.viewer,
+          config: team.config,
+          stateDir: config.dataDir,
+          clock,
+          baseUrl: session.baseUrl,
+          store: session.userContext.store,
+          env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
+          logSink,
+          writeCoordinator,
+        });
+        const value = await wb.intakeCandidates(
+          request.input,
+          page.id,
+          request.month,
+        );
+        if (session.revoked)
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const latest = await loadInstanceTeamConfig(session.instanceId);
+        if (session.revoked || latest.version !== team.version)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "目录授权已变更，请重新读取。",
+          );
+        return value;
       } finally {
         session.busy -= 1;
         if (session.busy === 0 && session.revoked) {
@@ -1406,6 +1482,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           isRevoked: () => !isSessionStillValid(session),
           abortSignal: abort.signal,
           request,
+          validateCandidate: async (field, value, context) => {
+            await assertAiTurnStillAuthorized();
+            const check = await wb.intakeCandidateCheck(
+              field,
+              value,
+              context,
+              page.id,
+              request.month,
+            );
+            await assertAiTurnStillAuthorized();
+            return check;
+          },
         });
 
         // 响应交付前最终复核会话、团队版本、职责与个人凭据版本。

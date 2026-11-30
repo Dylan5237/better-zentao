@@ -13,6 +13,7 @@ import {
   type CopilotTurnRequest,
   type CopilotTurnResponse,
   type FormDraftSnapshot,
+  type FormPatchProposal,
   type RawFieldPatchCandidate,
 } from "./copilot-contracts.ts";
 import {
@@ -44,6 +45,15 @@ export interface CopilotTurnOptions {
   readonly isRevoked: () => boolean;
   readonly abortSignal?: AbortSignal | undefined;
   readonly request: CopilotTurnRequest;
+  /**
+   * 与人工表单共用同一受信候选校验：AI 提议的实体字段必须命中当前会话目录，
+   * 否则从 proposal 中剔除并转为提示，绝不落草稿或预览。
+   */
+  readonly validateCandidate?: (
+    field: string,
+    value: string,
+    context: Readonly<Record<string, string>>,
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 const intakeTriggerPattern =
@@ -106,11 +116,19 @@ function buildFormSystemPrompt(
   role: PortalRole,
   form: FormDraftSnapshot,
 ): string {
-  const fields = [...allowedFieldsForForm(form.tool, role)].join(", ");
+  const fields = [
+    ...allowedFieldsForForm(form.tool, role, form.intakeMode),
+  ].join(", ");
   return [
     "你是 better-zentao 研发协作工作台的原位填表助手。",
     `当前业务表单: ${form.tool}（角色: ${role}，草稿版本: r${form.revision}）。`,
     `仅允许输出以下字段的 JSON 建议: ${fields}。`,
+    ...(form.tool === "create_story"
+      ? [
+          "产品、模块、计划和关联需求使用已选目录编号，内部人员使用已选账号。未知或重名时请用户搜索选择，禁止猜测编号或账号。",
+          "建议只更新未提交草稿。创建和确认由用户在正式表单核对后操作。",
+        ]
+      : []),
     "严禁编造事实性字段（如实际开始日期、完成时间、消耗工时），严禁输出 HTML/JS 脚本。",
     '仅输出 JSON 对象，格式为 {"summary":"简短中文说明","patches":[{"field":"字段名","value":"字段值","rationale":"原因"}],"missingFields":["缺失必填字段"]}。',
   ].join("\n");
@@ -145,6 +163,61 @@ function fallbackCreateStoryCandidates(
     });
   }
   return candidates;
+}
+
+const candidateOrder = [
+  "product",
+  "module",
+  "plan",
+  "pair.product",
+  "pair.module",
+  "pair.plan",
+  "requirementId",
+  "derivesFrom",
+  "maintainer",
+  "assignTo",
+  "feedbackBy",
+  "version",
+];
+
+/** 人工明确采纳的上游替换才能改变当前草稿的业务归属。 */
+async function filterProposalCandidates(
+  proposal: FormPatchProposal,
+  form: FormDraftSnapshot,
+  validate: CopilotTurnOptions["validateCandidate"],
+): Promise<FormPatchProposal> {
+  if (form.tool !== "create_story") return proposal;
+  const context: Record<string, string> = {};
+  for (const [key, value] of Object.entries(form.fields))
+    if (typeof value === "string") context[key] = value;
+  const patches = proposal.patches.filter(
+    (p) => !candidateOrder.includes(p.field),
+  );
+  const warnings = [...proposal.warnings];
+  for (const field of candidateOrder) {
+    const patch = proposal.patches.find((p) => p.field === field);
+    if (!patch || typeof patch.value !== "string") continue;
+    const check = await validate?.(field, patch.value, context);
+    if (!check?.ok) {
+      warnings.push(
+        `已忽略字段 ${field}：${check?.reason ?? "当前目录不可用，请人工选择。"}`,
+      );
+      continue;
+    }
+    patches.push(patch);
+    if (patch.mode === "fill_empty") context[field] = patch.value;
+  }
+  const missing = new Set(proposal.missingFields);
+  for (const field of ["product", "module", "title", "spec.scope", "verify"]) {
+    if (!context[field]?.trim() && !patches.some((p) => p.field === field))
+      missing.add(field);
+  }
+  return {
+    ...proposal,
+    patches,
+    warnings: warnings.slice(0, 16).map((warning) => warning.slice(0, 240)),
+    missingFields: [...missing].slice(0, 16),
+  };
 }
 
 const allowedL3Intents = new Set([
@@ -305,8 +378,9 @@ export async function runCopilotTurn(
       role,
       form.fields,
       form.targetObjectId,
+      form.intakeMode,
     );
-    const allowedSet = allowedFieldsForForm(form.tool, role);
+    const allowedSet = allowedFieldsForForm(form.tool, role, form.intakeMode);
     const projectedEdited = form.userEditedFields.filter((f) =>
       allowedSet.has(f),
     );
@@ -320,6 +394,7 @@ export async function runCopilotTurn(
           ? {}
           : { targetObjectId: form.targetObjectId }),
         revision: form.revision,
+        ...(form.intakeMode ? { intakeMode: form.intakeMode } : {}),
         fields: projectedFields,
         userEditedFields: projectedEdited,
       },
@@ -362,17 +437,22 @@ export async function runCopilotTurn(
       candidates,
       missingFields: parsed.missingFields,
     });
+    const checkedProposal = await filterProposalCandidates(
+      proposal,
+      form,
+      options.validateCandidate,
+    );
     const finalProposal = modelParseFailed
       ? {
-          ...proposal,
+          ...checkedProposal,
           warnings: [
-            ...proposal.warnings,
-            proposal.patches.length > 0
+            ...checkedProposal.warnings.slice(0, 15),
+            checkedProposal.patches.length > 0
               ? "模型输出未按结构化字段格式返回，已降级按规则提取原文草稿，请人工核对并补充必填项。"
               : "模型输出未按结构化字段格式返回，本次未能生成有效字段补丁，请直接手工编辑表单。",
           ],
         }
-      : proposal;
+      : checkedProposal;
 
     const autoCount = finalProposal.patches.filter(
       (p) => p.mode === "fill_empty",
@@ -416,6 +496,7 @@ export async function runCopilotTurn(
     const emptyForm: FormDraftSnapshot = {
       formId: "create_story",
       tool: "create_story",
+      intakeMode: "standard",
       revision: 0,
       fields: {},
       userEditedFields: [],
@@ -453,17 +534,22 @@ export async function runCopilotTurn(
       candidates,
       missingFields: parsed.missingFields,
     });
+    const checkedProposal = await filterProposalCandidates(
+      proposal,
+      emptyForm,
+      options.validateCandidate,
+    );
     const finalProposal = modelParseFailed
       ? {
-          ...proposal,
+          ...checkedProposal,
           warnings: [
-            ...proposal.warnings,
-            proposal.patches.length > 0
+            ...checkedProposal.warnings.slice(0, 15),
+            checkedProposal.patches.length > 0
               ? "模型输出未按结构化字段格式返回，已降级按规则提取原文草稿，请人工核对并补充必填项。"
               : "模型输出未按结构化字段格式返回，未能提取字段草稿，请在正式表单中手工填写。",
           ],
         }
-      : proposal;
+      : checkedProposal;
 
     return copilotTurnResponseSchema.parse({
       ok: true,

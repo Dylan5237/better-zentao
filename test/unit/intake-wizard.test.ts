@@ -169,6 +169,161 @@ const catalog = {
   ],
 };
 
+const candidateData = {
+  product: {
+    items: [
+      { kind: "product", id: 29, name: "协同平台", state: "runtime" },
+      { kind: "product", id: 30, name: "运行态引擎", state: "design" },
+    ],
+  },
+  module: {
+    items: [
+      {
+        kind: "module",
+        id: 3,
+        productId: 29,
+        path: "报表中心",
+        designLead: "alice",
+        devLead: "bob",
+      },
+      {
+        kind: "module",
+        id: 8,
+        productId: 30,
+        path: "调度服务",
+        designLead: "carol",
+        devLead: "dave",
+      },
+    ],
+  },
+  plan: {
+    items: [
+      {
+        kind: "plan",
+        id: 129,
+        title: "【alice】报表中心-2026年12月",
+        begin: "2026-12-01",
+        end: "2026-12-31",
+        level: "L3",
+        status: "wait",
+        current: true,
+      },
+      {
+        kind: "plan",
+        id: 130,
+        title: "【carol】调度服务-2026年12月",
+        begin: "2026-12-01",
+        end: "2026-12-31",
+        level: "L3",
+        status: "wait",
+        current: true,
+      },
+    ],
+  },
+  person: {
+    items: [
+      {
+        kind: "person",
+        account: "wang.a",
+        realname: "王敏",
+        dept: 12,
+        role: "dev",
+        ambiguous: true,
+        matchedBy: "realname",
+      },
+      {
+        kind: "person",
+        account: "wang.b",
+        realname: "王敏",
+        dept: 13,
+        role: "po",
+        ambiguous: true,
+        matchedBy: "realname",
+      },
+    ],
+  },
+  requirement: {
+    items: [
+      {
+        kind: "requirement",
+        id: 41,
+        title: "审批清单按部门导出",
+        productId: 29,
+        status: "active",
+      },
+    ],
+  },
+  story: {
+    items: [
+      {
+        kind: "story",
+        id: 77,
+        title: "设计态审批清单",
+        productId: 29,
+        status: "active",
+      },
+    ],
+  },
+  version: {
+    versionMode: "label",
+    items: [
+      { kind: "version", value: "V7.1.0", source: "story" },
+      { kind: "version", value: "V7.0.3", source: "releaseCalendar" },
+    ],
+  },
+};
+
+function catalogLoader(
+  overrides: Partial<Record<string, unknown>> = {},
+  failures: Record<string, number> = {},
+) {
+  return vi.fn(async (input: { kind: string; product?: string }) => {
+    const fail = failures[input.kind] ?? 0;
+    if (fail > 0) {
+      failures[input.kind] = fail - 1;
+      throw Object.assign(new Error("候选目录暂不可用"), {
+        code: "ZENTAO_UNAVAILABLE",
+      });
+    }
+    const override = overrides[input.kind];
+    if (override !== undefined) return override;
+    if (input.kind === "resolve") return resolveFixture();
+    const items =
+      input.kind === "module" && input.product
+        ? candidateData.module.items.filter(
+            (item) => String(item.productId) === input.product,
+          )
+        : (candidateData[input.kind as keyof typeof candidateData]?.items ??
+          []);
+    return {
+      ok: true,
+      kind: input.kind,
+      items,
+      completeness: "complete",
+      gaps: [],
+      ...(input.kind === "version" ? { versionMode: "label" } : {}),
+    };
+  });
+}
+
+const resolveFixture = (mode = "standard") => ({
+  ok: true,
+  kind: "resolve",
+  completeness: "complete",
+  gaps: [],
+  resolve: {
+    product: { id: 29, name: "协同平台", state: "runtime" },
+    module: { id: 3, path: "报表中心", designLead: "alice", devLead: "bob" },
+    plan:
+      mode === "missing" ? undefined : { id: 129, title: "报表中心月度计划" },
+    planState: mode === "missing" ? "missing" : "resolved",
+    maintainer: "alice",
+    receiver: "bob",
+    assignTo: "alice",
+    maintainerSource: "self",
+  },
+});
+
 const preparedPlan = (opId = "op-wiz-1") => ({
   ok: true,
   opId,
@@ -224,6 +379,10 @@ function mountWizard(
   extraOptions: Record<string, unknown> = {},
 ) {
   const root = new ElementStub("main");
+  const loadCandidates = ((extraOptions.loadCandidates as
+    ReturnType<typeof vi.fn> | undefined) ?? catalogLoader()) as ReturnType<
+    typeof catalogLoader
+  >;
   const writer = renderWrite(
     root,
     "create_story",
@@ -236,10 +395,11 @@ function mountWizard(
       intakeCatalog: catalog,
       canQuery: true,
       canDecompose: role === "DM" || role === "DS",
+      loadCandidates,
       ...extraOptions,
     },
   );
-  return { root, writer };
+  return { root, writer, loadCandidates };
 }
 
 function control(root: ElementStub, name: string): ElementStub {
@@ -253,6 +413,13 @@ async function fill(root: ElementStub, values: Record<string, string>) {
     await ctrl.emit("input");
     await ctrl.emit("change");
   }
+}
+
+async function selectCandidate(root: ElementStub, name: string, value: string) {
+  const picker = control(root, `${name}.picker`);
+  picker.value = value;
+  await picker.emit("change");
+  await vi.advanceTimersByTimeAsync(0);
 }
 
 function stepBtn(root: ElementStub, step: number): ElementStub {
@@ -317,7 +484,9 @@ describe("CR-009 §12 提需求四步向导", () => {
     await buttonByText(root, "下一步：确定业务归属").emit("click");
     expect(writer.wizard.getStep()).toBe(2);
 
-    await fill(root, { catalog: "29:3" });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
     await buttonByText(root, "下一步：完善需求内容").emit("click");
     expect(writer.wizard.getStep()).toBe(3);
 
@@ -376,13 +545,14 @@ describe("CR-009 §12 提需求四步向导", () => {
     const { root, writer } = mountWizard(call, "DS");
     await modeBtn(root, "pair").emit("click");
     await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
 
-    await fill(root, {
-      catalog: "29:3",
-      "pair.catalog": "30:8",
-      plan: "L3 2026-12",
-      "pair.plan": "L3 2026-12",
-    });
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await selectCandidate(root, "pair.product", "30");
+    await selectCandidate(root, "pair.module", "8");
+    await selectCandidate(root, "plan", "129");
+    await selectCandidate(root, "pair.plan", "130");
     await buttonByText(root, "下一步：完善需求内容").emit("click");
     await fill(root, {
       title: "跨产品联动导出",
@@ -398,12 +568,12 @@ describe("CR-009 §12 提需求四步向导", () => {
       true,
     );
     expect(createCall).toMatchObject({
-      plan: "L3 2026-12",
+      plan: "129",
       pair: {
         product: "30",
         module: "8",
         title: "运行态导出执行器",
-        plan: "L3 2026-12",
+        plan: "130",
       },
     });
 
@@ -416,14 +586,18 @@ describe("CR-009 §12 提需求四步向导", () => {
     expect(writer.wizard.getStep()).toBe(1);
   });
 
-  it("IW-03: RD 默认补录模式且不展示双建选项，缺少实际开工日期时阻断推进", async () => {
+  it("IW-03: RD 补录快捷入口且不展示双建选项，缺少实际开工日期时阻断推进", async () => {
     const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
-    const { root, writer } = mountWizard(call, "RD");
+    const { root, writer } = mountWizard(call, "RD", {
+      intakeMode: "backfilled",
+    });
     expect(root.findAll((el) => el.dataset.intakeMode === "pair")).toHaveLength(
       0,
     );
     await buttonByText(root, "下一步：确定业务归属").emit("click");
-    await fill(root, { catalog: "29:3" });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
     await buttonByText(root, "下一步：完善需求内容").emit("click");
     // 缺少 backfilled.actualStartedAt，停留在第 2 步且校验原因立即可见
     expect(writer.wizard.getStep()).toBe(2);
@@ -478,6 +652,470 @@ describe("CR-009 §12 提需求四步向导", () => {
     expect(writer.draftBridge.undoLastAiPatch()).toBe(true);
     expect(control(root, "spec.scope").value).toBe("");
     expect(control(root, "title").value).toBe("手写标题：审批导出");
+  });
+
+  it("上游归属变化清理下游并忽略迟到响应，服务端解析计划/维护人明确标注", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
+    const { root, writer, loadCandidates } = mountWizard(call, "DM");
+    await vi.advanceTimersByTimeAsync(0);
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+
+    expect(control(root, "product").value).toBe("29");
+    expect(control(root, "module").value).toBe("3");
+    expect(root.textContent).toContain("已解析");
+    expect(root.textContent).toContain("报表中心");
+
+    // 迟到的模块响应：先发 30 的模块请求，再切换到 29；旧响应不得覆盖当前候选。
+    const late = Promise.withResolvers<unknown>();
+    const pendingMark = vi.fn(
+      async (input: { kind: string; product?: string }) =>
+        input.kind === "module" && input.product === "30"
+          ? late.promise
+          : catalogLoader()(input),
+    );
+    loadCandidates.mockImplementation(pendingMark as never);
+    await selectCandidate(root, "product", "30");
+    expect(control(root, "module").value).toBe("");
+    await selectCandidate(root, "product", "29");
+    late.resolve({
+      ok: true,
+      kind: "module",
+      items: [{ kind: "module", id: 8, productId: 30, path: "调度服务" }],
+      completeness: "complete",
+      gaps: [],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "module").value).toBe("3");
+    expect(control(root, "plan").value).toBe("");
+    expect(writer.wizard.getStep()).toBe(2);
+
+    // 切换产品必须清空旧模块与计划，并重新按当前产品提供候选。
+    await selectCandidate(root, "module", "3");
+    expect(control(root, "module").value).toBe("3");
+    expect(control(root, "module.picker").textContent).not.toContain(
+      "调度服务",
+    );
+  });
+
+  it("候选目录加载失败显示重试；重试成功后恢复枚举选择", async () => {
+    const failures = { product: 1 };
+    const { root } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+      { loadCandidates: catalogLoader({}, failures) },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("候选目录加载失败");
+    await buttonByText(root, "重试").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).not.toContain("候选目录加载失败");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(root, "product", "29");
+    expect(control(root, "product").value).toBe("29");
+  });
+
+  it("按中文姓名搜索候选人，同名展示账号并须显式选择", async () => {
+    const { root } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await stepBtn(root, 2).emit("click");
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, { "maintainer.search": "王" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("王敏");
+    expect(root.textContent).toContain("wang.a");
+    expect(root.textContent).toContain("wang.b");
+    expect(control(root, "maintainer").value).toBe("");
+    await root
+      .find((el) => el.dataset.candidateAccount === "wang.b")
+      .emit("click");
+    expect(control(root, "maintainer").value).toBe("wang.b");
+    expect(control(root, "maintainer.search").value).toContain("王敏");
+  });
+
+  it("版本按自由标签处理，同时展示真实候选数据供参考", async () => {
+    const { root } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await stepBtn(root, 2).emit("click");
+    await selectCandidate(root, "product", "29");
+    expect(root.textContent).toContain("自由版本标签");
+    expect(
+      root.findAll((el) => el.tagName === "option").map((el) => el.value),
+    ).toEqual(expect.arrayContaining(["V7.1.0", "V7.0.3"]));
+    await fill(root, { version: "V2.0.0" });
+    expect(control(root, "version").value).toBe("V2.0.0");
+  });
+
+  it("AI 建议中的非法实体值不得落入草稿，合法选中值仍可填充", async () => {
+    const { root, writer } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const snap = writer.draftBridge.getDraftSnapshot();
+    const bad = writer.draftBridge.applyAiPatch({
+      proposalId: "bad-product",
+      formId: snap.formId,
+      tool: "create_story",
+      baseRevision: snap.revision,
+      patches: [
+        {
+          field: "product",
+          value: "99",
+          rationale: "非法产品",
+          mode: "fill_empty",
+        },
+      ],
+    });
+    expect(bad.applied).toBe(0);
+    expect(control(root, "product").value).toBe("");
+    const good = writer.draftBridge.applyAiPatch({
+      proposalId: "good-product",
+      formId: snap.formId,
+      tool: "create_story",
+      baseRevision: writer.draftBridge.getDraftSnapshot().revision,
+      patches: [
+        {
+          field: "product",
+          value: "29",
+          rationale: "目录候选",
+          mode: "fill_empty",
+        },
+      ],
+    });
+    expect(good.applied).toBe(1);
+    expect(control(root, "product").value).toBe("29");
+  });
+
+  it("FB 常规四步路径可显式进入，与极简提诉路径共用同一正式表单契约", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
+    const { root, writer } = mountWizard(call, "FB", {
+      intakeVariant: "standard",
+      intakePolicy: { modes: ["standard"], canManageAssignment: false },
+    });
+    expect(writer.wizard.getStep()).toBe(1);
+    expect(root.textContent).toContain("确定提需方式");
+    await modeBtn(root, "standard").emit("click");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    await fill(root, {
+      title: "业务反馈的导出诉求",
+      "spec.scope": "按部门导出",
+      verify: "导出结果与筛选一致",
+    });
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(call).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({
+        product: "29",
+        module: "3",
+        feedbackBy: "alice",
+      }),
+    );
+  });
+
+  it("双建复核两个模块的共用人员，配对缺 L3 时不把主侧默认计划当成人工指定", async () => {
+    const catalog = catalogLoader();
+    const loader = vi.fn(
+      async (input: {
+        kind: string;
+        product?: string;
+        pairModule?: string;
+        purpose?: string;
+      }) => {
+        if (input.kind === "resolve" && input.product === "30")
+          return resolveFixture("missing");
+        if (input.kind === "person" && input.pairModule === "8")
+          return { ok: true, completeness: "complete", items: [], gaps: [] };
+        return catalog(input);
+      },
+    );
+    const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
+    const { root } = mountWizard(call, "DM", { loadCandidates: loader });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await fill(root, { "maintainer.search": "王" });
+    await root
+      .find((el) => el.dataset.candidateAccount === "wang.a")
+      .emit("click");
+    await modeBtn(root, "pair").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "pair.product", "30");
+    expect(control(root, "pair.module.picker").value).toBe("8");
+    expect(control(root, "maintainer").value).toBe("");
+    expect(loader).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "person",
+        purpose: "maintainer",
+        product: "29",
+        module: "3",
+        pairProduct: "30",
+        pairModule: "8",
+      }),
+      expect.anything(),
+    );
+    await fill(root, {
+      title: "双建",
+      "spec.scope": "双端同步",
+      verify: "验证同步",
+    });
+    await root.find((el) => el.tagName === "form").emit("submit");
+    const input = call.mock.calls.find(
+      ([tool]) => tool === "create_story",
+    )?.[1];
+    expect(input).toMatchObject({
+      product: "29",
+      pair: { product: "30", module: "8" },
+    });
+    expect(input).not.toHaveProperty("plan");
+    expect(input).not.toHaveProperty("maintainer");
+  });
+
+  it("FB 切换入口复核同一份草稿，保留常规字段、极简修改和外部反馈者署名", async () => {
+    const root = new ElementStub("main");
+    const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
+    const mount = (variant: string, initial: Record<string, unknown>) =>
+      renderWrite(root, "create_story", call, "FB", "alice", initial, {
+        intakePage: true,
+        intakeVariant: variant,
+        intakePolicy: { modes: ["standard"], canManageAssignment: false },
+        loadCandidates: catalogLoader(),
+      });
+    let writer = mount("standard", {});
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await fill(root, {
+      title: "常规标题",
+      "spec.notInScope": "另期排期",
+      "spec.scope": "初始范围",
+      "feedbackBy.search": "外部客户",
+      "intake.channel": "meeting",
+    });
+    await buttonByText(root, "用作外部反馈者署名").emit("click");
+    writer = mount("simple", writer.readDraft());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.draftBridge.getDraftSnapshot().intakeMode).toBe("minimal");
+    expect(control(root, "product.picker").value).toBe("29");
+    expect(control(root, "module.picker").value).toBe("3");
+    await fill(root, { title: "极简修改", "spec.background": "现场反馈" });
+    writer = mount("standard", writer.readDraft());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.draftBridge.getDraftSnapshot().intakeMode).toBe("standard");
+    expect(control(root, "title").value).toBe("极简修改");
+    expect(control(root, "spec.notInScope").value).toBe("另期排期");
+    expect(control(root, "feedbackBy").value).toBe("外部客户");
+    expect(control(root, "feedbackBy.search").value).toBe("外部客户");
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("完整目录中唯一产品和模块自动联动，显式清空后不回填，截断结果需用户选择", async () => {
+    const one = candidateData.product.items.slice(0, 1);
+    for (const truncated of [false, true]) {
+      const loadCandidates = catalogLoader({
+        product: {
+          ok: true,
+          kind: "product",
+          items: one,
+          completeness: "complete",
+          gaps: [],
+          truncated,
+        },
+      });
+      const { root } = mountWizard(vi.fn<Call>(), "QA", {
+        loadCandidates,
+        intakePolicy: { modes: ["standard"], canManageAssignment: false },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(control(root, "product.picker").value).toBe(truncated ? "" : "29");
+      expect(control(root, "module.picker").value).toBe(truncated ? "" : "3");
+      if (!truncated) {
+        expect(root.textContent).toContain("报表中心月度计划");
+        await selectCandidate(root, "module", "");
+        await fill(root, { title: "继续编辑" });
+        expect(control(root, "module.picker").value).toBe("");
+        expect(root.textContent).not.toContain("报表中心月度计划");
+      }
+    }
+  });
+
+  it("AI 在同一批建议中解析产品、模块、账号与关联需求，采纳和撤销同步可见选择", async () => {
+    const { root, writer, loadCandidates } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await fill(root, { title: "人工保留" });
+    const bridge = writer.draftBridge;
+    const snap = bridge.getDraftSnapshot();
+    const proposal = {
+      formId: snap.formId,
+      baseRevision: snap.revision,
+      tool: "create_story",
+      patches: [
+        ["maintainer", "wang.b"],
+        ["requirementId", "41"],
+        ["module", "3"],
+        ["product", "29"],
+      ].map(([field, value]) => ({ field, value, mode: "fill_empty" })),
+    };
+    await bridge.prepareAiProposal(proposal);
+    expect(control(root, "product.picker").value).toBe("");
+    const outcome = bridge.applyAiPatch(proposal);
+    expect(outcome.conflicts).toEqual([]);
+    expect(outcome.applied).toBe(4);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "module.picker").value).toBe("3");
+    expect(control(root, "maintainer.search").value).toContain(
+      "王敏（wang.b）",
+    );
+    expect(control(root, "requirementId.search").value).toContain("#41");
+    expect(loadCandidates).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "person",
+        product: "29",
+        module: "3",
+        purpose: "maintainer",
+      }),
+      expect.anything(),
+    );
+    expect(bridge.undoLastAiPatch()).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    for (const name of [
+      "product.picker",
+      "module.picker",
+      "maintainer.search",
+      "requirementId.search",
+    ])
+      expect(control(root, name).value).toBe("");
+    expect(control(root, "title").value).toBe("人工保留");
+  });
+
+  it("同名 AI 建议禁止采纳，替换已选账号后可撤销并保留后续正文", async () => {
+    const { root, writer } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, { "maintainer.search": "王" });
+    await root
+      .find((el) => el.dataset.candidateAccount === "wang.a")
+      .emit("click");
+    const bridge = writer.draftBridge;
+    for (const [value, blocked] of [
+      ["王敏", true],
+      ["wang.b", false],
+    ] as const) {
+      const snap = bridge.getDraftSnapshot();
+      const proposal = {
+        formId: snap.formId,
+        baseRevision: snap.revision,
+        tool: "create_story",
+        patches: [{ field: "maintainer", value, mode: "propose_replace" }],
+      };
+      await bridge.prepareAiProposal(proposal);
+      const { conflicts } = bridge.applyAiPatch(proposal);
+      expect(conflicts).toHaveLength(1);
+      expect(Boolean(conflicts[0].blocked)).toBe(blocked);
+      expect(bridge.acceptAiSuggestion("maintainer", value)).toBe(!blocked);
+    }
+    await fill(root, { title: "后续手工修改" });
+    expect(control(root, "maintainer.search").value).toContain("wang.b");
+    expect(bridge.undoLastAiPatch()).toBe(true);
+    expect(control(root, "maintainer.search").value).toContain("wang.a");
+    expect(control(root, "title").value).toBe("后续手工修改");
+  });
+
+  it("超过首屏数量的授权产品可按名称查找，迟到搜索无法选回旧人员", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const loadCandidates = vi.fn(
+      async (input: { kind: string; query?: string }) => {
+        if (input.kind === "person") return pending.promise;
+        if (input.kind === "product")
+          return {
+            ok: true,
+            kind: "product",
+            completeness: "complete",
+            gaps: [],
+            items: input.query
+              ? [candidateData.product.items[1]]
+              : [candidateData.product.items[0]],
+            truncated: !input.query,
+          };
+        return catalogLoader()(input);
+      },
+    );
+    const { root } = mountWizard(vi.fn<Call>(), "DM", { loadCandidates });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "product.filter").hidden).toBe(false);
+    await fill(root, { "product.filter": "运行态" });
+    await selectCandidate(root, "product", "30");
+    await selectCandidate(root, "module", "8");
+    await fill(root, { "maintainer.search": "王" });
+    await fill(root, { "maintainer.search": "" });
+    pending.resolve({
+      ok: true,
+      completeness: "complete",
+      items: candidateData.person.items,
+      gaps: [],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      root.findAll((el) => el.dataset.candidateAccount !== undefined),
+    ).toHaveLength(0);
+    expect(control(root, "maintainer").value).toBe("");
+  });
+
+  it("月份改变重新解析 L3，失败原位重试，缺少 L3 时按所选月份提交", async () => {
+    let fail = true;
+    const loader = vi.fn(async (input: { kind: string; plan?: string }) => {
+      if (input.kind === "resolve" && input.plan === "2027-01") {
+        if (fail)
+          return {
+            ok: true,
+            completeness: "partial",
+            items: [],
+            gaps: [{ source: "plans", reason: "计划目录不可用" }],
+          };
+        return resolveFixture("missing");
+      }
+      return catalogLoader()(input);
+    });
+    const call = vi.fn<Call>().mockResolvedValue(preparedPlan());
+    const { root } = mountWizard(call, "DM", { loadCandidates: loader });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, {
+      "plan.month": "2027-01",
+      title: "次月改进",
+      "spec.scope": "审批入口",
+      verify: "可提交",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("计划目录不可用");
+    await root.find((el) => el.tagName === "form").emit("submit");
+    expect(call).not.toHaveBeenCalled();
+    fail = false;
+    const wrapper = control(root, "plan").parent!;
+    await buttonByText(wrapper, "重试").emit("click");
+    expect(root.textContent).toContain("所选月份无 L3 计划");
+    await root.find((el) => el.tagName === "form").emit("submit");
+    expect(call).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({ plan: "2027-01" }),
+    );
   });
 
   it("纯函数校验：规范类别预判与月份查询判断与后端口径一致", () => {

@@ -50,6 +50,12 @@ const updateForm = z.strictObject({
     .optional(),
 });
 
+const candidateForm = z.strictObject({
+  month: portalMonthSchema.optional(),
+  role: z.string().min(1).max(16),
+  input: z.record(z.string(), z.unknown()),
+});
+
 const emptyForm = z.strictObject({});
 
 const aiConfigSaveForm = z.strictObject({
@@ -278,6 +284,7 @@ export async function startServer(options: StartServerOptions) {
         "/api/ai/config/test",
         "/api/ai/config/delete",
         "/api/ai/copilot",
+        "/api/intake/candidates",
       ].includes(path)
     ) {
       return failure(res, 404, "NOT_FOUND", "页面不存在。");
@@ -399,6 +406,22 @@ export async function startServer(options: StartServerOptions) {
           res,
           200,
           await runtime.checkUpdates(sessionId, fields.data),
+        );
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
+
+    if (path === "/api/intake/candidates") {
+      const fields = candidateForm.safeParse(body);
+      if (!fields.success) {
+        return failure(res, 400, "INVALID_INPUT", "提需目录参数不合法。");
+      }
+      try {
+        return reply(
+          res,
+          200,
+          await runtime.intakeCandidates(sessionId, fields.data),
         );
       } catch (error) {
         return businessError(res, runtime.projectError(error));
