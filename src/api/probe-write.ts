@@ -22,6 +22,7 @@ import {
   readProbeWriteResponse,
   sendAuthenticatedProbeWrite,
 } from "./internal/probe-transport.ts";
+import type { LifecycleProbeRequest } from "./internal/probe-lifecycle.ts";
 import type { ExtendedProbeRequest } from "./internal/probe-transport.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { assertSanitizedJson } from "./internal/fixture-sensitivity.ts";
@@ -48,6 +49,7 @@ export interface ProbeDraft {
 
 export type ProbeRequest =
   | ExtendedProbeRequest
+  | LifecycleProbeRequest
   | ({ productId: 29 } & (
       | { action: "story.create"; body: ProbeDraft }
       | ({ id: number } & (
@@ -140,7 +142,8 @@ function checkRequired(
         ? fields.story.edit
         : request.action === "story.close"
           ? fields.story.close
-          : request.action === "task.create"
+          : request.action === "task.create" ||
+              request.action === "task.create.subtask"
             ? "candidate" in request
               ? fields.task.batchcreate
               : fields.task.create
@@ -153,7 +156,9 @@ function checkRequired(
     );
   });
   if (
-    (request.action === "story.create" || request.action === "story.assign") &&
+    (request.action === "story.create" ||
+      request.action === "story.assign" ||
+      request.action === "task.assign") &&
     !active.has(request.body.assignedTo)
   )
     missing.push("assignedTo");
@@ -209,6 +214,7 @@ export async function createProbeWriteSession(
   readStoryLinks: (
     id: number,
     type: "story" | "requirement",
+    linkedType?: "story" | "requirement",
   ) => Promise<readonly number[] | undefined>;
   readTask: (id: number) => Promise<TaskDetail>;
   send: (request: ProbeRequest) => Promise<ProbeWriteResponse>;
@@ -255,7 +261,8 @@ export async function createProbeWriteSession(
       (await readProbeExecutionStories(client, execution)).some(
         ({ id }) => id === storyId,
       ),
-    readStoryLinks: (id, type) => readProbeStoryLinks(client, id, type),
+    readStoryLinks: (id, type, linkedType) =>
+      readProbeStoryLinks(client, id, type, linkedType),
     readTask: (id) => readProbeTask(client, id),
     async send(request) {
       const missingFields = checkRequired(request, required, active);

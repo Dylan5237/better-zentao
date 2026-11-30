@@ -12,7 +12,11 @@ import type {
   ProbeWriteResponse,
   ProbeWriteScope,
 } from "../api/probe-write.ts";
-import { getStoryDetail, listProductStories } from "../api/story.ts";
+import {
+  getStoryDetailV2,
+  getStoryDetail,
+  listProductStories,
+} from "../api/story.ts";
 import { listExecutionTasks } from "../api/task.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
@@ -25,9 +29,30 @@ import { detectStage } from "../domain/stage.ts";
 import {
   buildStoryHtmlSpec,
   parseStoryRoleTag,
+  updateStoryHtmlSpec,
 } from "../domain/story-html-spec.ts";
 import type { StoryRoleTagFormat } from "../domain/story-html-spec.ts";
 
+const storyCandidates = [
+  "story.edit.fields",
+  "story.change",
+  "story.review",
+  "story.reopen",
+] as const;
+const taskCandidates = [
+  "task.create.subtask",
+  "task.edit",
+  "task.assign",
+  "task.start",
+  "task.pause",
+  "task.restart",
+  "task.cancel",
+  "task.activate",
+  "task.comment",
+  "task.recordEffort",
+] as const;
+type StoryCandidate = (typeof storyCandidates)[number];
+type TaskCandidate = (typeof taskCandidates)[number];
 const storyProbes = [
   "story.create",
   "story.assign",
@@ -47,7 +72,12 @@ const executionProbes = [
 const relationProbes = ["story.linkStory", "requirement.linkStory"] as const;
 type StoryProbe = (typeof storyProbes)[number];
 type ExecutionProbe = (typeof executionProbes)[number];
-type Probe = StoryProbe | ExecutionProbe | (typeof relationProbes)[number];
+type Probe =
+  | StoryProbe
+  | ExecutionProbe
+  | StoryCandidate
+  | TaskCandidate
+  | (typeof relationProbes)[number];
 type IdRequest = Extract<ProbeRequest, { action: StoryProbe; id: number }>;
 type Session = Awaited<ReturnType<typeof createProbeWriteSession>>;
 
@@ -113,9 +143,13 @@ function emptyReport(error: string, invalidArgs = false): ProbeReport {
 }
 
 function supportedProbe(value: string | undefined): Probe | undefined {
-  return [...storyProbes, ...executionProbes, ...relationProbes].find(
-    (probe) => probe === value,
-  );
+  return [
+    ...storyProbes,
+    ...executionProbes,
+    ...relationProbes,
+    ...storyCandidates,
+    ...taskCandidates,
+  ].find((probe) => probe === value);
 }
 
 function validPath(input?: string): boolean {
@@ -327,6 +361,7 @@ interface ProbeRun {
   readonly startedAt: number;
   readonly tagFormat: StoryRoleTagFormat;
   readonly created: Map<number, ProbeDraft | undefined>;
+  readonly attemptedTitles: Map<number, string>;
   readonly tasks: Map<number, TaskIdentity>;
   readonly timezone: string;
   readonly cleanup: Attempt[];
@@ -426,7 +461,13 @@ async function closeStory(
 }
 
 async function cleanupDraft(state: ProbeRun, id: number): Promise<boolean> {
-  const draft = state.created.get(id);
+  let draft = state.created.get(id);
+  const alternate = state.attemptedTitles.get(id);
+  if (draft && alternate) {
+    const detail = await ownedStory(state.client, id).catch(() => undefined);
+    if (detail?.title === alternate && detail.openedBy === draft.assignedTo)
+      draft = { ...draft, title: alternate };
+  }
   state.created.delete(id);
   const receipts = await closeStory(state, id, draft);
   state.cleanup.push(...receipts);
@@ -646,7 +687,9 @@ async function probeRelation(
   }
 }
 
-type TaskIdentity = Pick<Task, "name" | "openedBy" | "execution">;
+type TaskIdentity = Pick<Task, "name" | "openedBy" | "execution" | "story"> & {
+  alternateName?: string;
+};
 
 function sameTask(
   task: TaskIdentity & Pick<Task, "deleted">,
@@ -654,7 +697,8 @@ function sameTask(
 ): boolean {
   return (
     !task.deleted &&
-    task.name === expected.name &&
+    (task.name === expected.name || task.name === expected.alternateName) &&
+    task.story === expected.story &&
     task.openedBy === expected.openedBy &&
     task.execution === expected.execution
   );
@@ -666,8 +710,8 @@ async function probeTask(
   storyId: number,
   draft: ProbeDraft,
   parent?: number,
+  capability: "task.create" | "task.create.subtask" = "task.create",
 ): Promise<Attempt> {
-  const capability = "task.create";
   const { module, assignedTo } = draft;
   const date = formatLocalDate(state.startedAt, state.timezone);
   const fields = {
@@ -684,7 +728,12 @@ async function probeTask(
         ? '<p>WP-30 #29 探查任务</p>\n<p style="color:#999;font-size:12px">[bzt:stage=dev]</p>'
         : "<!-- bzt:stage=dev -->\n<p>WP-30 #29 探查任务</p>",
   };
-  const identity = { name: fields.name, openedBy: assignedTo, execution };
+  const identity = {
+    name: fields.name,
+    openedBy: assignedTo,
+    execution,
+    story: storyId,
+  };
   let response: ProbeWriteResponse;
   try {
     const target = {
@@ -694,7 +743,7 @@ async function probeTask(
     } as const;
     response = await state.session.send(
       parent === undefined
-        ? { ...target, body: { ...fields, execution } }
+        ? { ...target, action: "task.create", body: { ...fields, execution } }
         : {
             ...target,
             candidate: "batch",
@@ -880,12 +929,13 @@ async function closeTask(
 
 async function probeExecution(
   state: ProbeRun,
-  selected: ExecutionProbe | undefined,
+  selected: ExecutionProbe | TaskCandidate | undefined,
   execution: number,
   storyId: number,
   draft: ProbeDraft,
   disabled: readonly string[],
   attempts: Attempt[],
+  alternate?: string,
 ): Promise<void> {
   if (disabled.includes("story.linkExecution")) {
     attempts.push(
@@ -941,13 +991,345 @@ async function probeExecution(
   const parent = await probeTask(state, execution, storyId, draft);
   attempts.push(parent);
   if (
-    parent.status === "confirmed" &&
-    parent.taskId !== undefined &&
-    selected !== "task.close"
+    parent.status !== "confirmed" ||
+    parent.taskId === undefined ||
+    selected === "task.close"
   )
+    return;
+  if (selected === "task.create.subtask") {
     attempts.push(
-      await probeTask(state, execution, storyId, draft, parent.taskId),
+      await probeTask(
+        state,
+        execution,
+        storyId,
+        draft,
+        parent.taskId,
+        selected,
+      ),
     );
+  } else if (selected !== undefined && selected !== "task.create") {
+    await probeTaskLifecycle(
+      state,
+      selected,
+      parent.taskId,
+      draft,
+      disabled,
+      attempts,
+      alternate,
+    );
+  } else {
+    // Keep the historical --all and task.create behavior; other candidates require explicit selection.
+    if (!disabled.includes("task.create.subtask"))
+      attempts.push(
+        await probeTask(state, execution, storyId, draft, parent.taskId),
+      );
+  }
+}
+
+async function probeCandidate(
+  state: ProbeRun,
+  request: ProbeRequest & { id: number },
+  verify: () => Promise<boolean>,
+  target: { storyId?: number; taskId?: number },
+): Promise<Attempt> {
+  const initial = { capability: request.action, ...target };
+  let response: ProbeWriteResponse;
+  try {
+    response = await state.session.send(request);
+  } catch (error) {
+    return { ...initial, status: "not_executed", reason: errorCode(error) };
+  }
+  if (response.missingFields)
+    return {
+      ...initial,
+      status: "not_executed",
+      fields: response.missingFields,
+    };
+  const receipt = {
+    ...initial,
+    route: response.route,
+    httpStatus: response.httpStatus,
+  };
+  try {
+    const matches = await verify();
+    if (matches && response.accepted) {
+      state.recordFixture(request.action, request.id, response);
+      return { ...receipt, status: "confirmed" };
+    }
+    return {
+      ...receipt,
+      status: !matches && response.clearlyRejected ? "failed" : "unknown",
+    };
+  } catch (error) {
+    return { ...receipt, status: "unknown", reason: errorCode(error) };
+  }
+}
+
+async function probeStoryLifecycle(
+  state: ProbeRun,
+  action: StoryCandidate,
+  storyId: number,
+  draft: ProbeDraft,
+  reference: string,
+  disabled: readonly string[],
+  attempts: Attempt[],
+) {
+  const target = { id: storyId, productId: PROBE_PRODUCT_ID } as const;
+  const initial = await ownedStory(state.client, storyId);
+  if (!isRunDraft(initial, draft)) {
+    attempts.push(notExecuted(action, "无法确认本次创建凭据。"));
+    return;
+  }
+  const evidence = { storyId };
+  if (action === "story.edit.fields") {
+    const title = `${draft.title} 字段探查`;
+    state.attemptedTitles.set(storyId, title);
+    attempts.push(
+      await probeCandidate(
+        state,
+        {
+          ...target,
+          action,
+          body: { title, pri: 2, category: "design", module: draft.module },
+        },
+        async () => {
+          const story = await ownedStory(state.client, storyId);
+          if (story.openedBy !== draft.assignedTo) return false;
+          if (story.title === title)
+            state.created.set(storyId, { ...draft, title });
+          return (
+            story.title === title &&
+            story.pri === 2 &&
+            story.module === draft.module &&
+            story.category === "design"
+          );
+        },
+        evidence,
+      ),
+    );
+    return;
+  }
+  if (action === "story.reopen") {
+    const close = await closeStory(state, storyId, draft);
+    attempts.push(...close);
+    if (close.at(-1)?.status === "confirmed")
+      attempts.push(
+        await probeCandidate(
+          state,
+          { ...target, action, body: {} },
+          async () =>
+            (await ownedStory(state.client, storyId)).status === "active",
+          evidence,
+        ),
+      );
+    return;
+  }
+  if (
+    disabled.includes("story.activate") ||
+    disabled.includes("story.change")
+  ) {
+    attempts.push(notExecuted(action, "前置需求激活或正式变更能力不可用。"));
+    return;
+  }
+  const activated = await probeExisting(
+    state,
+    [
+      {
+        ...target,
+        action: "story.activate",
+        candidate: "put",
+        body: { status: "active" },
+      },
+    ],
+    (story) => story.status === "active",
+  );
+  attempts.push(...activated);
+  if (activated.at(-1)?.status !== "confirmed") return;
+  const spec = updateStoryHtmlSpec(initial.spec ?? draft.spec, {
+    scope: "#29 隔离产品的正文变更探查。",
+  });
+  const verify = `#29 验收探查 ${reference}`;
+  const changed = await probeCandidate(
+    state,
+    {
+      ...target,
+      action: "story.change",
+      body: { title: draft.title, spec, verify },
+    },
+    async () => {
+      const persisted = await ownedStory(state.client, storyId);
+      return (
+        persisted.status === "changing" &&
+        (persisted.version ?? 0) > (initial.version ?? 0) &&
+        persisted.spec === spec &&
+        persisted.verify === verify
+      );
+    },
+    evidence,
+  );
+  attempts.push(changed);
+  if (action !== "story.review" || changed.status !== "confirmed") return;
+  // Explicit synthetic verdict on this new probe object, not a work item.
+  const comment = `#29 合成审核探查 ${reference}`;
+  attempts.push(
+    await probeCandidate(
+      state,
+      { ...target, action, body: { result: "pass", comment } },
+      async () => {
+        const { story, actions } = await getStoryDetailV2(
+          state.client,
+          storyId,
+        );
+        return (
+          story.id === storyId &&
+          story.product === PROBE_PRODUCT_ID &&
+          !story.deleted &&
+          story.status === "active" &&
+          actions.some(
+            (row) =>
+              row.actor === draft.assignedTo &&
+              row.reviewResult === "pass" &&
+              row.comment?.trim() === comment,
+          )
+        );
+      },
+      evidence,
+    ),
+  );
+}
+
+async function probeTaskLifecycle(
+  state: ProbeRun,
+  action: Exclude<TaskCandidate, "task.create.subtask">,
+  taskId: number,
+  draft: ProbeDraft,
+  disabled: readonly string[],
+  attempts: Attempt[],
+  alternate?: string,
+) {
+  const target = { id: taskId, productId: PROBE_PRODUCT_ID } as const;
+  const initial = await state.session.readTask(taskId);
+  const identity = state.tasks.get(taskId);
+  if (!identity || !sameTask(initial, identity)) {
+    attempts.push(notExecuted(action, "无法确认本次创建的任务身份。"));
+    return;
+  }
+  const evidence = { taskId };
+  const run = (
+    request: ProbeRequest & { id: number },
+    status: Task["status"],
+  ) =>
+    probeCandidate(
+      state,
+      request,
+      async () => {
+        const task = await state.session.readTask(taskId);
+        return sameTask(task, identity) && task.status === status;
+      },
+      evidence,
+    );
+  if (action === "task.edit") {
+    const date = formatLocalDate(state.startedAt, state.timezone);
+    const name = `${initial.name} 字段探查`;
+    state.tasks.set(taskId, { ...identity, alternateName: name });
+    const keys = {
+      name,
+      estStarted: date,
+      deadline: date,
+      estimate: 2,
+      pri: 2,
+      module: draft.module,
+      execution: initial.execution,
+    };
+    attempts.push(
+      await probeCandidate(
+        state,
+        { ...target, action, body: keys },
+        async () => {
+          const task = await state.session.readTask(taskId);
+          const renamed = { ...identity, name };
+          if (sameTask(task, renamed)) state.tasks.set(taskId, renamed);
+          return (
+            sameTask(task, renamed) &&
+            task.estStarted === keys.estStarted &&
+            task.deadline === keys.deadline &&
+            task.estimate === keys.estimate &&
+            task.pri === keys.pri &&
+            task.module === keys.module
+          );
+        },
+        evidence,
+      ),
+    );
+  } else if (action === "task.assign") {
+    if (!alternate || alternate === initial.assignedTo) {
+      attempts.push(notExecuted(action, "请指定另一个有效的探查账号。"));
+      return;
+    }
+    attempts.push(
+      await probeCandidate(
+        state,
+        { ...target, action, body: { assignedTo: alternate } },
+        async () => {
+          const task = await state.session.readTask(taskId);
+          return sameTask(task, identity) && task.assignedTo === alternate;
+        },
+        evidence,
+      ),
+    );
+  } else if (action === "task.comment") {
+    const comment = `#29 探查备注 ${draft.title}`;
+    attempts.push(
+      await probeCandidate(
+        state,
+        { ...target, action, body: { comment } },
+        async () => {
+          const task = await state.session.readTask(taskId);
+          return (
+            sameTask(task, identity) &&
+            task.actions.some(
+              (row) =>
+                row.actor === draft.assignedTo &&
+                row.action === "commented" &&
+                row.comment?.trim() === comment,
+            )
+          );
+        },
+        evidence,
+      ),
+    );
+  } else if (action !== "task.recordEffort") {
+    const sequence =
+      action === "task.restart"
+        ? (["task.start", "task.pause", action] as const)
+        : action === "task.pause"
+          ? (["task.start", action] as const)
+          : action === "task.activate"
+            ? (["task.cancel", action] as const)
+            : ([action] as const);
+    for (const transition of sequence) {
+      if (disabled.includes(transition)) {
+        attempts.push(notExecuted(transition, "前置能力已禁用。"));
+        return;
+      }
+      const result =
+        transition === "task.activate"
+          ? await run(
+              { ...target, action: transition, body: { status: "wait" } },
+              "wait",
+            )
+          : await run(
+              { ...target, action: transition, body: {} },
+              transition === "task.pause"
+                ? "pause"
+                : transition === "task.cancel"
+                  ? "cancel"
+                  : "doing",
+            );
+      attempts.push(result);
+      if (result.status !== "confirmed") return;
+    }
+  }
 }
 
 async function probeStoryRelation(
@@ -967,8 +1349,7 @@ async function probeStoryRelation(
     },
     async () => {
       const links = await state.session.readStoryLinks(from, type);
-      if (type === "requirement") return links?.includes(to);
-      const reverse = await state.session.readStoryLinks(to, "story");
+      const reverse = await state.session.readStoryLinks(to, "story", type);
       return links?.includes(to) && reverse?.includes(from);
     },
   );
@@ -987,7 +1368,9 @@ async function probeDrafts(
   const module = scope?.moduleIds[0];
   const plan = scope?.openPlanIds[0];
   const execution = scope?.executionIds[0];
-  const executionProbe = executionProbes.find((probe) => probe === capability);
+  const executionProbe = [...executionProbes, ...taskCandidates].find(
+    (probe) => probe === capability,
+  );
   if (executionProbe && execution === undefined) {
     attempts.push(notExecuted(executionProbe, "#29 无可用验证迭代。"));
     return;
@@ -1050,6 +1433,19 @@ async function probeDrafts(
   const created = await createDraft(state, "story.create", body);
   attempts.push(created);
   if (created.status !== "confirmed" || created.storyId === undefined) return;
+  const storyCandidate = storyCandidates.find((probe) => probe === capability);
+  if (storyCandidate) {
+    await probeStoryLifecycle(
+      state,
+      storyCandidate,
+      created.storyId,
+      body,
+      reference,
+      disabled,
+      attempts,
+    );
+    return;
+  }
   const actions = cli.all
     ? storyProbes.slice(1, 5)
     : storyProbes.filter((probe) => probe === capability);
@@ -1137,6 +1533,7 @@ async function probeDrafts(
       targetDraft,
       disabled,
       attempts,
+      cli.assignee,
     );
     const last = attempts.at(-1);
     if (last?.status === "unknown" || last?.reason === "PERMISSION_DENIED")
@@ -1229,6 +1626,16 @@ export async function runProbeWrite({
   if (cli.action === "cleanup" && cleanupId === undefined)
     return emptyReport("--story 必须是正整数。", true);
 
+  if (capability === "task.recordEffort")
+    return {
+      ...emptyReport("实际工时探查必须由人工提供工时事实及独立批准。"),
+      attempts: [
+        notExecuted(
+          capability,
+          "此命令不接受实际工时；候选配方保留，禁止以默认值探查。",
+        ),
+      ],
+    };
   const attempts: Attempt[] = [];
   const cleanup: Attempt[] = [];
   const reference = randomUUID();
@@ -1276,7 +1683,9 @@ export async function runProbeWrite({
       discoverExecutions:
         cli.action === "write" &&
         (cli.all === true ||
-          executionProbes.some((probe) => probe === capability)),
+          [...executionProbes, ...taskCandidates].some(
+            (probe) => probe === capability,
+          )),
     });
     const run: ProbeRun = {
       client,
@@ -1285,6 +1694,7 @@ export async function runProbeWrite({
       tagFormat:
         cli.action === "write" && cli.visibleTag ? "visible" : "comment",
       created: new Map(),
+      attemptedTitles: new Map(),
       tasks: new Map(),
       timezone: config.timezone,
       cleanup,

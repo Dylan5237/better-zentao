@@ -25,6 +25,11 @@ import {
   readProbeTask,
 } from "./probe-scope.ts";
 import type { ProbeStoryIdentity, VerifiedOwnership } from "./probe-scope.ts";
+import {
+  lifecycleProbeRequests,
+  lifecycleProbeRoute,
+  type LifecycleProbeRequest,
+} from "./probe-lifecycle.ts";
 import { getReadClient } from "./read-client.ts";
 
 const draftPath = "/api.php/v2/stories?productID=" + PROBE_PRODUCT_ID;
@@ -132,7 +137,7 @@ const extendedRequests = [
     body: taskBody,
   }),
   z.strictObject({
-    action: z.literal("task.create"),
+    action: z.enum(["task.create", "task.create.subtask"]),
     ...storyRef,
     candidate: z.literal("batch"),
     parent: id,
@@ -182,6 +187,7 @@ const writeRequest = z.union([
     body: z.strictObject({ status: z.literal("active") }),
   }),
   ...extendedRequests,
+  ...lifecycleProbeRequests,
 ]);
 type ProbeRequest = z.infer<typeof writeRequest>;
 
@@ -192,7 +198,16 @@ interface ProbeRoute {
   objectId?: number;
 }
 
+function isLifecycleProbe(
+  request: ProbeRequest,
+): request is LifecycleProbeRequest {
+  return lifecycleProbeRequests.some(
+    (schema) => schema.shape.action.safeParse(request.action).success,
+  );
+}
+
 function routeFor(request: ProbeRequest): ProbeRoute {
+  if (isLifecycleProbe(request)) return lifecycleProbeRoute(request);
   if (request.action === "story.create") {
     return {
       method: "POST",
@@ -228,6 +243,7 @@ function routeFor(request: ProbeRequest): ProbeRoute {
       return postRoute(`${path}?storyID=${id}`, path, id);
     }
     case "task.create":
+    case "task.create.subtask":
       return "candidate" in request
         ? postRoute(
             `/api.php/v2/task/batchCreate?executionID=${id}&storyID=${request.body.story[0]}&moduleID=${request.body.module[0]}&taskID=${request.parent}`,
@@ -336,12 +352,27 @@ const receipts = new WeakMap<
     client: ZentaoReadClient;
     created?: ProbeStoryIdentity;
     taskCreation?: "single" | "batch";
+    taskIdentity?: {
+      name: string;
+      openedBy: string;
+      story: number;
+      execution: number;
+      parent: number | null;
+    };
+    nextStoryTitle?: { id: number; title: string };
     sessionToken: string;
   }
 >();
 const currentProbeStories = new WeakMap<
   ZentaoReadClient,
   Map<number, ProbeStoryIdentity>
+>();
+const currentProbeTasks = new WeakMap<
+  ZentaoReadClient,
+  Map<
+    number,
+    NonNullable<NonNullable<ReturnType<typeof receipts.get>>["taskIdentity"]>
+  >
 >();
 const unknownWrite = Object.freeze({
   status: "unknown",
@@ -423,9 +454,16 @@ async function assertIdPreflight(
   request: Exclude<ProbeRequest, z.infer<typeof draftRequest>>,
 ): Promise<void> {
   const { client } = options;
+  if (isLifecycleProbe(request)) {
+    if (!client || getReadClient(client).baseUrl !== baseUrl.href)
+      throw probeDenied();
+    await assertLifecyclePreflight(options, client, baseUrl, request);
+    return;
+  }
   if (
     request.action === "task.close" ||
     request.action === "task.create" ||
+    request.action === "task.create.subtask" ||
     request.action === "story.linkExecution"
   ) {
     if (!client || getReadClient(client).baseUrl !== baseUrl.href)
@@ -482,13 +520,109 @@ async function assertRunStory(
   await assertProbeStoryOwnership(client, baseUrl, id, identity);
 }
 
+async function assertRunTask(
+  client: ZentaoReadClient,
+  baseUrl: URL,
+  id: number,
+) {
+  const expected = currentProbeTasks.get(client)?.get(id);
+  if (!expected) throw probeDenied();
+  const task = await readProbeTask(client, id);
+  const scope = await readProbeExecutions(client);
+  if (
+    task.name !== expected.name ||
+    task.openedBy !== expected.openedBy ||
+    task.execution !== expected.execution ||
+    task.story !== expected.story ||
+    task.parent !== expected.parent ||
+    !scope.executions.some(
+      ({ id, project }) =>
+        id === task.execution &&
+        (task.project == null || task.project === project),
+    )
+  )
+    throw probeDenied();
+  await assertRunStory(client, baseUrl, expected.story);
+  return task;
+}
+
+async function assertLifecyclePreflight(
+  options: ProbeWriteContext,
+  client: ZentaoReadClient,
+  baseUrl: URL,
+  request: LifecycleProbeRequest,
+) {
+  const { action, id } = request;
+  if (
+    action === "story.edit.fields" ||
+    action === "story.change" ||
+    action === "story.review" ||
+    action === "story.reopen"
+  ) {
+    await assertRunStory(client, baseUrl, id);
+    if (
+      action === "story.edit.fields" &&
+      request.body.module !== undefined &&
+      !hasProbeOwnership(
+        options.ownership,
+        baseUrl,
+        request.body.module,
+        undefined,
+      )
+    )
+      throw probeDenied();
+    return;
+  }
+  const task = await assertRunTask(client, baseUrl, id);
+  if (action === "task.edit") {
+    if (
+      request.body.module !== undefined &&
+      !hasProbeOwnership(
+        options.ownership,
+        baseUrl,
+        request.body.module,
+        undefined,
+      )
+    )
+      throw probeDenied();
+    if (
+      request.body.execution !== undefined &&
+      request.body.execution !== task.execution
+    ) {
+      const { executions } = await readProbeExecutions(client);
+      if (
+        !executions.some(({ id }) => id === request.body.execution) ||
+        task.story == null ||
+        !(await readProbeExecutionStories(client, request.body.execution)).some(
+          ({ id }) => id === task.story,
+        )
+      )
+        throw probeDenied();
+    }
+  }
+  if (
+    action === "task.assign" &&
+    options.preflight?.isAssigneeActive(
+      baseUrl.href,
+      request.body.assignedTo,
+    ) !== true
+  )
+    throw probeDenied();
+}
+
 async function assertExecutionPreflight(
   options: ProbeWriteContext,
   client: ZentaoReadClient,
   baseUrl: URL,
   request: Extract<
     ProbeRequest,
-    { action: "task.create" | "task.close" | "story.linkExecution" }
+    {
+      action:
+        | "task.create"
+        | "task.create.subtask"
+        | "task.close"
+        | "story.linkExecution";
+    }
   >,
 ): Promise<void> {
   const task =
@@ -513,7 +647,10 @@ async function assertExecutionPreflight(
   if (request.action === "story.linkExecution") {
     await assertRunStory(client, baseUrl, request.body.stories[0]);
   }
-  if (request.action === "task.create") {
+  if (
+    request.action === "task.create" ||
+    request.action === "task.create.subtask"
+  ) {
     const batch = "candidate" in request;
     const module = batch ? request.body.module[0] : request.body.module;
     const story = batch ? request.body.story[0] : request.body.story;
@@ -534,7 +671,10 @@ async function assertExecutionPreflight(
     )
       throw probeDenied();
     if (batch) {
-      const parent = await readProbeTask(client, request.parent);
+      const parent =
+        request.action === "task.create.subtask"
+          ? await assertRunTask(client, baseUrl, request.parent)
+          : await readProbeTask(client, request.parent);
       if (
         parent.execution !== execution.id ||
         parent.story !== story ||
@@ -619,10 +759,33 @@ async function sendApprovedProbeWrite(
               }
             : undefined,
         taskCreation:
-          request.action === "task.create"
+          request.action === "task.create" ||
+          request.action === "task.create.subtask"
             ? "candidate" in request
               ? "batch"
               : "single"
+            : undefined,
+        taskIdentity:
+          request.action === "task.create" ||
+          request.action === "task.create.subtask"
+            ? {
+                name:
+                  "candidate" in request
+                    ? request.body.name[0]
+                    : request.body.name,
+                openedBy: getReadClient(client).account,
+                story:
+                  "candidate" in request
+                    ? request.body.story[0]
+                    : request.body.story,
+                execution: request.id,
+                parent: "candidate" in request ? request.parent : null,
+              }
+            : undefined,
+        nextStoryTitle:
+          request.action === "story.edit.fields" ||
+          request.action === "story.change"
+            ? { id: request.id, title: request.body.title }
             : undefined,
         sessionToken,
       });
@@ -756,6 +919,26 @@ export async function readProbeWriteResponse(response: Response): Promise<{
       new Map<number, ProbeStoryIdentity>();
     stories.set(createdStoryId, created);
     currentProbeStories.set(receipt.client, stories);
+  }
+  if (receipt && response.ok && !recognizedFailure) {
+    if (receipt.taskIdentity && createdTaskIds?.length === 1) {
+      const [id] = createdTaskIds;
+      const tasks =
+        currentProbeTasks.get(receipt.client) ??
+        new Map<number, typeof receipt.taskIdentity>();
+      if (id !== undefined && !tasks.has(id))
+        tasks.set(id, receipt.taskIdentity);
+      currentProbeTasks.set(receipt.client, tasks);
+    }
+    if (receipt.nextStoryTitle) {
+      const stories = currentProbeStories.get(receipt.client);
+      const before = stories?.get(receipt.nextStoryTitle.id);
+      if (before)
+        stories?.set(receipt.nextStoryTitle.id, {
+          ...before,
+          title: receipt.nextStoryTitle.title,
+        });
+    }
   }
   return {
     body,

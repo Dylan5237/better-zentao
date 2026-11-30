@@ -36,6 +36,9 @@ interface FakeStory {
   status: string;
   module: number;
   plan: number;
+  pri: number;
+  version: number;
+  verify: string;
   category: string;
   feedbackBy: string;
   assignedTo: string;
@@ -49,6 +52,7 @@ interface FakeStory {
     action: string;
     date: string;
     comment: string;
+    extra?: string;
   }[];
 }
 
@@ -94,6 +98,7 @@ function fakeZentao(
   };
   const executionStories = new Set<number>();
   const storyLinks = new Map<number, number[]>();
+  const requirementLinks = new Map<number, number[]>();
   let failDetailOnce = options.badFirstDetail;
   const date = "2027-01-15 16:00:00";
   const makeStory = (id: number, input: Record<string, unknown> = {}) => ({
@@ -104,6 +109,9 @@ function fakeZentao(
     status: "draft",
     module: Number(input.module ?? 11),
     plan: Number(input.plan ?? 0),
+    pri: Number(input.pri ?? 3),
+    version: 1,
+    verify: String(input.verify ?? ""),
     category: String(input.category ?? "feature"),
     feedbackBy: String(input.feedbackBy ?? ""),
     assignedTo: String(input.assignedTo ?? account),
@@ -280,6 +288,35 @@ function fakeZentao(
         password,
       });
     }
+    const lifecycleTask =
+      /^\/api\.php\/v2\/task\/(start|pause|restart|activate|assignTo)$/u.exec(
+        path,
+      )?.[1];
+    if (lifecycleTask && method === "POST") {
+      const task = tasks.get(Number(url.searchParams.get("taskID")));
+      if (!task) return respond({}, 404);
+      if (lifecycleTask === "assignTo") task.assignedTo = body?.assignedTo;
+      else if (lifecycleTask === "activate") task.status = body?.status;
+      else task.status = lifecycleTask === "pause" ? "pause" : "doing";
+      return respond({ status: "success" });
+    }
+    if (
+      path === "/api.php/v2/action/comment" &&
+      url.searchParams.get("objectType") === "task"
+    ) {
+      const task = tasks.get(Number(url.searchParams.get("objectID")));
+      if (!task) return respond({}, 404);
+      task.actions = [
+        {
+          id: 12,
+          actor: account,
+          action: "commented",
+          date,
+          comment: body?.comment,
+        },
+      ];
+      return respond({ status: "success", data: 12 });
+    }
     if (path === "/api.php/v2/task/cancel" && method === "POST") {
       const task = tasks.get(Number(url.searchParams.get("taskID")));
       if (!task) return respond({}, 404);
@@ -297,6 +334,7 @@ function fakeZentao(
     if (taskRoute) {
       const task = tasks.get(Number(taskRoute[1]));
       if (!task) return respond({}, 404);
+      if (method === "PUT") Object.assign(task, body);
       if (
         method === "POST" &&
         !options.v1TaskCloseNoop &&
@@ -323,7 +361,9 @@ function fakeZentao(
         story: {
           ...(id === 99 ? requirement : stories.get(id)),
           linkStories: (storyLinks.get(id) ?? []).join(","),
+          linkRequirements: (requirementLinks.get(id) ?? []).join(","),
         },
+        actions: stories.get(id)?.actions ?? [],
       });
     }
     if (
@@ -334,6 +374,7 @@ function fakeZentao(
       const [target] = body?.stories as number[];
       storyLinks.set(id, [Number(target)]);
       if (id !== 99) storyLinks.set(Number(target), [id]);
+      else requirementLinks.set(Number(target), [id]);
       return respond({ status: "success", password });
     }
     if (path === "/api.php/v1/products/29/stories")
@@ -367,6 +408,36 @@ function fakeZentao(
         201,
       );
     }
+    if (
+      method === "POST" &&
+      [
+        "/api.php/v2/story/change",
+        "/api.php/v2/story/review",
+        "/api.php/v2/story/activate",
+      ].includes(path)
+    ) {
+      const story = stories.get(Number(url.searchParams.get("storyID")));
+      if (!story) return respond({}, 404);
+      if (path.endsWith("/change")) {
+        story.status = "changing";
+        story.title = String(body?.title);
+        story.spec = String(body?.spec);
+        story.verify = String(body?.verify);
+        story.version++;
+      } else {
+        story.status = "active";
+        if (path.endsWith("/review"))
+          story.actions.push({
+            id: 3,
+            action: "reviewed",
+            actor: account,
+            date,
+            comment: String(body?.comment),
+            extra: String(body?.result),
+          });
+      }
+      return respond({ status: "success" });
+    }
     const match = /^\/api\.php\/v1\/stories\/(\d+)(?:\/(\w+))?$/u.exec(path);
     const storyId = Number(match?.[1] ?? url.searchParams.get("objectID"));
     const action =
@@ -389,6 +460,11 @@ function fakeZentao(
       return respond({}, 405);
     if (action === "activate") story.status = "active";
     if (method === "PUT" && body?.status === "active") story.status = "active";
+    if (method === "PUT" && body?.pri !== undefined) {
+      story.title = String(body.title);
+      story.pri = Number(body.pri);
+      story.category = String(body.category);
+    }
     if (method === "PUT" && body?.keywords)
       story.keywords = String(body.keywords);
     if (method === "PUT" && body?.plan) story.plan = Number(body.plan);
@@ -417,6 +493,98 @@ function fakeZentao(
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("B-04 #29 新增字段和子任务候选显式单项探查，回读后仅关闭本次对象", async () => {
+  const zen = fakeZentao({ executionProducts: [29], includeOtherStory: true });
+  const story = await phaseA("story.edit.fields");
+  expect(story.attempts).toContainEqual(
+    expect.objectContaining({
+      capability: "story.edit.fields",
+      status: "confirmed",
+    }),
+  );
+  expect(story.cleanup).toEqual([
+    expect.objectContaining({ status: "confirmed" }),
+  ]);
+  expect(zen.stories.get(91)?.status).toBe("draft");
+
+  const tasks = await phaseA("task.create.subtask");
+  expect(tasks.attempts).toContainEqual(
+    expect.objectContaining({
+      capability: "task.create.subtask",
+      status: "confirmed",
+      taskId: 71,
+    }),
+  );
+  expect(zen.sends("/task/batchCreate")).toHaveLength(1);
+  expect(
+    tasks.cleanup
+      .filter(({ taskId }) => taskId !== undefined)
+      .map(({ taskId }) => taskId),
+  ).toEqual([71, 70]);
+  expect(tasks.cleanup.every(({ status }) => status === "confirmed")).toBe(
+    true,
+  );
+});
+
+it("B-04 任务单独取消只作用于当次创建的父任务，不触碰业务迭代", async () => {
+  const zen = fakeZentao({ executionProducts: [29] });
+  const result = await phaseA("task.cancel");
+  expect(result.attempts).toContainEqual(
+    expect.objectContaining({
+      capability: "task.cancel",
+      status: "confirmed",
+      taskId: 70,
+    }),
+  );
+  expect(zen.tasks.get(70)?.status).toBe("closed");
+  expect(zen.sends("/task/batchCreate")).toHaveLength(0);
+  const cross = fakeZentao({ executionProducts: [29, 42] });
+  expect(await phaseA("task.cancel")).toMatchObject({ ok: false });
+  expect(cross.sends("/task/cancel")).toHaveLength(0);
+});
+
+it.each([
+  "story.change",
+  "story.review",
+  "story.reopen",
+  "task.edit",
+  "task.assign",
+  "task.start",
+  "task.pause",
+  "task.restart",
+  "task.activate",
+  "task.comment",
+])("B-04 显式候选 %s 的合成回读与清理", async (capability) => {
+  const zen = fakeZentao({ executionProducts: [29], includeOtherStory: true });
+  const result = await phaseA(capability);
+  expect(result.attempts).toContainEqual(
+    expect.objectContaining({ capability, status: "confirmed" }),
+  );
+  expect(result.cleanup.every(({ status }) => status === "confirmed")).toBe(
+    true,
+  );
+  expect(
+    [...zen.tasks.values()].every(({ status }) => status === "closed"),
+  ).toBe(true);
+  expect(zen.stories.get(91)?.status).toBe("draft");
+});
+
+it("B-04 人工工时配方不存在实际事实输入时保持零写入，finish 从不探查", async () => {
+  const zen = fakeZentao({ executionProducts: [29] });
+  expect(await phaseA("task.recordEffort")).toMatchObject({
+    attempts: [{ capability: "task.recordEffort", status: "not_executed" }],
+  });
+  expect(await phaseA("task.finish")).toMatchObject({
+    ok: false,
+    invalidArgs: true,
+  });
+  expect(
+    zen.entries.filter(
+      ({ method }) => method !== "GET" && method !== undefined,
+    ),
+  ).toEqual([]);
+});
 
 function phaseA(capability?: string, out?: string) {
   return runProbeWrite({

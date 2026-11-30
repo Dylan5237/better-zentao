@@ -350,6 +350,7 @@ export async function readProbeStoryLinks(
   client: ZentaoReadClient,
   id: number,
   type: "story" | "requirement",
+  linkedType: "story" | "requirement" = "story",
 ) {
   const detail =
     type === "requirement"
@@ -360,9 +361,15 @@ export async function readProbeStoryLinks(
     throw probeDenied();
   return [
     ...new Set([
-      ...(story.linkStories ?? []),
+      ...(linkedType === "story"
+        ? (story.linkStories ?? [])
+        : (story.linkRequirements ?? [])),
       ...relations
-        .filter((ref) => ref.type === undefined || ref.type === "story")
+        .filter(
+          (ref) =>
+            ref.type === linkedType ||
+            (linkedType === "story" && ref.type === undefined),
+        )
         .map((ref) => ref.id),
     ]),
   ];
