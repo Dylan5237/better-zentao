@@ -1,0 +1,282 @@
+import { z } from "zod";
+import {
+  operationPlanSchema,
+  preparedOperationSchema,
+  type ConfirmOperation,
+} from "../contracts/operation.ts";
+import { BztError } from "../core/errors.ts";
+import {
+  storyChangeSpecFields,
+  type FormDraftSnapshot,
+  type LifecycleFormTool,
+} from "./ai/copilot-contracts.ts";
+import { assertCapabilityChannel } from "./capability-runtime.ts";
+import { parseLifecycle, type LifecycleOptions } from "./lifecycle-session.ts";
+import type { PortalRole } from "./portal-policy.ts";
+import { StoryLifecycleService } from "./story-lifecycle.ts";
+import { TaskLifecycleService } from "./task-lifecycle.ts";
+
+const storyPreviews = {
+  edit: "edit",
+  change: "change",
+  review: "review",
+  "submit-review": "submitReview",
+  transition: "transition",
+  comment: "comment",
+  link: "link",
+  unlink: "unlink",
+} as const;
+
+const taskPreviews = {
+  edit: "edit",
+  assign: "assign",
+  transition: "transition",
+  comment: "comment",
+  "create-subtasks": "createSubtasks",
+  "record-effort": "recordEffort",
+} as const;
+
+export type LifecycleKind = "story" | "task";
+type StoryAction = keyof typeof storyPreviews | "history" | "candidates";
+type TaskAction = keyof typeof taskPreviews | "detail" | "candidates";
+export type PortalLifecycleRoute =
+  { kind: "story"; action: StoryAction } | { kind: "task"; action: TaskAction };
+
+export function portalLifecycleRoute(
+  path: string,
+): PortalLifecycleRoute | undefined {
+  const [, kind, action] =
+    /^\/api\/lifecycle\/(story|task)\/([a-z-]+)$/u.exec(path) ?? [];
+  if (action === undefined) return undefined;
+  if (kind === "story" && isStoryAction(action)) return { kind, action };
+  if (kind === "task" && isTaskAction(action)) return { kind, action };
+  return undefined;
+}
+
+function isStoryAction(action: string): action is StoryAction {
+  return (
+    action === "history" ||
+    action === "candidates" ||
+    Object.hasOwn(storyPreviews, action)
+  );
+}
+
+function isTaskAction(action: string): action is TaskAction {
+  return (
+    action === "detail" ||
+    action === "candidates" ||
+    Object.hasOwn(taskPreviews, action)
+  );
+}
+
+export function isLifecyclePreview(route: PortalLifecycleRoute): boolean {
+  return (
+    route.action !== "history" &&
+    route.action !== "detail" &&
+    route.action !== "candidates"
+  );
+}
+
+const taskCandidateRequest = z.looseObject({
+  purpose: z.literal("subtasks").optional(),
+});
+const storedPlan = z.object({
+  instanceHash: z.string(),
+  plan: operationPlanSchema,
+});
+
+const formRoutes = {
+  story_edit: { kind: "story", action: "edit" },
+  story_change: { kind: "story", action: "change" },
+  story_comment: { kind: "story", action: "comment" },
+  task_edit: { kind: "task", action: "edit" },
+  task_assign: { kind: "task", action: "assign" },
+} as const satisfies Record<LifecycleFormTool, PortalLifecycleRoute>;
+
+const candidateNotAllowed = {
+  ok: false as const,
+  reason: "请从当前对象的有效目录中选择。",
+};
+const positiveId = /^[1-9]\d{0,9}$/u;
+const invalidCandidateCodes = new Set([
+  "INVALID_INPUT",
+  "NOT_FOUND",
+  "AMBIGUOUS_ENTITY",
+  "PERMISSION_DENIED",
+  "RULE_VIOLATION",
+]);
+
+function withCandidateKinds<
+  T extends { kind: string; items: readonly object[] },
+>(result: T) {
+  return {
+    ...result,
+    items: result.items.map((item) => ({ ...item, kind: result.kind })),
+  };
+}
+
+type PortalLifecycleOptions = Omit<LifecycleOptions, "role" | "channel"> & {
+  readonly role: PortalRole;
+  readonly channel: "gui" | "ai";
+};
+
+export function createPortalLifecycle(options: PortalLifecycleOptions) {
+  const story = new StoryLifecycleService(options);
+  const task = new TaskLifecycleService(options);
+
+  async function invoke(
+    route: PortalLifecycleRoute,
+    input: unknown,
+  ): Promise<unknown> {
+    const isRead = route.action === "history" || route.action === "detail";
+    assertCapabilityChannel(
+      options.channel,
+      options.readOnly === true,
+      isRead ? "read" : "prepare",
+    );
+    if (isLifecyclePreview(route) && options.channel !== "gui")
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "生命周期操作须在人工表单中预检。",
+      );
+
+    if (route.kind === "story") {
+      if (route.action === "history") return story.inspect(input);
+      if (route.action === "candidates")
+        return withCandidateKinds(await story.candidates(input));
+      return preparedOperationSchema.parse(
+        await story[storyPreviews[route.action]](input),
+      );
+    }
+    if (route.action === "detail") return task.inspect(input);
+    if (route.action === "candidates") {
+      const { purpose, ...request } = parseLifecycle(
+        taskCandidateRequest,
+        input,
+      );
+      return withCandidateKinds(await task.candidates(request, purpose));
+    }
+    return preparedOperationSchema.parse(
+      await task[taskPreviews[route.action]](input),
+    );
+  }
+
+  async function authorizeForm(tool: LifecycleFormTool, objectId: number) {
+    assertCapabilityChannel(
+      options.channel,
+      options.readOnly === true,
+      "prepare",
+    );
+    const { kind, action } = formRoutes[tool];
+    const { actions } =
+      kind === "story"
+        ? await story.inspect({ storyId: objectId })
+        : await task.inspect({ taskId: objectId });
+    const allowed = actions.find(
+      (item) => item.action === action && item.enabled,
+    );
+    const fields = new Set<string>(allowed?.fields ?? []);
+    if (tool === "story_change" && fields.delete("spec"))
+      for (const field of storyChangeSpecFields) fields.add(field);
+    return fields;
+  }
+
+  async function validateFormCandidate(
+    form: FormDraftSnapshot,
+    field: string,
+    value: string,
+  ): Promise<{ ok: true } | typeof candidateNotAllowed> {
+    assertCapabilityChannel(
+      options.channel,
+      options.readOnly === true,
+      "prepare",
+    );
+    const id = form.targetObjectId;
+    if (id === undefined) return candidateNotAllowed;
+    try {
+      if (
+        form.tool === "story_edit" &&
+        (field === "plan" || field === "module")
+      ) {
+        const chosenModule = form.fields.module;
+        if (!positiveId.test(value)) return candidateNotAllowed;
+        const result = await story.candidates({
+          storyId: id,
+          kind: field,
+          query: value,
+          ...(field === "plan" &&
+          typeof chosenModule === "string" &&
+          positiveId.test(chosenModule)
+            ? { module: Number(chosenModule) }
+            : {}),
+        });
+        if (
+          result.completeness === "complete" &&
+          !result.truncated &&
+          result.items.some((item) => "id" in item && item.id === Number(value))
+        )
+          return { ok: true };
+      }
+      if (form.tool === "task_assign" && field === "assignedTo") {
+        const result = await task.candidates({
+          taskId: id,
+          kind: "person",
+          query: value,
+        });
+        if (
+          result.completeness === "complete" &&
+          !result.truncated &&
+          result.items.some(
+            (item) => "account" in item && item.account === value,
+          )
+        )
+          return { ok: true };
+      }
+    } catch (error) {
+      if (
+        !(error instanceof BztError) ||
+        !invalidCandidateCodes.has(error.code)
+      )
+        throw error;
+    }
+    return candidateNotAllowed;
+  }
+
+  return {
+    invoke,
+    authorizeForm,
+    validateFormCandidate,
+    async confirm(
+      kind: LifecycleKind,
+      input: ConfirmOperation,
+      guard: () => Promise<void>,
+    ) {
+      assertCapabilityChannel(
+        options.channel,
+        options.readOnly === true,
+        "confirm",
+      );
+      const confirmationOptions = { ...options, assertBeforeDispatch: guard };
+      const service =
+        kind === "story"
+          ? new StoryLifecycleService(confirmationOptions)
+          : new TaskLifecycleService(confirmationOptions);
+      return service.confirm(input);
+    },
+    async recheck(kind: LifecycleKind, opId: string) {
+      const { store, role } = options;
+      const record = store.operations.get(opId);
+      const { plan, instanceHash } = storedPlan.parse(
+        JSON.parse(record.planJson),
+      );
+      if (
+        record.actor !== store.location.account ||
+        instanceHash !== store.location.instanceHash ||
+        plan.lifecycleRole !== role ||
+        !plan.kind.startsWith(kind + "_")
+      )
+        throw new BztError("PERMISSION_DENIED", "该操作计划不属于当前职责。");
+      await (kind === "story" ? story : task).recheckAccess(plan);
+    },
+  };
+}

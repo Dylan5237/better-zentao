@@ -77,7 +77,7 @@ function fakeInstance(id: InstanceId) {
   return { baseUrl, initialTitle, people, story };
 }
 
-function fakeZentao() {
+function fakeZentao(lifecycle = false) {
   const instances = {
     instanceA: fakeInstance("instanceA"),
     instanceB: fakeInstance("instanceB"),
@@ -95,6 +95,17 @@ function fakeZentao() {
   }[] = [];
   const faults = new Map<string, number>();
   const unexpected: string[] = [];
+  const lifecycleTasks = new Map<InstanceId, string>();
+  const lifecycleActions = new Map<
+    InstanceId,
+    {
+      id: number;
+      actor: string;
+      action: string;
+      date: string;
+      comment: string;
+    }[]
+  >();
   let wrongViewer = false;
   let redirectViewer = false;
   let serial = 0;
@@ -109,6 +120,16 @@ function fakeZentao() {
   function rejectRequest(path: string): never {
     unexpected.push(path);
     throw new Error("离线夹具收到未登记请求。");
+  }
+
+  async function readWithPause(path: string, result: Response) {
+    const pause = nextPause;
+    if (pause?.path === path) {
+      nextPause = undefined;
+      pause.started();
+      await pause.release;
+    }
+    return result;
   }
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -183,6 +204,154 @@ function fakeZentao() {
       instance.story.assignedTo = body.assignedTo;
       return Response.json({ id: 101 }, { status: 200 });
     }
+    if (lifecycle) {
+      if (method === "POST" && path === "/api.php/v2/action/comment") {
+        if (
+          url.searchParams.get("objectType") !== "story" ||
+          url.searchParams.get("objectID") !== "101"
+        )
+          return rejectRequest(path);
+        const body: unknown = JSON.parse(String(init?.body));
+        if (
+          typeof body !== "object" ||
+          body === null ||
+          !("comment" in body) ||
+          typeof body.comment !== "string"
+        )
+          return rejectRequest(path);
+        const actions = lifecycleActions.get(instanceId) ?? [];
+        const id = actions.length + 100;
+        actions.push({
+          id,
+          actor: account,
+          action: "commented",
+          date: "2026-11-26 09:00:00",
+          comment: body.comment,
+        });
+        lifecycleActions.set(instanceId, actions);
+        return Response.json({ status: "success", data: id });
+      }
+      if (method === "POST" && path === "/api.php/v2/task/close") {
+        if (url.searchParams.get("taskID") !== "117")
+          return rejectRequest(path);
+        lifecycleTasks.set(instanceId, "closed");
+        return Response.json({ status: "success" });
+      }
+      if (method === "GET") {
+        const execution = {
+          id: 7,
+          project: 6,
+          name: "合成研发执行",
+          status: "doing",
+          teamMembers: ["alice", "bob"],
+        };
+        const story = {
+          ...instance.story,
+          executions: [execution],
+          actions: lifecycleActions.get(instanceId) ?? [],
+        };
+        const task = {
+          id: 117,
+          execution: 7,
+          product: 29,
+          module: 3,
+          story: 101,
+          parent: 0,
+          isParent: false,
+          name: "【研发】合成任务",
+          status: lifecycleTasks.get(instanceId) ?? "done",
+          assignedTo: "bob",
+          type: "devel",
+          mode: "single",
+          estimate: 3,
+          consumed: 2,
+          left: 0,
+          estStarted: "2026-11-24",
+          deadline: "2026-11-28",
+          actions: [],
+          children: [],
+          team: [],
+        };
+        const peer = {
+          ...story,
+          id: 102,
+          title: "同产品合成关联需求",
+          actions: [],
+        };
+        if (path === storyPath)
+          return readWithPause(path, Response.json(story));
+        if (path === "/api.php/v1/stories/102") return Response.json(peer);
+        const storyId = url.searchParams.get("storyID");
+        if (
+          path === "/api.php/v2/story/view" &&
+          (storyId === "101" || storyId === "102")
+        )
+          return readWithPause(
+            path,
+            Response.json({
+              story: storyId === "101" ? story : peer,
+              actions: storyId === "101" ? story.actions : [],
+              relations: {
+                story: [
+                  storyId === "101"
+                    ? { id: 102, title: peer.title }
+                    : { id: 101, title: story.title },
+                ],
+              },
+              users: {
+                privateAccount: { password: "synthetic-upstream-private" },
+              },
+            }),
+          );
+        if (path === "/api.php/v1/tasks/117") return Response.json(task);
+        if (path === "/api.php/v1/executions/7")
+          return Response.json(execution);
+        if (path === "/api.php/v1/executions/7/tasks")
+          return Response.json({ tasks: [task], total: 1 });
+        if (path === "/api.php/v1/products/29")
+          return Response.json({
+            id: 29,
+            moduleOptionMenu: [{ id: 3, name: "/模块" }],
+          });
+        if (path === "/api.php/v2/story/create")
+          return Response.json({
+            forceReview: false,
+            needReview: false,
+            needNotReview: true,
+            fields: {
+              source: { required: false, options: { user: "用户" } },
+              category: { required: true, options: { feature: "功能" } },
+            },
+          });
+        const plan = {
+          id: 81,
+          parent: 80,
+          product: 29,
+          title: "【负责人】模块-2026年11月",
+          begin: "2026-11-01",
+          end: "2026-11-30",
+          status: "wait",
+          deleted: false,
+        };
+        if (path === "/api.php/v1/products/29/plans")
+          return Response.json({
+            plans: [
+              plan,
+              { ...plan, id: 99, title: "【负责人】其他模块-2026年11月" },
+            ],
+            total: 2,
+          });
+        if (
+          path === "/api.php/v2/productplan/view" &&
+          url.searchParams.get("planID") === "81"
+        )
+          return Response.json({
+            plan,
+            planStories: [],
+            modulePairs: { 3: "模块" },
+          });
+      }
+    }
     if (method !== "GET") return rejectRequest(method + " " + path);
 
     switch (path) {
@@ -217,16 +386,8 @@ function fakeZentao() {
           { stories: [instance.story], total: 1 },
           { status: 201 },
         );
-      case storyPath: {
-        const result = Response.json(instance.story);
-        const pause = nextPause;
-        if (pause?.path === path) {
-          nextPause = undefined;
-          pause.started();
-          await pause.release;
-        }
-        return result;
-      }
+      case storyPath:
+        return readWithPause(path, Response.json(instance.story));
       case "/api.php/v1/products/29/bugs":
         return Response.json({ bugs: [], total: 0 });
       case "/api.php/v1/products/29/plans":
@@ -269,11 +430,11 @@ function fakeZentao() {
       if (status === undefined) faults.delete(key);
       else faults.set(key, status);
     },
-    pauseNextDetail() {
+    pauseNextDetail(path = storyPath) {
       const started = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       nextPause = {
-        path: storyPath,
+        path,
         started: started.resolve,
         release: release.promise,
       };
@@ -282,7 +443,7 @@ function fakeZentao() {
   };
 }
 
-export function useServerFixture() {
+export function useServerFixture(options: { lifecycle?: boolean } = {}) {
   let root: string;
   let now: number;
   let upstream: ReturnType<typeof fakeZentao>;
@@ -293,7 +454,7 @@ export function useServerFixture() {
     root = await mkdtemp(join(tmpdir(), "bzt-test-server-"));
     now = Date.UTC(2026, 10, 26, 1);
     logs.length = 0;
-    upstream = fakeZentao();
+    upstream = fakeZentao(options.lifecycle);
     vi.stubGlobal("fetch", upstream.fetcher);
     await Promise.all([
       writeFile(

@@ -226,6 +226,15 @@ const designDecomposeFields = new Set([
   ...stageFields(designStages),
 ]);
 
+export const storyChangeSpecFields = [
+  "spec.background",
+  "spec.scope",
+  "spec.notInScope",
+  "spec.designRef.doc",
+  "spec.designRef.section",
+  "spec.designRef.version",
+] as const;
+
 const toolFieldAllowlist: Readonly<
   Record<Exclude<SupportedPatchTool, "create_story">, ReadonlySet<string>>
 > = {
@@ -240,12 +249,7 @@ const toolFieldAllowlist: Readonly<
   story_edit: new Set(["title", "pri", "module", "plan", "version"]),
   story_change: new Set([
     "title",
-    "spec.background",
-    "spec.scope",
-    "spec.notInScope",
-    "spec.designRef.doc",
-    "spec.designRef.section",
-    "spec.designRef.version",
+    ...storyChangeSpecFields,
     "verify",
     "comment",
   ]),

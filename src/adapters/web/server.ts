@@ -7,6 +7,10 @@ import {
 } from "node:http";
 import { z } from "zod";
 import { portalMonthSchema } from "../../services/portal.ts";
+import {
+  portalLifecycleRoute,
+  type PortalLifecycleRoute,
+} from "../../services/portal-lifecycle.ts";
 import { projectToolError } from "../../services/workbench.ts";
 import type { PortalReadMode } from "../../services/portal-snapshots.ts";
 
@@ -32,6 +36,11 @@ interface Connection {
     role: string,
     input: unknown,
     month?: string,
+  ): Promise<unknown>;
+  lifecycle?(
+    route: PortalLifecycleRoute,
+    role: string,
+    input: unknown,
   ): Promise<unknown>;
   readRoles(): Promise<Connection["identity"]["roles"]>;
   readIdentity?(): Promise<Connection["identity"]>;
@@ -102,6 +111,7 @@ const candidateRequest = z.strictObject({
   role: z.string().min(1).max(16),
   input: z.record(z.string(), z.unknown()),
 });
+const lifecycleRequest = candidateRequest.omit({ month: true });
 const empty = z.strictObject({});
 const assets = new Map<string, readonly [string, string]>([
   ["/", ["index.html", "text/html"]],
@@ -120,6 +130,7 @@ const assets = new Map<string, readonly [string, string]>([
     "meridian-home-native",
     "meridian-home-controls",
     "daily-pages",
+    "lifecycle-views",
     "intake-wizard",
     "management-pages",
     "workbench-page",
@@ -244,7 +255,9 @@ export async function startPortal({
         return;
       }
     }
+    const lifecycle = portalLifecycleRoute(path);
     if (
+      !lifecycle &&
       ![
         "/api/startup",
         "/api/login",
@@ -392,6 +405,20 @@ export async function startPortal({
       }
       const body = await json(req);
       if (session !== active) return ended();
+      if (lifecycle) {
+        const fields = lifecycleRequest.safeParse(body);
+        if (!fields.success)
+          return failure(res, 400, "INVALID_INPUT", "生命周期表单参数不合法。");
+        if (!active.connection.lifecycle)
+          return failure(res, 404, "NOT_FOUND", "当前门户未开放生命周期入口。");
+        return respond(
+          await active.connection.lifecycle(
+            lifecycle,
+            fields.data.role,
+            fields.data.input,
+          ),
+        );
+      }
       if (path === "/api/updates") {
         const fields = updateRequest.safeParse(body);
         if (!fields.success || !active.connection.checkUpdates)

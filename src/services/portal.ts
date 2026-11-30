@@ -12,6 +12,11 @@ import { BztError } from "../core/errors.ts";
 import { instanceWebRouteDto } from "../core/dto/org.ts";
 import { portalLinkProjector } from "./portal-links.ts";
 import {
+  isLifecyclePreview,
+  type LifecycleKind,
+  type PortalLifecycleRoute,
+} from "./portal-lifecycle.ts";
+import {
   createPortalSnapshots,
   type PortalReadMode,
 } from "./portal-snapshots.ts";
@@ -216,7 +221,13 @@ export async function loginPortal(
       ZENTAO_PASSWORD: password,
     },
   });
-  const w = await openAuthenticatedWorkbench(options, true);
+  let revoked = false;
+  const lifecycleWireGuards = new Map<string, () => Promise<void>>();
+  const w = await openAuthenticatedWorkbench(options, true, {
+    isRevoked: () => revoked,
+    assertBeforeWrite: (opId) =>
+      opId ? lifecycleWireGuards.get(opId)?.() : undefined,
+  });
   try {
     const { cache, sampleActivity, instance, baseUrl, currentMonth } =
       w.portalReadSources;
@@ -261,7 +272,6 @@ export async function loginPortal(
     }
     let configRevision = "";
     let intakeConfigRevision = "";
-    let revoked = false;
     // 工作台已经将表单账号与禅道回读的登录身份核对一致。
     const mayEdit = configuredOwner
       ? configuredOwner === loginAccount
@@ -307,6 +317,10 @@ export async function loginPortal(
     };
     let granted = new Set(identity.roles.map(({ id }) => id));
     const previews = new Map<string, PortalRole>();
+    const lifecyclePreviews = new Map<
+      string,
+      { kind: LifecycleKind; revision: string }
+    >();
     const maintenancePreviews = new Map<string, string>();
     const intakePreviews = new Map<
       string,
@@ -323,6 +337,7 @@ export async function loginPortal(
       for (const [opId, role] of previews) {
         if (!granted.has(role)) {
           previews.delete(opId);
+          lifecyclePreviews.delete(opId);
           maintenancePreviews.delete(opId);
           intakePreviews.delete(opId);
         }
@@ -352,6 +367,21 @@ export async function loginPortal(
       return { ...identity };
     }
 
+    async function verifyLifecycleAccess(role: PortalRole, revision: string) {
+      const roles = await readRoles();
+      const details = { phase: "pre_send", authRevoked: true };
+      if (revoked)
+        throw new BztError("AUTH_FAILED", "本次会话已结束。", details);
+      if (!roles.some(({ id }) => id === role))
+        throw new BztError("PERMISSION_DENIED", "当前职责已撤销。", details);
+      if (revision !== configRevision)
+        throw new BztError(
+          "PLAN_STALE",
+          "团队配置已变更，请重新生成预览。",
+          details,
+        );
+    }
+
     const call = runPortalAction(
       async (tool, input, role, fresh, month) => {
         const revision = intakeConfigRevision;
@@ -377,6 +407,38 @@ export async function loginPortal(
         if (tool === "confirm_operation") {
           const args = allTools.confirm_operation.input.parse(input);
           const { opId } = args;
+          const lifecycleGrant = lifecyclePreviews.get(opId);
+          if (lifecycleGrant) {
+            const { kind, revision } = lifecycleGrant;
+            const verify = () => verifyLifecycleAccess(role, revision);
+            await verify();
+            const lifecycle = w.portalLifecycle(role, false);
+            if (lifecycleWireGuards.has(opId))
+              throw new BztError(
+                "INVALID_INPUT",
+                "本地操作正在执行，请稍后查询回执。",
+                { conflict: true },
+              );
+            lifecycleWireGuards.set(opId, async () => {
+              await verify();
+              try {
+                await lifecycle.recheck(kind, opId);
+              } catch (error) {
+                if (!(error instanceof BztError)) throw error;
+                throw new BztError(error.code, error.message, {
+                  ...error.details,
+                  phase: "pre_send",
+                  authRevoked: true,
+                });
+              }
+              await verify();
+            });
+            try {
+              return await lifecycle.confirm(kind, args, verify);
+            } finally {
+              lifecycleWireGuards.delete(opId);
+            }
+          }
           const selection = intakePreviews.get(opId);
           const maintenance = maintenancePreviews.get(opId);
           if (maintenance !== undefined) {
@@ -492,6 +554,27 @@ export async function loginPortal(
         if (!(await readRoles()).some(({ id }) => id === role)) return denied();
         if (configRevision !== revision) return denied();
         return value;
+      },
+      async lifecycle(
+        route: PortalLifecycleRoute,
+        role: string,
+        input: unknown,
+      ) {
+        const page = (await readRoles()).find(({ id }) => id === role);
+        if (!page) return denied();
+        const revision = configRevision;
+        const value = await w
+          .portalLifecycle(page.id, false)
+          .invoke(route, input);
+        const projected =
+          route.action === "candidates" ? value : await projectLinks(value);
+        await verifyLifecycleAccess(page.id, revision);
+        if (isLifecyclePreview(route)) {
+          const { opId } = previewId.parse(value);
+          previews.set(opId, page.id);
+          lifecyclePreviews.set(opId, { kind: route.kind, revision });
+        }
+        return projected;
       },
     };
   } catch (error) {

@@ -7,6 +7,7 @@ import {
 import { z } from "zod";
 import type { ModelTransport } from "../../services/ai/model-gateway.ts";
 import { portalMonthSchema } from "../../services/portal.ts";
+import { portalLifecycleRoute } from "../../services/portal-lifecycle.ts";
 import {
   createServerRuntime,
   isServerConflictError,
@@ -55,6 +56,7 @@ const candidateForm = z.strictObject({
   role: z.string().min(1).max(16),
   input: z.record(z.string(), z.unknown()),
 });
+const lifecycleForm = candidateForm.omit({ month: true });
 
 const emptyForm = z.strictObject({});
 
@@ -86,6 +88,7 @@ const assets = new Map<string, readonly [string, string]>([
     "meridian-home-native",
     "meridian-home-controls",
     "daily-pages",
+    "lifecycle-views",
     "intake-wizard",
     "management-pages",
     "workbench-page",
@@ -271,7 +274,9 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
+    const lifecycle = portalLifecycleRoute(path);
     if (
+      !lifecycle &&
       ![
         "/api/startup",
         "/api/login",
@@ -382,6 +387,23 @@ export async function startServer(options: StartServerOptions) {
     }
 
     const body = await readJsonBody(req);
+
+    if (lifecycle) {
+      const fields = lifecycleForm.safeParse(body);
+      if (!fields.success)
+        return failure(res, 400, "INVALID_INPUT", "生命周期表单参数不合法。");
+      try {
+        return reply(
+          res,
+          200,
+          await runtime.invokeLifecycle(sessionId, lifecycle, fields.data),
+        );
+      } catch (error) {
+        const projected = runtime.projectError(error);
+        if (projected.code === "AUTH_FAILED") clearSessionCookie(res);
+        return businessError(res, projected);
+      }
+    }
 
     if (path === "/api/logout") {
       if (!emptyForm.safeParse(body).success) {

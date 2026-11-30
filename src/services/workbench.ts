@@ -1,6 +1,9 @@
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { createZentaoReadClient } from "../api/client.ts";
+import {
+  createZentaoReadClient,
+  type ZentaoReadConfig,
+} from "../api/client.ts";
 import { sampleMyActivity } from "../api/my.ts";
 import { getStoryDetail } from "../api/story.ts";
 import {
@@ -52,6 +55,8 @@ import {
   type PortalActorScope,
 } from "./portal-story-scope.ts";
 import { RiskService } from "./risk.ts";
+import { createPortalLifecycle } from "./portal-lifecycle.ts";
+import { createZentaoBusinessProvider } from "./providers/zentao-business-provider.ts";
 import { ScheduleService } from "./schedule.ts";
 import { TrackingService } from "./tracking.ts";
 import { createZentaoGateway } from "./zentao-gateway.ts";
@@ -86,6 +91,7 @@ async function assemble(
   runtime: WorkbenchRuntime | undefined,
   verifyIdentity = false,
   optionalTeamConfig = false,
+  clientGuards?: Pick<ZentaoReadConfig, "assertBeforeWrite" | "isRevoked">,
 ) {
   const missing = findMissingEnv(runtime?.env ?? {});
   const password = runtime?.env.ZENTAO_PASSWORD;
@@ -104,6 +110,7 @@ async function assemble(
     logSink,
     env,
     timezone: config.timezone,
+    ...clientGuards,
   });
   // Web 登录必须回读本人身份，不能用已有目录缓存接受新提交的密码。
   const viewer = verifyIdentity ? await getCurrentUser(client) : undefined;
@@ -338,6 +345,23 @@ function assembleFromParts({
   return {
     viewer,
     portalActor,
+    portalLifecycle(
+      role: PortalRole,
+      readOnly: boolean,
+      channel: "gui" | "ai" = "gui",
+    ) {
+      portalActor(role);
+      return createPortalLifecycle({
+        provider: createZentaoBusinessProvider({ client, baseUrl }),
+        store,
+        config: { ...config },
+        clock,
+        channel,
+        role,
+        readOnly,
+        ...(writeCoordinator && { writeCoordinator }),
+      });
+    },
     checkPortalWrite: (opId: string, actor: PortalActorScope, seq?: number) =>
       portalFlow().checkPortalWrite(opId, actor, seq),
     portalReadSources: {
@@ -620,8 +644,9 @@ export type Workbench = Awaited<ReturnType<typeof assemble>>;
 export function openAuthenticatedWorkbench(
   runtime: WorkbenchRuntime,
   optionalTeamConfig = false,
+  clientGuards?: Pick<ZentaoReadConfig, "assertBeforeWrite" | "isRevoked">,
 ) {
-  return assemble(runtime, true, optionalTeamConfig);
+  return assemble(runtime, true, optionalTeamConfig, clientGuards);
 }
 
 export function createWorkbench(runtime?: WorkbenchRuntime) {

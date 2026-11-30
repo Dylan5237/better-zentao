@@ -53,13 +53,22 @@ const writeTools = new Set<string>([
   "reschedule_story",
   "close_stories",
   "set_story_meta",
-  "confirm_operation",
 ]);
 
-/** AI 渠道无条件禁止确认/执行写入（CR-009 §4.3 不变量 2）。 */
-const aiForbiddenTool = "confirm_operation";
-const aiForbiddenMessage =
-  "AI 助手不能代为确认或执行写入，请交由用户人工确认预览。";
+/** MCP 工具与门户内部动作共用渠道、只读约束。 */
+export function assertCapabilityChannel(
+  channel: InvocationChannel,
+  readOnly: boolean,
+  action: "read" | "prepare" | "confirm",
+): void {
+  if (channel === "ai" && action === "confirm")
+    throw new BztError(
+      "PERMISSION_DENIED",
+      "AI 助手不能代为确认或执行写入，请交由用户人工确认预览。",
+    );
+  if (readOnly && action !== "read")
+    throw new BztError("PERMISSION_DENIED", "当前服务处于只读模式。");
+}
 
 type ToolName = keyof typeof allTools & string;
 
@@ -90,11 +99,15 @@ export function createCapabilityRuntime(options: CapabilityRuntimeOptions) {
       if (options.isRevoked?.())
         throw new BztError("AUTH_FAILED", "本次会话已结束。");
       if (!isToolName(tool)) throw new BztError("INVALID_INPUT", "未知工具。");
-      // P0：AI 渠道严禁 confirm_operation（即便 previewAck=true 或 W1）。
-      if (channel === "ai" && tool === aiForbiddenTool)
-        throw new BztError("PERMISSION_DENIED", aiForbiddenMessage);
-      if (principal.readOnly && writeTools.has(tool))
-        throw new BztError("PERMISSION_DENIED", "当前服务处于只读模式。");
+      assertCapabilityChannel(
+        channel,
+        principal.readOnly,
+        tool === "confirm_operation"
+          ? "confirm"
+          : writeTools.has(tool)
+            ? "prepare"
+            : "read",
+      );
       const roles = await currentRoles();
       const granted = roles.find((entry) => entry === role);
       if (granted === undefined)
