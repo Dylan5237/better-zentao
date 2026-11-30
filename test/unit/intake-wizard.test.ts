@@ -51,6 +51,7 @@ class ElementStub {
   disabled = false;
   hidden = false;
   open = false;
+  focused = false;
   className = "";
 
   constructor(readonly tagName: string) {}
@@ -90,6 +91,10 @@ class ElementStub {
 
   contains(child: ElementStub): boolean {
     return this === child || this.children.some((item) => item.contains(child));
+  }
+
+  focus(): void {
+    this.focused = true;
   }
 
   setAttribute(name: string, value: string): void {
@@ -1249,6 +1254,7 @@ describe("CR-009 §12 提需求四步向导", () => {
       (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
     )[0];
     expect(heading?.textContent).toContain("确定产品、模块与计划排期");
+    expect(heading?.focused).toBe(true);
     await selectCandidate(root, "product", "29");
     await selectCandidate(root, "module", "3");
     await vi.advanceTimersByTimeAsync(0);
@@ -1258,7 +1264,9 @@ describe("CR-009 §12 提需求四步向导", () => {
       (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
     );
     expect(
-      nextHeading.some((el) => el.textContent.includes("完善需求内容")),
+      nextHeading.some(
+        (el) => el.textContent.includes("完善需求内容") && el.focused,
+      ),
     ).toBe(true);
   });
 

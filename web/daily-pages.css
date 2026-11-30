@@ -730,6 +730,7 @@
   outline-offset: -2px;
 }
 /* 窄屏下产品/模块等目录控件沿用全局 focus-visible 配色，避免 :focus 去掉轮廓后无可见焦点。 */
+.write-form .bzt-input:focus-visible,
 .intake-candidate-select:focus-visible,
 .intake-candidate-search:focus-visible {
   outline: 2px solid var(--accent);
