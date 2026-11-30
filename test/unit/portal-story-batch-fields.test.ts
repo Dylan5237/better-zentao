@@ -354,13 +354,16 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     expect(chip(root, 72)).toBeTruthy();
     expect(chip(root, 73)).toBeTruthy();
 
-    // 追加 74 后交集不再包含 dev：清退并提示，随后可选择仍合法的人员。
+    // 追加 74 后交集不再包含 dev：保留原值但标记未核验，阻止预检。
     await resultButton(root, "#74").emit("click");
     await settle();
-    expect(control(root, "to").value).toBe("");
-    expect(root.textContent).toContain("原选择在当前需求范围不可用");
+    expect(control(root, "to").value).toBe("dev");
+    expect(root.textContent).toContain("所选对象尚未通过授权目录核验");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
     await resultButton(root, "研发乙").emit("click");
     expect(control(root, "to").value).toBe("dev2");
+    await settle();
 
     await submit(root);
     const input = call.mock.calls[0]?.[1];
@@ -551,7 +554,7 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     await settle();
     await submit(root);
     expect(call).not.toHaveBeenCalled();
-    expect(root.textContent).toContain("接收人未在当前授权目录");
+    expect(root.textContent).toContain("所选对象尚未通过授权目录核验");
 
     await resultButton(root, "研发乙").emit("click");
     await settle();
@@ -695,39 +698,69 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     expect(allTools.close_stories.input.safeParse(input).success).toBe(true);
   });
 
-  it("没有授权目录入口时保持原文本字段与既有契约", async () => {
+  it("没有授权目录时不生成任意编号文本，显示重试与重开指引并阻止预检", async () => {
     const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
-    const root = view("assign_story", call, "DM", "user_demo");
-    expect(control(root, "storyIds").type).toBe("text");
-    expect(control(root, "to").type).toBe("text");
-    control(root, "storyIds").value = "72";
-    control(root, "to").value = "dev";
+    const root = view("assign_story", call, "DM", "user_demo", {
+      storyIds: [72],
+      to: "dev",
+    });
+    await settle();
+    expect(control(root, "storyIds").type).toBe("hidden");
+    expect(control(root, "to").type).toBe("hidden");
+    expect(
+      root.findAll(
+        (element) =>
+          element.tagName === "input" &&
+          element.type === "text" &&
+          ["storyIds", "to"].includes(element.name),
+      ),
+    ).toHaveLength(0);
+    expect(root.textContent).toContain("当前入口无法读取授权目录");
+    expect(root.textContent).toContain("重新打开表单");
+    expect(root.textContent).toContain("重试");
     await submit(root);
-    expect(call).toHaveBeenCalledWith(
-      "assign_story",
-      expect.objectContaining({ storyIds: [72], to: "dev" }),
-    );
+    expect(call).not.toHaveBeenCalled();
+
+    const closeCall = vi
+      .fn<Call>()
+      .mockResolvedValue(prepared("close_stories"));
+    const cleanup = view("close_stories", closeCall, "RM", "user_demo", {
+      mode: "cleanup",
+      cleanup: { classes: ["A"] },
+    });
+    await settle();
+    expect(cleanup.textContent).toContain("当前入口无法读取授权目录");
+    await submit(cleanup);
+    expect(closeCall).not.toHaveBeenCalled();
   });
 
-  it("只为可执行职责展示目录选择器，整行字段保留窄屏与读屏结构", async () => {
-    const call = vi.fn<Call>().mockResolvedValue(prepared("close_stories"));
+  it("正式入口只用授权候选，服务端拒绝时阻止预检并保留整行读屏结构", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
+    const denied = vi.fn(async () => {
+      throw Object.assign(new Error("当前职责无权执行该操作。"), {
+        code: "PERMISSION_DENIED",
+      });
+    });
+    const root = view(
+      "assign_story",
+      call,
+      "RD",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: denied },
+    );
+    await settle();
+    expect(control(root, "storyIds").type).toBe("hidden");
+    expect(root.textContent).toContain("当前职责无权执行该操作");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
+
     const candidates = vi.fn(
       async (_kind: string, input: Record<string, unknown>) =>
         input.kind === "team"
           ? result("team", [{ kind: "team", id: "team-a", name: "前端组" }])
           : result("execution", []),
     );
-    const readonly = view(
-      "assign_story",
-      call,
-      "RD",
-      "user_demo",
-      {},
-      { lifecycleCandidates: candidates },
-    );
-    expect(control(readonly, "storyIds").type).toBe("text");
-    expect(candidates).not.toHaveBeenCalled();
-
     const rm = view(
       "close_stories",
       call,
@@ -745,5 +778,238 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     )!;
     expect(status.getAttribute("aria-live")).toBe("polite");
     expect(status.getAttribute("role")).toBe("status");
+  });
+
+  it("预置需求不在当前页时逐项精确核验，失败可重试后进入预检", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
+    let failExact = true;
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) => {
+        if (input.kind === "story") {
+          const query = String(input.query ?? "");
+          if (query === "72") {
+            if (failExact) throw new Error("核验暂不可用");
+            return result("story", [story(72, "按部门筛选")]);
+          }
+          return result("story", [story(73, "批量导出")]);
+        }
+        return result("person", [person("dev", "研发甲")]);
+      },
+    );
+    const root = view(
+      "assign_story",
+      call,
+      "RM",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    expect(candidates).toHaveBeenCalledWith(
+      "story",
+      expect.objectContaining({ kind: "story", query: "72" }),
+    );
+    expect(root.textContent).toContain("尚未通过授权目录核验");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
+
+    failExact = false;
+    await button(root, "重试").emit("click");
+    await settle();
+    await submit(root);
+    expect(call).toHaveBeenCalledWith(
+      "assign_story",
+      expect.objectContaining({ storyIds: [72], to: "dev" }),
+    );
+  });
+
+  it("目录 partial 时即使已有预置值也不进入预检", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) =>
+        input.kind === "story"
+          ? result("story", [story(73, "批量导出")], {
+              completeness: "partial",
+              gaps: [{ source: "stories:4", reason: "需求目录读取失败" }],
+            })
+          : result("person", []),
+    );
+    const root = view(
+      "assign_story",
+      call,
+      "RM",
+      "user_demo",
+      { storyIds: [72] },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    expect(root.textContent).toContain("需求目录读取失败");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("清理范围失效后保留原执行并阻止静默扩大，显式选择全部才放行", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("close_stories"));
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) => {
+        if (input.kind === "team")
+          return result("team", [
+            { kind: "team", id: "team-a", name: "前端组" },
+            { kind: "team", id: "team-b", name: "后端组" },
+          ]);
+        return result(
+          "execution",
+          input.team === "team-a"
+            ? [{ kind: "execution", id: 315, name: "执行 A" }]
+            : [{ kind: "execution", id: 316, name: "执行 B" }],
+        );
+      },
+    );
+    const root = view(
+      "close_stories",
+      call,
+      "RM",
+      "user_demo",
+      { mode: "cleanup", cleanup: { classes: ["A"] } },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    const team = control(root, "cleanup.scope.team.picker");
+    team.value = "team-a";
+    await team.emit("change");
+    await settle();
+    const execution = control(root, "cleanup.scope.execution.picker");
+    execution.value = "315";
+    await execution.emit("change");
+    await settle();
+    expect(control(root, "cleanup.scope.execution").value).toBe("315");
+
+    team.value = "team-b";
+    await team.emit("change");
+    await settle();
+    expect(control(root, "cleanup.scope.execution").value).toBe("315");
+    expect(root.textContent).toContain("尚未通过授权目录核验");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
+
+    execution.value = "";
+    await execution.emit("change");
+    await settle();
+    await submit(root);
+    const input = call.mock.calls[0]?.[1] as unknown as {
+      cleanup: { scope: { team: string; execution?: string } };
+    };
+    expect(input.cleanup.scope).toEqual({ team: "team-b" });
+    expect(allTools.close_stories.input.safeParse(input).success).toBe(true);
+  });
+
+  it("搜索截断保留已核验选择，依赖变化后的目录故障使旧核验失效", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
+    let failPeople = false;
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) => {
+        if (input.kind === "story")
+          return result(
+            "story",
+            [story(72, "按部门筛选"), story(73, "批量导出")],
+            { truncated: true },
+          );
+        if (failPeople) throw new Error("人员目录暂不可用");
+        return result("person", [person("dev", "研发甲")]);
+      },
+    );
+    const root = view(
+      "assign_story",
+      call,
+      "RM",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    expect(root.textContent).toContain("候选较多");
+    await submit(root);
+    expect(call).toHaveBeenCalledTimes(1);
+
+    failPeople = true;
+    await resultButton(root, "#73").emit("click");
+    await settle();
+    await submit(root);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(root.textContent).toContain("人员目录暂不可用");
+
+    failPeople = false;
+    const retries = root.findAll(
+      (element) =>
+        element.tagName === "button" && element.textContent.trim() === "重试",
+    );
+    await retries.at(-1)!.emit("click");
+    await settle();
+    await submit(root);
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it("多选跨搜索页保留已核验项，不因当前页缺少已选项而清退", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("assign_story"));
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) => {
+        if (input.kind === "story") {
+          const query = String(input.query ?? "");
+          return result(
+            "story",
+            query
+              ? [story(73, "批量导出")]
+              : [story(72, "按部门筛选"), story(73, "批量导出")],
+          );
+        }
+        return result("person", [person("dev", "研发甲")]);
+      },
+    );
+    const root = view(
+      "assign_story",
+      call,
+      "RM",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    const search = control(root, "storyIds.search");
+    search.value = "导出";
+    await search.emit("input");
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    expect(control(root, "storyIds").value).toBe("72");
+    expect(root.textContent).toContain("已选 1 条需求");
+    await submit(root);
+    expect(call).toHaveBeenCalledWith(
+      "assign_story",
+      expect.objectContaining({ storyIds: [72], to: "dev" }),
+    );
+  });
+
+  it("目录 partial 时即使空范围也阻止预检", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("close_stories"));
+    const candidates = vi.fn(
+      async (_kind: string, input: Record<string, unknown>) =>
+        input.kind === "team"
+          ? result("team", [{ kind: "team", id: "team-a", name: "前端组" }], {
+              completeness: "partial",
+              gaps: [{ source: "teams", reason: "团队目录读取失败" }],
+            })
+          : result("execution", []),
+    );
+    const root = view(
+      "close_stories",
+      call,
+      "RM",
+      "user_demo",
+      { mode: "cleanup", cleanup: { classes: ["A"] } },
+      { lifecycleCandidates: candidates },
+    );
+    await settle();
+    expect(root.textContent).toContain("团队目录读取失败");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
   });
 });

@@ -13,7 +13,6 @@
  * 因此表单草稿、AI draftBridge、预检、W2 确认与回执全部沿用现有实现。
  */
 
-const BATCH_ROLES = new Set(["DM", "DS", "RM"]);
 const BATCH_TOOLS = new Set(["assign_story", "close_stories"]);
 const MAX_IDS = 100;
 const searchDelayMs = 200;
@@ -146,7 +145,6 @@ export function createDirectoryPicker({
   let query = "";
   let busy = false;
   let error = "";
-  let incomplete = false;
   let gaps = [];
   let truncated = false;
   let notice = "";
@@ -155,12 +153,88 @@ export function createDirectoryPicker({
   let locked = false;
   let timer;
   let lastEmitted = "";
+  let verified = new Set();
+  let verifying = false;
+  let verifySeq = 0;
+  let wasHidden = false;
 
   const value = () => control.value.trim();
   const selectedId = () => (selected[0] ? idOf(selected[0]) : "");
   const currentSignature = () =>
     typeof signature === "function" ? String(signature() ?? "") : "";
   const ready = () => (typeof when === "function" ? when() : true);
+
+  function labelsOf(item) {
+    return [item.account, item.realname, item.name, item.path, item.title]
+      .filter((entry) => entry !== undefined && entry !== null && entry !== "")
+      .map(String);
+  }
+
+  function selectedValues() {
+    if (multiple) return idsOf(control.value).map(String);
+    const current = value();
+    return current ? [current] : [];
+  }
+
+  function matchVerified(entries, wanted) {
+    const byId = entries.find((item) => idOf(item) === wanted);
+    if (byId) return byId;
+    const byLabel = entries.filter((item) => labelsOf(item).includes(wanted));
+    return byLabel.length === 1 ? byLabel[0] : undefined;
+  }
+
+  // 预置或 AI 填入的 ID/账号可能不在当前搜索页；逐项精确查询服务端授权目录，
+  // 只有完整回读且唯一命中的值才进入 verified，绝不按文本直接放行。
+  async function verifySelection() {
+    if (locked || !ready() || busy || error || gaps.length) return;
+    const signatureNow = currentSignature();
+    const wanted = selectedValues().filter((entry) => !verified.has(entry));
+    if (!wanted.length) return;
+    const run = ++verifySeq;
+    verifying = true;
+    render();
+    try {
+      for (const wantedValue of wanted) {
+        if (run !== verifySeq || currentSignature() !== signatureNow) return;
+        try {
+          const result = await loadDirectory({
+            query: wantedValue,
+            signature: signatureNow,
+          });
+          if (run !== verifySeq || currentSignature() !== signatureNow) return;
+          if (
+            !result?.ok ||
+            result.completeness !== "complete" ||
+            (Array.isArray(result.gaps) && result.gaps.length)
+          )
+            continue;
+          const match = matchVerified(
+            Array.isArray(result.items) ? result.items : [],
+            wantedValue,
+          );
+          if (!match) continue;
+          const key = idOf(match);
+          known.set(key, match);
+          verified.add(key);
+          if (!multiple) {
+            selected = [match];
+            external = "";
+            if (value() !== key) {
+              control.value = key;
+              lastEmitted = key;
+            }
+          }
+        } catch {
+          // 保持未核验状态并阻止预检，等待重试或人工重新选择。
+        }
+      }
+    } finally {
+      if (run === verifySeq) {
+        verifying = false;
+        render();
+      }
+    }
+  }
 
   function setStateFromValue() {
     if (multiple) {
@@ -204,7 +278,6 @@ export function createDirectoryPicker({
     if (typeof Event !== "function") return;
     control.dispatchEvent?.(new Event("change", { bubbles: true }));
   }
-
   function commit(next, item, source = "picker") {
     lastEmitted = next;
     control.value = next;
@@ -226,20 +299,17 @@ export function createDirectoryPicker({
     const id = idOf(item);
     if (multiple) {
       const ids = idsOf(control.value);
-      const next = ids.includes(Number(id))
-        ? ids.filter((entry) => String(entry) !== id)
-        : [...ids, Number(id)];
+      const selecting = !ids.includes(Number(id));
+      const next = selecting
+        ? [...ids, Number(id)]
+        : ids.filter((entry) => String(entry) !== id);
       known.set(id, item);
+      if (selecting && !error && !gaps.length) verified.add(id);
       commit(idsText(next));
     } else {
+      if (!error && !gaps.length) verified.add(id);
       commit(id, item);
     }
-  }
-
-  function clear(noticeText = "") {
-    commit("", undefined);
-    notice = noticeText;
-    render();
   }
 
   async function load(nextQuery = query) {
@@ -259,7 +329,6 @@ export function createDirectoryPicker({
         throw new Error(result?.message || "未取得授权目录。");
       items = Array.isArray(result.items) ? result.items : [];
       truncated = Boolean(result.truncated);
-      incomplete = result.completeness !== "complete" || truncated;
       gaps = (Array.isArray(result.gaps) ? result.gaps : [])
         .map((gap) => gap?.reason || gap?.source)
         .filter(Boolean);
@@ -270,22 +339,23 @@ export function createDirectoryPicker({
       loadedSignature = signatureNow;
       if (knownSignature !== signatureNow) {
         known = new Map();
+        verified = new Set();
+        verifySeq += 1;
+        verifying = false;
         knownSignature = signatureNow;
       }
-      for (const item of items) known.set(idOf(item), item);
-      reconcile();
-      // 需求改选或首次载入交集后，不在完整交集内的接收人一律清退并明确提示；
-      // 同签名下 AI 预填的待核对值保留，提交时由 issue() 拦截。
-      if (!multiple && query === "" && !incomplete) {
-        const prev = value();
-        if (prev && !known.has(prev))
-          clear("原选择在当前需求范围不可用，请重新选择。");
+      // 每次完整重读都以本次页面重新建立核验集合；搜索页不重置已确认项。
+      if (query === "") verified = new Set();
+      for (const item of items) {
+        known.set(idOf(item), item);
+        // 截断只是数量提示；只有没有 gaps 的完整来源才可作为核验依据。
+        if (!error && !gaps.length) verified.add(idOf(item));
       }
+      reconcile();
     } catch (failure) {
       if (run !== seq) return;
       items = [];
       error = failure?.message || "候选目录暂不可用";
-      incomplete = false;
       gaps = [];
       if (currentSignature() !== signatureNow) refreshAgain = true;
       else loadedSignature = signatureNow;
@@ -294,6 +364,7 @@ export function createDirectoryPicker({
         busy = false;
         render();
         if (refreshAgain) void load(query);
+        else if (query === "" && !error && !gaps.length) void verifySelection();
       }
     }
   }
@@ -333,38 +404,46 @@ export function createDirectoryPicker({
 
   function refresh() {
     setStateFromValue();
+    const signatureNow = currentSignature();
+    if (knownSignature !== undefined && signatureNow !== knownSignature) {
+      // 依赖变化：旧核验立即作废，但已选值保留；由精确查询重新核验或阻止预检。
+      verified = new Set();
+      verifySeq += 1;
+      verifying = false;
+    }
     if (wrapper.hidden) {
+      wasHidden = true;
       render();
       return;
     }
+    if (wasHidden) {
+      // 字段重新可见时重新读取目录，避免沿用切换前已过期的核验结果。
+      wasHidden = false;
+      loadedSignature = undefined;
+      verified = new Set();
+      verifySeq += 1;
+      verifying = false;
+    }
     if (!ready()) {
-      if (!multiple && (selected.length || external)) {
+      if (spec.required && (selected.length || external)) {
         selected = [];
         external = "";
         lastEmitted = "";
         control.value = "";
         loadedSignature = "";
+        verified = new Set();
       }
       notice = "";
       render();
       return;
     }
-    const signatureNow = currentSignature();
     const signatureChanged = signatureNow !== loadedSignature;
     if (!busy && signatureChanged) {
-      if (!multiple) {
-        if (signatureNow || loadedSignature === undefined) {
-          void load("");
-        } else {
-          selected = [];
-          external = "";
-          loadedSignature = signatureNow;
-        }
-      } else if (loadedSignature === undefined) {
-        void load("");
-      }
+      void load("");
     } else if (!busy && loadedSignature === undefined) {
       void load("");
+    } else if (!busy && !verifying && query === "" && !error && !gaps.length) {
+      void verifySelection();
     }
     render();
   }
@@ -372,7 +451,8 @@ export function createDirectoryPicker({
   function render() {
     const hidden = wrapper.hidden;
     const disabled = locked || hidden || !ready();
-    wrapper.setAttribute?.("aria-busy", String(busy));
+    if (busy) wrapper.setAttribute?.("aria-busy", "true");
+    else wrapper.removeAttribute?.("aria-busy");
     if (search) search.disabled = disabled;
     if (picker) {
       const selectedValue = picker.value || selectedId() || value();
@@ -476,7 +556,8 @@ export function createDirectoryPicker({
           : "";
       if (text) chips.append(make("span", text, "readonly-muted-note"));
     }
-    retry.hidden = hidden || !(error || incomplete);
+    const unverified = selectedValues().filter((entry) => !verified.has(entry));
+    retry.hidden = hidden || !(error || gaps.length || unverified.length);
     retry.disabled = disabled;
     const selectedLabel = multiple
       ? selected.length
@@ -491,43 +572,65 @@ export function createDirectoryPicker({
       ? ""
       : busy
         ? "正在读取候选…"
-        : error
-          ? `候选目录读取失败：${error}`
-          : incomplete
-            ? `候选目录不完整${gaps.length ? "：" + gaps.join("、") : ""}，请重试。`
-            : truncated
-              ? "候选较多，请输入关键词缩小范围。"
-              : notice
-                ? notice
-                : selectedLabel || emptyHint;
+        : verifying
+          ? "正在核验所选对象…"
+          : error
+            ? `候选目录读取失败：${error}`
+            : gaps.length
+              ? `候选目录不完整：${gaps.join("、")}，请重试。`
+              : unverified.length
+                ? multiple
+                  ? `有 ${unverified.length} 条所选需求尚未通过授权目录核验，请重试或重新选择。`
+                  : "所选对象尚未通过授权目录核验，请重试或重新选择。"
+                : truncated
+                  ? "候选较多，请输入关键词缩小范围。"
+                  : notice
+                    ? notice
+                    : selectedLabel || emptyHint;
   }
 
   function issue() {
-    if (!spec.required) return;
     if (!ready())
-      return fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name);
+      return spec.required
+        ? fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name)
+        : undefined;
     if (busy) return fieldFailure("正在核对候选，请稍候。", spec.name);
+    if (verifying) return fieldFailure("正在核验所选对象，请稍候。", spec.name);
+    if (error) return fieldFailure(error, spec.name);
+    if (gaps.length)
+      return fieldFailure(
+        `候选目录不完整：${gaps.join("、")}，请重试后再提交。`,
+        spec.name,
+      );
     if (multiple) {
-      if (!idsOf(control.value).length)
-        return fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name);
+      const values = selectedValues();
+      if (!values.length)
+        return spec.required
+          ? fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name)
+          : undefined;
+      if (values.some((entry) => !verified.has(entry)))
+        return fieldFailure(
+          "所选需求尚未全部通过授权目录核验，请重试或重新选择。",
+          spec.name,
+        );
       return;
     }
-    if (!value())
-      return fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name);
-    if (external)
-      return fieldFailure("接收人未在当前授权目录中，请重新选择。", spec.name);
-    if (error) return fieldFailure(error, spec.name);
-    if (incomplete || truncated)
-      return fieldFailure("候选目录不完整，请重试或重新选择。", spec.name);
-    if (!selected[0])
+    const current = value();
+    if (!current)
+      return spec.required
+        ? fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name)
+        : undefined;
+    if (!verified.has(current))
       return fieldFailure(
-        requiredHint || `请从授权目录选择${spec.label}。`,
+        "所选对象未通过授权目录核验，请重试或重新选择。",
         spec.name,
       );
   }
 
   retry.addEventListener("click", () => {
-    if (!locked) void load(query);
+    if (locked) return;
+    if (!error && !gaps.length) void verifySelection();
+    else void load(query);
   });
   if (search) {
     search.addEventListener("keydown", (event) => {
@@ -556,8 +659,14 @@ export function createDirectoryPicker({
         commit("", undefined);
         return;
       }
-      const item = items.find((entry) => idOf(entry) === next) ??
-        known.get(next) ?? { id: next, name: next };
+      const item =
+        items.find((entry) => idOf(entry) === next) ?? known.get(next);
+      if (!item) {
+        commit(next, undefined);
+        void verifySelection();
+        return;
+      }
+      if (!error && !gaps.length) verified.add(idOf(item));
       commit(next, item);
     });
   }
@@ -575,6 +684,7 @@ export function createDirectoryPicker({
     reset() {
       clearTimeout(timer);
       seq += 1;
+      verifySeq += 1;
       items = [];
       known = new Map();
       knownSignature = undefined;
@@ -583,12 +693,14 @@ export function createDirectoryPicker({
       query = "";
       busy = false;
       error = "";
-      incomplete = false;
       gaps = [];
       truncated = false;
       notice = "";
       loadedSignature = undefined;
       lastEmitted = "";
+      verified = new Set();
+      verifying = false;
+      wasHidden = false;
       control.value = "";
       if (search) search.value = "";
       if (picker) picker.value = "";
@@ -596,27 +708,32 @@ export function createDirectoryPicker({
     },
     value,
     verified() {
+      const values = selectedValues();
       return (
         !busy &&
+        !verifying &&
         !error &&
-        !incomplete &&
-        !truncated &&
-        Boolean(selected[0]) &&
-        currentSignature() === loadedSignature
+        !gaps.length &&
+        values.length > 0 &&
+        values.every((entry) => verified.has(entry))
       );
     },
   };
 }
 
-export function buildStoryBatchFields({ make, tool, role, options, mode }) {
+export function buildStoryBatchFields({ make, tool, options, mode }) {
   if (!BATCH_TOOLS.has(tool)) return;
-  if (!BATCH_ROLES.has(role)) return;
-  if (typeof options?.lifecycleCandidates !== "function") return;
 
   const pickers = new Map();
   const modeValue = () =>
     typeof mode === "function" ? String(mode() ?? "story") : "story";
-  const request = (input) => options.lifecycleCandidates("story", input);
+  const request = (input) => {
+    if (typeof options?.lifecycleCandidates !== "function")
+      throw new Error(
+        "当前入口无法读取授权目录，请重试；若仍失败，请从正式入口重新打开表单。",
+      );
+    return options.lifecycleCandidates("story", input);
+  };
   const storyValue = () => {
     const story = pickers.get("storyIds");
     return story ? idsOf(story.control.value) : [];
@@ -745,20 +862,23 @@ export function buildStoryBatchFields({ make, tool, role, options, mode }) {
       for (const picker of pickers.values()) picker.reset();
     },
     issue() {
-      if (tool === "close_stories" && modeValue() === "cleanup") return;
+      if (tool === "close_stories" && modeValue() === "cleanup") {
+        for (const name of ["cleanup.scope.team", "cleanup.scope.execution"]) {
+          const picker = pickers.get(name);
+          if (!picker || picker.wrapper.hidden) continue;
+          const issue = picker.issue();
+          if (issue) return issue;
+        }
+        return;
+      }
       const story = pickers.get("storyIds");
-      if (story) {
+      if (story && !story.wrapper.hidden) {
         const issue = story.issue();
         if (issue) return issue;
       }
       if (tool === "assign_story") {
-        if (!storyValue().length) return;
         const person = pickers.get("to");
-        if (!person) return;
-        const issue = person.issue();
-        if (issue) return issue;
-        if (!person.verified())
-          return fieldFailure("接收人未在当前授权目录中，请重新选择。", "to");
+        if (person && !person.wrapper.hidden) return person.issue();
       }
     },
   };

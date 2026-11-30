@@ -26,7 +26,6 @@ export function buildLegacyWorkflowFields({
 }) {
   const handoff = tool === "handoff_story";
   if (!handoff && tool !== "decompose_stories") return;
-  if (typeof options?.lifecycleCandidates !== "function") return;
 
   const fields = new Map();
   const value = (name) => fields.get(name)?.control.value.trim() ?? "";
@@ -45,6 +44,10 @@ export function buildLegacyWorkflowFields({
   let locked = false;
 
   function request(kind, query, params) {
+    if (typeof options?.lifecycleCandidates !== "function")
+      throw new Error(
+        "当前入口无法读取授权目录，请重试；若仍失败，请从正式入口重新打开表单。",
+      );
     return options.lifecycleCandidates("story", {
       operation: tool,
       ...(handoff
@@ -195,14 +198,10 @@ export function buildLegacyWorkflowFields({
         return Object.assign(new Error("请在父任务详情查看子任务操作。"), {
           fieldName: "taskId",
         });
-      for (const [name, picker] of fields) {
+      for (const picker of fields.values()) {
         if (picker.wrapper.hidden || !picker.issue) continue;
         const issue = picker.issue();
         if (issue) return issue;
-        if (name !== "storyIds" && picker.value?.() && !picker.verified?.())
-          return Object.assign(new Error("请从当前授权目录选择有效对象。"), {
-            fieldName: name,
-          });
       }
     },
     subtaskMode,
