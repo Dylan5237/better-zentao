@@ -336,9 +336,6 @@ function recoveryReservations(rows: unknown[], reference: string) {
     return [{ ...entry, ids: [...ids] }];
   });
 }
-const ledgerRelationKey = z
-  .string()
-  .regex(/^(?:story|requirement|epic):[1-9]\d*$/u);
 const ledgerLink = z.object({
   event: z.literal("requirement-link-before"),
   storyId: localId,
