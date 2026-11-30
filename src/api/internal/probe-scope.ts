@@ -7,10 +7,7 @@ import {
   probeProjectViewDto,
 } from "../../core/dto/execution.ts";
 import { walkProductPlans } from "../../core/dto/plan.ts";
-import {
-  requirementDetailDtoFor,
-  storySummaryDtoFor,
-} from "../../core/dto/story.ts";
+import { requirementDetailDtoFor } from "../../core/dto/story.ts";
 import { BztError } from "../../core/errors.ts";
 import type { ZentaoReadClient } from "../client.ts";
 import { listProductPlans } from "../plan.ts";
@@ -23,6 +20,14 @@ import { paginate } from "./paginate.ts";
 import { getReadClient } from "./read-client.ts";
 import { pageSchema } from "./read-page.ts";
 import { readStoryDetail } from "./story-response.ts";
+
+export const ISSUE_12_PROBE_SCOPE = Object.freeze({
+  module: 564,
+  plan: 771,
+  project: 314,
+  execution: 315,
+  requirement: 4878,
+});
 
 export function probeDenied(): BztError {
   return new BztError("PERMISSION_DENIED", "探查请求超出已确认的 #29 范围。");
@@ -171,7 +176,7 @@ export async function assertProbeStoryOwnership(
   baseUrl: URL,
   id: number,
   expected?: ProbeStoryIdentity,
-): Promise<void> {
+) {
   if (!client || getReadClient(client).baseUrl !== baseUrl.href) {
     throw probeDenied();
   }
@@ -186,6 +191,7 @@ export async function assertProbeStoryOwnership(
   ) {
     throw probeDenied();
   }
+  return story;
 }
 
 function assertProbeProducts(products: readonly number[]): void {
@@ -215,7 +221,10 @@ async function readScopePage<T>(
   return items;
 }
 
-export async function readProbeExecutions(client: ZentaoReadClient) {
+export async function readProbeExecutions(
+  client: ZentaoReadClient,
+  issue12 = false,
+) {
   const projects = await readScopePage(
     client,
     {
@@ -227,6 +236,7 @@ export async function readProbeExecutions(client: ZentaoReadClient) {
   const executions: { id: number; project: number }[] = [];
   const { http } = getReadClient(client);
   for (const project of projects) {
+    if (issue12 && project.id !== ISSUE_12_PROBE_SCOPE.project) continue;
     if (project.products !== undefined) assertProbeProducts(project.products);
     if (project.multiple === false || !isOpen(project)) continue;
     let verifiedProducts = project.products;
@@ -257,6 +267,7 @@ export async function readProbeExecutions(client: ZentaoReadClient) {
       pageSchema("executions", probeExecutionDto),
     );
     for (const row of rows) {
+      if (issue12 && row.id !== ISSUE_12_PROBE_SCOPE.execution) continue;
       if (row.products !== undefined) assertProbeProducts(row.products);
       if (row.project !== project.id) throw probeDenied();
       if (!isOpen(row)) continue;
@@ -298,6 +309,7 @@ export async function readProbeRequirementDetail(
   client: ZentaoReadClient,
   id: number,
 ) {
+  if (id !== ISSUE_12_PROBE_SCOPE.requirement) throw probeDenied();
   const { http, timezone } = getReadClient(client);
   const detail = await http.read(
     {
@@ -318,34 +330,6 @@ export async function readProbeRequirementDetail(
   return detail;
 }
 
-export async function readProbeRequirement(
-  client: ZentaoReadClient,
-  id: number,
-) {
-  return (await readProbeRequirementDetail(client, id)).story;
-}
-
-export async function findProbeRequirement(client: ZentaoReadClient) {
-  const { timezone } = getReadClient(client);
-  const rows = storySummaryDtoFor(timezone);
-  const requirements = await readScopePage(
-    client,
-    {
-      pathTemplate: "/api.php/v2/product/browse",
-      query: { productID: PROBE_PRODUCT_ID, storyType: "requirement" },
-    },
-    z.union([pageSchema("stories", rows), pageSchema("requirements", rows)]),
-    "v2",
-  );
-  const available = requirements.find(
-    ({ type, status, deleted }) =>
-      type === "requirement" && status !== "closed" && !deleted,
-  );
-  if (available === undefined) return undefined;
-  if (available.product !== PROBE_PRODUCT_ID) throw probeDenied();
-  return (await readProbeRequirement(client, available.id)).id;
-}
-
 export async function readProbeStoryLinks(
   client: ZentaoReadClient,
   id: number,
@@ -359,11 +343,16 @@ export async function readProbeStoryLinks(
   const { story, relations } = detail;
   if (story.id !== id || story.product !== PROBE_PRODUCT_ID || story.deleted)
     throw probeDenied();
+  const links =
+    linkedType === "story" ? story.linkStories : story.linkRequirements;
+  if (
+    (type === "requirement" || linkedType === "requirement") &&
+    links === undefined
+  )
+    throw invalidOwnership();
   return [
     ...new Set([
-      ...(linkedType === "story"
-        ? (story.linkStories ?? [])
-        : (story.linkRequirements ?? [])),
+      ...(links ?? []),
       ...relations
         .filter(
           (ref) =>

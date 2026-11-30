@@ -1,13 +1,21 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import { getCapability } from "../api/capabilities.ts";
 import { createZentaoReadClient } from "../api/client.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { getCurrentUser, getInstanceConfig } from "../api/org.ts";
-import { createProbeWriteSession } from "../api/probe-write.ts";
+import {
+  createProbeWriteSession,
+  ISSUE_12_PROBE_SCOPE,
+  isManualProbeAction,
+  parseManualProbeRequest,
+} from "../api/probe-write.ts";
 import type {
+  ManualProbeAction,
   ProbeDraft,
+  ProbeManualPreview,
   ProbeRequest,
   ProbeWriteResponse,
   ProbeWriteScope,
@@ -18,7 +26,7 @@ import {
   listProductStories,
 } from "../api/story.ts";
 import { listExecutionTasks } from "../api/task.ts";
-import { formatLocalDate } from "../core/calendar.ts";
+import { formatLocalDate, parseZentaoDateTime } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import { loadConfig, PROBE_PRODUCT_ID } from "../core/config.ts";
 import type { ConfigEnv } from "../core/config.ts";
@@ -36,7 +44,6 @@ import type { StoryRoleTagFormat } from "../domain/story-html-spec.ts";
 const storyCandidates = [
   "story.edit.fields",
   "story.change",
-  "story.review",
   "story.reopen",
 ] as const;
 const taskCandidates = [
@@ -49,7 +56,6 @@ const taskCandidates = [
   "task.cancel",
   "task.activate",
   "task.comment",
-  "task.recordEffort",
 ] as const;
 type StoryCandidate = (typeof storyCandidates)[number];
 type TaskCandidate = (typeof taskCandidates)[number];
@@ -77,7 +83,9 @@ type Probe =
   | ExecutionProbe
   | StoryCandidate
   | TaskCandidate
-  | (typeof relationProbes)[number];
+  | ManualProbeAction
+  | (typeof relationProbes)[number]
+  | "requirement.unlinkStory";
 type IdRequest = Extract<ProbeRequest, { action: StoryProbe; id: number }>;
 type Session = Awaited<ReturnType<typeof createProbeWriteSession>>;
 
@@ -90,6 +98,10 @@ type WriteCli = {
   readonly assignee?: string;
   readonly visibleTag?: boolean;
   readonly out?: string;
+  readonly issue12?: boolean;
+  readonly requirement?: string;
+  readonly manualFacts?: boolean;
+  readonly dryRun?: boolean;
 };
 type CleanupCli = {
   readonly action: "cleanup";
@@ -104,6 +116,15 @@ interface ProbeOptions {
   readonly clock: Clock;
   readonly logSink: (line: string) => void;
   readonly cli: WriteCli | CleanupCli;
+  readonly manual?: ManualProbeInput;
+}
+
+export interface ManualProbeInput {
+  read(
+    action: ManualProbeAction,
+    id: number,
+  ): Promise<Readonly<Record<string, string | number>> | undefined>;
+  confirm(preview: ProbeManualPreview): Promise<boolean>;
 }
 
 interface Attempt {
@@ -113,6 +134,7 @@ interface Attempt {
   readonly httpStatus?: number;
   readonly storyId?: number;
   readonly taskId?: number;
+  readonly requirementId?: number;
   readonly skipped?: boolean;
   readonly fields?: readonly string[];
   readonly readback?: { htmlStructure: boolean; roleTag: boolean };
@@ -129,6 +151,15 @@ interface ProbeReport {
   readonly fixtureCount?: number;
   readonly error?: string;
   readonly invalidArgs?: boolean;
+  readonly preview?: {
+    readonly version: string;
+    readonly alreadyRecorded: boolean;
+    readonly limits: { stories: number; tasks: number };
+    readonly plannedAtMost: { stories: number; tasks: number };
+    readonly requirementId?: number;
+    readonly manualFacts: boolean;
+    readonly recovery?: Awaited<ReturnType<typeof inspectIssue12Ledger>>;
+  };
 }
 
 function emptyReport(error: string, invalidArgs = false): ProbeReport {
@@ -143,6 +174,7 @@ function emptyReport(error: string, invalidArgs = false): ProbeReport {
 }
 
 function supportedProbe(value: string | undefined): Probe | undefined {
+  if (value !== undefined && isManualProbeAction(value)) return value;
   return [
     ...storyProbes,
     ...executionProbes,
@@ -150,6 +182,255 @@ function supportedProbe(value: string | undefined): Probe | undefined {
     ...storyCandidates,
     ...taskCandidates,
   ].find((probe) => probe === value);
+}
+
+function journalPath(homeDir: string): string {
+  return join(homeDir, ".better-zentao", "probe-issue-12.jsonl");
+}
+
+function ledgerExists(path: string): Promise<boolean> {
+  return access(path).then(
+    () => true,
+    (error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT")
+        return false;
+      throw error;
+    },
+  );
+}
+
+async function beginIssue12Ledger(
+  homeDir: string,
+  reference: string,
+  startedAt: number,
+  identityHash: string,
+) {
+  await mkdir(join(homeDir, ".better-zentao"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  // 独占创建和刷盘早于每一笔远程写。关闭或结果不明均不会释放本轮名额。
+  const file = await open(journalPath(homeDir), "wx", 0o600);
+  const counts = { story: 0, task: 0 };
+  let writeFailed = false;
+  const append = async (entry: Record<string, unknown>) => {
+    try {
+      await file.appendFile(JSON.stringify(entry) + "\n", "utf8");
+      await file.sync();
+    } catch (error) {
+      writeFailed = true;
+      throw error;
+    }
+  };
+  try {
+    await append({
+      event: "begin",
+      reference,
+      startedAt,
+      identityHash,
+      productId: PROBE_PRODUCT_ID,
+      ...ISSUE_12_PROBE_SCOPE,
+    });
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+  return {
+    append,
+    async reserve(
+      kind: "story" | "task",
+      name: string,
+      target: { parent?: number; storyId?: number } = {},
+    ) {
+      if (writeFailed || counts[kind] >= (kind === "story" ? 4 : 6))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "Issue #12 本轮创建配额已用尽。",
+        );
+      counts[kind]++;
+      await append({ event: "reserve", kind, name, ...target });
+    },
+    close: () => file.close(),
+  };
+}
+
+const localId = z.int().positive();
+const ledgerHeader = z.object({
+  event: z.literal("begin"),
+  reference: z.uuid(),
+  identityHash: z.string(),
+});
+const ledgerReservation = z.object({
+  event: z.literal("reserve"),
+  kind: z.enum(["story", "task"]),
+  name: z.string().max(300),
+  storyId: localId.optional(),
+  parent: localId.optional(),
+});
+const ledgerLink = z.object({
+  event: z.literal("requirement-link-before"),
+  storyId: localId,
+  requirementId: z.literal(ISSUE_12_PROBE_SCOPE.requirement),
+  forward: z.array(localId),
+  reverse: z.array(localId),
+});
+
+async function inspectIssue12Ledger(
+  homeDir: string,
+  identityHash: string,
+  account: string,
+  client: ZentaoReadClient,
+  session: Session,
+) {
+  const raw = await readFile(journalPath(homeDir), "utf8");
+  if (raw.length > 1_000_000)
+    throw new BztError("INVALID_INPUT", "专项台账异常，请人工核对原始回执。");
+  const rows: unknown[] = raw
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        const parsed: unknown = JSON.parse(line);
+        return parsed;
+      } catch {
+        return null;
+      }
+    });
+  const header = ledgerHeader.safeParse(rows[0]);
+  if (!header.success || header.data.identityHash !== identityHash)
+    throw new BztError(
+      "PERMISSION_DENIED",
+      "请使用原专项探查实例和账号查看台账。",
+    );
+  const { reference } = header.data;
+  const reservations = rows.flatMap((row) => {
+    const parsed = ledgerReservation.safeParse(row);
+    return parsed.success && parsed.data.name.includes(reference)
+      ? [parsed.data]
+      : [];
+  });
+  const [stories, tasks] = await Promise.all([
+    reservations.some(({ kind }) => kind === "story")
+      ? listProductStories(client, PROBE_PRODUCT_ID).catch(() => undefined)
+      : undefined,
+    reservations.some(({ kind }) => kind === "task")
+      ? listExecutionTasks(client, ISSUE_12_PROBE_SCOPE.execution).catch(
+          () => undefined,
+        )
+      : undefined,
+  ]);
+  const objects = [];
+  for (const { kind, name, storyId, parent } of reservations) {
+    const matchName = (actual: string) =>
+      actual === name || actual === `${name} 字段探查`;
+    const storyMatches = (
+      story: Pick<
+        StoryDetail,
+        "title" | "openedBy" | "product" | "module" | "deleted"
+      >,
+    ) =>
+      matchName(story.title) &&
+      story.openedBy === account &&
+      story.product === PROBE_PRODUCT_ID &&
+      story.module === ISSUE_12_PROBE_SCOPE.module &&
+      !story.deleted;
+    const taskMatches = (
+      task: Pick<
+        Task,
+        | "name"
+        | "openedBy"
+        | "execution"
+        | "module"
+        | "story"
+        | "parent"
+        | "deleted"
+        | "project"
+        | "product"
+      >,
+    ) =>
+      matchName(task.name) &&
+      task.openedBy === account &&
+      task.execution === ISSUE_12_PROBE_SCOPE.execution &&
+      task.module === ISSUE_12_PROBE_SCOPE.module &&
+      task.story === storyId &&
+      task.parent === (parent ?? null) &&
+      !task.deleted &&
+      (task.project == null || task.project === ISSUE_12_PROBE_SCOPE.project) &&
+      (task.product == null || task.product === PROBE_PRODUCT_ID);
+    const listed =
+      kind === "story"
+        ? stories?.truncated === false
+          ? stories.items.filter(storyMatches)
+          : []
+        : tasks?.truncated === false
+          ? tasks.items.filter(taskMatches)
+          : [];
+    const id = listed.length === 1 ? listed[0]?.id : undefined;
+    let status: string | undefined;
+    if (id !== undefined && kind === "story") {
+      const current = await ownedStory(client, id).catch(() => undefined);
+      if (current && storyMatches(current)) status = current.status;
+    } else if (id !== undefined && kind === "task") {
+      const current = await session.readTask(id).catch(() => undefined);
+      if (current && taskMatches(current)) status = current.status;
+    }
+    objects.push(
+      status === undefined
+        ? { kind, name, status: "unknown" }
+        : { kind, id, status },
+    );
+  }
+  const links = [];
+  for (const row of rows) {
+    const parsed = ledgerLink.safeParse(row);
+    if (!parsed.success) continue;
+    const { storyId, requirementId, forward, reverse } = parsed.data;
+    const target = { storyId, requirementId };
+    if (
+      !objects.some(
+        (entry) => entry.kind === "story" && entry.id === storyId,
+      ) ||
+      forward.includes(storyId) ||
+      reverse.includes(requirementId)
+    ) {
+      links.push({ ...target, status: "unknown" });
+      continue;
+    }
+    try {
+      const [actualForward, actualReverse] = await Promise.all([
+        session.readStoryLinks(requirementId, "requirement"),
+        session.readStoryLinks(storyId, "story", "requirement"),
+      ]);
+      const intact =
+        forward.every((id) => actualForward.includes(id)) &&
+        reverse.every((id) => actualReverse.includes(id));
+      const fromRequirement = actualForward.includes(storyId);
+      const fromStory = actualReverse.includes(requirementId);
+      links.push({
+        ...target,
+        fromRequirement,
+        fromStory,
+        status:
+          !intact || fromRequirement !== fromStory
+            ? "unknown"
+            : fromRequirement
+              ? "linked"
+              : "absent",
+      });
+    } catch {
+      links.push({ ...target, status: "unknown" });
+    }
+  }
+  const finalized = rows.some(
+    (row) => z.object({ event: z.literal("result") }).safeParse(row).success,
+  );
+  return {
+    reference,
+    finalized,
+    incomplete: !finalized || rows.includes(null),
+    objects,
+    links,
+  };
 }
 
 function validPath(input?: string): boolean {
@@ -287,6 +568,7 @@ async function createDraft(
 ): Promise<Attempt> {
   let response: ProbeWriteResponse;
   try {
+    await state.ledger?.reserve("story", body.title);
     response = await state.session.send({
       action: "story.create",
       productId: PROBE_PRODUCT_ID,
@@ -365,6 +647,7 @@ interface ProbeRun {
   readonly tasks: Map<number, TaskIdentity>;
   readonly timezone: string;
   readonly cleanup: Attempt[];
+  readonly ledger?: Awaited<ReturnType<typeof beginIssue12Ledger>>;
   readonly recordFixture: (
     capability: Probe | "task.cancel",
     id: number,
@@ -544,7 +827,9 @@ async function probeAction(
     }
     case "story.edit": {
       const keywords = "WP-05-" + reference;
-      const plan = state.session.scope?.openPlanIds[0];
+      const plan = state.ledger
+        ? ISSUE_12_PROBE_SCOPE.plan
+        : state.session.scope?.openPlanIds[0];
       const results = await probeExisting(
         state,
         [
@@ -650,8 +935,7 @@ async function probeRelation(
   request: Extract<
     ProbeRequest,
     {
-      action:
-        "story.linkExecution" | "story.linkStory" | "requirement.linkStory";
+      action: "story.linkExecution" | "story.linkStory";
     }
   >,
   readback: () => Promise<boolean | undefined>,
@@ -736,6 +1020,7 @@ async function probeTask(
   };
   let response: ProbeWriteResponse;
   try {
+    await state.ledger?.reserve("task", fields.name, { storyId, parent });
     const target = {
       action: capability,
       productId: PROBE_PRODUCT_ID,
@@ -875,6 +1160,7 @@ async function closeTask(
     }
     const response = await state.session.send({
       action: "task.close",
+      ...(state.ledger === undefined ? {} : { candidate: "v2" as const }),
       productId: PROBE_PRODUCT_ID,
       id,
       body: {},
@@ -895,6 +1181,8 @@ async function closeTask(
       return { ...report, status: "confirmed" };
     }
     if (
+      state.ledger === undefined &&
+      (response.accepted || response.candidateUnavailable) &&
       sameTask(task, identity) &&
       (task.status === "cancel" || task.status === "done")
     ) {
@@ -1030,7 +1318,7 @@ async function probeCandidate(
   state: ProbeRun,
   request: ProbeRequest & { id: number },
   verify: () => Promise<boolean>,
-  target: { storyId?: number; taskId?: number },
+  target: { storyId?: number; taskId?: number; requirementId?: number },
 ): Promise<Attempt> {
   const initial = { capability: request.action, ...target };
   let response: ProbeWriteResponse;
@@ -1044,6 +1332,13 @@ async function probeCandidate(
       ...initial,
       status: "not_executed",
       fields: response.missingFields,
+    };
+  if (response.manualDeclined)
+    return {
+      ...initial,
+      status: "not_executed",
+      skipped: true,
+      reason: "操作者未确认实际事实。",
     };
   const receipt = {
     ...initial,
@@ -1168,34 +1463,6 @@ async function probeStoryLifecycle(
     evidence,
   );
   attempts.push(changed);
-  if (action !== "story.review" || changed.status !== "confirmed") return;
-  // Explicit synthetic verdict on this new probe object, not a work item.
-  const comment = `#29 合成审核探查 ${reference}`;
-  attempts.push(
-    await probeCandidate(
-      state,
-      { ...target, action, body: { result: "pass", comment } },
-      async () => {
-        const { story, actions } = await getStoryDetailV2(
-          state.client,
-          storyId,
-        );
-        return (
-          story.id === storyId &&
-          story.product === PROBE_PRODUCT_ID &&
-          !story.deleted &&
-          story.status === "active" &&
-          actions.some(
-            (row) =>
-              row.actor === draft.assignedTo &&
-              row.reviewResult === "pass" &&
-              row.comment?.trim() === comment,
-          )
-        );
-      },
-      evidence,
-    ),
-  );
 }
 
 async function probeTaskLifecycle(
@@ -1298,9 +1565,10 @@ async function probeTaskLifecycle(
         evidence,
       ),
     );
-  } else if (action !== "task.recordEffort") {
-    const sequence =
-      action === "task.restart"
+  } else {
+    const sequence = state.ledger
+      ? ([action] as const)
+      : action === "task.restart"
         ? (["task.start", "task.pause", action] as const)
         : action === "task.pause"
           ? (["task.start", action] as const)
@@ -1334,25 +1602,472 @@ async function probeTaskLifecycle(
 
 async function probeStoryRelation(
   state: ProbeRun,
-  action: (typeof relationProbes)[number],
   from: number,
   to: number,
 ): Promise<Attempt> {
-  const type = action === "story.linkStory" ? "story" : "requirement";
   return probeRelation(
     state,
     {
-      action,
+      action: "story.linkStory",
       productId: PROBE_PRODUCT_ID,
       id: from,
       body: { stories: [to] },
     },
     async () => {
-      const links = await state.session.readStoryLinks(from, type);
-      const reverse = await state.session.readStoryLinks(to, "story", type);
-      return links?.includes(to) && reverse?.includes(from);
+      const links = await state.session.readStoryLinks(from, "story");
+      const reverse = await state.session.readStoryLinks(to, "story");
+      return links.includes(to) && reverse.includes(from);
     },
   );
+}
+
+async function probeManual(
+  state: ProbeRun,
+  action: ManualProbeAction,
+  id: number,
+  account: string,
+  manual: ManualProbeInput | undefined,
+  disabled: readonly string[],
+): Promise<Attempt> {
+  const target = action === "story.review" ? { storyId: id } : { taskId: id };
+  if (!manual || disabled.includes(action))
+    return {
+      ...notExecuted(action, "需由本人现场录入并确认。"),
+      ...target,
+      skipped: true,
+    };
+  const request = parseManualProbeRequest({
+    action,
+    id,
+    productId: PROBE_PRODUCT_ID,
+    body: await manual.read(action, id),
+  });
+  if (!request)
+    return {
+      ...notExecuted(action, "未收到完整有效的人工事实字段。"),
+      ...target,
+      skipped: true,
+    };
+  if (request.action === "story.review") {
+    const { body } = request;
+    const before = await getStoryDetailV2(state.client, id);
+    return probeCandidate(
+      state,
+      request,
+      async () => {
+        const { story, actions } = await getStoryDetailV2(state.client, id);
+        return (
+          story.id === id &&
+          story.product === PROBE_PRODUCT_ID &&
+          !story.deleted &&
+          (body.result === "pass"
+            ? story.status === "active"
+            : story.status !== before.story.status) &&
+          actions.some(
+            (row) =>
+              row.actor === account &&
+              row.reviewResult === body.result &&
+              row.comment?.trim() === body.comment &&
+              !before.actions.some(({ id }) => id === row.id),
+          )
+        );
+      },
+      target,
+    );
+  }
+  const initial = await state.session.readTask(id);
+  const identity = state.tasks.get(id);
+  if (!identity || !sameTask(initial, identity))
+    return {
+      ...notExecuted(action, "无法确认本次创建的任务身份。"),
+      ...target,
+    };
+  if (request.action === "task.recordEffort") {
+    const { body } = request;
+    return probeCandidate(
+      state,
+      request,
+      async () => {
+        const task = await state.session.readTask(id);
+        return (
+          sameTask(task, identity) &&
+          task.efforts?.some(
+            (row) =>
+              row.account === account &&
+              row.date === body.date &&
+              row.consumed === body.consumed &&
+              row.left === body.left &&
+              row.work === body.work &&
+              !initial.efforts?.some(({ id }) => id === row.id),
+          ) === true
+        );
+      },
+      target,
+    );
+  }
+  const { body } = request;
+  const realStarted = parseZentaoDateTime(body.realStarted, state.timezone);
+  const finishedDate = parseZentaoDateTime(body.finishedDate, state.timezone);
+  return probeCandidate(
+    state,
+    request,
+    async () => {
+      const task = await state.session.readTask(id);
+      return (
+        sameTask(task, identity) &&
+        task.status === "done" &&
+        task.finishedBy === account &&
+        task.realStarted === realStarted &&
+        task.finishedDate === finishedDate &&
+        initial.consumed !== null &&
+        task.consumed !== null &&
+        Math.abs(task.consumed - initial.consumed - body.currentConsumed) <
+          1e-8 &&
+        task.left === body.left
+      );
+    },
+    target,
+  );
+}
+
+async function probeRequirementPair(
+  state: ProbeRun,
+  storyId: number,
+  attempts: Attempt[],
+) {
+  const requirementId = ISSUE_12_PROBE_SCOPE.requirement;
+  const target = { storyId, requirementId };
+  const readBoth = async () => {
+    const [forward, reverse] = await Promise.all([
+      state.session.readStoryLinks(requirementId, "requirement"),
+      state.session.readStoryLinks(storyId, "story", "requirement"),
+    ]);
+    return { forward, reverse };
+  };
+  let before: Awaited<ReturnType<typeof readBoth>>;
+  try {
+    before = await readBoth();
+  } catch (error) {
+    attempts.push({
+      ...notExecuted("requirement.linkStory", errorCode(error)),
+      ...target,
+    });
+    return;
+  }
+  if (
+    before.forward.includes(storyId) ||
+    before.reverse.includes(requirementId)
+  ) {
+    attempts.push({
+      ...notExecuted("requirement.linkStory", "关联已存在，原链接不可撤销。"),
+      ...target,
+    });
+    return;
+  }
+  await state.ledger?.append({
+    event: "requirement-link-before",
+    ...target,
+    ...before,
+  });
+  const base = { id: requirementId, productId: PROBE_PRODUCT_ID } as const;
+  const linked = await probeCandidate(
+    state,
+    {
+      ...base,
+      action: "requirement.linkStory",
+      body: { stories: [storyId] },
+    },
+    async () => {
+      const after = await readBoth();
+      return (
+        after.forward.includes(storyId) &&
+        after.reverse.includes(requirementId) &&
+        before.forward.every((id) => after.forward.includes(id)) &&
+        before.reverse.every((id) => after.reverse.includes(id))
+      );
+    },
+    target,
+  );
+  attempts.push(linked);
+  if (linked.status === "not_executed") return;
+
+  try {
+    const after = await readBoth();
+    const expectedForward = after.forward.filter((id) => id !== storyId);
+    const expectedReverse = after.reverse.filter((id) => id !== requirementId);
+    if (
+      expectedForward.length === after.forward.length &&
+      expectedReverse.length === after.reverse.length
+    ) {
+      const intact =
+        before.forward.every((id) => expectedForward.includes(id)) &&
+        before.reverse.every((id) => expectedReverse.includes(id));
+      state.cleanup.push({
+        capability: "requirement.unlinkStory",
+        ...target,
+        status:
+          linked.status === "unknown" || !intact ? "unknown" : "confirmed",
+        skipped: true,
+      });
+      return;
+    }
+    await state.ledger?.append({
+      event: "requirement-unlink-before",
+      ...target,
+    });
+    state.cleanup.push(
+      await probeCandidate(
+        state,
+        {
+          ...base,
+          action: "requirement.unlinkStory",
+          linkedStoryId: storyId,
+          body: {},
+        },
+        async () => {
+          const cleaned = await readBoth();
+          return (
+            !cleaned.forward.includes(storyId) &&
+            !cleaned.reverse.includes(requirementId) &&
+            [...before.forward, ...expectedForward].every((id) =>
+              cleaned.forward.includes(id),
+            ) &&
+            [...before.reverse, ...expectedReverse].every((id) =>
+              cleaned.reverse.includes(id),
+            )
+          );
+        },
+        target,
+      ),
+    );
+  } catch (error) {
+    state.cleanup.push({
+      capability: "requirement.unlinkStory",
+      ...target,
+      status: "unknown",
+      reason: errorCode(error),
+    });
+  }
+}
+
+async function probeIssue12(
+  state: ProbeRun,
+  cli: WriteCli,
+  account: string,
+  reference: string,
+  disabled: readonly string[],
+  attempts: Attempt[],
+  manual: ManualProbeInput | undefined,
+) {
+  const { module, execution, requirement } = ISSUE_12_PROBE_SCOPE;
+  const unavailable = (capability: Probe) => {
+    if (!disabled.includes(capability)) return false;
+    attempts.push({
+      ...notExecuted(capability, "此能力已由配置禁用。"),
+      skipped: true,
+    });
+    return true;
+  };
+  const halted = () => attempts.at(-1)?.status === "unknown";
+  const draft = makeDraft(
+    account,
+    module,
+    reference,
+    "story.create",
+    state.tagFormat,
+  );
+  const created = await createDraft(state, "story.create", draft);
+  attempts.push(created);
+  if (created.status !== "confirmed" || created.storyId === undefined) return;
+  const storyId = created.storyId;
+
+  for (const action of [
+    "story.assign",
+    "story.comment",
+    "story.edit",
+  ] as const) {
+    if (unavailable(action)) continue;
+    attempts.push(
+      ...(await probeAction(
+        state,
+        action,
+        storyId,
+        draft,
+        reference,
+        cli.assignee,
+      )),
+    );
+    if (halted()) return;
+  }
+  if (cli.requirement === undefined) {
+    attempts.push({
+      ...notExecuted(
+        "requirement.linkStory",
+        "尚未获得用户确认使用测试 UR #4878。",
+      ),
+      skipped: true,
+    });
+  } else if (
+    cli.requirement === String(requirement) &&
+    !unavailable("requirement.linkStory")
+  ) {
+    if (disabled.includes("requirement.unlinkStory"))
+      attempts.push(
+        notExecuted("requirement.linkStory", "撤销配方已被配置禁用。"),
+      );
+    else {
+      await probeRequirementPair(state, storyId, attempts);
+      if (
+        halted() ||
+        state.cleanup.some(({ status }) => status !== "confirmed")
+      )
+        return;
+    }
+  }
+
+  if (!unavailable("story.create.design")) {
+    const peerDraft = makeDraft(
+      account,
+      module,
+      reference,
+      "story.create.design",
+      state.tagFormat,
+    );
+    const peer = await createDraft(state, "story.create.design", peerDraft);
+    attempts.push(peer);
+    if (halted()) return;
+    if (peer.status === "confirmed" && peer.storyId !== undefined) {
+      if (!unavailable("story.linkStory"))
+        attempts.push(await probeStoryRelation(state, storyId, peer.storyId));
+      if (halted()) return;
+      if (!unavailable("story.edit.fields"))
+        await probeStoryLifecycle(
+          state,
+          "story.edit.fields",
+          peer.storyId,
+          peerDraft,
+          reference,
+          disabled,
+          attempts,
+        );
+      if (halted()) return;
+      const current = state.created.get(peer.storyId) ?? peerDraft;
+      if (!unavailable("story.reopen"))
+        await probeStoryLifecycle(
+          state,
+          "story.reopen",
+          peer.storyId,
+          current,
+          reference,
+          disabled,
+          attempts,
+        );
+      if (halted()) return;
+    }
+  }
+
+  await probeExecution(
+    state,
+    unavailable("task.create.subtask") ? "task.create" : "task.create.subtask",
+    execution,
+    storyId,
+    draft,
+    disabled,
+    attempts,
+    cli.assignee,
+  );
+  if (halted()) return;
+  const parent = attempts.find(
+    ({ capability, status }) =>
+      capability === "task.create" && status === "confirmed",
+  );
+  if (parent?.taskId !== undefined) {
+    const taskId = parent.taskId;
+    for (const action of [
+      "task.edit",
+      "task.comment",
+      "task.start",
+      "task.pause",
+      "task.restart",
+      "task.cancel",
+      "task.activate",
+    ] as const) {
+      if (unavailable(action)) continue;
+      await probeTaskLifecycle(
+        state,
+        action,
+        taskId,
+        draft,
+        disabled,
+        attempts,
+        cli.assignee,
+      );
+      if (halted()) return;
+    }
+    if (manual && !unavailable("task.start")) {
+      await probeTaskLifecycle(
+        state,
+        "task.start",
+        taskId,
+        draft,
+        disabled,
+        attempts,
+      );
+      if (halted()) return;
+    }
+    for (const action of ["task.recordEffort", "task.finish"] as const) {
+      attempts.push(
+        await probeManual(state, action, taskId, account, manual, disabled),
+      );
+      if (halted()) return;
+    }
+    if (!unavailable("task.assign")) {
+      const child = attempts.find(
+        ({ capability, status }) =>
+          capability === "task.create.subtask" && status === "confirmed",
+      );
+      if (
+        child?.taskId !== undefined ||
+        (await state.session.readTask(taskId)).status !== "done"
+      )
+        await probeTaskLifecycle(
+          state,
+          "task.assign",
+          child?.taskId ?? taskId,
+          draft,
+          disabled,
+          attempts,
+          cli.assignee,
+        );
+      else
+        attempts.push(
+          notExecuted("task.assign", "没有可改派的未完成测试任务。"),
+        );
+      if (halted()) return;
+    }
+  }
+  if (!unavailable("story.change")) {
+    await probeStoryLifecycle(
+      state,
+      "story.change",
+      storyId,
+      draft,
+      reference,
+      disabled,
+      attempts,
+    );
+    if (attempts.at(-1)?.status === "confirmed")
+      attempts.push(
+        await probeManual(
+          state,
+          "story.review",
+          storyId,
+          account,
+          manual,
+          disabled,
+        ),
+      );
+  }
 }
 
 async function probeDrafts(
@@ -1373,15 +2088,6 @@ async function probeDrafts(
   );
   if (executionProbe && execution === undefined) {
     attempts.push(notExecuted(executionProbe, "#29 无可用验证迭代。"));
-    return;
-  }
-  const requirement =
-    (cli.all && !disabled.includes("requirement.linkStory")) ||
-    capability === "requirement.linkStory"
-      ? await state.session.findRequirement()
-      : undefined;
-  if (capability === "requirement.linkStory" && requirement === undefined) {
-    attempts.push(notExecuted(capability, "#29 无可用用户需求。"));
     return;
   }
   const main = capability ?? "story.create";
@@ -1500,17 +2206,11 @@ async function probeDrafts(
   const linkPair =
     (cli.all && !disabled.includes("story.linkStory")) ||
     capability === "story.linkStory";
-  const linkRequirement =
-    (cli.all && !disabled.includes("requirement.linkStory")) ||
-    capability === "requirement.linkStory";
   const useExecution =
     (cli.all || executionProbe !== undefined) && execution !== undefined;
   let target = created;
   let targetDraft = body;
-  if (
-    cli.all &&
-    (useExecution || linkPair || (linkRequirement && requirement !== undefined))
-  ) {
+  if (cli.all && (useExecution || linkPair)) {
     targetDraft = makeDraft(
       account,
       module,
@@ -1570,31 +2270,12 @@ async function probeDrafts(
         );
         return;
       }
-      const linked = await probeStoryRelation(
-        state,
-        "story.linkStory",
-        storyId,
-        peer.storyId,
-      );
+      const linked = await probeStoryRelation(state, storyId, peer.storyId);
       attempts.push(linked);
       if (linked.status === "unknown" || linked.reason === "PERMISSION_DENIED")
         return;
     }
   }
-  if (linkRequirement)
-    attempts.push(
-      requirement === undefined
-        ? {
-            ...notExecuted("requirement.linkStory", "#29 无可用用户需求。"),
-            skipped: true,
-          }
-        : await probeStoryRelation(
-            state,
-            "requirement.linkStory",
-            requirement,
-            storyId,
-          ),
-    );
 }
 
 /** docs/06 §7.1 中固定 #29 的探查闭环。 */
@@ -1604,6 +2285,7 @@ export async function runProbeWrite({
   clock,
   logSink,
   cli,
+  manual,
 }: ProbeOptions): Promise<ProbeReport> {
   if (cli.product !== String(PROBE_PRODUCT_ID))
     return emptyReport(
@@ -1613,36 +2295,62 @@ export async function runProbeWrite({
   if (!validPath(cli.config)) return emptyReport("配置文件路径不合法。", true);
   const capability =
     cli.action === "write" ? supportedProbe(cli.capability) : undefined;
+  const issue12 = cli.action === "write" && cli.issue12 === true;
+  const dryRun = issue12 && cli.dryRun === true;
   const cleanupId = cli.action === "cleanup" ? validId(cli.story) : undefined;
   if (
     cli.action === "write" &&
-    ((cli.all === true
-      ? cli.capability !== undefined
-      : capability === undefined) ||
+    ((issue12
+      ? cli.capability !== undefined ||
+        cli.all === true ||
+        !homeDir ||
+        (cli.requirement !== undefined &&
+          cli.requirement !== String(ISSUE_12_PROBE_SCOPE.requirement)) ||
+        (cli.manualFacts === true && manual === undefined && !dryRun)
+      : (cli.all === true
+          ? cli.capability !== undefined
+          : capability === undefined) ||
+        cli.requirement !== undefined ||
+        cli.manualFacts === true ||
+        cli.dryRun === true) ||
       !validPath(cli.out) ||
       (cli.assignee !== undefined && !cli.assignee.trim()))
   )
-    return emptyReport("请指定一个支持的探查能力或 --all。", true);
+    return emptyReport(
+      "探查参数不合法。Issue #12 人工模式须在本机交互终端运行。",
+      true,
+    );
   if (cli.action === "cleanup" && cleanupId === undefined)
     return emptyReport("--story 必须是正整数。", true);
 
-  if (capability === "task.recordEffort")
+  if (capability !== undefined && isManualProbeAction(capability))
     return {
-      ...emptyReport("实际工时探查必须由人工提供工时事实及独立批准。"),
+      ...emptyReport("请由本人在 Issue #12 专用终端录入和确认事实。"),
       attempts: [
-        notExecuted(
-          capability,
-          "此命令不接受实际工时；候选配方保留，禁止以默认值探查。",
-        ),
+        notExecuted(capability, "单项探查不会自动生成审核、工时或完成事实。"),
       ],
+    };
+  if (capability === "requirement.linkStory")
+    return {
+      ...emptyReport("关联需要 Issue #12 用户明确批准的 #4878。"),
+      attempts: [notExecuted(capability, "仅允许使用专项命令指定 #4878。")],
     };
   const attempts: Attempt[] = [];
   const cleanup: Attempt[] = [];
   const reference = randomUUID();
   let count = 0;
   let fixtureFailed = false;
+  let ledgerFailed = false;
   const outputFiles: { name: string; contents: string }[] = [];
   try {
+    const alreadyRecorded =
+      cli.action === "write" &&
+      homeDir !== undefined &&
+      (await ledgerExists(journalPath(homeDir)));
+    if (alreadyRecorded && !dryRun)
+      return emptyReport(
+        "Issue #12 本机已登记探查台账。请按原编号回读收尾，禁止重新创建。",
+      );
     const config = await loadConfig({ env, homeDir, cli });
     const disabled = config.write.disableCapabilities;
     if (
@@ -1667,32 +2375,124 @@ export async function runProbeWrite({
     const { account } = await getCurrentUser(client);
     if (account !== config.zentao.account)
       return emptyReport("AUTH_FAILED 登录身份与配置账号不一致。");
-    if (cli.action === "write" && !(await getInstanceConfig(client)).URAndSR) {
-      return emptyReport(
-        "CAPABILITY_UNVERIFIED 需启用禅道三级需求后再运行探查。",
-      );
+    let version: string | undefined;
+    if (cli.action === "write") {
+      const instance = await getInstanceConfig(client);
+      version = instance.version;
+      if (!instance.URAndSR || (issue12 && instance.version !== "22.6"))
+        return emptyReport(
+          "CAPABILITY_UNVERIFIED 需在已绑定且启用三级需求的禅道 22.6 实例运行专项探查。",
+        );
     }
     const out = cli.action === "write" ? cli.out : undefined;
+    const manualInput =
+      issue12 && cli.manualFacts === true ? manual : undefined;
     const session = await createProbeWriteSession(client, {
       account,
       password,
       clock,
       timeoutMs: config.zentao.timeoutMs,
-      capture: out !== undefined,
+      capture: out !== undefined && !dryRun,
       cleanupOnly: cleanupId !== undefined,
+      issue12,
+      allowIssue12Requirement: issue12 && cli.requirement !== undefined,
+      confirmManual: manualInput && ((preview) => manualInput.confirm(preview)),
       discoverExecutions:
         cli.action === "write" &&
-        (cli.all === true ||
+        (issue12 ||
+          cli.all === true ||
           [...executionProbes, ...taskCandidates].some(
             (probe) => probe === capability,
           )),
     });
+    const fixed = ISSUE_12_PROBE_SCOPE;
+    const validScope =
+      session.scope?.moduleIds.includes(fixed.module) &&
+      session.scope.openPlanIds.includes(fixed.plan) &&
+      session.scope.executionIds.includes(fixed.execution) &&
+      !["story.create", "story.close", "task.create", "task.close"].some(
+        (action) => disabled.includes(action),
+      );
+    const error =
+      issue12 && !validScope
+        ? "PERMISSION_DENIED 无法验证专项模块、开放计划、项目与执行归属，或基础创建、关闭能力已禁用。"
+        : undefined;
+    const identityHash = createHash("sha256")
+      .update(config.zentao.baseUrl)
+      .update("\0")
+      .update(account)
+      .digest("base64url");
+    if (
+      issue12 &&
+      cli.requirement !== undefined &&
+      !disabled.includes("requirement.linkStory") &&
+      !alreadyRecorded
+    )
+      await session.readStoryLinks(fixed.requirement, "requirement");
+    if (dryRun && homeDir && version)
+      return {
+        ok: error === undefined,
+        productId: PROBE_PRODUCT_ID,
+        scope: session.scope,
+        attempts,
+        cleanup,
+        error,
+        preview: {
+          version,
+          alreadyRecorded,
+          limits: { stories: 4, tasks: 6 },
+          plannedAtMost: { stories: 2, tasks: 2 },
+          requirementId:
+            cli.requirement === undefined ? undefined : fixed.requirement,
+          manualFacts: cli.manualFacts === true,
+          recovery: alreadyRecorded
+            ? await inspectIssue12Ledger(
+                homeDir,
+                identityHash,
+                account,
+                client,
+                session,
+              )
+            : undefined,
+        },
+      };
+    if (error) return emptyReport(error);
+    const startedAt = clock();
+    const ledger =
+      issue12 && homeDir
+        ? await beginIssue12Ledger(homeDir, reference, startedAt, identityHash)
+        : undefined;
     const run: ProbeRun = {
       client,
-      session,
-      startedAt: clock(),
+      session: ledger
+        ? {
+            ...session,
+            async send(request) {
+              const response = await session.send(request);
+              try {
+                await ledger.append({
+                  event: "receipt",
+                  capability: request.action,
+                  targetId: "id" in request ? request.id : undefined,
+                  httpStatus: response.httpStatus,
+                  storyId: response.storyId,
+                  taskIds: response.taskIds,
+                  accepted: response.accepted,
+                });
+              } catch {
+                // 已发送的一次请求仍须回读并清理。日志故障会停止之后的创建。
+                ledgerFailed = true;
+              }
+              return response;
+            },
+          }
+        : session,
+      startedAt,
+      ledger,
       tagFormat:
-        cli.action === "write" && cli.visibleTag ? "visible" : "comment",
+        issue12 || (cli.action === "write" && cli.visibleTag)
+          ? "visible"
+          : "comment",
       created: new Map(),
       attemptedTitles: new Map(),
       tasks: new Map(),
@@ -1702,14 +2502,26 @@ export async function runProbeWrite({
         fixtureFailed ||= response.fixtureFailed === true;
         if (!response.fixture) return;
         const { endpoint, status, body } = response.fixture;
+        const name = `${action.replaceAll(".", "-")}.${id}.json`;
+        if (outputFiles.some((file) => file.name === name)) return;
         outputFiles.push({
-          name: `${action.replaceAll(".", "-")}.${id}.json`,
+          name,
           contents: JSON.stringify({ endpoint, status, body }, null, 2) + "\n",
         });
       },
     };
     try {
       if (cleanupId !== undefined) run.created.set(cleanupId, undefined);
+      else if (issue12)
+        await probeIssue12(
+          run,
+          cli,
+          account,
+          reference,
+          disabled,
+          attempts,
+          manualInput,
+        );
       else if (cli.action === "write")
         await probeDrafts(
           run,
@@ -1731,10 +2543,24 @@ export async function runProbeWrite({
       for (const [id, identity] of [...run.tasks].reverse()) {
         const closed = await closeTask(run, id, identity);
         run.cleanup.push(closed);
-        if (cli.action === "write" && (capability === "task.close" || cli.all))
+        if (
+          cli.action === "write" &&
+          (issue12 || capability === "task.close" || cli.all)
+        )
           attempts.push(closed);
       }
       for (const id of run.created.keys()) await cleanupDraft(run, id);
+      if (ledger) {
+        try {
+          await ledger.append({ event: "result", attempts, cleanup });
+        } catch {
+          ledgerFailed = true;
+        } finally {
+          await ledger.close().catch(() => {
+            ledgerFailed = true;
+          });
+        }
+      }
     }
     if (out !== undefined && outputFiles.length > 0) {
       try {
@@ -1757,20 +2583,24 @@ export async function runProbeWrite({
       ({ capability, status, skipped }) =>
         status === "confirmed" ||
         (cli.action === "write" &&
-          cli.all === true &&
+          (cli.all === true || issue12) &&
           status === "not_executed" &&
           (skipped || capability === "story.create.plan")),
     );
     const closed = cleanup.every(({ status }) => status === "confirmed");
     return {
-      ok: checked && closed && !fixtureFailed,
+      ok: checked && closed && !fixtureFailed && !ledgerFailed,
       productId: PROBE_PRODUCT_ID,
       reference: cli.action === "write" ? reference : undefined,
       scope: session.scope,
       attempts,
       cleanup,
       fixtureCount: out === undefined ? undefined : count,
-      error: fixtureFailed ? "脱敏夹具校验或保存失败。" : undefined,
+      error: ledgerFailed
+        ? "专项台账保存失败，禁止使用新台账重试。"
+        : fixtureFailed
+          ? "脱敏夹具校验或保存失败。"
+          : undefined,
     };
   } catch (error) {
     return emptyReport(`${errorCode(error)} 无法完成禅道探查预检。`);

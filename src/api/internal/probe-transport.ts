@@ -17,15 +17,17 @@ import {
   assertProbeStoryOwnership,
   hasOpenProbePlan,
   hasProbeOwnership,
+  ISSUE_12_PROBE_SCOPE,
   parseProbeBaseUrl,
   probeDenied,
   readProbeExecutions,
   readProbeExecutionStories,
-  readProbeRequirement,
+  readProbeStoryLinks,
   readProbeTask,
 } from "./probe-scope.ts";
 import type { ProbeStoryIdentity, VerifiedOwnership } from "./probe-scope.ts";
 import {
+  isManualProbeAction,
   lifecycleProbeRequests,
   lifecycleProbeRoute,
   type LifecycleProbeRequest,
@@ -127,9 +129,22 @@ const extendedRequests = [
     body: linkBody,
   }),
   z.strictObject({
-    action: z.enum(["story.linkStory", "requirement.linkStory"]),
+    action: z.literal("story.linkStory"),
     ...storyRef,
     body: linkBody,
+  }),
+  z.strictObject({
+    action: z.literal("requirement.linkStory"),
+    productId,
+    id: z.literal(ISSUE_12_PROBE_SCOPE.requirement),
+    body: linkBody,
+  }),
+  z.strictObject({
+    action: z.literal("requirement.unlinkStory"),
+    productId,
+    id: z.literal(ISSUE_12_PROBE_SCOPE.requirement),
+    linkedStoryId: id,
+    body: z.strictObject({}),
   }),
   z.strictObject({
     action: z.literal("task.create"),
@@ -242,6 +257,14 @@ function routeFor(request: ProbeRequest): ProbeRoute {
       const path = `/api.php/v2/${request.action.split(".")[0]}/linkStory`;
       return postRoute(`${path}?storyID=${id}`, path, id);
     }
+    case "requirement.unlinkStory": {
+      const path = "/api.php/v2/requirement/unlinkStory";
+      return postRoute(
+        `${path}?storyID=${id}&linkedStoryID=${request.linkedStoryId}&confirm=yes`,
+        path,
+        id,
+      );
+    }
     case "task.create":
     case "task.create.subtask":
       return "candidate" in request
@@ -321,6 +344,8 @@ interface ProbeWriteContext {
   readonly preflight?: ProbePreflight;
   readonly clock: Clock;
   readonly client?: ZentaoReadClient;
+  readonly issue12?: boolean;
+  readonly allowIssue12Requirement?: boolean;
 }
 
 interface ProbeSender {
@@ -360,6 +385,7 @@ const receipts = new WeakMap<
       parent: number | null;
     };
     nextStoryTitle?: { id: number; title: string };
+    nextTaskName?: { id: number; name: string };
     sessionToken: string;
   }
 >();
@@ -373,6 +399,10 @@ const currentProbeTasks = new WeakMap<
     number,
     NonNullable<NonNullable<ReturnType<typeof receipts.get>>["taskIdentity"]>
   >
+>();
+const attemptedRequirementLinks = new WeakMap<
+  ZentaoReadClient,
+  Map<number, "link" | "unlink">
 >();
 const unknownWrite = Object.freeze({
   status: "unknown",
@@ -406,11 +436,14 @@ export function createProbeWriteApproval(
     route: string;
     expiresAt: number;
     clock: Clock;
+    manualConfirmed?: boolean;
   },
   input: unknown,
 ): ProbeWriteApproval {
   const baseUrl = parseProbeBaseUrl(confirmed.baseUrl);
   const request = parseWriteRequest(input);
+  if (isManualProbeAction(request.action) && !confirmed.manualConfirmed)
+    throw probeDenied();
   const { method, path } = routeFor(request);
   if (confirmed.route !== `${method} ${path}`) throw probeDenied();
   ensureApprovalLifetime(confirmed.expiresAt, confirmed.clock());
@@ -433,6 +466,9 @@ function assertDraftPreflight(
   live: boolean,
 ): void {
   if (
+    (options.issue12 &&
+      (body.module !== ISSUE_12_PROBE_SCOPE.module ||
+        body.plan !== undefined)) ||
     body.module !== body.modules[0] ||
     !hasProbeOwnership(options.ownership, baseUrl, body.module, body.plan)
   ) {
@@ -461,6 +497,41 @@ async function assertIdPreflight(
     return;
   }
   if (
+    request.action === "requirement.linkStory" ||
+    request.action === "requirement.unlinkStory"
+  ) {
+    if (
+      !client ||
+      !options.issue12 ||
+      !options.allowIssue12Requirement ||
+      getReadClient(client).baseUrl !== baseUrl.href
+    )
+      throw probeDenied();
+    const linking = request.action === "requirement.linkStory";
+    const sr = linking ? request.body.stories[0] : request.linkedStoryId;
+    await assertRunStory(client, baseUrl, sr, true);
+    const forward = await readProbeStoryLinks(
+      client,
+      request.id,
+      "requirement",
+    );
+    const reverse = await readProbeStoryLinks(
+      client,
+      sr,
+      "story",
+      "requirement",
+    );
+    const present = forward.includes(sr) || reverse.includes(request.id);
+    const attempt = attemptedRequirementLinks.get(client)?.get(sr);
+    if (
+      linking
+        ? present || attempt !== undefined
+        : !present || attempt !== "link"
+    )
+      throw probeDenied();
+    return;
+  }
+  if (
     request.action === "task.close" ||
     request.action === "task.create" ||
     request.action === "task.create.subtask" ||
@@ -471,19 +542,17 @@ async function assertIdPreflight(
     await assertExecutionPreflight(options, client, baseUrl, request);
     return;
   }
-  if (
-    request.action === "story.linkStory" ||
-    request.action === "requirement.linkStory"
-  ) {
+  if (request.action === "story.linkStory") {
     if (!client || getReadClient(client).baseUrl !== baseUrl.href)
       throw probeDenied();
-    await assertRunStory(client, baseUrl, request.body.stories[0]);
-    if (request.action === "requirement.linkStory")
-      await readProbeRequirement(client, request.id);
-    else {
-      if (request.id === request.body.stories[0]) throw probeDenied();
-      await assertRunStory(client, baseUrl, request.id);
-    }
+    if (request.id === request.body.stories[0]) throw probeDenied();
+    await assertRunStory(
+      client,
+      baseUrl,
+      request.body.stories[0],
+      options.issue12,
+    );
+    await assertRunStory(client, baseUrl, request.id, options.issue12);
     return;
   }
   let expected: ProbeStoryIdentity | undefined;
@@ -502,39 +571,53 @@ async function assertIdPreflight(
     if (
       request.action === "story.edit" &&
       request.body.plan !== undefined &&
-      !hasOpenProbePlan(options.ownership, baseUrl, request.body.plan)
+      ((options.issue12 && request.body.plan !== ISSUE_12_PROBE_SCOPE.plan) ||
+        !hasOpenProbePlan(options.ownership, baseUrl, request.body.plan))
     ) {
       throw probeDenied();
     }
   }
-  await assertProbeStoryOwnership(client, baseUrl, request.id, expected);
+  const story = await assertProbeStoryOwnership(
+    client,
+    baseUrl,
+    request.id,
+    expected,
+  );
+  if (options.issue12 && story.module !== ISSUE_12_PROBE_SCOPE.module)
+    throw probeDenied();
 }
 
 async function assertRunStory(
   client: ZentaoReadClient,
   baseUrl: URL,
   id: number,
-): Promise<void> {
+  issue12?: boolean,
+) {
   const identity = currentProbeStories.get(client)?.get(id);
   if (!identity) throw probeDenied();
-  await assertProbeStoryOwnership(client, baseUrl, id, identity);
+  const story = await assertProbeStoryOwnership(client, baseUrl, id, identity);
+  if (issue12 && story.module !== ISSUE_12_PROBE_SCOPE.module)
+    throw probeDenied();
+  return story;
 }
 
 async function assertRunTask(
   client: ZentaoReadClient,
   baseUrl: URL,
   id: number,
+  issue12?: boolean,
 ) {
   const expected = currentProbeTasks.get(client)?.get(id);
   if (!expected) throw probeDenied();
   const task = await readProbeTask(client, id);
-  const scope = await readProbeExecutions(client);
+  const scope = await readProbeExecutions(client, issue12);
   if (
     task.name !== expected.name ||
     task.openedBy !== expected.openedBy ||
     task.execution !== expected.execution ||
     task.story !== expected.story ||
     task.parent !== expected.parent ||
+    (issue12 && task.module !== ISSUE_12_PROBE_SCOPE.module) ||
     !scope.executions.some(
       ({ id, project }) =>
         id === task.execution &&
@@ -542,7 +625,7 @@ async function assertRunTask(
     )
   )
     throw probeDenied();
-  await assertRunStory(client, baseUrl, expected.story);
+  await assertRunStory(client, baseUrl, expected.story, issue12);
   return task;
 }
 
@@ -559,37 +642,67 @@ async function assertLifecyclePreflight(
     action === "story.review" ||
     action === "story.reopen"
   ) {
-    await assertRunStory(client, baseUrl, id);
+    const story = await assertRunStory(client, baseUrl, id, options.issue12);
+    if (
+      action === "story.review" &&
+      (!options.issue12 ||
+        !["draft", "reviewing", "changing"].includes(story.status))
+    )
+      throw probeDenied();
     if (
       action === "story.edit.fields" &&
       request.body.module !== undefined &&
-      !hasProbeOwnership(
-        options.ownership,
-        baseUrl,
-        request.body.module,
-        undefined,
-      )
+      ((options.issue12 &&
+        request.body.module !== ISSUE_12_PROBE_SCOPE.module) ||
+        !hasProbeOwnership(
+          options.ownership,
+          baseUrl,
+          request.body.module,
+          undefined,
+        ))
     )
       throw probeDenied();
     return;
   }
-  const task = await assertRunTask(client, baseUrl, id);
+  const task = await assertRunTask(client, baseUrl, id, options.issue12);
+  if (options.issue12) {
+    const from: Partial<
+      Record<LifecycleProbeRequest["action"], readonly string[]>
+    > = {
+      "task.start": ["wait"],
+      "task.pause": ["doing"],
+      "task.restart": ["pause"],
+      "task.cancel": ["wait", "doing", "pause"],
+      "task.activate": ["done", "cancel", "closed"],
+    };
+    const allowed = from[action];
+    if (allowed && !allowed.includes(task.status)) throw probeDenied();
+  }
+  if (action === "task.finish" && (!options.issue12 || task.status !== "doing"))
+    throw probeDenied();
+  if (
+    action === "task.recordEffort" &&
+    (!options.issue12 || !["doing", "pause"].includes(task.status))
+  )
+    throw probeDenied();
   if (action === "task.edit") {
     if (
       request.body.module !== undefined &&
-      !hasProbeOwnership(
-        options.ownership,
-        baseUrl,
-        request.body.module,
-        undefined,
-      )
+      ((options.issue12 &&
+        request.body.module !== ISSUE_12_PROBE_SCOPE.module) ||
+        !hasProbeOwnership(
+          options.ownership,
+          baseUrl,
+          request.body.module,
+          undefined,
+        ))
     )
       throw probeDenied();
     if (
       request.body.execution !== undefined &&
       request.body.execution !== task.execution
     ) {
-      const { executions } = await readProbeExecutions(client);
+      const { executions } = await readProbeExecutions(client, options.issue12);
       if (
         !executions.some(({ id }) => id === request.body.execution) ||
         task.story == null ||
@@ -630,7 +743,7 @@ async function assertExecutionPreflight(
       ? await readProbeTask(client, request.id)
       : undefined;
   const executionId = task?.execution ?? request.id;
-  const { executions } = await readProbeExecutions(client);
+  const { executions } = await readProbeExecutions(client, options.issue12);
   const execution = executions.find(({ id }) => id === executionId);
   if (!execution) throw probeDenied();
   if (task) {
@@ -643,9 +756,19 @@ async function assertExecutionPreflight(
       throw probeDenied();
     if (task.story != null)
       await assertProbeStoryOwnership(client, baseUrl, task.story);
+    if (
+      options.issue12 &&
+      (task.module !== ISSUE_12_PROBE_SCOPE.module || task.story == null)
+    )
+      throw probeDenied();
   }
   if (request.action === "story.linkExecution") {
-    await assertRunStory(client, baseUrl, request.body.stories[0]);
+    await assertRunStory(
+      client,
+      baseUrl,
+      request.body.stories[0],
+      options.issue12,
+    );
   }
   if (
     request.action === "task.create" ||
@@ -659,11 +782,12 @@ async function assertExecutionPreflight(
       : request.body.assignedTo;
     if (
       (!batch && request.body.execution !== execution.id) ||
+      (options.issue12 && module !== ISSUE_12_PROBE_SCOPE.module) ||
       !hasProbeOwnership(options.ownership, baseUrl, module, undefined) ||
       options.preflight?.isAssigneeActive(baseUrl.href, assignee) !== true
     )
       throw probeDenied();
-    await assertRunStory(client, baseUrl, story);
+    await assertRunStory(client, baseUrl, story, options.issue12);
     if (
       !(await readProbeExecutionStories(client, execution.id)).some(
         ({ id }) => id === story,
@@ -673,7 +797,12 @@ async function assertExecutionPreflight(
     if (batch) {
       const parent =
         request.action === "task.create.subtask"
-          ? await assertRunTask(client, baseUrl, request.parent)
+          ? await assertRunTask(
+              client,
+              baseUrl,
+              request.parent,
+              options.issue12,
+            )
           : await readProbeTask(client, request.parent);
       if (
         parent.execution !== execution.id ||
@@ -729,6 +858,19 @@ async function sendApprovedProbeWrite(
   ensureApprovalLifetime(binding.expiresAt, options.clock());
   // 同步消耗批准，覆盖并发和发送后的不确定结果。
   if (!approvals.delete(approval)) throw probeDenied();
+  if (
+    (request.action === "requirement.linkStory" ||
+      request.action === "requirement.unlinkStory") &&
+    client
+  ) {
+    const links =
+      attemptedRequirementLinks.get(client) ??
+      new Map<number, "link" | "unlink">();
+    if (request.action === "requirement.linkStory")
+      links.set(request.body.stories[0], "link");
+    else links.set(request.linkedStoryId, "unlink");
+    attemptedRequirementLinks.set(client, links);
+  }
   const controller = new AbortController();
   const expired = Promise.withResolvers<typeof unknownWrite>();
   const timer = setTimeout(() => {
@@ -786,6 +928,10 @@ async function sendApprovedProbeWrite(
           request.action === "story.edit.fields" ||
           request.action === "story.change"
             ? { id: request.id, title: request.body.title }
+            : undefined,
+        nextTaskName:
+          request.action === "task.edit"
+            ? { id: request.id, name: request.body.name }
             : undefined,
         sessionToken,
       });
@@ -937,6 +1083,15 @@ export async function readProbeWriteResponse(response: Response): Promise<{
         stories?.set(receipt.nextStoryTitle.id, {
           ...before,
           title: receipt.nextStoryTitle.title,
+        });
+    }
+    if (receipt.nextTaskName) {
+      const tasks = currentProbeTasks.get(receipt.client);
+      const before = tasks?.get(receipt.nextTaskName.id);
+      if (before)
+        tasks?.set(receipt.nextTaskName.id, {
+          ...before,
+          name: receipt.nextTaskName.name,
         });
     }
   }

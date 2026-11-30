@@ -8,8 +8,8 @@ import { BztError } from "../core/errors.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { createCaptureFixtures } from "./internal/capture-fixture.ts";
 import {
-  findProbeRequirement,
   getProbeOwnershipOptions,
+  ISSUE_12_PROBE_SCOPE as issue12Scope,
   readProbeExecutionStories,
   readProbeExecutions,
   readProbeOwnership,
@@ -23,11 +23,41 @@ import {
   sendAuthenticatedProbeWrite,
 } from "./internal/probe-transport.ts";
 import type { LifecycleProbeRequest } from "./internal/probe-lifecycle.ts";
+import {
+  isManualProbeAction as isManualAction,
+  parseManualProbeRequest as parseManualRequest,
+} from "./internal/probe-lifecycle.ts";
+import type { ManualProbeRequest } from "./internal/probe-lifecycle.ts";
 import type { ExtendedProbeRequest } from "./internal/probe-transport.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { assertSanitizedJson } from "./internal/fixture-sensitivity.ts";
 import { getRequiredFields, listUsers } from "./org.ts";
 import type { SanitizedFixture } from "./probe-capture.ts";
+
+export const ISSUE_12_PROBE_SCOPE = Object.freeze({ ...issue12Scope });
+export type ManualProbeAction = ManualProbeRequest["action"];
+
+export function isManualProbeAction(
+  action: string,
+): action is ManualProbeAction {
+  return isManualAction(action);
+}
+
+export function parseManualProbeRequest(input: {
+  action: ManualProbeAction;
+  id: number;
+  productId: 29;
+  body?: Readonly<Record<string, string | number>>;
+}): ManualProbeRequest | undefined {
+  return parseManualRequest(input);
+}
+
+export interface ProbeManualPreview {
+  readonly action: ManualProbeAction;
+  readonly id: number;
+  readonly route: string;
+  readonly body: Readonly<ManualProbeRequest["body"]>;
+}
 
 export interface ProbeDraft {
   product: 29;
@@ -101,6 +131,7 @@ export interface ProbeWriteResponse {
   readonly missingFields?: readonly string[];
   readonly fixture?: SanitizedFixture;
   readonly fixtureFailed?: boolean;
+  readonly manualDeclined?: boolean;
 }
 
 const reportableFields = new Set([
@@ -128,6 +159,10 @@ const reportableFields = new Set([
   "estStarted",
   "deadline",
   "desc",
+  "realStarted",
+  "finishedDate",
+  "currentConsumed",
+  "left",
 ]);
 
 function checkRequired(
@@ -147,7 +182,9 @@ function checkRequired(
             ? "candidate" in request
               ? fields.task.batchcreate
               : fields.task.create
-            : undefined;
+            : request.action === "task.finish"
+              ? fields.task.finish
+              : undefined;
   const body: Readonly<Record<string, unknown>> = { ...request.body };
   const missing = (required ?? []).filter((field) => {
     const value = Object.hasOwn(body, field) ? body[field] : undefined;
@@ -206,16 +243,18 @@ export async function createProbeWriteSession(
     capture: boolean;
     cleanupOnly: boolean;
     discoverExecutions: boolean;
+    issue12?: boolean;
+    allowIssue12Requirement?: boolean;
+    confirmManual?: (preview: ProbeManualPreview) => Promise<boolean>;
   },
 ): Promise<{
   scope?: ProbeWriteScope;
-  findRequirement: () => Promise<number | undefined>;
   hasExecutionStory: (execution: number, storyId: number) => Promise<boolean>;
   readStoryLinks: (
     id: number,
     type: "story" | "requirement",
     linkedType?: "story" | "requirement",
-  ) => Promise<readonly number[] | undefined>;
+  ) => Promise<readonly number[]>;
   readTask: (id: number) => Promise<TaskDetail>;
   send: (request: ProbeRequest) => Promise<ProbeWriteResponse>;
 }> {
@@ -226,7 +265,9 @@ export async function createProbeWriteSession(
       options.cleanupOnly ? undefined : readProbeProductLinks(client),
       getRequiredFields(client),
       options.cleanupOnly ? undefined : listUsers(client),
-      options.discoverExecutions ? readProbeExecutions(client) : undefined,
+      options.discoverExecutions
+        ? readProbeExecutions(client, options.issue12)
+        : undefined,
     ]);
   if (directory?.truncated) {
     throw new BztError("ZENTAO_SCHEMA_MISMATCH", "人员目录回读不完整。");
@@ -238,8 +279,12 @@ export async function createProbeWriteSession(
   );
   const owned = ownership ? getProbeOwnershipOptions(ownership) : undefined;
   const scope = owned && {
-    moduleIds: owned.modules,
-    openPlanIds: owned.openPlans,
+    moduleIds: owned.modules.filter(
+      (id) => !options.issue12 || id === ISSUE_12_PROBE_SCOPE.module,
+    ),
+    openPlanIds: owned.openPlans.filter(
+      (id) => !options.issue12 || id === ISSUE_12_PROBE_SCOPE.plan,
+    ),
     projectsCount:
       executionScope?.projectsCount ??
       links?.projects ??
@@ -253,10 +298,10 @@ export async function createProbeWriteSession(
     executionIds: executionScope?.executions.map(({ id }) => id) ?? [],
   };
   const isAssigneeActive = (account: string) => active.has(account);
+  let hasManualWrite = false;
 
   return {
     scope,
-    findRequirement: () => findProbeRequirement(client),
     hasExecutionStory: async (execution, storyId) =>
       (await readProbeExecutionStories(client, execution)).some(
         ({ id }) => id === storyId,
@@ -275,12 +320,34 @@ export async function createProbeWriteSession(
         };
       // 只接受由严格配方导出的端点，批准签发后由发送层验证并一次性消耗。
       const route = getProbeWriteRoute(request);
+      const manual = parseManualRequest(request);
+      const manualConfirmed =
+        manual !== undefined &&
+        options.issue12 === true &&
+        (await options.confirmManual?.(
+          Object.freeze({
+            action: manual.action,
+            id: manual.id,
+            route,
+            body: Object.freeze({ ...manual.body }),
+          }),
+        ));
+      if (manual && manualConfirmed !== true) {
+        return {
+          route,
+          accepted: false,
+          clearlyRejected: false,
+          manualDeclined: true,
+        };
+      }
+      if (manualConfirmed === true) hasManualWrite = true;
       const approval = createProbeWriteApproval(
         {
           baseUrl,
           route,
           expiresAt: options.clock() + 30_000,
           clock: options.clock,
+          manualConfirmed,
         },
         request,
       );
@@ -290,6 +357,8 @@ export async function createProbeWriteSession(
           clock: options.clock,
           client,
           approval,
+          issue12: options.issue12,
+          allowIssue12Requirement: options.allowIssue12Requirement,
           env: { ZENTAO_TIMEOUT_MS: String(options.timeoutMs) },
           ownership,
           preflight: {
@@ -321,7 +390,7 @@ export async function createProbeWriteSession(
       const accepted = response.ok && !recognizedFailure;
       let fixture: SanitizedFixture | undefined;
       let fixtureFailed = false;
-      if (options.capture && accepted) {
+      if (options.capture && accepted && !hasManualWrite) {
         try {
           const knownSecrets = [options.password, baseUrl, sessionToken ?? ""];
           const requestBody = Object.fromEntries(

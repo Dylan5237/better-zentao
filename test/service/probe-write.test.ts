@@ -84,6 +84,9 @@ function fakeZentao(
     childParent?: number;
     batchReceiptId?: number;
     v1TaskCloseNoop?: boolean;
+    issue12?: boolean;
+    unlinkRejected?: boolean;
+    taskCloseRejected?: boolean;
   } = {},
 ) {
   const entries: Entry[] = [];
@@ -99,6 +102,12 @@ function fakeZentao(
   const executionStories = new Set<number>();
   const storyLinks = new Map<number, number[]>();
   const requirementLinks = new Map<number, number[]>();
+  const moduleId = options.module ?? (options.issue12 ? 564 : 11);
+  const planId = options.issue12 ? 771 : 33;
+  const projectId = options.issue12 ? 314 : 50;
+  const executionId = options.issue12 ? 315 : 60;
+  const requirementId = options.issue12 ? 4878 : 99;
+  if (options.issue12) storyLinks.set(requirementId, [889]);
   let failDetailOnce = options.badFirstDetail;
   const date = "2027-01-15 16:00:00";
   const makeStory = (id: number, input: Record<string, unknown> = {}) => ({
@@ -107,7 +116,7 @@ function fakeZentao(
     type: "story" as const,
     title: String(input.title ?? "synthetic"),
     status: "draft",
-    module: Number(input.module ?? 11),
+    module: Number(input.module ?? moduleId),
     plan: Number(input.plan ?? 0),
     pri: Number(input.pri ?? 3),
     version: 1,
@@ -165,7 +174,7 @@ function fakeZentao(
     if (path === "/api.php/v1/products/29")
       return respond({
         id: 29,
-        moduleOptionMenu: [{ id: options.module ?? 11, name: "/Synthetic" }],
+        moduleOptionMenu: [{ id: moduleId, name: "/Synthetic" }],
         projects: 0,
         executions: 0,
       });
@@ -173,7 +182,7 @@ function fakeZentao(
       return respond({
         plans: [
           {
-            id: 33,
+            id: planId,
             product: 29,
             parent: -1,
             title: "Synthetic",
@@ -190,7 +199,7 @@ function fakeZentao(
         projects: options.executionProducts
           ? [
               {
-                id: 50,
+                id: projectId,
                 multiple: "1",
                 status: "doing",
                 products: options.projectProducts ?? [29],
@@ -200,16 +209,17 @@ function fakeZentao(
         total: options.executionProducts ? 1 : 0,
       });
     const execution = {
-      id: 60,
-      project: 50,
+      id: executionId,
+      project: projectId,
       status: "doing",
       products: options.executionProducts,
     };
-    if (path === "/api.php/v1/projects/50/executions")
+    if (path === `/api.php/v1/projects/${projectId}/executions`)
       return respond({ executions: [execution], total: 1 });
-    if (path === "/api.php/v1/executions/60") return respond(execution);
+    if (path === `/api.php/v1/executions/${executionId}`)
+      return respond(execution);
     if (
-      path === "/api.php/v1/executions/60/stories" ||
+      path === `/api.php/v1/executions/${executionId}/stories` ||
       path === "/api.php/v2/execution/linkStory"
     ) {
       if (method === "GET")
@@ -219,7 +229,7 @@ function fakeZentao(
         });
       if (options.linkStatus) return respond({}, options.linkStatus);
       if (path.includes("/v2/"))
-        expect(url.searchParams.get("objectID")).toBe("60");
+        expect(url.searchParams.get("objectID")).toBe(String(executionId));
       for (const id of body?.stories as number[]) {
         expect(stories.get(id)?.status).toBe("active");
         executionStories.add(id);
@@ -229,13 +239,19 @@ function fakeZentao(
         path.includes("/v1/") ? (options.linkStatus ?? 201) : 200,
       );
     }
-    if (path === "/api.php/v1/executions/60/tasks" && method === "GET")
+    if (
+      path === `/api.php/v1/executions/${executionId}/tasks` &&
+      method === "GET"
+    )
       return respond({ tasks: [...tasks.values()], total: tasks.size });
-    if (path === "/api.php/v1/executions/60/tasks" && method === "POST") {
+    if (
+      path === `/api.php/v1/executions/${executionId}/tasks` &&
+      method === "POST"
+    ) {
       expect(executionStories.has(Number(body?.story))).toBe(true);
       expect(body).toMatchObject({
-        execution: 60,
-        module: 11,
+        execution: executionId,
+        module: moduleId,
         type: "devel",
         assignedTo: account,
         pri: 3,
@@ -257,8 +273,8 @@ function fakeZentao(
     }
     if (path === "/api.php/v2/task/batchCreate") {
       expect(Object.fromEntries(url.searchParams)).toMatchObject({
-        executionID: "60",
-        moduleID: "11",
+        executionID: String(executionId),
+        moduleID: String(moduleId),
         taskID: "70",
       });
       const [task] = (body?.name as string[]).map((_, i) =>
@@ -275,7 +291,7 @@ function fakeZentao(
         ...task,
         desc: options.normalizeSpec?.(rawChildDesc) ?? rawChildDesc,
         id: 71,
-        execution: 60,
+        execution: executionId,
         parent: options.childParent ?? 70,
         status: "wait",
         openedBy: account,
@@ -324,11 +340,34 @@ function fakeZentao(
       return respond({ status: "success", password });
     }
     if (path === "/api.php/v2/task/close" && method === "POST") {
+      if (options.taskCloseRejected) return respond({}, 503);
       const task = tasks.get(Number(url.searchParams.get("taskID")));
       if (!task) return respond({}, 404);
       if (task.status === "cancel" || task.status === "done")
         task.status = "closed";
       return respond({ status: "success", password });
+    }
+    if (path === "/api.php/v2/task/recordEstimate" && method === "POST") {
+      const task = tasks.get(Number(url.searchParams.get("taskID")));
+      if (!task) return respond({}, 404);
+      task.efforts = [{ id: 1, account, ...body }];
+      task.consumed = body?.consumed;
+      task.left = body?.left;
+      return respond({ status: "success" });
+    }
+    const finish = /^\/api\.php\/v1\/tasks\/(\d+)\/finish$/u.exec(path);
+    if (finish && method === "POST") {
+      const task = tasks.get(Number(finish[1]));
+      if (!task) return respond({}, 404);
+      Object.assign(task, {
+        status: "done",
+        finishedBy: account,
+        realStarted: body?.realStarted,
+        finishedDate: body?.finishedDate,
+        consumed: Number(task.consumed) + Number(body?.currentConsumed),
+        left: body?.left,
+      });
+      return respond({ id: task.id });
     }
     const taskRoute = /^\/api\.php\/v1\/tasks\/(\d+)(\/close)?$/u.exec(path);
     if (taskRoute) {
@@ -344,7 +383,7 @@ function fakeZentao(
       return respond(task);
     }
     const requirement = {
-      ...makeStory(99, { product: options.requirementProduct }),
+      ...makeStory(requirementId, { product: options.requirementProduct }),
       type: "requirement",
       status: "active",
     };
@@ -359,7 +398,7 @@ function fakeZentao(
       const id = Number(url.searchParams.get("storyID"));
       return respond({
         story: {
-          ...(id === 99 ? requirement : stories.get(id)),
+          ...(id === requirementId ? requirement : stories.get(id)),
           linkStories: (storyLinks.get(id) ?? []).join(","),
           linkRequirements: (requirementLinks.get(id) ?? []).join(","),
         },
@@ -372,10 +411,25 @@ function fakeZentao(
     ) {
       const id = Number(url.searchParams.get("storyID"));
       const [target] = body?.stories as number[];
-      storyLinks.set(id, [Number(target)]);
-      if (id !== 99) storyLinks.set(Number(target), [id]);
+      storyLinks.set(id, [...(storyLinks.get(id) ?? []), Number(target)]);
+      if (id !== requirementId) storyLinks.set(Number(target), [id]);
       else requirementLinks.set(Number(target), [id]);
       return respond({ status: "success", password });
+    }
+    if (path === "/api.php/v2/requirement/unlinkStory" && method === "POST") {
+      const id = Number(url.searchParams.get("storyID"));
+      const target = Number(url.searchParams.get("linkedStoryID"));
+      expect(id).toBe(requirementId);
+      if (options.unlinkRejected) return respond({}, 503);
+      storyLinks.set(
+        id,
+        storyLinks.get(id)?.filter((link) => link !== target) ?? [],
+      );
+      requirementLinks.set(
+        target,
+        requirementLinks.get(target)?.filter((link) => link !== id) ?? [],
+      );
+      return respond({ status: "success" });
     }
     if (path === "/api.php/v1/products/29/stories")
       return respond({
@@ -387,8 +441,8 @@ function fakeZentao(
       expect(url.searchParams.get("productID")).toBe("29");
       expect(body).toMatchObject({
         product: 29,
-        module: 11,
-        modules: [11],
+        module: moduleId,
+        modules: [moduleId],
         reviewer: [],
         status: "draft",
       });
@@ -485,6 +539,7 @@ function fakeZentao(
     entries,
     stories,
     tasks,
+    storyLinks,
     sends: (contains: string) =>
       entries.filter(
         ({ method, path }) => method !== "GET" && path.includes(contains),
@@ -546,7 +601,6 @@ it("B-04 任务单独取消只作用于当次创建的父任务，不触碰业�
 
 it.each([
   "story.change",
-  "story.review",
   "story.reopen",
   "task.edit",
   "task.assign",
@@ -570,14 +624,16 @@ it.each([
   expect(zen.stories.get(91)?.status).toBe("draft");
 });
 
-it("B-04 人工工时配方不存在实际事实输入时保持零写入，finish 从不探查", async () => {
+it("B-04 人工审核、工时或完成缺少本人输入时不送出写入", async () => {
   const zen = fakeZentao({ executionProducts: [29] });
+  expect(await phaseA("story.review")).toMatchObject({
+    attempts: [{ capability: "story.review", status: "not_executed" }],
+  });
   expect(await phaseA("task.recordEffort")).toMatchObject({
     attempts: [{ capability: "task.recordEffort", status: "not_executed" }],
   });
   expect(await phaseA("task.finish")).toMatchObject({
     ok: false,
-    invalidArgs: true,
   });
   expect(
     zen.entries.filter(
@@ -600,6 +656,388 @@ function phaseA(capability?: string, out?: string) {
   });
 }
 
+describe("Issue #12 单一 #29 台账", () => {
+  const defaults = {
+    action: "write",
+    issue12: true,
+    product: "29",
+    assignee: alternate,
+  } as const;
+
+  it("重复预演只读固定范围，告知实跑后已登记的台账", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      requirementProduct: 29,
+    });
+    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    const stdout = vi.fn();
+    const runtimeCli = {
+      ...runtime,
+      homeDir,
+      nodeVersion: "24.11.0",
+      stdout,
+      stderr: vi.fn(),
+    };
+    const args = [
+      "probe",
+      "write",
+      "--issue-12",
+      "--product",
+      "29",
+      "--assignee",
+      alternate,
+    ];
+    const preview = [
+      ...args,
+      "--dry-run",
+      "--requirement",
+      "4878",
+      "--manual-facts",
+    ];
+    try {
+      expect(await runCli(preview, runtimeCli)).toBe(0);
+      expect(await runCli(preview, runtimeCli)).toBe(0);
+      expect(JSON.parse(String(stdout.mock.lastCall?.[0]))).toMatchObject({
+        preview: {
+          version: "22.6",
+          alreadyRecorded: false,
+          requirementId: 4878,
+          manualFacts: true,
+        },
+      });
+      expect(
+        zen.entries.filter(
+          ({ method, path }) =>
+            method !== "GET" && path !== "/api.php/v1/tokens",
+        ),
+      ).toEqual([]);
+      await expect(
+        readFile(join(homeDir, ".better-zentao", "probe-issue-12.jsonl")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await runCli(args, runtimeCli)).toBe(0);
+      expect(await runCli(preview, runtimeCli)).toBe(0);
+      expect(JSON.parse(String(stdout.mock.lastCall?.[0]))).toMatchObject({
+        preview: { alreadyRecorded: true },
+      });
+      expect(await runCli(args, runtimeCli)).toBe(1);
+      expect(zen.sends("/v2/stories")).toHaveLength(2);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["--manual-facts", "--requirement=99"])(
+    "拒绝无人终端或错用 UR %s",
+    async (option) => {
+      const zen = fakeZentao({ issue12: true, executionProducts: [29] });
+      const stdout = vi.fn();
+      expect(
+        await runCli(
+          ["probe", "write", "--issue-12", "--product", "29", option],
+          {
+            ...runtime,
+            stdout,
+            stderr: vi.fn(),
+            nodeVersion: "24.11.0",
+          },
+        ),
+      ).toBe(2);
+      expect(zen.entries).toEqual([]);
+      expect(stdout).not.toHaveBeenCalled();
+    },
+  );
+
+  it("预演从落盘身份反查遗留任务，不发送收尾或创建请求", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      taskCloseRejected: true,
+    });
+    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    try {
+      const run = await runProbeWrite({ ...runtime, homeDir, cli: defaults });
+      expect(run.ok).toBe(false);
+      const before = zen.entries.length;
+      const review = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: { ...defaults, dryRun: true },
+      });
+      expect(review.preview?.recovery).toMatchObject({
+        reference: run.reference,
+        objects: expect.arrayContaining([
+          { kind: "task", id: 70, status: "cancel" },
+          { kind: "task", id: 71, status: "cancel" },
+        ]),
+      });
+      expect(
+        zen.entries
+          .slice(before)
+          .filter(
+            ({ method, path }) =>
+              method !== "GET" && path !== "/api.php/v1/tokens",
+          ),
+      ).toEqual([]);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("复用固定对象，逐项回读，只关不删并跳过未确认的 UR 与人工事实", async () => {
+    const zen = fakeZentao({ issue12: true, executionProducts: [29] });
+    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: defaults,
+      });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(zen.sends("/v2/stories")).toHaveLength(2);
+      expect(zen.sends("/executions/315/tasks")).toHaveLength(1);
+      expect(zen.sends("/v2/task/batchCreate")).toHaveLength(1);
+      expect(zen.sends("/api.php/v2/product/browse")).toHaveLength(0);
+      expect(
+        zen.entries.some(
+          ({ method, path }) =>
+            method === "DELETE" || path.includes("/requirement/"),
+        ),
+      ).toBe(false);
+      expect(result.attempts).toEqual(
+        expect.arrayContaining([
+          ...[
+            "story.edit.fields",
+            "story.change",
+            "story.reopen",
+            "task.start",
+            "task.pause",
+            "task.restart",
+            "task.cancel",
+            "task.activate",
+            "task.edit",
+            "task.assign",
+            "task.comment",
+          ].map((capability) =>
+            expect.objectContaining({ capability, status: "confirmed" }),
+          ),
+          ...[
+            "story.review",
+            "task.recordEffort",
+            "task.finish",
+            "requirement.linkStory",
+          ].map((capability) =>
+            expect.objectContaining({
+              capability,
+              status: "not_executed",
+              skipped: true,
+            }),
+          ),
+        ]),
+      );
+      expect(zen.sends("/story/review")).toHaveLength(0);
+      expect(zen.sends("/task/recordEstimate")).toHaveLength(0);
+      expect(zen.sends("/finish")).toHaveLength(0);
+      expect(
+        [...zen.stories.values()].every(({ status }) => status === "closed"),
+      ).toBe(true);
+      expect(
+        [...zen.tasks.values()].every(({ status }) => status === "closed"),
+      ).toBe(true);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("响应不明且重启时换 BZT_HOME 仍不能重新建需求或任务", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      uncertainCreate: true,
+    });
+    const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+    try {
+      const first = await runProbeWrite({ ...runtime, homeDir, cli: defaults });
+      expect(first.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "story.create",
+          status: "unknown",
+        }),
+      );
+      expect(
+        await runProbeWrite({
+          ...runtime,
+          homeDir,
+          env: { ...env, BZT_HOME: join(homeDir, "override") },
+          cli: defaults,
+        }),
+      ).toMatchObject({ ok: false });
+      expect(zen.sends("/v2/stories")).toHaveLength(1);
+      expect(zen.sends("/executions/315/tasks")).toHaveLength(0);
+      expect(first.cleanup).toContainEqual(
+        expect.objectContaining({
+          capability: "story.close",
+          status: "confirmed",
+        }),
+      );
+      const journal = await readFile(
+        join(homeDir, ".better-zentao", "probe-issue-12.jsonl"),
+        "utf8",
+      );
+      expect(journal).toContain(first.reference);
+      expect(journal).toContain('"status":"unknown"');
+      expect(journal).toContain('"status":"confirmed"');
+      assertNoSensitiveData(journal, [
+        password,
+        account,
+        token,
+        env.ZENTAO_BASE_URL,
+      ]);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])(
+    "只关联和撤销固定 UR 的本轮一条边，失败留回执 %s",
+    async (unlinkRejected) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        requirementProduct: 29,
+        unlinkRejected,
+      });
+      const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: { ...defaults, requirement: "4878" },
+        });
+        const linked = zen.sends("/requirement/linkStory");
+        expect(linked).toHaveLength(1);
+        expect(linked[0]?.path).toBe(
+          "/api.php/v2/requirement/linkStory?storyID=4878",
+        );
+        const storyId = (linked[0]?.body?.stories as number[])[0];
+        expect(zen.sends("/requirement/unlinkStory")).toHaveLength(1);
+        expect(zen.sends("/requirement/unlinkStory")[0]?.path).toContain(
+          `storyID=4878&linkedStoryID=${storyId}`,
+        );
+        expect(zen.storyLinks.get(4878)).toEqual(
+          unlinkRejected ? [889, storyId] : [889],
+        );
+        expect(result.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "requirement.linkStory",
+            status: "confirmed",
+          }),
+        );
+        expect(result.cleanup).toContainEqual(
+          expect.objectContaining({
+            capability: "requirement.unlinkStory",
+            status: unlinkRejected ? "unknown" : "confirmed",
+          }),
+        );
+        expect(result.ok).toBe(!unlinkRejected);
+        const recovery = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          cli: { ...defaults, dryRun: true },
+        });
+        expect(recovery.preview?.recovery?.links).toEqual([
+          expect.objectContaining({
+            storyId,
+            requirementId: 4878,
+            status: unlinkRejected ? "linked" : "absent",
+          }),
+        ]);
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "只发送终端录入并逐项确认的审核与实际工时 %s",
+    async (confirm) => {
+      const zen = fakeZentao({ issue12: true, executionProducts: [29] });
+      const homeDir = await mkdtemp(join(tmpdir(), "bzt-issue12-"));
+      const review = { result: "pass", comment: "本轮人工录入的审核意见" };
+      const effort = {
+        date: "2027-01-15",
+        consumed: 1.5,
+        left: 0.5,
+        work: "本轮实际工作",
+      };
+      const finish = {
+        realStarted: "2027-01-15 14:00:00",
+        finishedDate: "2027-01-15 16:00:00",
+        currentConsumed: 0.5,
+        left: 0,
+      };
+      const confirmation = vi.fn(async () => confirm);
+      const out = join(homeDir, "evidence");
+      try {
+        const result = await runProbeWrite({
+          ...runtime,
+          homeDir,
+          manual: {
+            read: async (action) =>
+              ({
+                "story.review": review,
+                "task.recordEffort": effort,
+                "task.finish": finish,
+              })[action],
+            confirm: confirmation,
+          },
+          cli: { ...defaults, manualFacts: true, out },
+        });
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        expect(confirmation).toHaveBeenCalledTimes(3);
+        expect(zen.sends("/story/review").map(({ body }) => body)).toEqual(
+          confirm ? [review] : [],
+        );
+        expect(
+          zen.sends("/task/recordEstimate").map(({ body }) => body),
+        ).toEqual(confirm ? [effort] : []);
+        expect(zen.sends("/finish").map(({ body }) => body)).toEqual(
+          confirm ? [finish] : [],
+        );
+        for (const action of [
+          "story.review",
+          "task.recordEffort",
+          "task.finish",
+        ])
+          expect(result.attempts).toContainEqual(
+            expect.objectContaining({
+              capability: action,
+              status: confirm ? "confirmed" : "not_executed",
+            }),
+          );
+        const journal = await readFile(
+          join(homeDir, ".better-zentao", "probe-issue-12.jsonl"),
+          "utf8",
+        );
+        expect(journal).not.toContain(review.comment);
+        expect(journal).not.toContain(effort.work);
+        const fixtures = await readdir(out);
+        if (confirm)
+          expect(fixtures.some((file) => file.startsWith("task-close."))).toBe(
+            false,
+          );
+        for (const file of fixtures) {
+          const contents = await readFile(join(out, file), "utf8");
+          expect(contents).not.toContain(review.comment);
+          expect(contents).not.toContain(effort.work);
+        }
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 describe("WP-30 Phase A", () => {
   it("串行探通所有配方、复读子任务及父任务关闭，落盘夹具通过 S01", async () => {
     const zen = fakeZentao({
@@ -616,7 +1054,6 @@ describe("WP-30 Phase A", () => {
         "story.edit",
         "story.linkExecution",
         "story.linkStory",
-        "requirement.linkStory",
         "task.create",
         "task.close",
       ]) {
@@ -755,17 +1192,17 @@ describe("WP-30 Phase A", () => {
     ).toEqual([]);
   });
 
-  it("没有用户需求时报告原因且不发业务写入", async () => {
-    const zen = fakeZentao();
+  it("常规单项命令即使有可见用户需求也不选取默认对象", async () => {
+    const zen = fakeZentao({ requirementProduct: 29 });
     const result = await phaseA("requirement.linkStory");
     expect(result.attempts).toContainEqual(
       expect.objectContaining({
         capability: "requirement.linkStory",
         status: "not_executed",
-        reason: expect.stringContaining("无可用用户需求"),
+        reason: expect.stringContaining("4878"),
       }),
     );
-    expect(zen.sends("/v2/stories")).toHaveLength(0);
+    expect(zen.entries).toEqual([]);
   });
 
   it("父任务创建未返回 ID 时按本次身份反查并收尾，禁止重建或继续建子任务", async () => {
@@ -811,7 +1248,7 @@ describe("WP-30 Phase A", () => {
     expect(zen.sends("/task/batchCreate")).toHaveLength(1);
   });
 
-  it.each(["story.linkStory", "requirement.linkStory", "task.close"])(
+  it.each(["story.linkStory", "task.close"])(
     "可独立运行 %s 并回读确认",
     async (capability) => {
       const zen = fakeZentao({

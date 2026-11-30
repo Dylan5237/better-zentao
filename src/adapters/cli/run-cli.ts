@@ -9,6 +9,7 @@ import { getDoctorStatus } from "../../services/doctor.ts";
 import { installAgent } from "../../services/install-agent.ts";
 import { runProbeCapture } from "../../services/probe-capture.ts";
 import { runProbeWrite } from "../../services/probe-write.ts";
+import type { ManualProbeInput } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { runServeCommand } from "../server/command.ts";
 import { runWebCommand } from "../web/command.ts";
@@ -21,6 +22,7 @@ interface CliRuntime {
   readonly clock: () => number;
   readonly nodeVersion: string;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
+  readonly probePrompt?: (question: string) => Promise<string>;
 }
 
 const help = `用法
@@ -29,6 +31,8 @@ const help = `用法
   bzt probe capture [--out 目录] [--config 路径] [--product ID]    只读采集脱敏夹具
   bzt probe write <能力> --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
   bzt probe write --all --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
+  bzt probe write --issue-12 --product 29 [--dry-run] [--config 路径] [--assignee 测试账号] [--out 目录]
+      专项单次台账。用户批准后可加 --requirement 4878；有权人亲自录入时加 --manual-facts
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
   bzt install-agent <codex|claude|gemini> [--config 路径] [--project 目录] [--dry-run]
@@ -45,6 +49,60 @@ const help = `用法
 function invalidArgs(runtime: CliRuntime): number {
   runtime.stderr("参数不合法。请运行 bzt --help。\n");
   return 2;
+}
+
+function terminalProbeInput(
+  ask: NonNullable<CliRuntime["probePrompt"]>,
+): ManualProbeInput {
+  const number = async (question: string) => {
+    const value = (await ask(question)).trim();
+    return /^(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(value)
+      ? Number(value)
+      : Number.NaN;
+  };
+  return {
+    async read(
+      action,
+      id,
+    ): Promise<Readonly<Record<string, string | number>> | undefined> {
+      if (
+        (
+          await ask(
+            `\n#29 ${action} #${id}。本人现场录入请输入“录入”，回车跳过。\n`,
+          )
+        ).trim() !== "录入"
+      )
+        return undefined;
+      if (action === "story.review")
+        return {
+          result: (await ask("审核结论（pass/revert/clarify/reject） ")).trim(),
+          comment: (await ask("审核意见 ")).trim(),
+        };
+      if (action === "task.recordEffort")
+        return {
+          date: (await ask("实际工作日期（YYYY-MM-DD） ")).trim(),
+          consumed: await number("实际消耗工时 "),
+          left: await number("剩余工时 "),
+          work: (await ask("实际工作内容 ")).trim(),
+        };
+      return {
+        realStarted: (await ask("实际开始（YYYY-MM-DD HH:mm:ss） ")).trim(),
+        finishedDate: (await ask("实际完成（YYYY-MM-DD HH:mm:ss） ")).trim(),
+        currentConsumed: await number("本次实际消耗工时 "),
+        left: await number("完成后的剩余工时 "),
+      };
+    },
+    async confirm({ action, id, route, body }) {
+      const phrase = `确认 ${action} #${id}`;
+      return (
+        (
+          await ask(
+            `\n专用产品 #29 操作预览\n${route}\n${JSON.stringify(body, null, 2)}\n本人确认请输入“${phrase}”，回车跳过。\n`,
+          )
+        ).trim() === phrase
+      );
+    },
+  };
 }
 
 export async function runCli(
@@ -87,6 +145,9 @@ export async function runCli(
         assignee: { type: "string" },
         "visible-tag": { type: "boolean" },
         all: { type: "boolean" },
+        "issue-12": { type: "boolean" },
+        "manual-facts": { type: "boolean" },
+        requirement: { type: "string" },
         agent: { type: "string" },
         project: { type: "string" },
         "dry-run": { type: "boolean" },
@@ -115,15 +176,19 @@ export async function runCli(
     (!write &&
       (values.assignee !== undefined ||
         values.all !== undefined ||
-        values["visible-tag"] !== undefined)) ||
+        values["visible-tag"] !== undefined ||
+        values["issue-12"] !== undefined ||
+        values["manual-facts"] !== undefined ||
+        values.requirement !== undefined)) ||
     (!cleanup && !remove && values.story !== undefined) ||
     (!remove && values.confirm !== undefined) ||
     ((remove || configUi) && values.product !== undefined) ||
     (command !== "doctor" && values.live !== undefined) ||
     (!install &&
-      (values.agent !== undefined ||
-        values.project !== undefined ||
-        values["dry-run"] !== undefined)) ||
+      (values.agent !== undefined || values.project !== undefined)) ||
+    (!install &&
+      !(write && values["issue-12"]) &&
+      values["dry-run"] !== undefined) ||
     (install &&
       (values.product !== undefined ||
         (action !== undefined && values.agent !== undefined)))
@@ -228,6 +293,13 @@ export async function runCli(
       homeDir: runtime.homeDir,
       clock: runtime.clock,
       logSink: runtime.stderr,
+      manual:
+        write &&
+        values["issue-12"] &&
+        values["manual-facts"] &&
+        runtime.probePrompt
+          ? terminalProbeInput(runtime.probePrompt)
+          : undefined,
       cli: cleanup
         ? { ...common, action: "cleanup", story: values.story }
         : {
@@ -238,6 +310,10 @@ export async function runCli(
             assignee: values.assignee,
             visibleTag: values["visible-tag"],
             out: values.out,
+            issue12: values["issue-12"],
+            requirement: values.requirement,
+            manualFacts: values["manual-facts"],
+            dryRun: values["dry-run"],
           },
     });
     if (result.invalidArgs) {
