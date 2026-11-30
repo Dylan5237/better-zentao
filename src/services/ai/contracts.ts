@@ -14,16 +14,23 @@ export const intentNameSchema = z.enum([
   "story_progress",
   "workflow_risks",
   "draft_story",
+  "assign_story",
+  "close_story",
+  "decompose_story",
+  "edit_story",
+  "manage_task",
   "unsupported",
 ]);
 
 export type IntentName = z.infer<typeof intentNameSchema>;
+export const supportedIntentSchema = intentNameSchema.exclude(["unsupported"]);
 
 /** L1 规则命中的高置信意图；未命中时交 L3 模型分类。 */
 export const intentRouteRequestSchema = z.strictObject({
   text: z.string().min(1).max(2000),
   /** 已解析的实体（编号等），来自 resolve_context。 */
   storyId: z.int().positive().optional(),
+  taskId: z.int().positive().optional(),
   requirementId: z.int().positive().optional(),
 });
 
@@ -37,16 +44,19 @@ export const missingParameterSchema = z.strictObject({
 export const intentClarificationSchema = z.strictObject({
   kind: z.literal("clarification"),
   question: z.string().min(1),
+  untrusted: z.boolean().optional(),
 });
 
 export const intentDecompositionSchema = z.strictObject({
   kind: z.literal("decomposition"),
   intents: z.array(intentRouteRequestSchema).min(2),
+  untrusted: z.boolean().optional(),
 });
 
 export const intentRejectionSchema = z.strictObject({
   kind: z.literal("rejection"),
   reason: z.string().min(1),
+  untrusted: z.boolean().optional(),
 });
 
 export const intentResultSchema = z.discriminatedUnion("kind", [
@@ -54,7 +64,7 @@ export const intentResultSchema = z.discriminatedUnion("kind", [
     kind: z.literal("routed"),
     intent: intentNameSchema.exclude(["unsupported"]),
     confidence: z.enum(["high", "medium"]),
-    source: z.enum(["l1", "l3"]),
+    source: z.enum(["l1", "l2", "l3"]),
     missing: z.array(missingParameterSchema).default([]),
     untrusted: z.boolean().default(false),
   }),
