@@ -340,6 +340,7 @@ export class TaskCreateService extends LifecycleSession {
     const action = await this.availability(
       { action: "create", fields: createFields },
       async () => {
+        await this.capabilityChecker()("task.create");
         await this.requireModule(story);
         executions = await this.executionOptions(story);
         if (!executions.length)

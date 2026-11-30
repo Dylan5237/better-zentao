@@ -19,6 +19,7 @@ export const intentNameSchema = z.enum([
   "decompose_story",
   "edit_story",
   "manage_task",
+  "create_task",
   "unsupported",
 ]);
 

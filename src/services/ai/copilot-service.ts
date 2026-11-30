@@ -7,6 +7,7 @@ import { portalRolePage, type PortalRole } from "../portal-policy.ts";
 import {
   allowedFieldsForForm,
   isLifecycleForm,
+  isTaskPlanDateField,
   type AuthorizeLifecycleForm,
   assertValidFormContext,
   copilotTurnResponseSchema,
@@ -144,6 +145,11 @@ function buildFormSystemPrompt(
           "建议只更新未提交草稿。创建和确认由用户在正式表单核对后操作。",
         ]
       : []),
+    ...(form.tool === "task_create"
+      ? [
+          "只拟定计划字段，任务名称无需阶段前缀。执行迭代、阶段和负责人由用户选择，预检与提交由用户亲自操作。",
+        ]
+      : []),
     "严禁编造事实性字段（如实际开始日期、完成时间、消耗工时），严禁输出 HTML/JS 脚本。",
     '仅输出 JSON 对象，格式为 {"summary":"简短中文说明","patches":[{"field":"字段名","value":"字段值","rationale":"原因"}],"missingFields":["缺失必填字段"]}。',
   ].join("\n");
@@ -236,13 +242,14 @@ async function filterProposalCandidates(
   validateWorkflow?: CopilotTurnOptions["validateWorkflowCandidate"],
 ): Promise<FormPatchProposal> {
   if (form.tool !== "create_story") {
-    const patches = [];
+    const patches: FormPatchProposal["patches"] = [];
     const warnings = [...proposal.warnings];
     for (const patch of proposal.patches) {
       if (
         typeof patch.value === "string" &&
         (["execution", "assignedTo"].includes(patch.field) ||
           patch.field.startsWith("assignees.") ||
+          (form.tool === "task_create" && isTaskPlanDateField(patch.field)) ||
           (form.tool === "story_edit" &&
             ["module", "plan"].includes(patch.field)))
       ) {
@@ -255,6 +262,26 @@ async function filterProposalCandidates(
         }
       }
       patches.push(patch);
+    }
+    if (form.tool === "task_create") {
+      const date = (field: string) =>
+        patches.find((patch) => patch.field === field)?.value ??
+        form.fields[field];
+      const start = date("estStarted");
+      const end = date("deadline");
+      if (
+        typeof start === "string" &&
+        typeof end === "string" &&
+        end &&
+        start > end
+      ) {
+        warnings.unshift("计划日期建议已忽略：截止日期不能早于预计开始日期。");
+        return {
+          ...proposal,
+          patches: patches.filter((patch) => !isTaskPlanDateField(patch.field)),
+          warnings: warnings.slice(0, 16),
+        };
+      }
     }
     return {
       ...proposal,
@@ -327,7 +354,7 @@ function buildIntentClassifierSystemPrompt(
   return [
     "你是 better-zentao 研发协作工作台的意图分类器。",
     `当前职责: ${role}，工作月份: ${month}${selectedStoryId ? `，当前选中需求: #${selectedStoryId}` : ""}。`,
-    "仅允许分类为 my_work（我的工作）、story_progress（需求进展）、workflow_risks（流程风险）、draft_story（起草需求）、assign_story（指派需求）、close_story（需求收尾）、decompose_story（拆解阶段）、edit_story（需求编辑、变更或备注）、manage_task（任务详情、排期或改派）。",
+    "仅允许分类为 my_work（我的工作）、story_progress（需求进展）、workflow_risks（流程风险）、draft_story（起草需求）、assign_story（指派需求）、close_story（需求收尾）、decompose_story（拆解阶段）、edit_story（需求编辑、变更或备注）、create_task（新建常规任务）、manage_task（任务详情、排期或改派）。",
     "严禁输出 confirm_operation、delete 等写入确认或删除操作；若用户意图模糊、同时包含多个独立目标，请返回 kind=ambiguous 并给出中文澄清问题；若不在上述范围内，请返回 kind=unsupported。",
     '仅输出严格 JSON：{"kind":"label","intent":"上述一个意图","confidence":"high|medium"} 或 {"kind":"ambiguous","question":"..."} 或 {"kind":"unsupported","reason":"..."}。可选查询参数为 storyId、month 和 riskFocus。',
   ].join("\n");
@@ -411,9 +438,56 @@ export async function runCopilotTurn(
   const { prompt, context } = request;
   const effectiveMonth = request.month ?? month;
 
-  // 1. 原位表单协作：当前用户正处于正式可写表单现场（优先覆盖 create_story 闭环）。
-  if (context.form) {
+  const workflows = workflowMatches(prompt);
+  const createTaskRequested = workflows.includes("create_task");
+  const taskCreateForm = context.form?.tool === "task_create";
+  if (
+    (taskCreateForm || createTaskRequested) &&
+    /预检|预览(?:并)?提交|确认(?:执行|提交|创建)|(?:直接|自动|替我|代为)(?:创建|提交|确认)|confirm_operation|(?:登记|填报|记录)(?:实际)?工时|(?:填写|设置|补录)实际(?:开始|完成|工时)/iu.test(
+      prompt,
+    )
+  )
+    return copilotTurnResponseSchema.parse({
+      ok: true,
+      turnId,
+      kind: "rejection",
+      routeSource: "l1",
+      untrusted: false,
+      summary:
+        "请在「新建常规任务」表单中亲自预检、核对并确认。AI 可以协助拟定草稿。",
+    });
+
+  const otherWorkflow =
+    taskCreateForm &&
+    (extractTaskRef(prompt) !== undefined ||
+      workflows.some(
+        (intent) => intent !== "create_task" && intent !== "manage_task",
+      ) ||
+      /(?:查(?:看|询|一下)?|打开|改派|指派)(?:该|这条|已有|现有)?(?:任务|需求详情)|任务详情/u.test(
+        prompt,
+      ) ||
+      myWorkWords.test(prompt) ||
+      /(?:查(?:看|询|一下)?|扫描|巡检)[^，。；\n]{0,18}(?:风险|进展|进度|状态)/u.test(
+        prompt,
+      ));
+  // 明确的新建任务与既有对象编辑走各自的正式表单。
+  if (
+    context.form &&
+    (taskCreateForm ? !otherWorkflow : !createTaskRequested)
+  ) {
     const form = context.form;
+    if (taskCreateForm) {
+      const mentionedStory = extractStoryRef(prompt);
+      if (
+        mentionedStory !== undefined &&
+        mentionedStory !== form.targetObjectId
+      )
+        throw new BztError(
+          "PLAN_STALE",
+          "请求中的需求与当前草稿不一致，请先切换需求。",
+          { conflict: true },
+        );
+    }
     // 先于模型调用校验 readOnly、职责授权与表单上下文/目标对象一致性，避免无谓外发上下文。
     if (readOnly || runtime.readonly)
       throw new BztError(
@@ -682,7 +756,7 @@ export async function runCopilotTurn(
     myWorkWords.test(prompt) ||
     riskWords.test(prompt) ||
     progressWords.test(prompt) ||
-    workflowMatches(prompt).length > 0 ||
+    workflows.length > 0 ||
     extractStoryRef(prompt) !== undefined ||
     multiIntentJoinWords.test(prompt);
   if (intakeTriggerPattern.test(prompt) && !hasSecondaryQueryIntent) {

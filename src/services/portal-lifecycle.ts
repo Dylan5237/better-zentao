@@ -4,9 +4,12 @@ import {
   preparedOperationSchema,
   type ConfirmOperation,
 } from "../contracts/operation.ts";
+import { civilDate } from "../core/calendar.ts";
 import { BztError } from "../core/errors.ts";
 import {
+  isTaskPlanDateField,
   storyChangeSpecFields,
+  taskCreatePlanFields,
   type FormDraftSnapshot,
   type LifecycleFormTool,
 } from "./ai/copilot-contracts.ts";
@@ -102,7 +105,10 @@ const formRoutes = {
   story_comment: { kind: "story", action: "comment" },
   task_edit: { kind: "task", action: "edit" },
   task_assign: { kind: "task", action: "assign" },
-} as const satisfies Record<LifecycleFormTool, PortalLifecycleRoute>;
+} as const satisfies Record<
+  Exclude<LifecycleFormTool, "task_create">,
+  PortalLifecycleRoute
+>;
 
 const candidateNotAllowed = {
   ok: false as const,
@@ -201,6 +207,15 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
       options.readOnly === true,
       "prepare",
     );
+    if (tool === "task_create") {
+      const { actions } = await taskCreate.createOptions({ storyId: objectId });
+      const create = actions.find(
+        ({ action, enabled }) => action === "create" && enabled,
+      );
+      return new Set<string>(
+        taskCreatePlanFields.filter((field) => create?.fields?.includes(field)),
+      );
+    }
     const { kind, action } = formRoutes[tool];
     const { actions } =
       kind === "story"
@@ -228,6 +243,35 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
     const id = form.targetObjectId;
     if (id === undefined) return candidateNotAllowed;
     try {
+      if (form.tool === "task_create" && isTaskPlanDateField(field)) {
+        const chosen = form.fields.execution;
+        if (typeof chosen !== "string" || !positiveId.test(chosen))
+          return {
+            ok: false,
+            reason: "请先从当前需求的授权目录选择执行迭代。",
+          };
+        const { actions, executions } = await taskCreate.createOptions({
+          storyId: id,
+        });
+        const allowed = actions.some(
+          ({ action, enabled, fields }) =>
+            action === "create" && enabled && fields?.includes(field),
+        );
+        const execution = executions.find(({ id }) => String(id) === chosen);
+        if (
+          allowed &&
+          execution?.begin &&
+          execution.end &&
+          civilDate.safeParse(value).success &&
+          execution.begin <= value &&
+          value <= execution.end
+        )
+          return { ok: true };
+        return {
+          ok: false,
+          reason: "计划日期须在当前需求的授权执行起止日期内。",
+        };
+      }
       if (
         form.tool === "story_edit" &&
         (field === "plan" || field === "module")

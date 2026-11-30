@@ -1438,10 +1438,12 @@ function makeCandidate({ make, ctx, kind, targetId, definition, onManual }) {
   };
 }
 
-function createDraftBridge({
+export function createDraftBridge({
   tool,
   targetId,
+  formId = `${tool}:${targetId}`,
   fields,
+  guard,
   read,
   entry,
   manual,
@@ -1456,10 +1458,10 @@ function createDraftBridge({
 }) {
   const allowed = new Set(fields ?? []);
   let resolved = new Map();
-  let undoStack = [];
+  const currentSuggestions = new Map();
 
   const snapshot = () => ({
-    formId: `${tool}:${targetId}`,
+    formId,
     tool,
     targetObjectId: targetId,
     revision: getRevision(),
@@ -1489,8 +1491,7 @@ function createDraftBridge({
   }
 
   function pushUndo(records) {
-    undoStack.push({ records });
-    setUndo(undoStack);
+    setUndo([...getUndo(), { records }]);
   }
 
   return {
@@ -1505,7 +1506,8 @@ function createDraftBridge({
     applyAiPatch(proposal) {
       if (
         !proposal ||
-        proposal.formId !== snapshot().formId ||
+        (guard && !guard.isCurrent()) ||
+        proposal.formId !== formId ||
         proposal.tool !== tool ||
         proposal.targetObjectId !== targetId ||
         proposal.baseRevision !== getRevision()
@@ -1519,8 +1521,13 @@ function createDraftBridge({
       let applied = 0;
       const conflicts = [];
       const records = [];
+      currentSuggestions.clear();
       for (const patch of proposal.patches ?? []) {
-        if (!allowed.has(patch.field)) continue;
+        if (
+          !allowed.has(patch.field) ||
+          (guard && !guard.canApply(patch.field, patch.value))
+        )
+          continue;
         const target = entry(patch.field);
         if (!target) continue;
         const checked = resolved.get(patch.field);
@@ -1557,6 +1564,7 @@ function createDraftBridge({
             applied += 1;
           }
         } else if (!same) {
+          if (guard) currentSuggestions.set(patch.field, patch.value);
           conflicts.push({
             field: patch.field,
             label: target.spec.label,
@@ -1582,6 +1590,14 @@ function createDraftBridge({
     acceptAiSuggestion(name, value) {
       const target = entry(name);
       if (!target || !allowed.has(name)) return false;
+      if (
+        guard &&
+        (!guard.isCurrent() ||
+          currentSuggestions.get(name) !== value ||
+          !guard.canApply(name, value))
+      )
+        return false;
+      currentSuggestions.delete(name);
       if (target.widget) {
         const checked = resolved.get(name);
         if (!checked?.resolved || !checked.item) return false;
@@ -1610,7 +1626,13 @@ function createDraftBridge({
       form.dispatchEvent?.(new Event("change"));
       return true;
     },
+    invalidateAiSuggestions(name) {
+      if (name === undefined) currentSuggestions.clear();
+      else currentSuggestions.delete(name);
+    },
     undoLastAiPatch() {
+      if (guard && !guard.isCurrent()) return false;
+      currentSuggestions.clear();
       const frame = getUndo().pop();
       setUndo(getUndo());
       if (!frame) return false;
@@ -1638,7 +1660,10 @@ function createDraftBridge({
     subscribe(listener, onStepChange) {
       subscribers.add(listener);
       if (onStepChange) subscribers.add(onStepChange);
-      return () => subscribers.delete(listener);
+      return () => {
+        subscribers.delete(listener);
+        if (onStepChange) subscribers.delete(onStepChange);
+      };
     },
   };
 }

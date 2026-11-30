@@ -381,6 +381,92 @@ describe("普通任务创建生产表单", () => {
     expect(ctx.openStory).toHaveBeenCalledWith(32, "maint");
   });
 
+  it("绑定目标草稿，建议只填空值，手写修改与跨对象旧建议均受保护", async () => {
+    const ctx = context({ lifecycle: async () => options });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    const bridge = ctx.bindForm.mock.lastCall?.[0] as
+      | {
+          getDraftSnapshot(): {
+            formId: string;
+            tool: string;
+            targetObjectId: number;
+            revision: number;
+          };
+          prepareAiProposal(input: object): Promise<void>;
+          applyAiPatch(input: object): {
+            stale: boolean;
+            applied: number;
+            conflicts: unknown[];
+          };
+          acceptAiSuggestion(name: string, value: string): boolean;
+          undoLastAiPatch(): boolean;
+        }
+      | undefined;
+    expect(bridge).toBeDefined();
+    if (!bridge) throw new Error("未绑定普通任务草稿");
+    expect(bridge.getDraftSnapshot()).toMatchObject({
+      tool: "task_create",
+      targetObjectId: 32,
+    });
+
+    const draft = () => {
+      const snapshot = bridge.getDraftSnapshot();
+      return {
+        ...snapshot,
+        baseRevision: snapshot.revision,
+        patches: [
+          { field: "name", value: "AI 标题", mode: "fill_empty" },
+          { field: "estimate", value: "2.5", mode: "fill_empty" },
+          { field: "assignedTo", value: "outside", mode: "fill_empty" },
+          { field: "deadline", value: "2026-12-01", mode: "fill_empty" },
+        ],
+      };
+    };
+    const late = draft();
+    const execution = control(root, "execution");
+    execution.value = "7";
+    await execution.emit("change");
+    await bridge.prepareAiProposal(late);
+    expect(bridge.applyAiPatch(late).stale).toBe(true);
+
+    const name = control(root, "name");
+    name.value = "人工标题";
+    await name.emit("input");
+    const current = draft();
+    await bridge.prepareAiProposal(current);
+    expect(bridge.applyAiPatch(current)).toMatchObject({
+      stale: false,
+      applied: 1,
+      conflicts: [expect.objectContaining({ field: "name" })],
+    });
+    expect(name.value).toBe("人工标题");
+    expect(control(root, "estimate").value).toBe("2.5");
+    expect(control(root, "assignedTo").value).toBe("");
+    expect(control(root, "deadline").value).toBe("2026-11-30");
+    expect(bridge.acceptAiSuggestion("name", "AI 标题")).toBe(true);
+    expect(name.value).toBe("AI 标题");
+    expect(bridge.undoLastAiPatch()).toBe(true);
+    expect(name.value).toBe("人工标题");
+
+    const estimate = control(root, "estimate");
+    estimate.value = "5";
+    await estimate.emit("input");
+    bridge.undoLastAiPatch();
+    expect(estimate.value).toBe("5");
+    expect(bridge.acceptAiSuggestion("name", "其他陈旧建议")).toBe(false);
+    await renderTaskCreate(root, ctx, 32);
+    const reopened = ctx.bindForm.mock.lastCall?.[0] as
+      typeof bridge | undefined;
+    expect(reopened?.getDraftSnapshot().formId).not.toBe(current.formId);
+    expect(reopened?.applyAiPatch(current).stale).toBe(true);
+    expect(ctx.lifecycle.mock.calls.map(([, action]) => action)).toEqual([
+      "create-options",
+      "create-options",
+    ]);
+    expect(ctx.call).not.toHaveBeenCalled();
+  });
+
   const stories = {
     ok: true,
     kind: "story",
@@ -548,7 +634,7 @@ describe("普通任务创建生产表单", () => {
     await renderTaskCreate(root, ctx, 32);
     expect(root.textContent).toContain("上游暂不可用");
     expect(root.textContent).toContain("ZENTAO_UNAVAILABLE");
-    await button(root, "重试").emit("click");
+    await button(root, "重试读取需求").emit("click");
     await flush();
     expect(lifecycle).toHaveBeenCalledTimes(2);
     expect(lifecycle).toHaveBeenLastCalledWith("task", "create-options", {

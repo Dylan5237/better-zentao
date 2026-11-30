@@ -326,6 +326,119 @@ describe("Issue 12 表单通过服务入口执行出站与回包校验", () => {
     ]);
     expect((await runCopilotTurn(task.options)).proposal?.patches).toEqual([]);
   });
+
+  it("新建任务只建议当前需求的计划字段，实体、事实和跨表单意图被拦截", async () => {
+    const { form, options, complete, invoke } = setup(
+      "task_create",
+      "RM",
+      [
+        { field: "name", value: "核对报表" },
+        { field: "estStarted", value: "2026-11-06" },
+        { field: "deadline", value: "2026-11-20" },
+        { field: "estimate", value: "2.5" },
+        { field: "execution", value: "8" },
+        { field: "stage", value: "dev" },
+        { field: "assignedTo", value: "outside" },
+        { field: "consumed", value: "9" },
+        { field: "storyId", value: "43" },
+      ],
+      {
+        name: "人工标题",
+        execution: "7",
+        assignedTo: "outbound-marker",
+        consumed: "private-fact",
+      },
+    );
+    form.userEditedFields.push("name");
+    const authorize = vi.fn(
+      async () =>
+        new Set([
+          "name",
+          "estStarted",
+          "deadline",
+          "estimate",
+          "execution",
+          "stage",
+          "assignedTo",
+          "consumed",
+        ]),
+    );
+    const checked = {
+      ...options,
+      authorizeLifecycleForm: authorize,
+      validateWorkflowCandidate: vi.fn(async () => ({ ok: true as const })),
+      request: {
+        ...options.request,
+        prompt:
+          "为需求 #42 新建一条常规任务，标题核对报表，排期从 11 月 6 日至 20 日",
+      },
+    };
+    const result = await runCopilotTurn(checked);
+    expect(result.kind).toBe("form_patch");
+    expect(result.proposal).toMatchObject({
+      tool: "task_create",
+      targetObjectId: 42,
+      baseRevision: 2,
+      patches: [
+        { field: "name", value: "核对报表", mode: "propose_replace" },
+        { field: "estStarted", value: "2026-11-06", mode: "fill_empty" },
+        { field: "deadline", value: "2026-11-20", mode: "fill_empty" },
+        { field: "estimate", value: "2.5", mode: "fill_empty" },
+      ],
+    });
+    expect(JSON.stringify(complete.mock.calls)).not.toMatch(
+      /outbound-marker|private-fact/,
+    );
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(authorize).toHaveBeenCalledWith("RM", "task_create", 42);
+
+    const j = {
+      ...checked,
+      request: { ...checked.request, prompt: "请修改任务 #42 的排期" },
+    };
+    expect((await runCopilotTurn(j)).proposal).toBeUndefined();
+    await expect(
+      runCopilotTurn({
+        ...checked,
+        request: { ...checked.request, prompt: "为需求 #43 新建一条任务" },
+      }),
+    ).rejects.toMatchObject({ code: "PLAN_STALE" });
+    expect(
+      (
+        await runCopilotTurn({
+          ...checked,
+          request: { ...checked.request, prompt: "请直接预检并提交这个任务" },
+        })
+      ).kind,
+    ).toBe("rejection");
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("在其他表单或无表单时识别任务创建，提示打开当前需求的人工表单", async () => {
+    const { options, complete, invoke } = setup("task_edit", "RM", []);
+    const authorize = vi.fn(async () => new Set(["name"]));
+    for (const form of [options.request.context.form, undefined]) {
+      const result = await runCopilotTurn({
+        ...options,
+        authorizeLifecycleForm: authorize,
+        request: {
+          ...options.request,
+          context: { view: "stories", ...(form ? { form } : {}) },
+          prompt: "为需求 #42 创建一条常规任务",
+        },
+      });
+      expect(result).toMatchObject({
+        kind: "clarification",
+        routeSource: "l1",
+      });
+      expect(result.summary).toContain("新建常规任务");
+    }
+    expect(authorize).toHaveBeenCalledWith("RM", "task_create", 42);
+    expect(complete).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("服务端授权仅可收窄字段，交付前重新检查当前对象权限", async () => {
     const { options, complete } = setup(
       "story_edit",

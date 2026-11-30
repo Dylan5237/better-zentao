@@ -42,6 +42,7 @@ export const supportedPatchToolSchema = z.enum([
   "story_comment",
   "task_edit",
   "task_assign",
+  "task_create",
 ]);
 
 export type SupportedPatchTool = z.infer<typeof supportedPatchToolSchema>;
@@ -51,6 +52,7 @@ export const lifecycleFormTools = [
   "story_comment",
   "task_edit",
   "task_assign",
+  "task_create",
 ] as const;
 export type LifecycleFormTool = (typeof lifecycleFormTools)[number];
 export type AuthorizeLifecycleForm = (
@@ -235,6 +237,16 @@ export const storyChangeSpecFields = [
   "spec.designRef.version",
 ] as const;
 
+export const taskCreatePlanFields = [
+  "name",
+  "estStarted",
+  "deadline",
+  "estimate",
+] as const;
+
+export const isTaskPlanDateField = (field: string) =>
+  field === "estStarted" || field === "deadline";
+
 const toolFieldAllowlist: Readonly<
   Record<Exclude<SupportedPatchTool, "create_story">, ReadonlySet<string>>
 > = {
@@ -256,6 +268,7 @@ const toolFieldAllowlist: Readonly<
   story_comment: new Set(["comment"]),
   task_edit: new Set(["name", "estStarted", "deadline", "estimate", "pri"]),
   task_assign: new Set(["assignedTo", "comment"]),
+  task_create: new Set(taskCreatePlanFields),
   assign_story: new Set(["storyIds", "to", "comment"]),
   reschedule_story: new Set(["storyIds", "toMonth", "reason", "moveTasks"]),
   handoff_story: new Set([
@@ -715,6 +728,7 @@ function normalizeFieldValue(
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (
+    (tool === "task_create" && field === "name" && !trimmed) ||
     trimmed.length > 4000 ||
     /(?:\[|&#(?:0*91|x0*5b);|&lbrack;)bzt:/iu.test(trimmed.normalize("NFKC"))
   )
@@ -741,11 +755,7 @@ function normalizeFieldValue(
     return /^\d+(?:\.\d+)?$/u.test(trimmed) && Number.isFinite(Number(trimmed))
       ? trimmed
       : undefined;
-  if (
-    field === "estStarted" ||
-    field === "deadline" ||
-    field.startsWith("dates.")
-  )
+  if (isTaskPlanDateField(field) || field.startsWith("dates."))
     return civilDate.safeParse(trimmed).success ? trimmed : undefined;
   if (field === "category")
     return categoryChoices.has(trimmed) ? trimmed : undefined;

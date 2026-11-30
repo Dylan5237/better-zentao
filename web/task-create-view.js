@@ -7,10 +7,13 @@
  * - 预览、W2 人工确认与回执复用 write-views，不另造写链路；
  * - 需求标题等禅道文本按不可信文本渲染。
  */
+import { createDraftBridge } from "./lifecycle-views.js";
 import { createDirectoryPicker } from "./story-batch-fields.js";
 import { renderWrite } from "./write-views.js";
 
 const roles = new Set(["DM", "DS", "RM"]);
+const planFields = ["name", "estStarted", "deadline", "estimate"];
+let draftSequence = 0;
 const storyStatus = {
   draft: "草稿",
   reviewing: "评审中",
@@ -186,6 +189,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
 
   async function resolve(id) {
     const pending = ++request;
+    ctx.unbindForm?.();
     currentStoryId = id;
     receiptHost.replaceChildren();
     storyHost.replaceChildren();
@@ -207,7 +211,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
       if (code) node(card, "p", `错误码 ${code}`, "page-sub mono");
       button(
         card,
-        "重试",
+        "重试读取需求",
         () => {
           if (!current() || currentStoryId !== id) return;
           void resolve(id);
@@ -239,8 +243,11 @@ export async function renderTaskCreate(container, ctx, storyId) {
     }
     const summary = node(storyHost, "section", undefined, "panel-card");
     renderStoryHead(summary, options?.story);
+    const assistantHost = node(storyHost, "div");
     const formHost = node(storyHost, "div");
-    const tool = `task_create_${currentStoryId}`;
+    const targetId = currentStoryId;
+    // renderWrite also uses its tool key to recover receipts for the same source story.
+    const tool = `task_create_${targetId}`;
     const call = (name, input) =>
       name === tool
         ? ctx.lifecycle("task", "create", input)
@@ -261,9 +268,11 @@ export async function renderTaskCreate(container, ctx, storyId) {
           createTaskForm({
             make,
             ctx,
-            storyId: currentStoryId,
+            storyId: targetId,
             options,
           }),
+        onDraftBridge: (bridge) =>
+          ctx.bindForm?.(bridge, { inModal: true, assistantHost }),
         onReceipt: (receipt) => {
           if (receipt?.status !== "confirmed") return;
           receiptHost.replaceChildren();
@@ -275,7 +284,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
           if (typeof created?.id === "number")
             button(actions, "打开任务详情", () => ctx.openTask?.(created.id));
           button(actions, "返回需求维护", () =>
-            ctx.openStory?.(currentStoryId, "maint"),
+            ctx.openStory?.(targetId, "maint"),
           );
         },
       },
@@ -325,6 +334,11 @@ function createTaskForm({ make, ctx, storyId, options }) {
   form.append(fieldset);
 
   const entries = new Map();
+  const subscribers = new Set();
+  const manual = new Set();
+  const aiFilled = new Set();
+  let undoStack = [];
+  let revision = 0;
   const stageOptions = Array.isArray(options?.stages) ? options.stages : [];
   const executions = Array.isArray(options?.executions)
     ? options.executions
@@ -339,7 +353,7 @@ function createTaskForm({ make, ctx, storyId, options }) {
     const wrapper = make("label", "", "bzt-field" + (wide ? " is-full" : ""));
     wrapper.append(make("span", label), control);
     grid.append(wrapper);
-    entries.set(name, { wrapper, control });
+    entries.set(name, { wrapper, control, spec: { name, label } });
     return control;
   }
 
@@ -527,27 +541,53 @@ function createTaskForm({ make, ctx, storyId, options }) {
     void loadPeople(readValue(search));
   }
 
+  function notify(field) {
+    revision += 1;
+    updateHint();
+    for (const listener of subscribers) listener(undefined, field);
+  }
+
+  function forgetAiChanges(fields) {
+    for (const field of fields) aiFilled.delete(field);
+    undoStack = undoStack
+      .map(({ records }) => ({
+        records: records.filter(({ field }) => !fields.includes(field)),
+      }))
+      .filter(({ records }) => records.length);
+  }
+
   stage.addEventListener("change", () => {
     clearFieldError("stage");
-    updateHint();
-  });
-  name.addEventListener("input", () => {
-    clearFieldError("name");
-    updateHint();
+    bridge.invalidateAiSuggestions();
+    notify();
   });
   execution.addEventListener("change", () => {
     clearFieldError("execution");
     applyExecution();
+    forgetAiChanges(["estStarted", "deadline"]);
+    bridge.invalidateAiSuggestions();
+    notify();
   });
   person.addEventListener("change", () => {
     clearFieldError("assignedTo");
     selectedPerson = readValue(person);
+    bridge.invalidateAiSuggestions();
+    notify();
   });
   search.addEventListener("change", () => void loadPeople(readValue(search)));
   searchButton.addEventListener("click", () => loadPeople(readValue(search)));
   retry.addEventListener("click", () => loadPeople(readValue(search)));
-  for (const control of [estStarted, deadline, estimate])
-    control.addEventListener("input", () => clearFieldError(control.name));
+  for (const control of [name, estStarted, deadline, estimate]) {
+    const edit = () => {
+      clearFieldError(control.name);
+      manual.add(control.name);
+      forgetAiChanges([control.name]);
+      bridge.invalidateAiSuggestions(control.name);
+      notify(control.name);
+    };
+    control.addEventListener("input", edit);
+    control.addEventListener("change", edit);
+  }
 
   function values() {
     return {
@@ -618,6 +658,10 @@ function createTaskForm({ make, ctx, storyId, options }) {
 
   function setLocked(value) {
     locked = value;
+    if (value) {
+      bridge.invalidateAiSuggestions();
+      notify();
+    }
     fieldset.disabled = value;
     submit.disabled = value;
     searchButton.disabled = value;
@@ -642,7 +686,11 @@ function createTaskForm({ make, ctx, storyId, options }) {
     retry.hidden = true;
     setPeopleStatus("请选择执行迭代后读取负责人。");
     clearInvalid();
-    updateHint();
+    manual.clear();
+    aiFilled.clear();
+    undoStack = [];
+    bridge.invalidateAiSuggestions();
+    notify();
   }
 
   function prefill(input) {
@@ -652,9 +700,70 @@ function createTaskForm({ make, ctx, storyId, options }) {
       if (!item || value === undefined || value === null) continue;
       item.control.value = String(value);
     }
-    updateHint();
+    bridge.invalidateAiSuggestions();
+    undoStack = [];
+    notify();
     return true;
   }
+
+  const bridge = createDraftBridge({
+    tool: "task_create",
+    targetId: storyId,
+    formId: `task_create:${storyId}:${++draftSequence}`,
+    fields: planFields.filter((field) =>
+      options.actions?.[0]?.fields?.includes(field),
+    ),
+    read: () => ({
+      storyId: String(storyId),
+      execution: readValue(execution),
+      ...Object.fromEntries(
+        planFields.map((field) => [
+          field,
+          readValue(entries.get(field).control),
+        ]),
+      ),
+    }),
+    entry: (name) => entries.get(name),
+    manual,
+    aiFilled,
+    candidates: [],
+    notify,
+    subscribers,
+    form,
+    getRevision: () => revision,
+    getUndo: () => undoStack,
+    setUndo: (stack) => (undoStack = stack),
+    guard: {
+      isCurrent: () =>
+        !locked &&
+        form.isConnected &&
+        !ctx.signal?.aborted &&
+        ctx.current?.() !== false,
+      canApply(field, value) {
+        if (typeof value !== "string" || !value.trim()) return false;
+        if (field === "name")
+          return !/(?:\[|&#(?:0*91|x0*5b);|&lbrack;)bzt:/iu.test(
+            value.normalize("NFKC"),
+          );
+        if (field === "estimate")
+          return (
+            /^\d+(?:\.\d+)?$/u.test(value) && Number.isFinite(Number(value))
+          );
+        const selected = chosenExecution();
+        if (
+          !selected?.begin ||
+          !selected.end ||
+          !/^\d{4}-\d{2}-\d{2}$/u.test(value) ||
+          value < selected.begin ||
+          value > selected.end
+        )
+          return false;
+        return field === "estStarted"
+          ? !deadline.value || value <= deadline.value
+          : !estStarted.value || value >= estStarted.value;
+      },
+    },
+  });
 
   updateHint();
   setPeopleStatus("请选择执行迭代后读取负责人。");
@@ -669,7 +778,7 @@ function createTaskForm({ make, ctx, storyId, options }) {
     prepareForm,
     clearInvalid,
     markInvalid,
-    draftBridge: null,
+    draftBridge: bridge,
     wizard: undefined,
     wizardMode: false,
     fieldLabels: [

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-// @ts-expect-error The packaged portal is a native browser module.
-import { createInContextCopilotController } from "../../web/ai-copilot.js";
+import {
+  createInContextCopilotController,
+  mountInContextCopilot,
+  // @ts-expect-error The packaged portal is a native browser module.
+} from "../../web/ai-copilot.js";
 // @ts-expect-error The packaged portal is a native browser module.
 import { renderWrite } from "../../web/write-views.js";
 
@@ -84,6 +87,7 @@ function fakeDom() {
         if (typeof node === "string") {
           this._text += node;
         } else if (node) {
+          node.remove();
           node.parentNode = this;
           this.children.push(node);
         }
@@ -119,6 +123,23 @@ function fakeDom() {
       const list = this.listeners.get(type) ?? [];
       list.push(fn);
       this.listeners.set(type, list);
+    }
+    removeEventListener(type: string, fn: (event: unknown) => void) {
+      this.listeners.set(
+        type,
+        (this.listeners.get(type) ?? []).filter((item) => item !== fn),
+      );
+    }
+    closest(tag: string): FakeElement | null {
+      return this.tagName === tag.toUpperCase()
+        ? this
+        : (this.parentNode?.closest(tag) ?? null);
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+    }
+    querySelectorAll(): FakeElement[] {
+      return [];
     }
     dispatchEvent(event: { type: string; preventDefault?: () => void }) {
       for (const fn of this.listeners.get(event.type) ?? []) {
@@ -166,6 +187,7 @@ function fakeDom() {
   }
 
   class FakeDocument {
+    activeElement: FakeElement | null = null;
     createElement(tag: string) {
       return new FakeElement(tag, this);
     }
@@ -177,6 +199,82 @@ function fakeDom() {
 }
 
 describe("ADR-28 前端原位协作共享草稿闭环", () => {
+  it("普通任务模态框内可打开同一助手，Esc 先收起且恢复焦点，退出后移回全局", () => {
+    const { doc, root } = fakeDom();
+    const nodes = new Map(
+      [
+        "ai-view-switch",
+        "ai-assistant-toggle",
+        "ai-copilot-drawer",
+        "ai-copilot-body",
+        "ai-copilot-close",
+        "ai-copilot-status",
+        "ai-settings-button",
+        "ai-settings-dialog",
+        "workspace",
+        "ai-workspace-container",
+      ].map((id) => [id, doc.createElement("div")]),
+    );
+    const drawer = nodes.get("ai-copilot-drawer")!;
+    root.append(drawer);
+    drawer.classList.add("ai-copilot-drawer");
+    drawer.append(
+      nodes.get("ai-copilot-body")!,
+      nodes.get("ai-copilot-close")!,
+    );
+    const dialog = doc.createElement("dialog");
+    const assistantHost = doc.createElement("div");
+    dialog.append(assistantHost);
+    root.append(dialog);
+    const invokeCopilot = vi.fn();
+    const ui = mountInContextCopilot({
+      byId: (id: string) => nodes.get(id),
+      session: { role: { id: "RM" }, invokeCopilot },
+      getCurrentSection: () => "stories",
+      getActiveStoryId: () => 32,
+    });
+    const bridge = {
+      getDraftSnapshot: () => ({
+        tool: "task_create",
+        formId: "task_create:32:1",
+        targetObjectId: 32,
+        revision: 0,
+        fields: {},
+        userEditedFields: [],
+      }),
+    };
+    ui.bindForm(bridge, { inModal: true, assistantHost });
+    expect(assistantHost.children).toEqual([]);
+    expect(drawer.parentNode).toBe(root);
+    ui.syncIdentity({
+      account: "lead",
+      instanceId: "synthetic",
+      ai: { enabled: true, available: true, configured: true, verified: true },
+    });
+    ui.bindForm(bridge, { inModal: true, assistantHost });
+    expect(drawer.parentNode).toBe(assistantHost);
+    const toggle = assistantHost.querySelector("button")!;
+    expect(toggle.textContent).toContain("AI 辅助填表");
+    expect(drawer.hidden).toBe(true);
+    toggle.dispatchEvent({ type: "click" });
+    expect(drawer.hidden).toBe(false);
+    expect(drawer.textContent).toContain("新建常规任务");
+    expect(drawer.textContent).not.toContain("补全验收标准");
+    const prompt = drawer.querySelector("textarea")!;
+    expect(doc.activeElement).toBe(prompt);
+    const preventDefault = vi.fn();
+    dialog.dispatchEvent({ type: "cancel", preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(drawer.hidden).toBe(true);
+    expect(doc.activeElement).toBe(toggle);
+    ui.unbindOverlayForm();
+    expect(drawer.parentNode).toBe(root);
+    expect(assistantHost.children).toEqual([]);
+    dialog.dispatchEvent({ type: "cancel", preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(invokeCopilot).not.toHaveBeenCalled();
+  });
+
   it("手工填标题 → AI 填充空字段不覆盖手写标题 → 采纳建议 → 迟到响应拦截 → 精细撤销不丢失后续人工输入", async () => {
     const { root } = fakeDom();
     const call = vi.fn(async () => ({ ok: true }));

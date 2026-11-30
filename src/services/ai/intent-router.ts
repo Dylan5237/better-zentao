@@ -63,6 +63,10 @@ export function extractStoryRef(text: string): number | undefined {
 
 const workflowRules = [
   [
+    "create_task",
+    /(?:新建|创建|新增|起草|拟定|添加)(?:\s*(?:一[条个项]|普通|常规))*\s*任务|(?:为|给|在)(?:这条|当前|选中|需求\s*#?\d+|#\d+)[^，。；\n]{0,20}(?:加|建)(?:一个|一条)?(?:普通|常规)?任务/u,
+  ],
+  [
     "assign_story",
     /(?:指派|改派|分派)(?:这条|该)?需求|需求[^，。；\n]{0,16}(?:指派|改派|分派)/u,
   ],
@@ -86,9 +90,12 @@ const workflowRules = [
 
 export type WorkflowIntent = (typeof workflowRules)[number][0];
 export function workflowMatches(text: string): WorkflowIntent[] {
-  return workflowRules
+  const matched = workflowRules
     .filter(([, pattern]) => pattern.test(text))
     .map(([intent]) => intent);
+  return matched.includes("create_task") && extractTaskRef(text) === undefined
+    ? matched.filter((intent) => intent !== "manage_task")
+    : matched;
 }
 export function isWorkflowIntent(intent: IntentName): intent is WorkflowIntent {
   return workflowRules.some(([label]) => label === intent);
@@ -107,6 +114,10 @@ export async function workflowHandoff(
   let field: string | undefined;
   const page = portalRolePage(role);
   switch (intent) {
+    case "create_task":
+      tool = "task_create";
+      label = "新建常规任务";
+      break;
     case "assign_story":
       tool = "assign_story";
       label = "指派需求";
@@ -158,8 +169,8 @@ export async function workflowHandoff(
   if (isLifecycleForm(tool)) {
     available = authorize !== undefined;
     if (authorize && targetId !== undefined) {
-      const grant = await authorize(role, tool, targetId);
       try {
+        const grant = await authorize(role, tool, targetId);
         const allowed = allowedFieldsForForm(tool, role, undefined, grant);
         available = !field || allowed.has(field);
       } catch (error) {
@@ -185,7 +196,7 @@ export async function workflowHandoff(
     };
   return {
     kind: "clarification",
-    summary: `请打开 #${targetId} 的「${label}」表单，在草稿中说明需要填写的内容。`,
+    summary: `请打开${intent === "create_task" ? "需求 " : " "}#${targetId} 的「${label}」表单，在草稿中说明需要填写的内容。`,
   };
 }
 export function extractTaskRef(text: string): number | undefined {
