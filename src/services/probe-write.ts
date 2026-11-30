@@ -267,6 +267,78 @@ const ledgerReservation = z.object({
   storyId: localId.optional(),
   parent: localId.optional(),
 });
+const ledgerCreateReceipt = z.object({
+  event: z.literal("receipt"),
+  capability: z.enum(["story.create", "task.create", "task.create.subtask"]),
+  reservation: z.string().optional(),
+  storyId: localId.optional(),
+  taskIds: z.array(localId).optional(),
+});
+const ledgerResult = z.object({
+  event: z.literal("result"),
+  attempts: z.array(
+    z.object({
+      capability: z.string(),
+      status: z.string(),
+      storyId: localId.optional(),
+      taskId: localId.optional(),
+    }),
+  ),
+});
+
+function recoveryReservations(rows: unknown[], reference: string) {
+  const results = rows.flatMap((row) => {
+    const parsed = ledgerResult.safeParse(row);
+    return parsed.success ? parsed.data.attempts : [];
+  });
+  return rows.flatMap((row, index) => {
+    const parsed = ledgerReservation.safeParse(row);
+    if (!parsed.success || !parsed.data.name.includes(reference)) return [];
+    const entry = parsed.data;
+    const create =
+      entry.kind === "story"
+        ? "story.create"
+        : entry.parent === undefined
+          ? "task.create"
+          : "task.create.subtask";
+    // 旧台账按连续的预留、创建回执绑定。新回执还携带创建时的预留名称。
+    const next = ledgerCreateReceipt.safeParse(rows[index + 1]);
+    const ids = new Set<number>();
+    if (
+      next.success &&
+      next.data.capability === create &&
+      (next.data.reservation === undefined ||
+        next.data.reservation === entry.name)
+    ) {
+      if (entry.kind === "task") {
+        for (const id of next.data.taskIds ?? []) ids.add(id);
+      } else if (next.data.storyId !== undefined) ids.add(next.data.storyId);
+    }
+    // 只有明确确认的创建结果才能补足首次响应缺失的 ID，且需与预留及回执一致。
+    for (const result of results) {
+      if (result.status !== "confirmed") continue;
+      if (
+        entry.kind === "story" &&
+        result.storyId !== undefined &&
+        (result.capability === "story.create" ||
+          result.capability.startsWith("story.create.")) &&
+        entry.name === `【WP-05 探查】${result.capability} ${reference}`
+      )
+        ids.add(result.storyId);
+      if (
+        entry.kind === "task" &&
+        result.capability === create &&
+        result.storyId === entry.storyId &&
+        result.taskId !== undefined
+      )
+        ids.add(result.taskId);
+    }
+    return [{ ...entry, ids: [...ids] }];
+  });
+}
+const ledgerRelationKey = z
+  .string()
+  .regex(/^(?:story|requirement|epic):[1-9]\d*$/u);
 const ledgerLink = z.object({
   event: z.literal("requirement-link-before"),
   storyId: localId,
@@ -303,24 +375,19 @@ async function inspectIssue12Ledger(
       "请使用原专项探查实例和账号查看台账。",
     );
   const { reference } = header.data;
-  const reservations = rows.flatMap((row) => {
-    const parsed = ledgerReservation.safeParse(row);
-    return parsed.success && parsed.data.name.includes(reference)
-      ? [parsed.data]
-      : [];
-  });
+  const reservations = recoveryReservations(rows, reference);
   const [stories, tasks] = await Promise.all([
-    reservations.some(({ kind }) => kind === "story")
+    reservations.some(({ kind, ids }) => kind === "story" && ids.length === 0)
       ? listProductStories(client, PROBE_PRODUCT_ID).catch(() => undefined)
       : undefined,
-    reservations.some(({ kind }) => kind === "task")
+    reservations.some(({ kind, ids }) => kind === "task" && ids.length === 0)
       ? listExecutionTasks(client, ISSUE_12_PROBE_SCOPE.execution).catch(
           () => undefined,
         )
       : undefined,
   ]);
   const objects = [];
-  for (const { kind, name, storyId, parent } of reservations) {
+  for (const { kind, name, storyId, parent, ids } of reservations) {
     const matchName = (actual: string) =>
       actual === name || actual === `${name} 字段探查`;
     const storyMatches = (
@@ -365,14 +432,15 @@ async function inspectIssue12Ledger(
         : tasks?.truncated === false
           ? tasks.items.filter(taskMatches)
           : [];
-    const id = listed.length === 1 ? listed[0]?.id : undefined;
+    const candidates = ids.length > 0 ? ids : listed.map(({ id }) => id);
+    const id = candidates.length === 1 ? candidates[0] : undefined;
     let status: string | undefined;
     if (id !== undefined && kind === "story") {
       const current = await ownedStory(client, id).catch(() => undefined);
       if (current && storyMatches(current)) status = current.status;
     } else if (id !== undefined && kind === "task") {
       const current = await session.readTask(id).catch(() => undefined);
-      if (current && taskMatches(current)) status = current.status;
+      if (current?.id === id && taskMatches(current)) status = current.status;
     }
     objects.push(
       status === undefined
@@ -2484,6 +2552,14 @@ export async function runProbeWrite({
                 await ledger.append({
                   event: "receipt",
                   capability: request.action,
+                  reservation:
+                    request.action === "story.create"
+                      ? request.body.title
+                      : request.action === "task.create"
+                        ? request.body.name
+                        : request.action === "task.create.subtask"
+                          ? request.body.name[0]
+                          : undefined,
                   targetId: "id" in request ? request.id : undefined,
                   httpStatus: response.httpStatus,
                   storyId: response.storyId,

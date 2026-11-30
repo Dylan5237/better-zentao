@@ -89,6 +89,7 @@ function fakeZentao(
     prelinkedExecution?: boolean;
     requirementProduct?: number;
     unreportedTasks?: boolean;
+    omitTaskList?: boolean;
     childParent?: number;
     batchReceiptId?: number;
     v1TaskCloseNoop?: boolean;
@@ -251,7 +252,9 @@ function fakeZentao(
       path === `/api.php/v1/executions/${executionId}/tasks` &&
       method === "GET"
     )
-      return respond({ tasks: [...tasks.values()], total: tasks.size });
+      return options.omitTaskList
+        ? respond({ tasks: [], total: 0 })
+        : respond({ tasks: [...tasks.values()], total: tasks.size });
     if (
       path === `/api.php/v1/executions/${executionId}/tasks` &&
       method === "POST"
@@ -801,15 +804,25 @@ describe("Issue #12 单一 #29 台账", () => {
   );
 
   it("预演从落盘身份反查遗留任务，不发送收尾或创建请求", async () => {
-    const zen = fakeZentao({
+    const options = {
       issue12: true,
       executionProducts: [29],
       taskCloseRejected: true,
-    });
+      omitTaskList: false,
+    };
+    const zen = fakeZentao(options);
     const homeDir = await makeIssue12Home();
     try {
       const run = await runProbeWrite({ ...runtime, homeDir, cli: defaults });
       expect(run.ok).toBe(false);
+      const journal = join(homeDir, ".better-zentao", "probe-issue-12.jsonl");
+      const rows = (await readFile(journal, "utf8")).trimEnd().split("\n");
+      // 恢复同样适用于中断在最终汇总之前的旧台账。
+      const legacy = rows
+        .filter((line) => !line.startsWith('{"event":"result"'))
+        .map((line) => line.replace(/,"reservation":"[^"]*"/u, ""));
+      await writeFile(journal, legacy.join("\n") + "\n");
+      options.omitTaskList = true;
       const before = zen.entries.length;
       const review = await runProbeWrite({
         ...runtime,
@@ -818,11 +831,29 @@ describe("Issue #12 单一 #29 台账", () => {
       });
       expect(review.preview?.recovery).toMatchObject({
         reference: run.reference,
+        incomplete: true,
         objects: expect.arrayContaining([
           { kind: "task", id: 70, status: "cancel" },
           { kind: "task", id: 71, status: "cancel" },
         ]),
       });
+      // 回执指向的对象漂移时，不允许列表中的同名副本替代它。
+      const child = zen.tasks.get(71);
+      if (!child) throw new Error("缺少合成子任务");
+      zen.tasks.set(72, { ...child, id: 72 });
+      zen.tasks.set(71, { ...child, parent: 900 });
+      options.omitTaskList = false;
+      const drift = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: { ...defaults, dryRun: true },
+      });
+      expect(drift.preview?.recovery?.objects).toContainEqual(
+        expect.objectContaining({ kind: "task", status: "unknown" }),
+      );
+      expect(drift.preview?.recovery?.objects).not.toContainEqual(
+        expect.objectContaining({ id: 72 }),
+      );
       expect(
         zen.entries
           .slice(before)
