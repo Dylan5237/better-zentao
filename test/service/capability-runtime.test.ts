@@ -486,6 +486,14 @@ describe("CAP-02 / SRV-OP-03 集中端在途撤权与终态零上游重放", () 
         writes.push(url.pathname);
         return Response.json({ id: 101 }, { status: 200 });
       }
+      if (url.pathname.endsWith("/api.php/v1/stories/101"))
+        return Response.json({
+          id: 101,
+          product: 29,
+          type: "story",
+          deleted: false,
+          twins: "",
+        });
       return Response.json({}, { status: 404 });
     });
     vi.stubGlobal("fetch", stubFetch);
