@@ -177,9 +177,14 @@ function fakeZentao(
     loseTaskReceipt?: boolean;
     ignorePlanWrite?: boolean;
     failNotify?: boolean;
+    storyOverrides?: Partial<typeof story>;
+    failNextStoryEdit?: boolean;
   } = {},
 ) {
-  const stories = new Map<number, Record<string, unknown>>([[31, story]]);
+  let failNextStoryEdit = options.failNextStoryEdit ?? false;
+  const stories = new Map<number, Record<string, unknown>>([
+    [31, { ...story, ...options.storyOverrides }],
+  ]);
   const tasks = new Map<number, Record<string, unknown>>();
   const relations = new Map<number, number[]>();
   const notifications: unknown[] = [];
@@ -207,6 +212,8 @@ function fakeZentao(
       status: "wait",
     });
   }
+  if (options.storyOverrides)
+    stories.set(31, { ...stories.get(31), ...options.storyOverrides });
   const actions = new Map<
     number,
     {
@@ -309,6 +316,10 @@ function fakeZentao(
         return Response.json(stories.get(storyId));
       }
       if (Number.isFinite(storyId) && method === "PUT") {
+        if (failNextStoryEdit) {
+          failNextStoryEdit = false;
+          return Response.json({ error: "模拟编辑失败" }, { status: 400 });
+        }
         const { plan, ...edits } = body;
         stories.set(storyId, {
           ...stories.get(storyId),
@@ -1366,4 +1377,95 @@ it("WP-38 网关拒绝通过计划编辑同时改写需求标题", async () => {
     }),
   ).rejects.toMatchObject({ code: "CAPABILITY_UNVERIFIED" });
   expect(writes).toEqual([]);
+});
+
+it("D-03 常驻 MCP 会话在磁盘角色配置撤权后，同一实例 confirm 与 resume 均按最新配置拒绝且 0 写入", async () => {
+  const { writes } = fakeZentao({
+    p2: true,
+    storyOverrides: { openedBy: "bob" },
+    failNextStoryEdit: true,
+  });
+  const configPath = join(homeDir, "live-team.json");
+  const buildConfig = (pm: string[]) =>
+    JSON.stringify({
+      products: { 29: { name: "产品甲", state: "runtime" } },
+      roles: { DM: ["bob"], RM: ["bob"], PM: pm },
+      moduleDefaults: { 29: { designLead: "bob", devLead: "bob" } },
+      write: { disableCapabilities: [] },
+    });
+  writeFileSync(configPath, buildConfig(["alice"]));
+  const { call } = await connect({
+    BZT_HOME: homeDir,
+    BZT_CONFIG: configPath,
+    ZENTAO_BASE_URL: baseUrl,
+    ZENTAO_ACCOUNT: "alice",
+    ZENTAO_PASSWORD: password,
+  });
+
+  const op1Res = await call("set_story_meta", {
+    storyId: 31,
+    stageRequirements: { test: { required: false, reason: "免测" } },
+    roles: { receiver: "bob" },
+  });
+  expect(op1Res.isError).toBe(false);
+  const op1 = opIdOf(op1Res.value);
+
+  const op2Res = await call("set_story_meta", {
+    storyId: 31,
+    version: "v1.9.0",
+    stageRequirements: { acceptance: { required: false, reason: "免验收" } },
+    roles: { receiver: "bob" },
+  });
+  expect(op2Res.isError).toBe(false);
+  const op2 = opIdOf(op2Res.value);
+
+  now += 4_000;
+  // step 1 PUT /stories/31 失败（failNextStoryEdit=true），step 2 story.comment 保持 pending
+  expect(
+    await call("confirm_operation", { opId: op2, previewAck: true }),
+  ).toMatchObject({
+    isError: false,
+    value: { status: "failed" },
+  });
+  expect(
+    writes.filter(({ route }) =>
+      route.startsWith("/api.php/v2/action/comment"),
+    ),
+  ).toHaveLength(0);
+
+  // 不重启 MCP 服务，直接改写磁盘上的 BZT_CONFIG 撤除 alice 的 PM 权限
+  writeFileSync(configPath, buildConfig(["other_pm"]));
+
+  expect(
+    await call("confirm_operation", { opId: op1, previewAck: true }),
+  ).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(
+    await call("confirm_operation", {
+      opId: op2,
+      previewAck: true,
+      resume: true,
+    }),
+  ).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(
+    writes.filter(({ route }) =>
+      route.startsWith("/api.php/v2/action/comment"),
+    ),
+  ).toHaveLength(0);
+
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+    { readOnly: true },
+  );
+  expect(
+    db.prepare("SELECT * FROM story_roles WHERE story_id = 31").all(),
+  ).toEqual([]);
+  expect(
+    db.prepare("SELECT * FROM stage_requirements WHERE story_id = 31").all(),
+  ).toEqual([]);
 });

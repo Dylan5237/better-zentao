@@ -1702,3 +1702,175 @@ it("D-03 确认与续跑派发 set_story_meta 前重检 PM 与维护人写权限
   });
   expect(store.storyRoles.get(9)).toMatchObject({ receiver: "bob" });
 });
+
+it("D-03 R14 历史任务清理忽略未授权阶段缓存与评论，仅采信 PM 或维护人结论", async () => {
+  const now = Date.UTC(2026, 10, 25);
+  const clock = () => now;
+  const config = teamConfigSchema.parse({
+    roles: { RM: ["bob"], PM: ["pm_user"] },
+    products: { 29: { name: "产品", state: "runtime" } },
+    modules: { "29:3": { name: "模块", designLead: "alice", devLead: "bob" } },
+  });
+  const store = openLocalStore({
+    baseUrl,
+    account: "alice",
+    dbPath: ":memory:",
+    clock,
+  });
+  cleanups.push(() => store.close());
+
+  const comments: {
+    id: number;
+    actor: string;
+    action: string;
+    date: string;
+    comment: string;
+  }[] = [
+    {
+      id: 1,
+      actor: "intruder",
+      action: "commented",
+      date: "2026-11-24 10:00:00",
+      comment:
+        '[bzt:meta v1 {"stageRequirements":{"test":{"required":false},"acceptance":{"required":false}}}]',
+    },
+  ];
+  const tasks = [
+    task(11, 9, "【研发】历史开发任务", "done", {
+      openedDate: "2026-08-01 10:00:00",
+      finishedDate: "2026-08-15 10:00:00",
+      lastEditedDate: "2026-08-15 10:00:00",
+    }),
+  ];
+
+  const { client } = mockReadClient((url) => {
+    switch (url.pathname.split("api.php")[1]) {
+      case "/v1/user":
+        return Response.json({ profile: alice });
+      case "/v2/users":
+        return Response.json({ users: [alice, bob], total: 2 });
+      case "/v1/products":
+        return Response.json({
+          products: [
+            {
+              id: 29,
+              name: "产品",
+              status: "normal",
+              type: "normal",
+              deleted: false,
+            },
+          ],
+          total: 1,
+        });
+      case "/v1/products/29":
+        return Response.json({
+          id: 29,
+          moduleOptionMenu: [{ id: 3, name: "/模块" }],
+        });
+      case "/v1/executions":
+        return Response.json({
+          executions: [
+            {
+              id: 7,
+              name: "研发执行",
+              project: 1,
+              type: "sprint",
+              status: "doing",
+              begin: "2026-08-01",
+              end: "2026-08-31",
+            },
+          ],
+          total: 1,
+        });
+      case "/v1/executions/7/tasks":
+        return Response.json({ tasks, total: tasks.length });
+      case "/v1/tasks/11":
+        return Response.json(tasks[0]);
+      case "/v1/products/29/bugs":
+        return Response.json({ bugs: [], total: 0 });
+      case "/v1/stories/9":
+        return Response.json({
+          id: 9,
+          type: "story",
+          product: 29,
+          module: 3,
+          title: "R14 口径对齐测试需求",
+          status: "active",
+          category: "feature",
+          openedBy: "alice",
+          assignedTo: "alice",
+          spec: "<h3>本次实现范围</h3><p>范围</p>",
+          verify: "验收",
+          plan: 20,
+          executions: [{ id: 7, name: "研发执行" }],
+          actions: comments,
+        });
+      default:
+        return new Response(null, { status: 404 });
+    }
+  });
+
+  const executor = new OperationExecutor({
+    store,
+    clock,
+    baseUrl,
+    config,
+    instanceVersion: "22.6",
+    gateway: createZentaoGateway({
+      client,
+      account: "alice",
+      instanceVersion: "22.6",
+      storyRoles: store.storyRoles,
+    }),
+  });
+  const service = new FlowService({
+    client,
+    directory: new DirectoryService({ client, config, clock }),
+    executor,
+    config,
+    store,
+    clock,
+    baseUrl,
+    instanceVersion: "22.6",
+  });
+
+  // 注入未授权账号 intruder 的本地阶段覆盖缓存，试图绕过测试与验收阶段
+  for (const stage of ["test", "acceptance"] as const) {
+    store.stageRequirements.upsert({
+      storyId: 9,
+      stage,
+      required: false,
+      waiverReason: "未授权跳过",
+      decidedBy: "intruder",
+      decidedAt: now,
+    });
+  }
+
+  const ignored = await service.closeStories({
+    mode: "cleanup",
+    cleanup: { scope: { beforeMonth: "2026-10" }, classes: ["A"] },
+  });
+  expect(ignored).toMatchObject({
+    level: "W0",
+    opId: "",
+    preview: { steps: [] },
+  });
+
+  // 补充有权作者 pm_user 的阶段豁免评论后，R14 识别需求可关闭并生成 A 类清理步骤
+  comments.push({
+    id: 2,
+    actor: "pm_user",
+    action: "commented",
+    date: "2026-11-24 11:00:00",
+    comment:
+      '[bzt:meta v1 {"stageRequirements":{"test":{"required":false},"acceptance":{"required":false}}}]',
+  });
+  const allowed = await service.closeStories({
+    mode: "cleanup",
+    cleanup: { scope: { beforeMonth: "2026-10" }, classes: ["A"] },
+  });
+  expect(allowed.level).toBe("W2");
+  expect(allowed.preview.steps.map(({ target }) => target)).toEqual([
+    "task #11",
+  ]);
+});

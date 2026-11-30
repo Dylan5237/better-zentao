@@ -1512,12 +1512,19 @@ export class FlowService {
         ...task,
         evidence: { prefixes: config.naming?.taskPrefix },
       }));
-      const requirements = story
-        ? store?.stageRequirements.listByStory(story.id)
-        : undefined;
-      const required = requirements
-        ? Object.fromEntries(
-            requirements.map(({ stage, required }) => [stage, required]),
+      const required = story
+        ? foldStageRequirements(
+            story.category === "design"
+              ? (config.stageDefaults?.design ?? defaultDesignStageRequirements)
+              : (config.stageDefaults?.feature ??
+                  defaultFeatureStageRequirements),
+            store?.stageRequirements.listByStory(story.id),
+            story.actions,
+            resolveStoryStageApprovers(
+              config,
+              story,
+              readStoredStoryRoles(store?.storyRoles, story.id),
+            ),
           )
         : undefined;
       const hits = r14.evaluate(
