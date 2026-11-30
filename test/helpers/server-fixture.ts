@@ -51,7 +51,7 @@ export async function filesBelow(root: string): Promise<string[]> {
     .map((entry) => join(entry.parentPath, entry.name));
 }
 
-function fakeInstance(id: InstanceId) {
+function fakeInstance(id: InstanceId, lifecycle: boolean, createTask: boolean) {
   const baseUrl = `https://${id.toLowerCase()}.invalid`;
   const initialTitle = `fixture-${id}-story-101`;
   const people = (["alice", "bob"] as const).map((account, index) => ({
@@ -68,7 +68,7 @@ function fakeInstance(id: InstanceId) {
     product: 29,
     module: 3,
     title: initialTitle,
-    status: "draft",
+    status: createTask ? "active" : lifecycle ? "draft" : "active",
     category: "feature",
     assignedTo: "alice",
     openedBy: "alice",
@@ -82,10 +82,10 @@ function fakeInstance(id: InstanceId) {
   return { baseUrl, initialTitle, people, story, createdStories };
 }
 
-function fakeZentao(lifecycle = false) {
+function fakeZentao(lifecycle = false, createTask = false) {
   const instances = {
-    instanceA: fakeInstance("instanceA"),
-    instanceB: fakeInstance("instanceB"),
+    instanceA: fakeInstance("instanceA", lifecycle, createTask),
+    instanceB: fakeInstance("instanceB", lifecycle, createTask),
   };
   const sessions = new Map<
     string,
@@ -101,6 +101,7 @@ function fakeZentao(lifecycle = false) {
   const faults = new Map<string, number>();
   const unexpected: string[] = [];
   const lifecycleTasks = new Map<InstanceId, string>();
+  const createdTasks = new Map<InstanceId, Record<string, unknown>>();
   const lifecycleActions = new Map<
     InstanceId,
     {
@@ -276,13 +277,69 @@ function fakeZentao(lifecycle = false) {
         lifecycleTasks.set(instanceId, "closed");
         return Response.json({ status: "success" });
       }
+      if (
+        createTask &&
+        method === "POST" &&
+        path === "/api.php/v1/executions/7/tasks"
+      ) {
+        const body = z
+          .object({
+            execution: z.literal(7),
+            module: z.literal(3),
+            story: z.literal(101),
+            name: z.string(),
+            type: z.string(),
+            assignedTo: z.string(),
+            pri: z.number(),
+            estStarted: z.string(),
+            deadline: z.string(),
+            desc: z.string(),
+            estimate: z.number().optional(),
+          })
+          .parse(JSON.parse(String(init?.body)));
+        createdTasks.set(instanceId, {
+          id: 118,
+          execution: 7,
+          product: 29,
+          module: body.module,
+          story: body.story,
+          parent: 0,
+          isParent: false,
+          name: body.name,
+          type: body.type,
+          mode: "single",
+          status: "wait",
+          assignedTo: body.assignedTo,
+          openedBy: account,
+          pri: body.pri,
+          desc: body.desc,
+          estStarted: body.estStarted,
+          deadline: body.deadline,
+          estimate: body.estimate ?? 0,
+          consumed: 0,
+          left: body.estimate ?? 0,
+          actions: [],
+          children: [],
+          team: [],
+        });
+        return Response.json({ id: 118 }, { status: 201 });
+      }
       if (method === "GET") {
         const execution = {
           id: 7,
           project: 6,
           name: "合成研发执行",
           status: "doing",
+          type: "sprint",
+          begin: "2026-11-01",
+          end: "2026-11-30",
           teamMembers: ["alice", "bob"],
+        };
+        const foreignExecution = {
+          ...execution,
+          id: 8,
+          name: "合成异组执行",
+          teamMembers: ["bob"],
         };
         const story = {
           ...instance.story,
@@ -358,11 +415,31 @@ function fakeZentao(lifecycle = false) {
               },
             }),
           );
+        const createdTask = createdTasks.get(instanceId);
+        if (path === "/api.php/v1/tasks/118" && createdTask)
+          return Response.json(createdTask);
         if (path === "/api.php/v1/tasks/117") return Response.json(task);
+        if (path === "/api.php/v1/executions")
+          return Response.json({
+            executions: [execution, foreignExecution],
+            total: 2,
+          });
         if (path === "/api.php/v1/executions/7")
           return Response.json(execution);
+        if (path === "/api.php/v1/executions/8")
+          return Response.json(foreignExecution);
+        if (
+          path === "/api.php/v2/project/view" &&
+          url.searchParams.get("projectID") === "6"
+        )
+          return Response.json({
+            project: { id: 6, status: "doing", multiple: true, products: [29] },
+          });
         if (path === "/api.php/v1/executions/7/tasks")
-          return Response.json({ tasks: [task], total: 1 });
+          return Response.json({
+            tasks: createdTask ? [task, createdTask] : [task],
+            total: createdTask ? 2 : 1,
+          });
         if (path === "/api.php/v1/products/29")
           return Response.json({
             id: 29,
@@ -438,7 +515,10 @@ function fakeZentao(lifecycle = false) {
         });
       case reportPath:
         return Response.json(
-          { stories: [instance.story], total: 1 },
+          {
+            stories: [instance.story, ...instance.createdStories.values()],
+            total: 1 + instance.createdStories.size,
+          },
           { status: 201 },
         );
       case storyPath:
@@ -498,7 +578,9 @@ function fakeZentao(lifecycle = false) {
   };
 }
 
-export function useServerFixture(options: { lifecycle?: boolean } = {}) {
+export function useServerFixture(
+  options: { lifecycle?: boolean; createTask?: boolean } = {},
+) {
   let root: string;
   let now: number;
   let upstream: ReturnType<typeof fakeZentao>;
@@ -509,21 +591,29 @@ export function useServerFixture(options: { lifecycle?: boolean } = {}) {
     root = await mkdtemp(join(tmpdir(), "bzt-test-server-"));
     now = Date.UTC(2026, 10, 26, 1);
     logs.length = 0;
-    upstream = fakeZentao(options.lifecycle);
+    upstream = fakeZentao(options.lifecycle, options.createTask);
     vi.stubGlobal("fetch", upstream.fetcher);
+    const teamConfig = JSON.stringify({
+      roles: { RM: ["alice", "bob"], RD: ["alice", "bob"] },
+      products: { 29: { name: "合成产品", state: "runtime", projects: [6] } },
+      modules: {
+        "29:3": {
+          name: "模块",
+          devLead: "alice",
+          ...(options.createTask ? { team: "dev" } : {}),
+        },
+      },
+      ...(options.createTask
+        ? {
+            teams: {
+              dev: { name: "合成研发组", lead: "alice", members: ["bob"] },
+            },
+          }
+        : {}),
+    });
     await Promise.all([
-      writeFile(
-        join(root, "instanceA.json"),
-        JSON.stringify({
-          roles: { RM: ["alice", "bob"], RD: ["alice", "bob"] },
-        }),
-      ),
-      writeFile(
-        join(root, "instanceB.json"),
-        JSON.stringify({
-          roles: { RM: ["alice", "bob"], RD: ["alice", "bob"] },
-        }),
-      ),
+      writeFile(join(root, "instanceA.json"), teamConfig),
+      writeFile(join(root, "instanceB.json"), teamConfig),
     ]);
   });
 

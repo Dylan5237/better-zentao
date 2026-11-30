@@ -118,6 +118,9 @@ function withCandidateKinds<
 type PortalLifecycleOptions = Omit<LifecycleOptions, "role" | "channel"> & {
   readonly role: PortalRole;
   readonly channel: "gui" | "ai";
+  readonly flowCandidates?: (
+    input: unknown,
+  ) => Promise<{ kind: string; items: readonly object[] }>;
 };
 
 export function createPortalLifecycle(options: PortalLifecycleOptions) {
@@ -142,8 +145,18 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
 
     if (route.kind === "story") {
       if (route.action === "history") return story.inspect(input);
-      if (route.action === "candidates")
+      if (route.action === "candidates") {
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          Object.hasOwn(input, "operation")
+        ) {
+          if (!options.flowCandidates)
+            throw new BztError("PERMISSION_DENIED", "当前入口无授权目录。");
+          return withCandidateKinds(await options.flowCandidates(input));
+        }
         return withCandidateKinds(await story.candidates(input));
+      }
       return preparedOperationSchema.parse(
         await story[storyPreviews[route.action]](input),
       );

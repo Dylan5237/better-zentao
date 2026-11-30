@@ -31,6 +31,7 @@ import type { Clock } from "../core/clock.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { walkProductPlans } from "../core/dto/plan.ts";
 import type { StoryDetail } from "../core/dto/story.ts";
+import type { User } from "../core/dto/org.ts";
 import type { ProductPlan } from "../core/dto/plan.ts";
 import type { Task } from "../core/dto/task.ts";
 import type { Bug } from "../core/dto/bug.ts";
@@ -54,6 +55,10 @@ import type { RuleInput } from "../rules/types.ts";
 import * as r04 from "../rules/r04-premature-assignment.ts";
 import * as r14 from "../rules/r14-stale-tasks.ts";
 import type { DirectoryService } from "./directory.ts";
+import {
+  lifecycleCandidateFilters,
+  lifecycleCandidates,
+} from "./lifecycle-session.ts";
 import type { OperationExecutor } from "./operation.ts";
 import { authorizePortalMetaFields, portalDenied } from "./portal-policy.ts";
 import {
@@ -74,6 +79,11 @@ import {
 } from "./structured-notes.ts";
 
 type StoryRoles = NonNullable<RuleInput["roles"]>;
+type ScopedStory = Pick<
+  StoryDetail,
+  "id" | "product" | "module" | "openedBy" | "status" | "category"
+>;
+type Assignee = { readonly account: string; readonly roles: readonly string[] };
 type FlowTask = Omit<Task, symbol>;
 type Warnings = PreparedOperation["warnings"];
 type Cleanup = Extract<
@@ -210,7 +220,8 @@ interface FlowOptions {
   /** CR-009 §4.1：优先注入业务底座；仅传 client 时自动包一层禅道适配器。 */
   readonly provider?: BusinessProvider;
   readonly client?: ZentaoReadClient;
-  readonly directory: Pick<DirectoryService, "resolveContext">;
+  readonly directory: Pick<DirectoryService, "resolveContext"> &
+    Partial<Pick<DirectoryService, "catalogPeople">>;
   readonly executor: Pick<OperationExecutor, "prepare">;
   readonly storyRoles?: { readonly get: (id: number) => StoryRoles["stored"] };
   /** CR-009 §4.2：流程服务存储；SQLite LocalStore 或端口内存实现。 */
@@ -234,6 +245,106 @@ interface FlowOptions {
       >
     >;
 }
+
+const storyAssignmentStates = new Set([
+  "draft",
+  "reviewing",
+  "review",
+  "active",
+  "changing",
+]);
+const flowCandidateStory = z.strictObject({
+  ...lifecycleCandidateFilters,
+  operation: z.enum(["assign_story", "close_stories"]),
+  kind: z.literal("story"),
+  product: z.int().positive().optional(),
+});
+type FlowStoryCandidates = z.output<typeof flowCandidateStory>;
+
+const assignmentCloseCandidates = z.discriminatedUnion("kind", [
+  flowCandidateStory,
+  z.strictObject({
+    ...lifecycleCandidateFilters,
+    operation: z.literal("assign_story"),
+    kind: z.literal("person"),
+    storyIds: assignStoryInputSchema.shape.storyIds,
+  }),
+  z.strictObject({
+    ...lifecycleCandidateFilters,
+    operation: z.literal("close_stories"),
+    kind: z.literal("team"),
+  }),
+  z.strictObject({
+    ...lifecycleCandidateFilters,
+    operation: z.literal("close_stories"),
+    kind: z.literal("execution"),
+    team: z.string().trim().min(1).max(100).optional(),
+  }),
+]);
+
+type HandoffMode = z.output<typeof handoffStoryInputSchema>["mode"];
+const handoffCandidateContext = {
+  ...lifecycleCandidateFilters,
+  operation: z.literal("handoff_story"),
+  mode: z.enum(["activate", "from_design"]),
+};
+const objectId = z.int().positive();
+const handoffCandidateInput = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...handoffCandidateContext,
+    kind: z.literal("story"),
+    product: objectId.optional(),
+  }),
+  z.strictObject({
+    ...handoffCandidateContext,
+    kind: z.literal("product"),
+    storyId: objectId,
+  }),
+  z.strictObject({
+    ...handoffCandidateContext,
+    kind: z.literal("module"),
+    storyId: objectId,
+    product: objectId.optional(),
+  }),
+  z.strictObject({
+    ...handoffCandidateContext,
+    kind: z.literal("person"),
+    storyId: objectId,
+    product: objectId.optional(),
+    module: objectId.optional(),
+  }),
+]);
+type HandoffCandidates = z.output<typeof handoffCandidateInput>;
+type DecomposeTemplate = "design" | "feature" | "next_stage";
+const decomposeCandidateContext = {
+  ...lifecycleCandidateFilters,
+  operation: z.literal("decompose_stories"),
+  template: z.enum(["design", "feature", "next_stage"]),
+};
+const decomposeCandidateInput = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...decomposeCandidateContext,
+    kind: z.literal("story"),
+    product: objectId.optional(),
+  }),
+  z.strictObject({
+    ...decomposeCandidateContext,
+    kind: z.literal("execution"),
+    storyIds: assignStoryInputSchema.shape.storyIds,
+  }),
+  z.strictObject({
+    ...decomposeCandidateContext,
+    kind: z.literal("person"),
+    storyIds: assignStoryInputSchema.shape.storyIds,
+    execution: objectId,
+  }),
+]);
+type DecomposeCandidates = z.output<typeof decomposeCandidateInput>;
+const flowCandidateInput = z.union([
+  assignmentCloseCandidates,
+  handoffCandidateInput,
+  decomposeCandidateInput,
+]);
 
 const metadata = z.strictObject({
   stageRequirements: stageRequirementsSchema.optional(),
@@ -437,6 +548,349 @@ export class FlowService {
         baseUrl: "",
       });
     else throw new BztError("CONFIG_MISSING", "请为流程服务配置业务底座。");
+  }
+
+  async portalCandidates(raw: unknown, actor: PortalActorScope) {
+    const input = parseInput(
+      flowCandidateInput,
+      raw,
+      "请核对候选目录的操作、筛选和依赖字段。",
+    );
+    await this.checkPortalActor(actor);
+    if (input.operation === "handoff_story")
+      return this.handoffCandidates(input, actor);
+    if (input.operation === "decompose_stories")
+      return this.decomposeCandidates(input, actor);
+    const { kind, query, limit } = input;
+    if (!["DS", "DM", "RM"].includes(actor.role)) portalDenied();
+    if (kind === "story") return this.storyCandidates(input, actor);
+    if (kind === "person") {
+      const stories = await Promise.all(
+        [...new Set(input.storyIds)].map((id) => this.readPortalStory(id)),
+      );
+      for (const story of stories) this.assertAssignmentScope(story, actor);
+      const accounts = developmentAccounts(this.options.config);
+      return this.peopleCandidates(query, limit, ({ account, role }) =>
+        stories.every((story) =>
+          this.assignmentRecipientAllowed(
+            story.status,
+            { account, roles: role ? [role] : [] },
+            accounts,
+          ),
+        ),
+      );
+    }
+
+    if (actor.role !== "RM") portalDenied();
+    if (kind === "team") {
+      const items = Object.entries(this.options.config.teams)
+        .filter(
+          ([id, team]) =>
+            team.lead === actor.account &&
+            this.candidateMatch(query, id, team.name),
+        )
+        .map(([id, { name }]) => ({ id, name }));
+      return lifecycleCandidates(
+        kind,
+        items.slice(0, limit),
+        items.length > limit,
+        [],
+      );
+    }
+    const team = input.team ? this.cleanupTeam(input.team, actor) : undefined;
+    const result = await this.cleanupExecutions(actor, team, query);
+    return lifecycleCandidates(
+      kind,
+      result.items.slice(0, limit),
+      result.truncated || result.items.length > limit,
+      result.gaps,
+    );
+  }
+
+  private async peopleCandidates(
+    query: string,
+    limit: number,
+    allowed: (user: User) => boolean,
+  ) {
+    const { directory } = this.options;
+    if (!directory.catalogPeople)
+      throw new BztError("CONFIG_MISSING", "当前服务缺少授权人员目录。");
+    const result = await directory.catalogPeople(
+      query,
+      Number.MAX_SAFE_INTEGER,
+      allowed,
+    );
+    const items = result.truncated || result.gaps.length ? [] : result.items;
+    return lifecycleCandidates(
+      "person",
+      items.slice(0, limit),
+      result.truncated || items.length > limit,
+      result.gaps,
+    );
+  }
+
+  private handoffMatches(story: ScopedStory, mode: HandoffMode) {
+    return mode === "from_design"
+      ? story.category === "design" && story.status === "active"
+      : story.category === "feature" &&
+          ["draft", "active"].includes(story.status);
+  }
+
+  private assertHandoffScope(
+    story: ScopedStory,
+    mode: HandoffMode,
+    actor: PortalActorScope,
+  ) {
+    if (
+      (actor.role !== "DM" && actor.role !== "DS") ||
+      !this.inMaintenanceScope(story, actor)
+    )
+      portalDenied();
+    if (!this.handoffMatches(story, mode))
+      throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。");
+  }
+
+  private handoffRecipientAllowed(
+    product: number,
+    module: number,
+    account: string,
+  ) {
+    const { config } = this.options;
+    if (!config.roles.RM?.includes(account)) return false;
+    const configured = config.modules[`${product}:${module}`];
+    const lead = configured?.devLead ?? config.moduleDefaults[product]?.devLead;
+    if (configured?.team)
+      return config.teams[configured.team]?.lead === account;
+    return lead ? lead === account : config.roles.RM.length === 1;
+  }
+
+  private async handoffCandidates(
+    input: HandoffCandidates,
+    actor: PortalActorScope,
+  ) {
+    if (actor.role !== "DM" && actor.role !== "DS") portalDenied();
+    const { mode, kind, query, limit } = input;
+    if (kind === "story")
+      return this.storyCandidates(input, actor, (story) =>
+        this.handoffMatches(story, mode),
+      );
+    const story = await this.readPortalStory(input.storyId);
+    this.assertHandoffScope(story, mode, actor);
+    const { config } = this.options;
+    if (kind === "product") {
+      if (mode !== "from_design") portalDenied();
+      const items = Object.entries(config.products ?? {})
+        .filter(
+          ([id, item]) =>
+            item.enabled !== false &&
+            !item.probeOnly &&
+            this.candidateMatch(query, id, item.name),
+        )
+        .map(([id, { name }]) => ({ id: Number(id), name }));
+      return lifecycleCandidates(
+        kind,
+        items.slice(0, limit),
+        items.length > limit,
+        [],
+      );
+    }
+    if (
+      mode === "activate" &&
+      (input.product !== undefined ||
+        kind !== "person" ||
+        input.module !== undefined)
+    )
+      portalDenied();
+    const product = input.product ?? story.product;
+    const configured = config.products?.[product];
+    if (!configured || configured.enabled === false || configured.probeOnly)
+      portalDenied();
+    const modules = (await this.provider.listProductModules(product)).filter(
+      ({ id, productId }) => id > 0 && productId === product,
+    );
+    if (kind === "module") {
+      const items = modules
+        .filter(({ id, name }) => this.candidateMatch(query, id, name))
+        .map(({ id, name: path }) => ({ id, path }));
+      return lifecycleCandidates(
+        kind,
+        items.slice(0, limit),
+        items.length > limit,
+        [],
+      );
+    }
+    const module =
+      input.module ?? (product === story.product ? story.module : undefined);
+    if (module == null || !modules.some(({ id }) => id === module))
+      throw new BztError("MISSING_REQUIRED", "请先选择目标产品的模块。", {
+        missing: ["module"],
+      });
+    return this.peopleCandidates(query, limit, ({ account }) =>
+      this.handoffRecipientAllowed(product, module, account),
+    );
+  }
+
+  private decomposeMatches(story: ScopedStory, template: DecomposeTemplate) {
+    return (
+      story.status === "active" &&
+      (template === "next_stage"
+        ? story.category === "design" || story.category === "feature"
+        : story.category === template)
+    );
+  }
+
+  private async decomposeCandidates(
+    input: DecomposeCandidates,
+    actor: PortalActorScope,
+  ) {
+    const { kind, template, query, limit } = input;
+    if (
+      !["DM", "DS", "RM"].includes(actor.role) ||
+      (actor.role !== "RM" && template !== "design")
+    )
+      portalDenied();
+    if (kind === "story")
+      return this.storyCandidates(input, actor, (story) =>
+        this.decomposeMatches(story, template),
+      );
+    const stories = await Promise.all(
+      [...new Set(input.storyIds)].map((id) => this.readPortalStory(id)),
+    );
+    if (stories.some((story) => !this.inMaintenanceScope(story, actor)))
+      portalDenied();
+    if (stories.some((story) => !this.decomposeMatches(story, template)))
+      throw new BztError(
+        "RULE_VIOLATION",
+        "所选需求未激活或与拆解模板不匹配。",
+      );
+    const products = new Set(stories.map(({ product }) => product));
+    const list = await this.provider.listExecutions();
+    if (list.truncated)
+      return lifecycleCandidates(kind, [], true, [
+        { source: "executions", reason: "执行目录已截断。" },
+      ]);
+    const items = [];
+    const projects = new Map<number, readonly number[]>();
+    for (const { id, name, project, status, begin, end } of list.items) {
+      if (
+        !["wait", "doing"].includes(status) ||
+        !begin ||
+        !end ||
+        begin > end ||
+        (kind === "person"
+          ? id !== input.execution
+          : !this.candidateMatch(query, id, name))
+      )
+        continue;
+      const native =
+        projects.get(project) ??
+        (await this.provider.getProjectProducts(project));
+      projects.set(project, native);
+      if ([...products].some((product) => !native.includes(product))) continue;
+      const members = await this.provider.getExecutionTeam(id);
+      if (!members.includes(actor.account)) continue;
+      if (kind === "person")
+        return this.peopleCandidates(query, limit, ({ account }) =>
+          members.includes(account),
+        );
+      items.push({ id, name, untrusted: true });
+    }
+    if (kind === "person") portalDenied();
+    return lifecycleCandidates(
+      kind,
+      items.slice(0, limit),
+      items.length > limit,
+      [],
+    );
+  }
+
+  private candidateMatch(query: string, id: number | string, label: string) {
+    const value = query.normalize("NFKC").toLowerCase();
+    return (
+      String(id).toLowerCase() === value.replace(/^#/u, "") ||
+      label.normalize("NFKC").toLowerCase().includes(value)
+    );
+  }
+
+  private async storyCandidates(
+    input: Pick<FlowStoryCandidates, "kind" | "product" | "query" | "limit">,
+    actor: PortalActorScope,
+    eligible: (story: ScopedStory) => boolean = (story) =>
+      storyAssignmentStates.has(story.status),
+  ) {
+    const { product, query, limit } = input;
+    const scope = this.options.config.products ?? {};
+    const products = Object.entries(scope).filter(
+      ([id, entry]) =>
+        (product === undefined || Number(id) === product) &&
+        entry.enabled !== false &&
+        !entry.probeOnly,
+    );
+    if (product !== undefined && !products.length) portalDenied();
+    const gaps: { source: string; reason: string }[] = [];
+    if (!products.length)
+      gaps.push({
+        source: "products",
+        reason: "缺少可信产品配置，无法确认可操作的需求范围。",
+      });
+    const items = new Map<
+      number,
+      {
+        id: number;
+        title: string;
+        product: number;
+        module: number | null;
+        status: string;
+        untrusted: true;
+      }
+    >();
+    let truncated = false;
+    for (const [key] of products) {
+      const productId = Number(key);
+      try {
+        const page = await this.provider.listProductStories(productId);
+        truncated ||= page.truncated;
+        if (page.truncated)
+          gaps.push({
+            source: `stories:${productId}`,
+            reason: "需求目录已截断。",
+          });
+        for (const story of page.items) {
+          if (
+            story.type !== "story" ||
+            story.product !== productId ||
+            story.deleted ||
+            !eligible(story) ||
+            !this.inMaintenanceScope(story, actor) ||
+            !this.candidateMatch(query, story.id, story.title)
+          )
+            continue;
+          const { id, title, status } = story;
+          items.set(id, {
+            id,
+            title,
+            status,
+            product: productId,
+            module: story.module ?? null,
+            untrusted: true,
+          });
+        }
+      } catch (error) {
+        if (!(error instanceof BztError) || error.code === "AUTH_FAILED")
+          throw error;
+        gaps.push({
+          source: `stories:${productId}`,
+          reason: "需求目录读取失败。",
+        });
+      }
+    }
+    const rows = [...items.values()];
+    return lifecycleCandidates(
+      input.kind,
+      rows.slice(0, limit),
+      truncated || rows.length > limit,
+      gaps,
+    );
   }
 
   async assignStory(
@@ -1530,7 +1984,10 @@ export class FlowService {
           if (
             !linkedClose &&
             step.fields.doneOnly?.value !== true &&
-            actor.role !== "RM"
+            (actor.role !== "RM" ||
+              !(await this.provider.getExecutionTeam(task.execution)).includes(
+                actor.account,
+              ))
           )
             portalDenied();
           if (
@@ -1622,7 +2079,7 @@ export class FlowService {
     return story;
   }
 
-  private trustedRoles(story: StoryDetail) {
+  private trustedRoles(story: ScopedStory) {
     return portalStoryRoles(
       this.options.config,
       story,
@@ -1630,7 +2087,7 @@ export class FlowService {
     );
   }
 
-  private inMaintenanceScope(story: StoryDetail, actor: PortalActorScope) {
+  private inMaintenanceScope(story: ScopedStory, actor: PortalActorScope) {
     const { config } = this.options;
     const maintainer = this.trustedRoles(story).maintainer;
     if (actor.role === "DS") return maintainer === actor.account;
@@ -1654,28 +2111,29 @@ export class FlowService {
     );
   }
 
-  private assertAssignment(
-    story: StoryDetail,
-    person: NonNullable<Awaited<ReturnType<FlowService["readPerson"]>>>,
-    actor?: PortalActorScope,
-  ) {
+  private assertAssignmentScope(story: ScopedStory, actor?: PortalActorScope) {
     if (
       actor &&
       (!["DS", "DM", "RM"].includes(actor.role) ||
-        ((actor.role === "DS" || actor.role === "DM") &&
-          !this.inMaintenanceScope(story, actor)))
+        !this.inMaintenanceScope(story, actor))
     )
-      portalDenied();
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "无法确认当前职责对该需求的维护范围。",
+      );
     if (story.status === "closed")
       throw new BztError("RULE_VIOLATION", "已关闭的需求不能重新指派。");
-    if (
-      !actor ||
-      (actor.role !== "DS" && actor.role !== "DM") ||
-      !["draft", "reviewing", "review"].includes(story.status)
-    )
-      return;
+    if (actor && !storyAssignmentStates.has(story.status))
+      throw new BztError("RULE_VIOLATION", "需求状态无法确认，暂时不能指派。");
+  }
+
+  private assignmentRecipientAllowed(
+    status: string,
+    { account, roles }: Assignee,
+    development: ReadonlySet<string>,
+  ) {
+    if (!["draft", "reviewing", "review"].includes(status)) return true;
     const { config } = this.options;
-    const { account, roles } = person;
     const designer =
       config.roles.DM?.includes(account) ||
       config.roles.DS?.includes(account) ||
@@ -1685,11 +2143,27 @@ export class FlowService {
           teamContains(team, account),
       ) ||
       roles.some((role) => role === "design" || role === "designer");
+    return (
+      !!designer ||
+      (!development.has(account) &&
+        !config.roles.RD?.includes(account) &&
+        !roles.includes("dev"))
+    );
+  }
+
+  private assertAssignment(
+    story: ScopedStory,
+    person: Assignee,
+    actor?: PortalActorScope,
+  ) {
+    this.assertAssignmentScope(story, actor);
     if (
-      !designer &&
-      (developmentAccounts(config).has(account) ||
-        config.roles.RD?.includes(account) ||
-        roles.includes("dev"))
+      actor &&
+      !this.assignmentRecipientAllowed(
+        story.status,
+        person,
+        developmentAccounts(this.options.config),
+      )
     )
       throw new BztError(
         "RULE_VIOLATION",
@@ -1792,6 +2266,103 @@ export class FlowService {
     }
   }
 
+  private cleanupTeam(input: string, actor?: PortalActorScope) {
+    const teams = this.options.config.teams;
+    const exact = teams[input];
+    const matches = exact
+      ? [exact]
+      : Object.values(teams).filter(({ name }) => name === input);
+    if (matches.length !== 1)
+      throw new BztError(
+        matches.length ? "AMBIGUOUS_ENTITY" : "NOT_FOUND",
+        "无法唯一定位清理范围内的团队。",
+      );
+    const selected = matches[0]!;
+    if (actor && selected.lead !== actor.account) portalDenied();
+    return selected;
+  }
+
+  private async cleanupExecutions(
+    actor: PortalActorScope,
+    team: TeamConfig["teams"][string] | undefined,
+    query: string,
+  ) {
+    const { config } = this.options;
+    const products = Object.entries(config.products ?? {}).filter(
+      ([, product]) =>
+        product.enabled !== false &&
+        !product.probeOnly &&
+        product.projects.length > 0,
+    );
+    const gaps: { source: string; reason: string }[] = [];
+    const items: { id: number; name: string; untrusted: true }[] = [];
+    if (!products.length)
+      return {
+        items,
+        truncated: false,
+        gaps: [
+          {
+            source: "products",
+            reason: "缺少可信产品与项目配置，无法确认清理执行范围。",
+          },
+        ],
+      };
+    let executions;
+    try {
+      executions = await this.provider.listExecutions();
+    } catch (error) {
+      if (!(error instanceof BztError) || error.code === "AUTH_FAILED")
+        throw error;
+      return {
+        items,
+        truncated: false,
+        gaps: [{ source: "executions", reason: "执行目录读取失败。" }],
+      };
+    }
+    if (executions.truncated)
+      return {
+        items,
+        truncated: true,
+        gaps: [{ source: "executions", reason: "执行目录已截断。" }],
+      };
+
+    const projects = new Map<number, readonly number[]>();
+    for (const execution of executions.items) {
+      if (!this.candidateMatch(query, execution.id, execution.name)) continue;
+      const configured = products.filter(([, product]) =>
+        product.projects.includes(execution.project),
+      );
+      if (!configured.length) continue;
+      try {
+        const native =
+          projects.get(execution.project) ??
+          (await this.provider.getProjectProducts(execution.project));
+        projects.set(execution.project, native);
+        if (!configured.some(([id]) => native.includes(Number(id)))) continue;
+        const members = await this.provider.getExecutionTeam(execution.id);
+        if (
+          members.includes(actor.account) &&
+          (!team ||
+            !team.members.length ||
+            team.members.some((member) => members.includes(member)))
+        )
+          items.push({
+            id: execution.id,
+            name: execution.name,
+            untrusted: true,
+          });
+      } catch (error) {
+        if (!(error instanceof BztError) || error.code === "AUTH_FAILED")
+          throw error;
+        gaps.push({
+          source: `execution:${execution.id}`,
+          reason: "执行项目或团队归属读取失败。",
+        });
+      }
+    }
+    return { items, truncated: false, gaps };
+  }
+
   private async cleanup(
     { scope, classes = ["A"], reason }: Cleanup,
     actor?: PortalActorScope,
@@ -1799,19 +2370,9 @@ export class FlowService {
     if (classes.includes("B") && !reason)
       throw new BztError("MISSING_REQUIRED", "关闭 B 类任务必须填写清理原因。");
     const { config, executor, store } = this.options;
-    const team =
-      scope.team &&
-      Object.entries(config.teams).filter(
-        ([id, team]) => id === scope.team || team.name === scope.team,
-      );
-    if (team && team.length !== 1)
-      throw new BztError(
-        team.length ? "AMBIGUOUS_ENTITY" : "NOT_FOUND",
-        "无法唯一定位清理范围内的团队。",
-      );
-    const selectedTeam = team ? team[0]?.[1] : undefined;
-    if (actor && selectedTeam && selectedTeam.lead !== actor.account)
-      portalDenied();
+    const selectedTeam = scope.team
+      ? this.cleanupTeam(scope.team, actor)
+      : undefined;
     if (actor && reason !== undefined) this.assertPlainComment(reason);
     const teamAccounts = selectedTeam
       ? new Set([selectedTeam.lead, ...selectedTeam.members])
@@ -1819,20 +2380,38 @@ export class FlowService {
     const before = scope.beforeMonth
       ? `${this.month(scope.beforeMonth)}-01`
       : undefined;
+    const execution = scope.execution
+      ? (await this.resolveContext({ execution: scope.execution })).execution
+      : undefined;
+    if (scope.execution && !execution)
+      throw new BztError("NOT_FOUND", "未找到清理范围内的执行。");
     let executionIds: number[];
-    if (scope.execution) {
-      const { execution } = await this.resolveContext({
-        execution: scope.execution,
-      });
-      if (!execution)
-        throw new BztError("NOT_FOUND", "未找到清理范围内的执行。");
-      executionIds = [execution.id];
+    if (actor) {
+      const selection = await this.cleanupExecutions(
+        actor,
+        selectedTeam,
+        execution ? String(execution.id) : "",
+      );
+      if (selection.truncated || selection.gaps.length)
+        throw new BztError(
+          "ZENTAO_UNAVAILABLE",
+          "清理范围读取不完整，无法准备操作。",
+          {
+            completeness: "partial",
+            gaps: selection.gaps,
+          },
+        );
+      if (execution && !selection.items.some(({ id }) => id === execution.id))
+        portalDenied();
+      executionIds = selection.items.map(({ id }) => id);
     } else {
-      executionIds = (
-        await this.completeList("executions", () =>
-          this.provider.listExecutions(),
-        )
-      ).map(({ id }) => id);
+      executionIds = execution
+        ? [execution.id]
+        : (
+            await this.completeList("executions", () =>
+              this.provider.listExecutions(),
+            )
+          ).map(({ id }) => id);
     }
     const executionSet = new Set(executionIds);
     const tasks = selectLeafTasks(await this.loadTasks(executionIds)).filter(
@@ -1871,7 +2450,7 @@ export class FlowService {
           : actor
             ? await this.readPortalStory(id)
             : await this.readStory(id);
-      if (actor && story && !this.inMaintenanceScope(story, actor)) continue;
+      if (actor && (!story || !this.inMaintenanceScope(story, actor))) continue;
       const tasksComplete =
         story?.status === "active" &&
         story.category === "feature" &&

@@ -7,6 +7,7 @@ import { BztError } from "../../src/core/errors.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { DirectoryService } from "../../src/services/directory.ts";
 import { FlowService } from "../../src/services/flow.ts";
+import { writeStoryRoleEvidence } from "../../src/services/portal-story-scope.ts";
 import {
   OperationExecutor,
   type OperationGateway,
@@ -527,6 +528,28 @@ it("B1-B DS 只能指派可信维护需求，闭单、失效用户或绕过移�
   await expect(
     forged.service.assignStory(assignment, ds),
   ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+});
+
+it("B1-B 未配置模块归属时仅接受同产品已确认的研发接收证据", async () => {
+  const h = setup({
+    acl: true,
+    unknownModule: true,
+    scope: "<p>[bzt:v1 receiver=alice]</p>",
+  });
+  const request = { storyIds: [9], to: "alice" };
+  await expect(h.service.assignStory(request, rm)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  writeStoryRoleEvidence(
+    h.store.cache,
+    { id: 9, product: 29 },
+    { receiver: "alice" },
+    1,
+  );
+  await expect(h.service.assignStory(request, rm)).resolves.toMatchObject({
+    kind: "assign_story",
+  });
+  expect(h.write).not.toHaveBeenCalled();
 });
 
 it("B1-B 旧版完成关单预览在真实能力复核时被拦截", async () => {

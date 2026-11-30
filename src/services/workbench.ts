@@ -350,7 +350,7 @@ function assembleFromParts({
       readOnly: boolean,
       channel: "gui" | "ai" = "gui",
     ) {
-      portalActor(role);
+      const actor = portalActor(role);
       return createPortalLifecycle({
         provider: createZentaoBusinessProvider({ client, baseUrl }),
         store,
@@ -359,6 +359,7 @@ function assembleFromParts({
         channel,
         role,
         readOnly,
+        flowCandidates: (input) => portalFlow().portalCandidates(input, actor),
         ...(writeCoordinator && { writeCoordinator }),
       });
     },
