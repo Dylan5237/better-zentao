@@ -169,7 +169,8 @@ export async function renderTaskCreate(container, ctx, storyId) {
           .join(" · "),
       searchLabel: "搜索可创建任务的需求",
       searchPlaceholder: "输入需求标题或编号搜索",
-      emptyHint: "没有找到当前职责可创建任务的已激活需求。",
+      emptyHint: "请选择要创建任务的需求。",
+      noResultsHint: "没有找到当前职责可创建任务的已激活需求。",
       requiredHint: "请从授权目录选择需求。",
       load: ({ query }) =>
         ctx.lifecycle("task", "create-candidates", {
@@ -325,7 +326,7 @@ function createTaskForm({ make, ctx, storyId, options }) {
   const grid = make("div", "", "form-grid");
   const note = make(
     "p",
-    "服务端会再核对需求状态、执行归属、日期范围与负责人团队；任务名自动补阶段前缀并写入可见阶段标记。若上游未保存预计开始或预估工时，回执会标记待核对，不会显示已确认。",
+    "服务端会再核对需求状态、执行归属、日期范围与负责人团队；任务名自动补阶段前缀并写入可见阶段标记。未手动修改的日期默认取执行起止（预检标注 default），手改日期按人工填写保留。若上游未保存预计开始或预估工时，回执会标记待核对，不会显示已确认。",
     "form-footer-note",
   );
   const hint = make("p", "", "page-sub lifecycle-reason");
@@ -423,7 +424,13 @@ function createTaskForm({ make, ctx, storyId, options }) {
   estimate.min = "0";
   estimate.step = "any";
 
-  grid.append(hint);
+  const dateStatus = make("p", "", "page-sub lifecycle-reason");
+  const dateActions = make("div", "", "filter-actions");
+  const dateReset = make("button", "恢复执行默认日期", "btn-ghost btn-sm");
+  dateReset.type = "button";
+  dateReset.hidden = true;
+  dateActions.append(dateReset);
+  grid.append(dateStatus, dateActions, hint);
   const footer = make("div", "", "filter-actions");
   const submit = make("button", "预览并提交", "btn-primary");
   submit.type = "submit";
@@ -532,14 +539,58 @@ function createTaskForm({ make, ctx, storyId, options }) {
     }
   }
 
+  function dateIssue() {
+    const item = chosenExecution();
+    if (!item?.begin || !item.end) return undefined;
+    const start = readValue(estStarted);
+    const end = readValue(deadline);
+    if (!start || !end) return undefined;
+    if (start > end)
+      return { field: "deadline", reason: "截止日期不能早于预计开始日期。" };
+    if (start < item.begin || start > item.end)
+      return {
+        field: "estStarted",
+        reason: `预计开始需落在执行 #${item.id} 的 ${item.begin} ~ ${item.end} 内；请调整日期或恢复执行默认日期。`,
+      };
+    if (end < item.begin || end > item.end)
+      return {
+        field: "deadline",
+        reason: `截止日期需落在执行 #${item.id} 的 ${item.begin} ~ ${item.end} 内；请调整日期或恢复执行默认日期。`,
+      };
+    return undefined;
+  }
+
+  function refreshDateState() {
+    const issue = dateIssue();
+    dateStatus.textContent = issue?.reason ?? "";
+    dateStatus.className = issue
+      ? "page-sub lifecycle-reason tone-danger"
+      : "page-sub";
+    dateReset.hidden =
+      !chosenExecution() ||
+      (!manual.has("estStarted") &&
+        !aiFilled.has("estStarted") &&
+        !manual.has("deadline") &&
+        !aiFilled.has("deadline"));
+  }
+
   function applyExecution() {
     const item = chosenExecution();
+    const rewritten = [];
     if (item) {
-      estStarted.value = text(item.begin, "");
-      deadline.value = text(item.end, "");
+      if (!manual.has("estStarted") && !aiFilled.has("estStarted")) {
+        estStarted.value = text(item.begin, "");
+        rewritten.push("estStarted");
+      }
+      if (!manual.has("deadline") && !aiFilled.has("deadline")) {
+        deadline.value = text(item.end, "");
+        rewritten.push("deadline");
+      }
     }
+    refreshDateState();
     updateHint();
     void loadPeople(readValue(search));
+    return rewritten;
   }
 
   function notify(field) {
@@ -564,8 +615,8 @@ function createTaskForm({ make, ctx, storyId, options }) {
   });
   execution.addEventListener("change", () => {
     clearFieldError("execution");
-    applyExecution();
-    forgetAiChanges(["estStarted", "deadline"]);
+    const rewritten = applyExecution();
+    forgetAiChanges(rewritten);
     bridge.invalidateAiSuggestions();
     notify();
   });
@@ -585,10 +636,28 @@ function createTaskForm({ make, ctx, storyId, options }) {
       forgetAiChanges([control.name]);
       bridge.invalidateAiSuggestions(control.name);
       notify(control.name);
+      if (control.name === "estStarted" || control.name === "deadline")
+        refreshDateState();
     };
     control.addEventListener("input", edit);
     control.addEventListener("change", edit);
   }
+  dateReset.addEventListener("click", () => {
+    const item = chosenExecution();
+    if (!item) return;
+    manual.delete("estStarted");
+    manual.delete("deadline");
+    aiFilled.delete("estStarted");
+    aiFilled.delete("deadline");
+    forgetAiChanges(["estStarted", "deadline"]);
+    estStarted.value = text(item.begin, "");
+    deadline.value = text(item.end, "");
+    clearFieldError("estStarted");
+    clearFieldError("deadline");
+    bridge.invalidateAiSuggestions();
+    refreshDateState();
+    notify();
+  });
 
   function values() {
     return {
@@ -630,8 +699,8 @@ function createTaskForm({ make, ctx, storyId, options }) {
     if (!readValue(estStarted))
       throw fieldError("请填写预计开始日期。", "estStarted");
     if (!readValue(deadline)) throw fieldError("请填写截止日期。", "deadline");
-    if (readValue(estStarted) > readValue(deadline))
-      throw fieldError("截止日期不能早于预计开始日期。", "deadline");
+    const issue = dateIssue();
+    if (issue) throw fieldError(issue.reason, issue.field);
     const estimateValue = readValue(estimate);
     if (estimateValue !== "") {
       const parsed = Number(estimateValue);
@@ -643,14 +712,20 @@ function createTaskForm({ make, ctx, storyId, options }) {
 
   function payload() {
     const current = values();
+    const dates = {};
+    for (const [field, control] of [
+      ["estStarted", estStarted],
+      ["deadline", deadline],
+    ])
+      if (manual.has(field) || aiFilled.has(field))
+        dates[field] = readValue(control);
     return {
       storyId,
       execution: Number(current.execution),
       stage: current.stage,
       name: current.name,
       assignedTo: current.assignedTo,
-      estStarted: current.estStarted,
-      deadline: current.deadline,
+      ...dates,
       ...(current.estimate === ""
         ? {}
         : { estimate: Number(current.estimate) }),
@@ -691,6 +766,7 @@ function createTaskForm({ make, ctx, storyId, options }) {
     aiFilled.clear();
     undoStack = [];
     bridge.invalidateAiSuggestions();
+    refreshDateState();
     notify();
   }
 
@@ -703,6 +779,7 @@ function createTaskForm({ make, ctx, storyId, options }) {
     }
     bridge.invalidateAiSuggestions();
     undoStack = [];
+    refreshDateState();
     notify();
     return true;
   }

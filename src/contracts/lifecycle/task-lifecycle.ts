@@ -82,12 +82,17 @@ export const taskLifecycleContracts = {
       stage,
       name: text,
       assignedTo: account,
-      estStarted: civilDate,
-      deadline: civilDate,
+      estStarted: civilDate.optional(),
+      deadline: civilDate.optional(),
       estimate: z.number().nonnegative().optional(),
     })
     .strict()
-    .refine(({ estStarted, deadline }) => estStarted <= deadline),
+    .refine(
+      ({ estStarted, deadline }) =>
+        estStarted === undefined ||
+        deadline === undefined ||
+        estStarted <= deadline,
+    ),
   task_create_subtasks: z
     .object({ parentId: id, subtasks: z.array(subtask).min(1).max(50) })
     .strict(),

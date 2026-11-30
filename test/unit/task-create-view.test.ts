@@ -144,6 +144,20 @@ const options = {
       end: "2026-11-30",
       status: "doing",
     },
+    {
+      id: 8,
+      name: "跨月迭代",
+      begin: "2026-11-10",
+      end: "2026-12-05",
+      status: "doing",
+    },
+    {
+      id: 9,
+      name: "短迭代",
+      begin: "2026-11-01",
+      end: "2026-11-20",
+      status: "doing",
+    },
   ],
   actions: [
     {
@@ -355,8 +369,6 @@ describe("普通任务创建生产表单", () => {
       stage: "dev",
       name: "手工补建任务",
       assignedTo: "dev",
-      estStarted: "2026-11-01",
-      deadline: "2026-11-30",
       estimate: 5,
     });
     expect(root.textContent).toContain("操作预览");
@@ -383,6 +395,206 @@ describe("普通任务创建生产表单", () => {
     expect(ctx.openTask).toHaveBeenCalledWith(118);
     await button(root, "返回需求维护").emit("click");
     expect(ctx.openStory).toHaveBeenCalledWith(32, "maint");
+  });
+
+  async function fillRequired(root: ElementStub, executionId = "7") {
+    const execution = control(root, "execution");
+    execution.value = executionId;
+    await execution.emit("change");
+    await flush();
+    const stage = control(root, "stage");
+    stage.value = "dev";
+    await stage.emit("change");
+    const name = control(root, "name");
+    name.value = "手工补建任务";
+    await name.emit("input");
+    const person = control(root, "assignedTo");
+    person.value = "dev";
+    await person.emit("change");
+  }
+
+  it("自动日期随执行更新且从提交省略，手改日期换执行保留", async () => {
+    const lifecycle = vi.fn(async (kind: string, action: string) =>
+      action === "create-options" ? options : plan,
+    );
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    await fillRequired(root, "7");
+    expect(control(root, "estStarted").value).toBe("2026-11-01");
+    expect(control(root, "deadline").value).toBe("2026-11-30");
+    const form = root.find((element) => element.tagName === "form");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create", {
+      storyId: 32,
+      execution: 7,
+      stage: "dev",
+      name: "手工补建任务",
+      assignedTo: "dev",
+    });
+
+    const estStarted = control(root, "estStarted");
+    estStarted.value = "2026-11-20";
+    await estStarted.emit("input");
+    const deadline = control(root, "deadline");
+    deadline.value = "2026-11-25";
+    await deadline.emit("input");
+    const execution = control(root, "execution");
+    execution.value = "8";
+    await execution.emit("change");
+    await flush();
+    expect(control(root, "estStarted").value).toBe("2026-11-20");
+    expect(control(root, "deadline").value).toBe("2026-11-25");
+    const person = control(root, "assignedTo");
+    person.value = "dev";
+    await person.emit("change");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create", {
+      storyId: 32,
+      execution: 8,
+      stage: "dev",
+      name: "手工补建任务",
+      assignedTo: "dev",
+      estStarted: "2026-11-20",
+      deadline: "2026-11-25",
+    });
+  });
+
+  it("手选与默认相同的日期仍按人工来源提交，其余默认日期省略", async () => {
+    const lifecycle = vi.fn(async (kind: string, action: string) =>
+      action === "create-options" ? options : plan,
+    );
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    await fillRequired(root, "7");
+    const estStarted = control(root, "estStarted");
+    estStarted.value = "2026-11-01";
+    await estStarted.emit("input");
+    const form = root.find((element) => element.tagName === "form");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create", {
+      storyId: 32,
+      execution: 7,
+      stage: "dev",
+      name: "手工补建任务",
+      assignedTo: "dev",
+      estStarted: "2026-11-01",
+    });
+  });
+
+  it("换执行后人工日期不合法时明确提示并阻断，恢复默认后可提交", async () => {
+    const lifecycle = vi.fn(async (kind: string, action: string) =>
+      action === "create-options" ? options : plan,
+    );
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    await fillRequired(root, "7");
+    const estStarted = control(root, "estStarted");
+    estStarted.value = "2026-11-25";
+    await estStarted.emit("input");
+    const deadline = control(root, "deadline");
+    deadline.value = "2026-11-28";
+    await deadline.emit("input");
+    const execution = control(root, "execution");
+    execution.value = "9";
+    await execution.emit("change");
+    await flush();
+    expect(control(root, "estStarted").value).toBe("2026-11-25");
+    expect(control(root, "deadline").value).toBe("2026-11-28");
+    expect(root.textContent).toContain("需落在执行 #9");
+    const person = control(root, "assignedTo");
+    person.value = "dev";
+    await person.emit("change");
+    const form = root.find((element) => element.tagName === "form");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).not.toHaveBeenCalledWith(
+      "task",
+      "create",
+      expect.anything(),
+    );
+    expect(root.textContent).toContain("需落在执行 #9");
+
+    await button(root, "恢复执行默认日期").emit("click");
+    await flush();
+    expect(control(root, "estStarted").value).toBe("2026-11-01");
+    expect(control(root, "deadline").value).toBe("2026-11-20");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create", {
+      storyId: 32,
+      execution: 9,
+      stage: "dev",
+      name: "手工补建任务",
+      assignedTo: "dev",
+    });
+  });
+
+  it("AI 已采纳的合法日期换执行保留并显式提交", async () => {
+    const lifecycle = vi.fn(async (kind: string, action: string) =>
+      action === "create-options" ? options : plan,
+    );
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    await fillRequired(root, "7");
+    const bridge = ctx.bindForm.mock.lastCall?.[0] as
+      | {
+          getDraftSnapshot(): {
+            formId: string;
+            tool: string;
+            targetObjectId: number;
+            revision: number;
+          };
+          prepareAiProposal(input: object): Promise<void>;
+          applyAiPatch(input: object): {
+            stale: boolean;
+            conflicts: unknown[];
+          };
+          acceptAiSuggestion(name: string, value: string): boolean;
+        }
+      | undefined;
+    if (!bridge) throw new Error("未绑定普通任务草稿");
+    const snapshot = bridge.getDraftSnapshot();
+    const proposal = {
+      ...snapshot,
+      baseRevision: snapshot.revision,
+      patches: [{ field: "deadline", value: "2026-11-25", mode: "optimize" }],
+    };
+    await bridge.prepareAiProposal(proposal);
+    const applied = bridge.applyAiPatch(proposal);
+    expect(applied).toMatchObject({
+      stale: false,
+      conflicts: [expect.objectContaining({ field: "deadline" })],
+    });
+    expect(bridge.acceptAiSuggestion("deadline", "2026-11-25")).toBe(true);
+    expect(control(root, "deadline").value).toBe("2026-11-25");
+
+    const execution = control(root, "execution");
+    execution.value = "8";
+    await execution.emit("change");
+    await flush();
+    expect(control(root, "deadline").value).toBe("2026-11-25");
+    expect(control(root, "estStarted").value).toBe("2026-11-10");
+    const person = control(root, "assignedTo");
+    person.value = "dev";
+    await person.emit("change");
+    const form = root.find((element) => element.tagName === "form");
+    await form.emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create", {
+      storyId: 32,
+      execution: 8,
+      stage: "dev",
+      name: "手工补建任务",
+      assignedTo: "dev",
+      deadline: "2026-11-25",
+    });
   });
 
   it("绑定目标草稿，建议只填空值，手写修改与跨对象旧建议均受保护", async () => {
@@ -557,6 +769,7 @@ describe("普通任务创建生产表单", () => {
     const search = control(root, "storyId.search");
     expect(search.placeholder).toContain("标题或编号");
     expect(root.textContent).toContain("同名需求");
+    expect(root.textContent).not.toContain("没有找到当前职责可创建任务");
     expect(root.textContent).toContain("#32");
     expect(root.textContent).toContain("#33");
     expect(root.textContent).toContain("产品 #42");

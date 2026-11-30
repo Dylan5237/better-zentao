@@ -70,6 +70,7 @@ export function createDirectoryPicker({
   searchLabel = spec.label,
   searchPlaceholder,
   emptyHint = "",
+  noResultsHint = emptyHint,
   requiredHint = "",
   selectPlaceholder = "全部",
   signature,
@@ -586,7 +587,12 @@ export function createDirectoryPicker({
                   ? "候选较多，请输入关键词缩小范围。"
                   : notice
                     ? notice
-                    : selectedLabel || emptyHint;
+                    : selectedLabel ||
+                      (ready() &&
+                      loadedSignature === currentSignature() &&
+                      !items.length
+                        ? noResultsHint
+                        : emptyHint);
   }
 
   function issue() {

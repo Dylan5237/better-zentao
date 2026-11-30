@@ -348,6 +348,87 @@ describe("手工创建单条常规任务", () => {
     });
   });
 
+  it("未手改的日期由后端取执行起止并标 default，单边/显式日期保留 user", async () => {
+    const h = lifecycleHarness("memory", "lead", seed());
+    const service = new TaskCreateService({ ...h, role: "RM", channel: "gui" });
+    const base = {
+      storyId: 32,
+      execution: 7,
+      stage: "dev" as const,
+      name: "自动排期任务",
+      assignedTo: "dev",
+    };
+    const fieldsOf = (
+      prepared: Awaited<ReturnType<TaskCreateService["create"]>>,
+    ) => {
+      const step = prepared.preview.steps[0];
+      if (!step) throw new Error("缺少预览步骤。");
+      return step.fields;
+    };
+    const auto = await service.create(base);
+    const autoFields = fieldsOf(auto);
+    expect(autoFields.estStarted).toEqual({
+      value: "2026-11-01",
+      origin: "default",
+    });
+    expect(autoFields.deadline).toEqual({
+      value: "2026-11-30",
+      origin: "default",
+    });
+    const one = await service.create({ ...base, estStarted: "2026-11-20" });
+    expect(fieldsOf(one).estStarted).toEqual({
+      value: "2026-11-20",
+      origin: "user",
+    });
+    expect(fieldsOf(one).deadline).toEqual({
+      value: "2026-11-30",
+      origin: "default",
+    });
+    const explicit = await service.create({
+      ...base,
+      estStarted: "2026-11-24",
+      deadline: "2026-11-28",
+    });
+    expect(fieldsOf(explicit).estStarted).toEqual({
+      value: "2026-11-24",
+      origin: "user",
+    });
+    expect(fieldsOf(explicit).deadline).toEqual({
+      value: "2026-11-28",
+      origin: "user",
+    });
+    const same = await service.create({
+      ...base,
+      estStarted: "2026-11-01",
+      deadline: "2026-11-30",
+    });
+    expect(fieldsOf(same).estStarted).toEqual({
+      value: "2026-11-01",
+      origin: "user",
+    });
+    expect(fieldsOf(same).deadline).toEqual({
+      value: "2026-11-30",
+      origin: "user",
+    });
+    await expect(
+      service.create({ ...base, estStarted: "2026-10-01" }),
+    ).rejects.toMatchObject(error("RULE_VIOLATION"));
+    expect(h.writes()).toBe(0);
+    h.advance();
+    const receipt = await service.confirm({
+      opId: auto.opId,
+      previewAck: true,
+    });
+    expect(receipt).toMatchObject({ status: "confirmed" });
+    expect(h.writes()).toBe(1);
+    const created = receipt.created[0];
+    if (!created) throw new Error("回执缺少创建的 task 编号。");
+    await expect(h.provider.getTaskDetail(created.id)).resolves.toMatchObject({
+      estStarted: "2026-11-01",
+      deadline: "2026-11-30",
+    });
+  });
+
   it("需求候选只返回当前职责可创建的同名/编号检索结果，越权不可见", async () => {
     const h = lifecycleHarness("memory", "lead", {
       products: [

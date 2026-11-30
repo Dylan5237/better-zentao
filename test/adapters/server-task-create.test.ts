@@ -197,3 +197,52 @@ it("需求候选按标题/编号返回授权故事，同名可区分且越权不
     code: "PERMISSION_DENIED",
   });
 });
+
+it("省略日期时后端取执行起止并标 default，确认后回读", async () => {
+  const client = browser(await fixture.start({ readOnly: false }));
+  await login(client);
+  const auto = {
+    storyId: 101,
+    execution: 7,
+    stage: "dev",
+    name: "自动排期任务",
+    assignedTo: "bob",
+    estimate: 5,
+  };
+  const preview = await client.send(create, form(auto));
+  expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+  expect(preview.body).toMatchObject({
+    ok: true,
+    kind: "task_create",
+    level: "W2",
+    preview: {
+      steps: [
+        expect.objectContaining({
+          fields: expect.objectContaining({
+            estStarted: { value: "2026-11-01", origin: "default" },
+            deadline: { value: "2026-11-30", origin: "default" },
+          }),
+        }),
+      ],
+    },
+  });
+  expect(writes()).toHaveLength(0);
+  const { opId } = preview.body as { opId: string };
+  fixture.advance(4_000);
+  const confirmed = await client.call({
+    role: "RM",
+    tool: "confirm_operation",
+    input: { opId, previewAck: true },
+  });
+  expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+  expect(confirmed.body).toMatchObject({
+    status: "confirmed",
+    created: [expect.objectContaining({ type: "task", id: 118 })],
+  });
+  const readback = await client.send(detail, form({ taskId: 118 }));
+  expect(readback.body).toMatchObject({
+    id: 118,
+    estStarted: "2026-11-01",
+    deadline: "2026-11-30",
+  });
+});

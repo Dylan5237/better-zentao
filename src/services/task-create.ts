@@ -593,12 +593,15 @@ export class TaskCreateService extends LifecycleSession {
         "RULE_VIOLATION",
         "目标执行不属于该需求或当前不可用。",
       );
-    assertTaskDates(request.estStarted, request.deadline);
-    const range = this.dateRangeIssue(
-      execution,
-      request.estStarted,
-      request.deadline,
-    );
+    if (execution.begin === null || execution.end === null)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "目标执行缺少起止日期，无法创建任务。",
+      );
+    const estStarted = request.estStarted ?? execution.begin;
+    const deadline = request.deadline ?? execution.end;
+    assertTaskDates(estStarted, deadline);
+    const range = this.dateRangeIssue(execution, estStarted, deadline);
     if (range) throw new BztError("RULE_VIOLATION", range);
     const person = await this.assignee(
       story,
@@ -622,8 +625,14 @@ export class TaskCreateService extends LifecycleSession {
         pri,
         story.pri != null && story.pri === pri ? "derived" : "default",
       ),
-      estStarted: lifecycleField(request.estStarted, "user"),
-      deadline: lifecycleField(request.deadline, "user"),
+      estStarted: lifecycleField(
+        estStarted,
+        request.estStarted === undefined ? "default" : "user",
+      ),
+      deadline: lifecycleField(
+        deadline,
+        request.deadline === undefined ? "default" : "user",
+      ),
       desc: lifecycleField(stageTag(request.stage), "derived"),
       ...(request.estimate === undefined
         ? {}
