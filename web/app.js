@@ -1884,6 +1884,7 @@ function mountPortal(
       },
       renderRead,
       tools: navigationFor(role),
+      aiEnabled: Boolean(session.identity?.ai?.enabled),
       bindForm: (bridge) => copilot.bindForm(bridge),
       unbindForm: () => copilot.clearForm(),
       renderWrite: (container, tool, initial, options) =>

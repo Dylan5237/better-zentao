@@ -42,7 +42,12 @@ export const createStoryInputSchema = z
     assignTo: text.optional(),
     requirementId: id.optional(),
     pair: z
-      .object({ product: entity, module: entity, title: text.optional() })
+      .object({
+        product: entity,
+        module: entity,
+        title: text.optional(),
+        plan: entity.optional(),
+      })
       .strict()
       .optional(),
     derivesFrom: id.optional(),

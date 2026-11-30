@@ -392,7 +392,7 @@ export async function renderIntake(container, ctx, initial = {}) {
     fb ? "极简提诉求" : "提需求",
     fb
       ? "用自然语言说清业务诉求，提交前核对补充内容。"
-      : "系统按规范匹配本月 L3 计划并在预览中列出状态维护人。",
+      : "按步骤确定提需方式、业务归属与需求内容，核对真实预检与查重后再提交。",
     fb
       ? "业务反馈入口"
       : design
@@ -402,8 +402,7 @@ export async function renderIntake(container, ctx, initial = {}) {
           : "只读查看",
     mayCreate,
   );
-  const routeStrip =
-    fb || !mayCreate ? undefined : put(page, "div", undefined, "routing-strip");
+  const routeStrip = undefined;
   const columns = put(page, "div", undefined, "intake-split vp-fill");
   const editor = put(
     columns,
@@ -442,6 +441,15 @@ export async function renderIntake(container, ctx, initial = {}) {
     intakePage: true,
     intakeMode: mode === "backfill" ? "backfilled" : mode,
     intakeCatalog: ctx.intakeCatalog,
+    canQuery: can(ctx, "query_stories"),
+    canDecompose: can(ctx, "decompose_stories"),
+    aiEnabled: Boolean(ctx.aiEnabled),
+    onOpenStory: can(ctx, "get_story_progress")
+      ? (id) => ctx.openStory(id)
+      : undefined,
+    onDecompose: can(ctx, "decompose_stories")
+      ? (storyIds) => ctx.openTool("decompose_stories", { storyIds })
+      : undefined,
     onReceipt(receipt) {
       if (receipt.status === "confirmed") void load();
     },

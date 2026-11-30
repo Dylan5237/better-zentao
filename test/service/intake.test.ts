@@ -879,3 +879,29 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
     }),
   ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
 });
+
+it("CR-009 §12 双建配对计划透传与具体计划缺失阻断", async () => {
+  const { service } = setup();
+  // 1. 显式指定主计划与配对计划，各自解析并透传（story.create.plan 未验证时输出对应计划编号提示）
+  const explicit = await service.createStory({
+    ...input,
+    plan: "129",
+    pair: { product: "产品乙", module: "权限", plan: "130" },
+  });
+  expect(explicit.preview.steps).toHaveLength(3);
+  const planMessages = explicit.warnings.map((w) => w.message).join("\n");
+  expect(planMessages).toContain("#129");
+  expect(planMessages).toContain("#130");
+
+  // 2. 主需求指定具体计划编号但未填 pair.plan 时明确阻断，绝不静默回落本月
+  await expect(
+    service.createStory({
+      ...input,
+      plan: "129",
+      pair: { product: "产品乙", module: "权限" },
+    }),
+  ).rejects.toMatchObject({
+    code: "MISSING_REQUIRED",
+    details: { missing: ["pair.plan"] },
+  });
+});

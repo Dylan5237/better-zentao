@@ -299,3 +299,37 @@ M1 不做空壳全量搬运，而是围绕**最具代表性的读 + 受控写垂
 4. **自然语言发起与独立 AI 协作视图分工**：
    - 用户通过自然语言发起提需时，系统打开同一正式「提出需求」表单并注入结构化草稿，随后由既有确定性校验生成可信 `OperationPlan` 预览并由人工亲自确认。
    - 独立「AI 协作工作台」继续保留，专注跨业务对象分析、风险汇总与多步骤研究，不再作为常规表单操作的中转站。
+
+---
+
+## 12. UAT 产品调整：提需求四步向导（Issue #6 / #7 基线 · 2026-11-30）
+
+> 在 2.0 Product RC `13aa5b9` 基础上实施「提需求四步向导」产品调整，不重构 M1 架构、不扩大研发范围、不影响 1.0 试用线。
+
+### 12.1 流程、字段映射与业务契约
+
+四步向导嵌入正式提需求页（`web/daily-pages.js` + `web/write-views.js`），共享**同一 `<form>`、同一份未提交草稿（`draftBridge`）与同一 `OperationPlan` 生命周期**。FB 极简提诉求路径、RD 补录权限边界、DM 批量导入入口（独立入口复用业务校验）保持不退化。
+
+| 步骤 | 核心问题 | 展示与动态字段（映射真实 `create_story` 契约） | 步骤完成与状态规则 |
+| --- | --- | --- | --- |
+| **① 确定提需方式** | 这是什么类型的工作？ | 同一屏选择：**提需场景**（`standard` 常规提需 / `pair` 设计态+运行态双建，RD 不可选 / `crossModule` 跨模块找后端 / `backfilled` 急事先做后补录）与**需求推进路径**（`category`: `""` 按规范推荐 / `"design"` 先走设计 / `"feature"` 直接研发；跨模块按 N10 说明直接研发口径）。实时展示简短中文说明（预计创建条数与后续流转），不把每个选择拆为独立步骤。 | 场景选定即就绪；切换场景仅清理明确不适用字段（如切离 `pair` 清 `pair.*`、切离 `crossModule` 清 `derivesFrom`、切离 `backfilled` 清 `backfilled.actualStartedAt`），并给出非阻塞提示说明影响，绝不静默丢失标题/正文。 |
+| **② 确定业务归属** | 归哪个产品、模块，安排在哪个月？ | 主归属：`product` / `module`（目录选择器 + 手动填写）、`plan`（本月 L3 / 指定月份或计划）、`version`、按需展开 `maintainer` / `assignTo` / `requirementId`（同时自动带出并标明解析到的产品、计划策略、状态维护人、研发接收人）。条件字段：`pair` 模式展示**第二组业务归属**（`pair.product` / `pair.module` / `pair.plan`）；`crossModule` 展示触发源需求 `derivesFrom`；`backfilled` 展示必填 `backfilled.actualStartedAt`（事实性字段，AI 严禁填充）。 | 必填：`product`、`module`；`pair` 额外必填 `pair.product`、`pair.module`（且不同产品）；`backfilled` 额外必填 `backfilled.actualStartedAt`。若主需求指定具体计划编号/名称但 `pair.plan` 为空，明确阻断并提示补充 `pair.plan`，避免第二产品静默落入本月。 |
+| **③ 完善需求内容** | 具体要做什么？ | `title`（必填）、`feedbackBy`、`intake.channel`（N01 提醒）、`spec.background`、`spec.scope`（必填）、`spec.notInScope`、`verify`（必填）；按需展开：`spec.designRef.doc` / `section` / `version`（填文档名时提醒补章节）、`pri`、`intake.rawText`、`pair.title`（双建共享正文，允许独立配对标题）。当 `category === ""`（按规范推荐）时，在内容填写区实时展示本地规范推荐结论（复用 N02 规则语义，最终仍以服务端 `OperationPlan` 为准），用户可直接在此步确认或切换类别，不强制返回第一步。 | 必填：`title`、`spec.scope`、`verify`；填了 `spec.designRef.doc` 时需同时填 `spec.designRef.section`。 |
+| **④ 核对并提交** | 最终会创建什么？ | 内嵌核对区并发调用真实 `create_story` 生成 `OperationPlan`（展示真实创建对象、产品/模块、类别、计划、指派、关联、规范提醒/缺口）+ 可信 `query_stories` 查重参考（真实检索同产品既有需求，失败/部分数据时如实标注，绝不伪造“无重复”）。用户勾选「我已核对上述操作及影响」并度过 W2 确认间隔后方可点击「确认创建」。确认后展示逐项真实回执（`confirmed`/`partial`/`unknown`/`not_executed`/`failed`）及按权限显示的后续操作（查看已建需求、继续提需、拆解任务）。不默认激活、移交或自动拆任务。 | 任意前序步骤字段修改或场景切换，立即使旧预览失效并提示重新核对；预检错误（缺项/字段不合法）自动定位并跳转至对应步骤及高亮字段。 |
+
+### 12.2 最小必要后端补全（pair 计划透传与 Copilot 字段白名单）
+
+1. **`create_story` 契约扩展 `pair.plan`**：`src/contracts/tools/create_story.ts` 为 `pair` 增加可选 `plan` 字段；`src/services/intake.ts` 在双建第二条草稿中优先采用 `input.pair.plan`，若未填写但主需求 `input.plan` 为月份表达（如 `2026-12` / `L3 2026-12` / `下月`）则可靠透传，若主需求为具体计划 ID/名称且未填 `pair.plan` 则明确返回 `MISSING_REQUIRED`（`missing: ["pair.plan"]`），杜绝静默使用当前月份。注：因禅道 22.6 `story.create.plan` 能力在 `src/api/capabilities.ts` 中登记为 `unverified`（创建接口忽略 `plan`），按红线 5 保持既有安全降级并在预检中明确列出各自已解析的 L3 计划编号提示，不擅自改变单条自建 W1 契约。
+2. **AI 原位协作字段扩展**：`src/services/ai/copilot-contracts.ts` 将 `pair.product` / `pair.module` / `pair.title` / `pair.plan` / `derivesFrom` / `maintainer` / `assignTo` / `requirementId` 纳入非 FB 角色的 `create_story` 受控白名单，同时严格维持 `backfilled.actualStartedAt` 在事实性字段禁令中。
+
+### 12.3 验收矩阵（真实浏览器 + 自动化回归）
+
+| 用例 ID | 验收场景 | 通过标准 |
+| --- | --- | --- |
+| **IW-01** | 常规先设计 & 常规直接研发 | 四步顺畅流转，提交后 `OperationPlan` 的 `category` 分别为 `design` / `feature`，状态均为 `draft`，不默认激活或指派研发。 |
+| **IW-02** | 设计态/运行态双建（跨产品） | 第 ② 步展示两组归属与各自计划；选定不同产品与计划后生成 2 条跨产品配对草稿且各自匹配对应计划；主需求指定具体计划而未填 `pair.plan` 时阻断提示。 |
+| **IW-03** | 跨模块找后端 & 急事先做后补录 | 跨模块带出 `crossModule: true` 与 `derivesFrom`；补录强制要求 `backfilled.actualStartedAt`（RD 保留补录权限且不显示双建）。 |
+| **IW-04** | 按规范推荐 & 返回修改 / 场景切换 | 第 ③ 步内容充分后展示规范推荐类别且可直接调整；返回前序步骤修改后草稿不丢、旧预览立即失效；切换场景只清不适用字段并给出明确提示。 |
+| **IW-05** | 缺项定位、真实查重与确认回执 | 缺项或服务端报错准确跳回对应步骤与字段；第 ④ 步展示真实 `OperationPlan` + 真实查重参考；W2 勾选与冷静期后确认返回真实逐项回执与后续操作入口。 |
+| **IW-06** | AI 原位协作融合与无 AI 降级 | 在四步向导任意步骤展开 AI 抽屉，共享同一草稿：空字段自动填充并标记、已手写字段弹出对比建议卡、单步精准撤销、AI 无法编造 `actualStartedAt` 且无法确认写入；禁用 AI 时四步向导完整可用。 |
+| **IW-07** | 全局 UI/UX 一致性、角色隔离与兼容 | 100% 复用 Meridian CSS 变量与组件体系（`web/meridian.css` 0 字节变更）；亮/暗主题与窄屏（≤620px）下无遮挡可完整走通；FB 极简提诉求、DM 批量导入入口不退化。 |

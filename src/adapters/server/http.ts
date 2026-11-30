@@ -80,6 +80,7 @@ const assets = new Map<string, readonly [string, string]>([
     "meridian-home-native",
     "meridian-home-controls",
     "daily-pages",
+    "intake-wizard",
     "management-pages",
     "workbench-page",
     "review-page",

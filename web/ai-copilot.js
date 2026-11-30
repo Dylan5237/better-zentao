@@ -184,8 +184,10 @@ export function createInContextCopilotController({
 
   function snapshot() {
     const draft = boundBridge?.getDraftSnapshot?.() ?? null;
+    const wizardMeta = boundBridge?.getWizardMeta?.() ?? null;
     return {
       boundForm: draft,
+      wizardMeta,
       hasUndo: Boolean(boundBridge?.hasAiUndo?.()),
       pendingConflicts: [...pendingConflicts],
       lastTurn,
@@ -246,6 +248,7 @@ export function createInContextCopilotController({
       baseRevision: snap.revision,
     });
     if (applied.stale) return { stale: true };
+    boundBridge.onExternalPrefill?.();
     pendingConflicts = applied.conflicts;
     lastError = "";
     lastTurn = {
@@ -568,7 +571,11 @@ export function mountInContextCopilot({
         "strong",
         "",
         snap.boundForm
-          ? `${snap.boundForm.tool === "create_story" ? "提出需求表单" : snap.boundForm.tool} · r${snap.boundForm.revision}`
+          ? snap.boundForm.tool === "create_story"
+            ? snap.wizardMeta
+              ? `提出需求 · 第 ${snap.wizardMeta.step}/4 步（${snap.wizardMeta.stepTitle}） · r${snap.boundForm.revision}`
+              : `提出需求表单 · r${snap.boundForm.revision}`
+            : `${snap.boundForm.tool} · r${snap.boundForm.revision}`
           : `${getCurrentSection()}${storyId ? " · #" + storyId : ""}`,
       ),
       el(doc, "span", "bzt-badge", session.role?.id ?? ""),

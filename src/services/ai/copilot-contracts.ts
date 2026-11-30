@@ -151,6 +151,14 @@ const fullCreateStoryFields = new Set<string>([
   "plan",
   "version",
   "feedbackBy",
+  "requirementId",
+  "pair.product",
+  "pair.module",
+  "pair.title",
+  "pair.plan",
+  "derivesFrom",
+  "maintainer",
+  "assignTo",
   "spec.notInScope",
   "spec.designRef.doc",
   "spec.designRef.section",
@@ -475,8 +483,14 @@ function normalizeFieldValue(
   if (field === "pri") return priChoices.has(trimmed) ? trimmed : undefined;
   if (field === "toMonth")
     return monthPattern.test(trimmed) ? trimmed : undefined;
-  if (field === "storyId")
-    return positiveIdPattern.test(trimmed) ? trimmed : undefined;
+  if (
+    field === "storyId" ||
+    field === "derivesFrom" ||
+    field === "requirementId"
+  )
+    return trimmed === "" || positiveIdPattern.test(trimmed)
+      ? trimmed
+      : undefined;
   if (field === "storyIds")
     return storyIdListPattern.test(trimmed) ? trimmed : undefined;
   if (tool === "handoff_story" && field === "mode")
@@ -484,6 +498,10 @@ function normalizeFieldValue(
   if (
     (field === "product" ||
       field === "module" ||
+      field === "pair.product" ||
+      field === "pair.module" ||
+      field === "pair.plan" ||
+      field === "plan" ||
       field === "feature.product" ||
       field === "feature.module") &&
     trimmed.length > 120

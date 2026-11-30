@@ -387,6 +387,7 @@ export class IntakeService {
         throw new BztError("NOT_FOUND", "无法确认配对产品和模块。");
       if (other.product.id === product.id)
         throw new BztError("INVALID_INPUT", "配对需求须属于不同产品。");
+      const pairPlan = this.resolvePairPlan(input.plan, input.pair.plan);
       drafts.push(
         await this.draft(
           {
@@ -394,7 +395,7 @@ export class IntakeService {
             product: input.pair.product,
             module: input.pair.module,
             title: input.pair.title ?? input.title,
-            plan: undefined,
+            plan: pairPlan,
           },
           { product: other.product, module: other.module },
           me,
@@ -667,6 +668,28 @@ export class IntakeService {
       message: `建议类别为${recommendation.value === "design" ? "设计类" : "研发类"}，${recommendation.reason}。`,
     });
     return { value: recommendation.value, origin: recommendation.origin };
+  }
+
+  private resolvePairPlan(
+    primaryPlan?: string,
+    pairPlan?: string,
+  ): string | undefined {
+    if (pairPlan) return pairPlan;
+    if (!primaryPlan) return undefined;
+    // 月份查询（如 2026-12 / L3 2026-12 / 本月 / 下月 / 上月）可跨产品可靠透传；
+    // 具体计划编号或单产品计划名不可跨产品复用，且严禁静默回落本月。
+    if (
+      /^(?:L3\s+)?(?:\d{4}-(?:0[1-9]|1[0-2])|本月|下月|上月)$/u.test(
+        primaryPlan.trim(),
+      )
+    ) {
+      return primaryPlan.trim();
+    }
+    throw new BztError(
+      "MISSING_REQUIRED",
+      "主需求已指定具体计划，请为配对产品指定对应计划，避免配对需求静默归入本月。",
+      { missing: ["pair.plan"] },
+    );
   }
 
   private async resolvePlan(
