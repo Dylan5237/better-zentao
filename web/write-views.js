@@ -348,6 +348,11 @@ const forms = {
       ],
       required: true,
     }),
+    field("comment", "关闭说明", "textarea", {
+      when: ({ mode, closedReason }) =>
+        mode === "story" && Boolean(closedReason) && closedReason !== "done",
+      required: true,
+    }),
     field("cleanup.scope.team", "团队", "text", { when: cleanup }),
     field("cleanup.scope.execution", "执行名称或编号", "text", {
       when: cleanup,
@@ -1632,6 +1637,7 @@ function buildForm(make, tool, role, initial, options) {
   }
 
   const modeField = locate("mode")?.control;
+  const closeReasonField = locate("closedReason")?.control;
   const templateField = locate("template")?.control;
   const children = make("div");
   const childRows = make("div");
@@ -1676,6 +1682,7 @@ function buildForm(make, tool, role, initial, options) {
   function sync() {
     const selection = {
       mode: modeField?.value,
+      closedReason: closeReasonField?.value,
       template: templateField?.value,
       intakeMode,
     };

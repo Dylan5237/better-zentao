@@ -626,7 +626,13 @@ describe("CR-002 WEB-04 门户写入", () => {
         tool: "close_stories",
         role: "RM",
         initial: { mode: "story", storyIds: [72], closedReason: "cancel" },
-        expected: { mode: "story", storyIds: [72], closedReason: "cancel" },
+        values: { comment: "业务方撤回申请" },
+        expected: {
+          mode: "story",
+          storyIds: [72],
+          closedReason: "cancel",
+          comment: "业务方撤回申请",
+        },
         options: { lifecycleCandidates: directory() },
       },
       {

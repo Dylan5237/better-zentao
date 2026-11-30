@@ -565,7 +565,7 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     );
   });
 
-  it("关闭需求复用多选，改选原因后保持原工具契约", async () => {
+  it("批量取消须本人填写说明，改选关闭原因时保留草稿", async () => {
     const call = vi.fn<Call>().mockResolvedValue(prepared("close_stories"));
     const candidates = vi.fn(
       async (_kind: string, input: Record<string, unknown>) =>
@@ -586,6 +586,20 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
     expect(
       control(root, "mode").children.map((option) => option.value),
     ).toEqual(["story"]);
+    await resultButton(root, "批量导出").emit("click");
+    await settle();
+    control(root, "closedReason").value = "cancel";
+    await control(root, "closedReason").emit("change");
+    const comment = control(root, "comment");
+    expect(comment.disabled).toBe(false);
+    comment.value = "   ";
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
+    expect(root.textContent).toContain("请填写关闭说明");
+    comment.value = "业务已撤回两项申请";
+    control(root, "closedReason").value = "done";
+    await control(root, "closedReason").emit("change");
+    expect(comment.disabled).toBe(true);
     control(root, "closedReason").value = "cancel";
     await control(root, "closedReason").emit("change");
     await submit(root);
@@ -594,8 +608,9 @@ describe("Issue #12 批量指派与收尾的授权目录交互", () => {
       "close_stories",
       expect.objectContaining({
         mode: "story",
-        storyIds: [72],
+        storyIds: [72, 73],
         closedReason: "cancel",
+        comment: "业务已撤回两项申请",
       }),
     );
     expect(allTools.close_stories.input.safeParse(input).success).toBe(true);
