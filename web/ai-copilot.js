@@ -324,6 +324,11 @@ export function createInContextCopilotController({
             meta.selectedStoryId > 0
               ? { selectedStoryId: meta.selectedStoryId }
               : {}),
+            ...(typeof meta.selectedTaskId === "number" &&
+            Number.isInteger(meta.selectedTaskId) &&
+            meta.selectedTaskId > 0
+              ? { selectedTaskId: meta.selectedTaskId }
+              : {}),
             ...(formSnapshot ? { form: formSnapshot } : {}),
           },
         },
@@ -435,6 +440,7 @@ export function mountInContextCopilot({
   getCurrentSection,
   getSelectedMonth,
   getActiveStoryId,
+  getActiveTaskId,
   openSection,
   onApplyFilters,
   toast,
@@ -514,7 +520,8 @@ export function mountInContextCopilot({
       role: session.role?.id ?? "",
       view: activeMode === "ai" ? "ai-workspace" : getCurrentSection(),
       month: getSelectedMonth(),
-      selectedStoryId: getActiveStoryId(),
+      selectedStoryId: getActiveStoryId?.(),
+      selectedTaskId: getActiveTaskId?.(),
     }),
     onUpdate: () => {
       renderDrawer();

@@ -18,6 +18,7 @@ import {
   storyAction,
   storyChoices,
   storySearch,
+  taskAction,
   taskSearch,
   toolAction,
   unique,
@@ -1158,6 +1159,8 @@ function renderDeveloper(parent, ctx, { work, personalTasks }) {
         storyAction(ctx, task.story?.id, "dev"),
         "btn-secondary btn-sm",
       );
+      const detail = taskAction(ctx, task.id);
+      if (detail) button(actions, "任务详情", detail, "btn-secondary btn-sm");
       externalLink(actions, "在禅道查看或拆子任务", task.url);
     },
   });
@@ -1288,7 +1291,10 @@ function renderTesting(parent, ctx, { work, gate }) {
           click: detail,
         });
         if (!imminent) badge(row, "可开始", "success");
-        if (!detail) externalLink(row, "查看任务", task.url);
+        const taskDetail = taskAction(ctx, task.id);
+        if (taskDetail)
+          button(row, "任务详情", taskDetail, "btn-secondary btn-sm");
+        if (!detail && !taskDetail) externalLink(row, "查看任务", task.url);
       },
     });
   }

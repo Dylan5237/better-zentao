@@ -942,6 +942,15 @@ export function buildIntakeWizard({
     currentStep = clamped;
     sync();
     if (changed) onStepChange?.();
+    if (changed && opts.focus !== false) {
+      // 键盘步进后把焦点移到新步骤标题，避免停留在页面底部的“下一步”按钮。
+      const panel = stepPanels.get(currentStep);
+      const heading = panel?.querySelector?.("h3");
+      if (heading) {
+        heading.setAttribute("tabindex", "-1");
+        heading.focus?.();
+      }
+    }
     if (currentStep === 4 && !opts.skipAutoPreview) {
       void enterReviewStep(false);
     }

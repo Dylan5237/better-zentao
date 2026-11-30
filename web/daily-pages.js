@@ -6,6 +6,10 @@ import {
   intakeListSkeleton,
 } from "./daily-skeleton.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
+import {
+  renderStoryMaintenance,
+  TASK_DETAIL_ROLES,
+} from "./lifecycle-views.js";
 
 const designColumns = [
   ["设计中", ["未就绪", "设计中"]],
@@ -420,7 +424,38 @@ export async function renderIntake(container, ctx, initial = {}) {
   );
   const count = put(sideHeading, "span", undefined, "daily-count");
   const list = put(side, "div", undefined, "item-list intake-req-list");
-  const { mode, rawText, ...fields } = initial;
+  // 正式导航往返：草稿与步骤按实例/账号/职责隔离保存，显式带入新上下文时清空。
+  const draftKey = `bzt.portal.intake-draft.${JSON.stringify([ctx.instanceId ?? "", ctx.account ?? "", ctx.role.id])}`;
+  const explicitInitial = Object.keys(initial).some((key) => key !== "tab");
+  function clearIntakeDraft() {
+    try {
+      sessionStorage.removeItem(draftKey);
+    } catch {
+      /* 会话存储不可用时不影响人工表单。 */
+    }
+  }
+  function readIntakeDraft() {
+    if (explicitInitial) return undefined;
+    try {
+      const raw = sessionStorage.getItem(draftKey);
+      if (!raw) return undefined;
+      const saved = JSON.parse(raw);
+      return saved?.version === 1 &&
+        saved.fields &&
+        typeof saved.fields === "object"
+        ? saved
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (explicitInitial) clearIntakeDraft();
+  const savedDraft = readIntakeDraft();
+  const { mode, rawText, ...initialFields } = initial;
+  const fields =
+    savedDraft?.fields && typeof savedDraft.fields === "object"
+      ? savedDraft.fields
+      : initialFields;
   if (rawText && !fields.spec?.background)
     fields.spec = { ...fields.spec, background: rawText };
   const feedback = put(
@@ -440,18 +475,22 @@ export async function renderIntake(container, ctx, initial = {}) {
         ? "backfilled"
         : mode === "simple"
           ? "standard"
-          : mode,
+          : (mode ?? savedDraft?.intakeMode),
     canQuery: can(ctx, "query_stories"),
     canDecompose: can(ctx, "decompose_stories"),
     aiEnabled: Boolean(ctx.aiEnabled),
     onOpenStory: can(ctx, "get_story_progress")
-      ? (id) => ctx.openStory(id)
+      ? (id, tab) => ctx.openStory(id, tab)
       : undefined,
     onDecompose: can(ctx, "decompose_stories")
       ? (storyIds) => ctx.openTool("decompose_stories", { storyIds })
       : undefined,
     onReceipt(receipt) {
-      if (receipt.status === "confirmed") void load();
+      if (receipt.status === "confirmed") {
+        // 已确认的草稿不再作为往返恢复内容；回执本身由 write-views 按 opId 恢复。
+        clearIntakeDraft();
+        void load();
+      }
     },
     ...(can(ctx, "import_stories") && !fb && { showBatch }),
   };
@@ -484,8 +523,11 @@ export async function renderIntake(container, ctx, initial = {}) {
     ? put(editor, "div", undefined, "daily-intake-form-host")
     : editor;
   let writer;
+  let variant =
+    fb && (mode === "simple" || savedDraft?.variant === "simple")
+      ? "simple"
+      : "standard";
   if (mayCreate) {
-    let variant = fb && mode === "simple" ? "simple" : "standard";
     const switchVariant =
       fb &&
       tabs(
@@ -516,7 +558,42 @@ export async function renderIntake(container, ctx, initial = {}) {
       ...options,
       intakeVariant: variant,
     });
+    // 恢复正式导航前的当前步骤；有未完成回执时保留回执步骤，不覆盖。
+    const restoreStep = savedDraft?.step;
+    if (
+      writer?.wizard &&
+      Number.isInteger(restoreStep) &&
+      restoreStep > 1 &&
+      writer.canSwitchDraft?.() !== false
+    )
+      writer.wizard.goToStep(Math.max(1, Math.min(3, restoreStep)), {
+        skipAutoPreview: true,
+        focus: false,
+      });
   }
+  function saveIntakeDraft() {
+    if (!writer || !mayCreate || writer.canSwitchDraft?.() === false) return;
+    try {
+      const snapshot = writer.readDraft?.();
+      if (!snapshot || typeof snapshot !== "object") return;
+      sessionStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          version: 1,
+          fields: snapshot,
+          step: writer.wizard?.getStep?.() ?? 1,
+          intakeMode:
+            writer.wizard?.getMeta?.()?.intakeMode ??
+            options.intakeMode ??
+            null,
+          variant: fb ? variant : null,
+        }),
+      );
+    } catch {
+      /* 会话存储不可用时保留当前页面表单，不阻断导航。 */
+    }
+  }
+  ctx.onLeave?.(saveIntakeDraft);
   if (!mayCreate) {
     const box = put(editor, "div", undefined, "empty-state-action");
     put(
@@ -1493,7 +1570,7 @@ export async function renderStories(container, ctx, initial = {}) {
   return load();
 }
 
-function tasks(parent, items) {
+function tasks(parent, items, ctx) {
   const list = put(parent, "ul", undefined, "drawer-task-list");
   for (const task of items) {
     const state = Object.hasOwn(taskStates, task.status) ? task.status : "wait";
@@ -1522,6 +1599,18 @@ function tasks(parent, items) {
             : "muted",
       );
     if (person(task.assignedTo)) put(meta, "span", person(task.assignedTo));
+    if (
+      ctx &&
+      typeof ctx.openTask === "function" &&
+      TASK_DETAIL_ROLES.has(ctx.role?.id) &&
+      Number.isInteger(task.id)
+    )
+      button(
+        meta,
+        "任务详情",
+        () => ctx.openTask(task.id),
+        "btn-secondary btn-xs",
+      );
   }
 }
 
@@ -1532,7 +1621,7 @@ function scopeCard(parent, title, value) {
   return card;
 }
 
-function devView(parent, data) {
+function devView(parent, data, ctx) {
   put(
     parent,
     "p",
@@ -1560,7 +1649,7 @@ function devView(parent, data) {
     put(line, "strong", `${label}：`);
     put(line, "span", value || "暂无记录");
   }
-  if (data.tasks.length) tasks(scopeCard(parent, "关联任务"), data.tasks);
+  if (data.tasks.length) tasks(scopeCard(parent, "关联任务"), data.tasks, ctx);
 }
 
 function ring(parent, percentage) {
@@ -1694,7 +1783,7 @@ function overview(parent, ctx, data, result) {
     `阶段进度管线（${items.filter(({ isParent }) => !isParent).length} 条叶子任务）`,
   );
   if (stages.length) stagePipeline(phase, stages);
-  if (items.length) tasks(phase, items);
+  if (items.length) tasks(phase, items, ctx);
   else put(phase, "p", "当前可读阶段内暂无关联任务。", "empty-inline");
   const reference = (name, ids) => [
     name,
@@ -1871,17 +1960,19 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
   const label = put(title, "h3", `需求 #${id}`);
   const meta = put(title, "p", "", "drawer-sub-meta");
   const entries = fb
-    ? [["card", "业务进度卡片"]]
+    ? [
+        ["card", "业务进度卡片"],
+        ["maint", "维护与历史"],
+      ]
     : [
         ["full", "进度概览"],
         ["dev", "研发看范围"],
         ["card", "转发给业务"],
+        ["maint", "维护与历史"],
       ];
-  let active = fb
-    ? "card"
-    : entries.some(([key]) => key === tab)
-      ? tab
-      : "full";
+  let active = entries.some(([key]) => key === tab)
+    ? tab
+    : (entries[0]?.[0] ?? "full");
   const choices = tabs(
     container,
     "需求详情视图",
@@ -1927,6 +2018,13 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
 
   async function show(fresh = false) {
     const panel = active;
+    if (panel === "maint") {
+      ++request;
+      ctx.unbindForm?.();
+      content.replaceChildren();
+      await renderStoryMaintenance(content, ctx, id);
+      return;
+    }
     const pending = ++request;
     const current = () =>
       ctx.current() && content.isConnected && pending === request;
@@ -1970,7 +2068,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
             item.id,
             `#${item.id} ${item.title || "需求"}`,
           );
-      } else if (panel === "dev") devView(content, data);
+      } else if (panel === "dev") devView(content, data, ctx);
       else if (panel === "card") businessCard(content, result, current, ctx);
       else overview(content, ctx, data, result);
       if (!fb) evidence(content, result);

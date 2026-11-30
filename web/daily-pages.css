@@ -729,6 +729,18 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+/* 窄屏下产品/模块等目录控件沿用全局 focus-visible 配色，避免 :focus 去掉轮廓后无可见焦点。 */
+.intake-candidate-select:focus-visible,
+.intake-candidate-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--border-focus);
+}
+.intake-step-head h3:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
 .intake-candidate-field > button {
   justify-self: start;
 }
@@ -886,5 +898,48 @@
 
   .intake-footer-left {
     justify-content: space-between;
+  }
+}
+
+/* 窄屏提需：主表单/预检/回执必须完整展开，右栏目录排在其后，任何内部滚动区不得裁切内容。 */
+@media (max-width: 760px) {
+  .intake-split,
+  .intake-split.vp-fill {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+  .intake-split > .daily-intake-editor,
+  .intake-split > .intake-req-panel {
+    width: 100%;
+    max-height: none;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    flex: none;
+    position: static;
+  }
+  .daily-intake-editor,
+  .daily-intake-form-host,
+  .daily-write-view,
+  .intake-wizard,
+  .intake-wizard-panels,
+  .intake-form-body {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    flex: none;
+  }
+  .daily-intake-editor {
+    order: 0;
+  }
+  .intake-req-panel {
+    order: 1;
+  }
+  .daily-intake-form .form-footer-bar > .form-footer-note {
+    flex: 0 1 auto;
   }
 }

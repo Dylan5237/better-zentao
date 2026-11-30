@@ -813,4 +813,110 @@ describe("CR-002 WEB-04 门户写入", () => {
         .map((element) => element.attributes.get("href")),
     ).toEqual(["https://zentao.example/story/72"]);
   });
+
+  it("未验证能力返回 W0 空预览时不生成确认，并给出可点的禅道手工回退", async () => {
+    const call = vi.fn<Call>().mockResolvedValue({
+      level: "W0",
+      requiresPreviewAck: false,
+      preview: {
+        summary: "关闭需求 #72（原因未验证）",
+        affects: ["设计主管"],
+        steps: [],
+      },
+      warnings: [
+        {
+          code: "CAPABILITY_UNVERIFIED",
+          message:
+            "关闭原因 done 尚未验证，请在 https://zentao.example/story-view-72.html 手工处理后回读。",
+        },
+      ],
+    });
+    const root = view("assign_story", call, "DM");
+    await fill(root, { storyIds: "72", to: "design" });
+    await submit(root);
+    expect(root.textContent).toContain("CAPABILITY_UNVERIFIED");
+    expect(root.textContent).toContain("未生成操作编号");
+    expect(root.textContent).toContain("禅道网页手工处理");
+    expect(
+      root
+        .findAll((element) => element.tagName === "a")
+        .map((element) => element.attributes.get("href")),
+    ).toEqual(["https://zentao.example/story-view-72.html"]);
+    expect(() => control(root, "previewAck")).toThrow();
+    expect(() => button(root, "确认执行")).toThrow();
+  });
+
+  it("L3 挂接区分预检解析与执行回执，不把预览当作已挂接", async () => {
+    const plan = {
+      opId: "op-l3",
+      level: "W2",
+      expiresAt: "2026-11-25T08:15:00Z",
+      requiresPreviewAck: true,
+      preview: {
+        summary: "创建需求并挂接 L3 计划",
+        affects: ["设计主管"],
+        steps: [
+          {
+            seq: 1,
+            action: "story.create",
+            target: "product#4",
+            fields: { title: { value: "按部门筛选", origin: "user" } },
+          },
+          {
+            seq: 2,
+            action: "story.edit",
+            target: "story#72",
+            fields: { plan: { value: 771, origin: "user" } },
+          },
+        ],
+      },
+      warnings: [],
+    };
+    const done = {
+      ok: true,
+      opId: "op-l3",
+      status: "confirmed",
+      steps: [
+        { seq: 1, action: "story.create", state: "done", zentaoId: 72 },
+        { seq: 2, action: "story.edit", state: "done" },
+      ],
+      created: [{ type: "story", id: 72 }],
+    };
+    const call = vi
+      .fn<Call>()
+      .mockResolvedValueOnce(plan)
+      .mockResolvedValueOnce(done);
+    const openStory = vi.fn();
+    const root = view("create_story", call, "DM", "user_demo", undefined, {
+      onOpenStory: openStory,
+    });
+    await fill(root, intakeFields);
+    await submit(root);
+    expect(root.textContent).toContain("L3 挂接预检");
+    expect(root.textContent).toContain("计划 #771");
+    expect(button(root, "确认执行").isConnected).toBe(true);
+    expect(
+      root
+        .findAll(
+          (node) => node.tagName === "h2" && node.textContent === "操作预览",
+        )
+        .every((node) => node.attributes.get("tabindex") === "-1"),
+    ).toBe(true);
+    expect(root.textContent).toContain("执行后以操作回执和需求详情回读为准");
+
+    await acknowledge(root);
+    await vi.advanceTimersByTimeAsync(3000);
+    await button(root, "确认执行").emit("click");
+    expect(root.textContent).toContain("执行回执显示需求计划已更新");
+    expect(root.textContent).toContain("需求详情的计划字段回读为准");
+    expect(
+      root
+        .findAll(
+          (node) => node.tagName === "h2" && node.textContent === "操作回执",
+        )
+        .every((node) => node.attributes.get("tabindex") === "-1"),
+    ).toBe(true);
+    await button(root, "查看已创建需求").emit("click");
+    expect(openStory).toHaveBeenCalledWith(72, "maint");
+  });
 });

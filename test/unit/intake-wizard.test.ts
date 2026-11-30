@@ -612,7 +612,7 @@ describe("CR-009 §12 提需求四步向导", () => {
     });
     expect(root.textContent).toContain("已确认");
     await buttonByText(root, "查看已创建需求").emit("click");
-    expect(onOpenStory).toHaveBeenCalledWith(201);
+    expect(onOpenStory).toHaveBeenCalledWith(201, "maint");
     await buttonByText(root, "拆解任务").emit("click");
     expect(onDecompose).toHaveBeenCalledWith([201]);
   });
@@ -1197,6 +1197,69 @@ describe("CR-009 §12 提需求四步向导", () => {
       "create_story",
       expect.objectContaining({ plan: "2027-01" }),
     );
+  });
+
+  it("自动匹配 L3 不由前端冒充用户指定，人工选择计划后才透传", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("报表中心月度计划");
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    await fill(root, {
+      title: "自动匹配计划",
+      "spec.scope": "按自动匹配计划创建",
+      verify: "计划回读一致",
+    });
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const automatic = call.mock.calls.find(
+      ([tool]) => tool === "create_story",
+    )?.[1];
+    expect(automatic).not.toHaveProperty("plan");
+
+    const manualCall = vi.fn<Call>(async () => preparedPlan());
+    const manual = mountWizard(manualCall, "DM");
+    await buttonByText(manual.root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(manual.root, "product", "29");
+    await selectCandidate(manual.root, "module", "3");
+    await selectCandidate(manual.root, "plan", "129");
+    await buttonByText(manual.root, "下一步：完善需求内容").emit("click");
+    await fill(manual.root, {
+      title: "人工选择计划",
+      "spec.scope": "按人工选择计划创建",
+      verify: "计划回读一致",
+    });
+    await buttonByText(manual.root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manualCall).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({ plan: "129" }),
+    );
+  });
+
+  it("键盘步进后把焦点目标移到新步骤标题而不是页尾按钮", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const heading = root.findAll(
+      (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
+    )[0];
+    expect(heading?.textContent).toContain("确定产品、模块与计划排期");
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await vi.advanceTimersByTimeAsync(0);
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const nextHeading = root.findAll(
+      (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
+    );
+    expect(
+      nextHeading.some((el) => el.textContent.includes("完善需求内容")),
+    ).toBe(true);
   });
 
   it("纯函数校验：规范类别预判与月份查询判断与后端口径一致", () => {

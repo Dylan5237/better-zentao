@@ -11,6 +11,16 @@ export const storyAction = (ctx, id, tab = "full") =>
     ? () => ctx.openStory(id, tab)
     : undefined;
 
+const taskDetailRoles = new Set(["DM", "DS", "RM", "RD", "QA"]);
+/** 任务详情入口只对当前服务端生命周期可授权的职责显示；真实权限仍由服务端复核。 */
+export const taskAction = (ctx, id) =>
+  Number.isInteger(id) &&
+  id > 0 &&
+  taskDetailRoles.has(ctx?.role?.id) &&
+  typeof ctx.openTask === "function"
+    ? () => ctx.openTask(id)
+    : undefined;
+
 export function createFromRequirement(ctx, story) {
   if (!allowed(ctx, "create_story")) return;
   return () =>

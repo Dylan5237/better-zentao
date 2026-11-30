@@ -33,8 +33,26 @@ const actions = {
   "story.linkStory": "关联需求",
   "requirement.linkStory": "关联用户需求",
   "story.linkExecution": "关联执行",
+  "story.edit.fields": "编辑需求字段",
+  "story.change": "提交需求变更",
+  "story.review": "登记审核结论",
+  "story.submitReview": "提交需求送审",
+  "story.unlinkStory": "解除需求关联",
+  "requirement.unlinkStory": "解除用户需求关联",
+  "story.reopen": "重开需求",
   "task.create": "创建任务",
   "task.close": "关闭任务",
+  "task.edit": "更新任务",
+  "task.assign": "指派任务",
+  "task.start": "开始任务",
+  "task.pause": "暂停任务",
+  "task.restart": "继续任务",
+  "task.cancel": "取消任务",
+  "task.activate": "激活任务",
+  "task.finish": "完成任务",
+  "task.comment": "记录任务备注",
+  "task.recordEffort": "登记人工工时",
+  "task.create.subtask": "创建 L4 子任务",
 };
 
 function field(name, label, kind = "text", options = {}) {
@@ -1917,23 +1935,17 @@ function buildForm(make, tool, role, initial, options) {
     if (isIntake && role === "FB") input.feedbackBy ??= options.account;
     if (useDirectory) {
       for (const prefix of intakeMode === "pair" ? ["", "pair."] : [""]) {
-        // 双建时两个自动匹配独立解析；主侧的默认 ID 不能被误当作配对侧的人工指定。
-        if (
-          !prefix &&
-          intakeMode === "pair" &&
-          !rawField("plan") &&
-          !rawField("pair.plan") &&
-          !candidateSelection("pair.").resolve?.plan
-        )
-          continue;
-        if (
-          !rawField(prefix + "plan") ||
-          monthPattern.test(rawField(prefix + "plan"))
+        // 只有人工选择计划或人工指定月份才作为用户输入提交；自动匹配的默认计划
+        // 由服务端按 defaultMonth 重新解析并标为 default，避免预检显示“用户填写”。
+        const selectedPlan = candidateSelection(prefix).plan;
+        const rawPlan = rawField(prefix + "plan");
+        if (selectedPlan) {
+          setValue(input, prefix + "plan", idOf(selectedPlan));
+        } else if (
+          rawPlan &&
+          (monthPattern.test(rawPlan) || /^\d+$/u.test(rawPlan))
         ) {
-          const plan = candidateSelection(prefix).resolve?.plan;
-          if (plan) setValue(input, prefix + "plan", String(plan.id));
-          else if (rawField(prefix + "plan"))
-            setValue(input, prefix + "plan", rawField(prefix + "plan"));
+          setValue(input, prefix + "plan", rawPlan);
         }
       }
     }
@@ -2701,6 +2713,26 @@ const previewFieldLabels = {
   derivesFrom: "触发源需求",
   requirementId: "关联用户需求",
   pairFromStep: "配对关联步骤",
+  name: "任务名称",
+  estStarted: "预计开始",
+  deadline: "截止日期",
+  estimate: "预计工时",
+  consumed: "消耗工时",
+  left: "剩余工时",
+  work: "工作内容",
+  result: "审核结论",
+  comment: "意见或备注",
+  assignedTo: "指派给",
+  execution: "执行迭代",
+  version: "版本标签",
+  subtasks: "L4 子任务",
+  designRef: "设计文档",
+  targetId: "关联对象",
+  kind: "关联类型",
+  linkedStoryId: "关联的另一端",
+  priorVersion: "变更前版本",
+  priorEffortId: "上次工时记录",
+  expectedStatus: "目标状态",
 };
 
 function friendlyValue(name, value) {
@@ -2708,18 +2740,57 @@ function friendlyValue(name, value) {
     if (value === "design") return "设计类（先走设计）";
     if (value === "feature") return "研发类（直接研发）";
   }
-  if (name === "status") {
+  if (name === "status" || name === "expectedStatus") {
     if (value === "draft") return "草稿";
     if (value === "active") return "激活";
+    if (value === "reviewing") return "评审中";
+    if (value === "changing") return "变更中";
+    if (value === "closed") return "已关闭";
+    if (value === "wait") return "待开始";
+    if (value === "doing") return "进行中";
+    if (value === "pause") return "已暂停";
+    if (value === "done") return "已完成";
+    if (value === "cancel") return "已取消";
   }
+  if (name === "result")
+    return (
+      { pass: "通过", revert: "退回", clarify: "需澄清", reject: "拒绝" }[
+        value
+      ] ?? display(value)
+    );
   return display(value);
 }
 
+function renderTextWithLinks(make, parent, text) {
+  const pattern = /https?:\/\/[^\s<>"'）)]+/gu;
+  let position = 0;
+  for (const match of text.matchAll(pattern)) {
+    const raw = match[0].replace(/[.,;。，；]+$/u, "");
+    const start = match.index ?? 0;
+    if (start > position)
+      parent.append(make("span", text.slice(position, start)));
+    parent.append(link(make, raw, raw));
+    position = start + raw.length;
+  }
+  if (position < text.length) parent.append(make("span", text.slice(position)));
+}
+
 function previewBody(make, output, plan, showHeading, friendly = false) {
-  if (showHeading) output.append(make("h2", "操作预览"));
+  let heading;
+  if (showHeading) {
+    heading = make("h2", "操作预览");
+    heading.setAttribute("tabindex", "-1");
+    output.append(heading);
+  }
   const summary = make("div", "", "bzt-alert tone-info");
   const summaryBody = make("div");
-  summaryBody.append(make("strong", `即将执行：${plan.preview.summary}`));
+  const blocked = !plan.opId || plan.preview.steps.length === 0;
+  summaryBody.append(
+    make(
+      "strong",
+      blocked ? plan.preview.summary : `即将执行：${plan.preview.summary}`,
+    ),
+  );
   if (plan.preview.affects.length)
     summaryBody.append(
       make("p", `影响范围 ${plan.preview.affects.join("、")}`, "alert-sub"),
@@ -2747,6 +2818,9 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
         (name === "spec" ||
           name === "modules" ||
           (name === "reviewer" && Array.isArray(value) && value.length === 0) ||
+          ["priorActionId", "priorRelations", "expectedRelations"].includes(
+            name,
+          ) ||
           (name === "estimate" && value === 0))
       ) {
         continue;
@@ -2771,23 +2845,48 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
     steps.append(item);
   }
   if (plan.preview.steps.length) output.append(steps);
+  const planStep = plan.preview.steps.find(
+    (step) => step.action === "story.edit" && step.fields?.plan !== undefined,
+  );
+  if (planStep) {
+    const attachment = make("div", "", "bzt-alert tone-info");
+    attachment.append(
+      make(
+        "p",
+        `L3 挂接预检：已解析 L3 计划 #${display(planStep.fields.plan.value)}；预检只表示待写入，执行后以操作回执和需求详情回读为准。`,
+      ),
+    );
+    output.append(attachment);
+  }
   if (plan.warnings.length) {
     const warnings = make("div", "", "bzt-alert tone-warn");
     const body = make("div");
-    body.append(
-      make("strong", "操作提示"),
-      list(
+    const items = make("ul");
+    for (const { code, message } of plan.warnings) {
+      const item = make("li");
+      renderTextWithLinks(
         make,
-        "ul",
-        plan.warnings.map(({ code, message }) =>
-          friendly ? message : `${code} ${message}`,
-        ),
-      ),
-    );
+        item,
+        friendly ? message : `${code} ${message}`,
+      );
+      items.append(item);
+    }
+    body.append(make("strong", "操作提示"), items);
     warnings.append(body);
     adorn(warnings, "TriangleAlert", 16);
     output.append(warnings);
   }
+  if (
+    !plan.opId &&
+    plan.warnings.some(({ code }) => code === "CAPABILITY_UNVERIFIED")
+  )
+    output.append(
+      make(
+        "p",
+        "未生成操作编号：该能力尚未验证，工作台不会执行写操作；请按提示在禅道网页手工处理，完成后再回读核对。",
+        "invariant-note",
+      ),
+    );
   if (plan.gaps?.length)
     output.append(
       make("p", "部分数据未读取"),
@@ -2797,6 +2896,7 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
         plan.gaps.map(({ source, reason }) => `${source} ${reason}`),
       ),
     );
+  return heading;
 }
 
 function link(make, label, href) {
@@ -2819,7 +2919,7 @@ function link(make, label, href) {
   return anchor;
 }
 
-function receiptBody(make, output, receipt) {
+function receiptBody(make, output, receipt, plan) {
   const complete = receipt.status === "confirmed";
   const state = make(
     "p",
@@ -2842,6 +2942,24 @@ function receiptBody(make, output, receipt) {
       steps.append(item);
     }
     output.append(steps);
+  }
+  if (
+    plan?.preview?.steps?.some(
+      (step) => step.action === "story.edit" && step.fields?.plan !== undefined,
+    )
+  ) {
+    const attached = receipt.steps?.some(
+      (step) => step.action === "story.edit" && step.state === "done",
+    );
+    output.append(
+      make(
+        "p",
+        attached
+          ? "L3 挂接：执行回执显示需求计划已更新；请以需求详情的计划字段回读为准。"
+          : "L3 挂接：本次回执未确认需求计划更新，需求可能仍待手工挂接。",
+        "invariant-note",
+      ),
+    );
   }
   if (receipt.created.length) {
     const created = make("ul");
@@ -2878,7 +2996,7 @@ export function renderWrite(
   initial,
   options = {},
 ) {
-  if (!Object.hasOwn(forms, tool)) return;
+  if (!options.customForm && !Object.hasOwn(forms, tool)) return;
   function make(tag, text, className) {
     const node = container.ownerDocument.createElement(tag);
     if (text) node.textContent = text;
@@ -2893,6 +3011,20 @@ export function renderWrite(
   let busy = false;
   let timer;
   let finishPreview;
+  const built = options.customForm
+    ? options.customForm({ make, tool, role, initial, options })
+    : tool === "import_stories"
+      ? buildBatchForm(make, options)
+      : buildForm(make, tool, role, initial, {
+          ...options,
+          account,
+          inlineHost: inline,
+          call,
+          onTriggerPreview: () => preview(),
+          onClearPreview: () => reset(),
+          hasValidPreview: () => Boolean(attempt && !attempt.acted),
+          hasActiveReceipt: () => Boolean(attempt?.acted),
+        });
   const {
     form,
     payload,
@@ -2907,20 +3039,9 @@ export function renderWrite(
     wizard,
     wizardMode,
     selectIntakeMode,
-  } =
-    tool === "import_stories"
-      ? buildBatchForm(make, options)
-      : buildForm(make, tool, role, initial, {
-          ...options,
-          account,
-          inlineHost: inline,
-          call,
-          onTriggerPreview: () => preview(),
-          onClearPreview: () => reset(),
-          hasValidPreview: () => Boolean(attempt && !attempt.acted),
-          hasActiveReceipt: () => Boolean(attempt?.acted),
-        });
+  } = built;
   if (draftBridge) options.onDraftBridge?.(draftBridge);
+  else if (options.customForm) options.onDraftBridge?.(null);
   const dialog = make("dialog", "", "write-modal daily-write-dialog");
   const usesDialog =
     !options.inModal && !wizardMode && typeof dialog.showModal === "function";
@@ -2958,12 +3079,14 @@ export function renderWrite(
     ? `bzt.portal.operation.${JSON.stringify([options.instanceId, account, role, tool])}`
     : `bzt.portal.operation.${JSON.stringify([account, role, tool])}`;
   const fieldLabels = new Map(
-    (tool === "create_story" &&
-    role === "FB" &&
-    options.intakePage &&
-    options.intakeVariant !== "standard"
-      ? businessFeedback
-      : fieldsFor(tool, role)
+    (options.customForm
+      ? (built.fieldLabels ?? [])
+      : tool === "create_story" &&
+          role === "FB" &&
+          options.intakePage &&
+          options.intakeVariant !== "standard"
+        ? businessFeedback
+        : fieldsFor(tool, role)
     ).map(({ name, label }) => [name, label]),
   );
 
@@ -3169,7 +3292,17 @@ export function renderWrite(
       openDialog("操作前预览确认", plan);
       show();
       output.hidden = false;
-      previewBody(make, output, plan, output === inline, wizardMode);
+      const previewHeading = previewBody(
+        make,
+        output,
+        plan,
+        output === inline,
+        options.friendlyPreview ?? wizardMode,
+      );
+      const focusTarget =
+        output === detail ? title : (previewHeading ?? output);
+      focusTarget?.setAttribute?.("tabindex", "-1");
+      focusTarget?.focus?.();
       if (
         !plan.opId ||
         plan.preview.steps.length === 0 ||
@@ -3391,12 +3524,17 @@ export function renderWrite(
     if (output === detail) {
       const level = entry.plan?.level;
       title.textContent = level ? `${level} · 操作回执` : "操作回执";
+      title.setAttribute("tabindex", "-1");
       dialog.setAttribute("aria-label", "操作回执");
+      title.focus?.();
     } else {
+      const heading = make("h2", "操作回执");
+      heading.setAttribute("tabindex", "-1");
       output.append(
-        make("h2", "操作回执"),
+        heading,
         make("p", `操作编号 ${entry.opId}`, "invariant-note"),
       );
+      heading.focus?.();
     }
   }
 
@@ -3413,7 +3551,7 @@ export function renderWrite(
     else show();
     receiptHeading(entry);
     const receipt = entry.receipt;
-    if (receipt) receiptBody(make, output, receipt);
+    if (receipt) receiptBody(make, output, receipt, entry.plan);
     else
       output.append(make("p", "结果待核对，请先查询该编号的回执。", "notice"));
 
@@ -3472,7 +3610,7 @@ export function renderWrite(
           );
           openBtn.type = "button";
           openBtn.addEventListener("click", () => {
-            options.onOpenStory(createdIds[0]);
+            options.onOpenStory(createdIds[0], "maint");
           });
           buttons.append(openBtn);
         }

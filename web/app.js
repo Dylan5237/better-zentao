@@ -727,6 +727,48 @@ export function createPortalSession(send = fetch) {
             throw error;
           }
         },
+        async lifecycle(kind, action, input) {
+          check();
+          if (
+            !["story", "task"].includes(kind) ||
+            typeof action !== "string" ||
+            !/^[a-z][a-z-]*$/u.test(action)
+          )
+            throw Object.assign(new Error("生命周期操作参数不合法。"), {
+              code: "INVALID_INPUT",
+            });
+          const result = await requestJson(
+            send,
+            `/api/lifecycle/${kind}/${action}`,
+            {
+              account: accountAtOpen,
+              csrfToken: liveCsrf(),
+              signal,
+              body: { role: roleAtOpen.id, input },
+            },
+          );
+          check();
+          return result;
+        },
+        async lifecycleCandidates(kind, input) {
+          check();
+          if (!["story", "task"].includes(kind))
+            throw Object.assign(new Error("生命周期目录参数不合法。"), {
+              code: "INVALID_INPUT",
+            });
+          const result = await requestJson(
+            send,
+            `/api/lifecycle/${kind}/candidates`,
+            {
+              account: accountAtOpen,
+              csrfToken: liveCsrf(),
+              signal,
+              body: { role: roleAtOpen.id, input },
+            },
+          );
+          check();
+          return result;
+        },
         async intakeCandidates(input, month) {
           check();
           const result = await requestJson(send, "/api/intake/candidates", {
@@ -894,6 +936,7 @@ function mountPortal(
     renderIntake,
     renderStories,
     renderStoryDrawer,
+    renderTaskDetail,
     renderSchedule,
     renderReleaseRisks,
   },
@@ -942,6 +985,7 @@ function mountPortal(
   let currentSection = "workbench";
   let currentInitial = {};
   let activeStory;
+  let activeTask;
   let pendingReturnStory;
   let needsSectionRefresh = false;
   let badgeReads;
@@ -1190,6 +1234,10 @@ function mountPortal(
         typeof activeStory === "number" ? activeStory : activeStory?.id;
       return Number.isInteger(id) && id > 0 ? id : undefined;
     },
+    getActiveTaskId: () => {
+      const id = typeof activeTask === "number" ? activeTask : activeTask?.id;
+      return Number.isInteger(id) && id > 0 ? id : undefined;
+    },
     openSection,
     onApplyFilters: (filters) => {
       if (!filters || typeof filters !== "object") return;
@@ -1224,6 +1272,7 @@ function mountPortal(
   }
 
   function discardPage() {
+    currentView?.flushDraft?.();
     shell.clear();
     copilot.clearForm();
     closeOverlay();
@@ -1679,6 +1728,7 @@ function mountPortal(
     if (!active) return;
     overlay = undefined;
     activeStory = undefined;
+    activeTask = undefined;
     copilot.unbindOverlayForm();
     active.controller.abort();
     active.dialog.close();
@@ -1778,6 +1828,17 @@ function mountPortal(
     activeStory = { id, tab };
   }
 
+  function openTask(id) {
+    if (!Number.isInteger(id) || id <= 0) return;
+    openOverlay(
+      "任务详情",
+      true,
+      (content, ctx) => renderTaskDetail(content, ctx, id),
+      false,
+    );
+    activeTask = id;
+  }
+
   function viewContext(signal, pageView = false) {
     const scope = session.scope(signal);
     const role = session.role;
@@ -1789,6 +1850,7 @@ function mountPortal(
     }
     let reload;
     let syncing;
+    let flushDraft;
     const call = async (name, input, mode) => {
       const revision = ++readRevision;
       const batch = Object.hasOwn(reads, name) ? syncing : undefined;
@@ -1867,6 +1929,16 @@ function mountPortal(
         reload = callback;
         if (pageView) showDataStatus();
       },
+      onLeave(callback) {
+        flushDraft = callback;
+      },
+      flushDraft() {
+        try {
+          flushDraft?.();
+        } catch {
+          // 离开页面时保存草稿失败不应阻断导航。
+        }
+      },
       canSync: () => Boolean(reload),
       isSyncing: () => Boolean(syncing),
       async sync() {
@@ -1894,6 +1966,10 @@ function mountPortal(
       navigate: openSection,
       openTool,
       openStory,
+      openTask,
+      lifecycle: (kind, action, input) => scope.lifecycle(kind, action, input),
+      lifecycleCandidates: (kind, input) =>
+        scope.lifecycleCandidates(kind, input),
       close: closeOverlay,
       toast: shell.toast,
       setBadge: (id, count) => {
@@ -1902,7 +1978,7 @@ function mountPortal(
       renderRead,
       tools: navigationFor(role),
       aiEnabled: Boolean(session.identity?.ai?.enabled),
-      bindForm: (bridge) => copilot.bindForm(bridge),
+      bindForm: (bridge, options) => copilot.bindForm(bridge, options),
       unbindForm: () => copilot.clearForm(),
       renderWrite: (container, tool, initial, options) =>
         renderWrite(
@@ -2192,6 +2268,7 @@ if (typeof document !== "undefined") {
     import("./workbench-page.js"),
     import("./daily-pages.js"),
     import("./management-pages.js"),
+    import("./lifecycle-views.js"),
   ])
     .then((modules) =>
       mountPortal(

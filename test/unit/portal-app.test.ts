@@ -625,4 +625,56 @@ describe("本机门户首次登录与职责设置", () => {
     expect(before.current()).toBe(false);
     expect(portal.identity?.readOnly).toBe(true);
   });
+
+  it("生命周期读写走同源 /api/lifecycle 并沿用会话 CSRF", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        json({
+          instanceId: "instanceA",
+          account: "alice",
+          csrfToken: "csrf-a",
+          roles: [fb],
+        }),
+      )
+      .mockResolvedValueOnce(
+        json({ ok: true, completeness: "complete", actions: [] }),
+      )
+      .mockResolvedValueOnce(
+        json({
+          ok: true,
+          kind: "person",
+          items: [{ account: "alice", realname: "演练" }],
+          completeness: "complete",
+          gaps: [],
+        }),
+      );
+    const portal = createPortalSession(request);
+    await portal.restore();
+    const scope = portal.scope();
+    await expect(
+      scope.lifecycle("story", "history", { storyId: 72 }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(request.mock.calls[1]).toEqual([
+      "/api/lifecycle/story/history",
+      expect.objectContaining({
+        body: JSON.stringify({
+          role: "FB",
+          input: { storyId: 72 },
+        }),
+        headers: expect.objectContaining({
+          "X-Bzt-Csrf": "csrf-a",
+          "Content-Type": "application/json",
+        }),
+      }),
+    ]);
+    await expect(
+      scope.lifecycleCandidates("task", { taskId: 301, kind: "person" }),
+    ).resolves.toMatchObject({ kind: "person" });
+    expect(request.mock.calls[2]?.[0]).toBe("/api/lifecycle/task/candidates");
+    await expect(
+      scope.lifecycle("../../admin", "history", {}),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
 });

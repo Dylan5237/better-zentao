@@ -18,6 +18,7 @@ import {
   storyAction,
   storyChoices,
   storySearch,
+  taskAction,
   taskSearch,
   toolAction,
   unique,
@@ -330,13 +331,16 @@ function taskTable(
       [
         "操作",
         (cell, row) => {
+          const detail = taskAction(ctx, row.id);
+          if (detail) button(cell, "任务详情", detail, "zt-link-btn");
           const open = storyAction(
             ctx,
             row.story?.id,
             ctx.role.id === "RD" ? "dev" : "full",
           );
           if (open) button(cell, "查看需求", open, "zt-link-btn");
-          else externalLink(cell, "在禅道查看", row.url, "zt-link-btn");
+          else if (!detail)
+            externalLink(cell, "在禅道查看", row.url, "zt-link-btn");
         },
         "",
         true,
