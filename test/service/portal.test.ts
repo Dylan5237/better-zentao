@@ -195,7 +195,7 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
     vi.stubGlobal("fetch", fixtureFetch);
     const config = {
       mode: "strict-ai",
-      roles: { DM: ["alice"], FB: ["alice"] },
+      roles: { DM: ["alice"], FB: ["alice"], DS: ["alice"] },
       products: { 29: { name: "产品甲", state: "runtime" } },
       moduleDefaults: { 29: { designLead: "alice", devLead: "bob" } },
     };
@@ -206,7 +206,11 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
         { code: "AUTH_FAILED" },
       );
       session = await loginPortal(runtime, "alice", "demo");
-      expect(session.identity.roles.map((row) => row.id)).toEqual(["FB", "DM"]);
+      expect(session.identity.roles.map((row) => row.id)).toEqual([
+        "FB",
+        "DM",
+        "DS",
+      ]);
       expect(
         await session.call("FB", "query_stories", {
           role: "assigned",
@@ -263,6 +267,33 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
         { data: { opId, status: "confirmed" } },
       );
       expect(fake.writes()).toBe(2);
+      const batch = z.object({ opId: z.string() }).parse(
+        await session.call("DS", "import_stories", {
+          source: {
+            kind: "table",
+            rows: [
+              { ...draft, title: "批量甲" },
+              { ...draft, title: "批量乙" },
+            ],
+          },
+        }),
+      );
+      now += 3100;
+      await expect(
+        session.call("DS", "confirm_operation", {
+          opId: batch.opId,
+          previewAck: true,
+        }),
+      ).resolves.toMatchObject({
+        status: "confirmed",
+        steps: [
+          { action: "story.create" },
+          { action: "story.edit" },
+          { action: "story.create" },
+          { action: "story.edit" },
+        ],
+      });
+      expect(fake.writes()).toBe(6);
       const pending = z
         .object({ opId: z.string() })
         .parse(await session.call("DM", "create_story", draft));
@@ -279,7 +310,7 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
           previewAck: true,
         }),
       ).rejects.toMatchObject({ code: "PLAN_STALE" });
-      expect(fake.writes()).toBe(2);
+      expect(fake.writes()).toBe(6);
       await writeFile(file, JSON.stringify({ ...config, roles: {} }));
       expect(await session.readRoles()).toEqual([]);
       expect(

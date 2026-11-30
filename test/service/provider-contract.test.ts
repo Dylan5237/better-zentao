@@ -885,6 +885,21 @@ describe("PC-03 OperationStateStore 端口", () => {
         ],
       }),
     ).rejects.toMatchObject({ code: "CAPABILITY_UNVERIFIED" });
+    for (const [kind, step] of [
+      ["create_story", { ...edit, id: 31, fromStep: undefined }],
+      ["set_story_meta", edit],
+      [
+        "import_stories",
+        {
+          ...edit,
+          fields: { ...edit.fields, keywords: create.fields.keywords },
+        },
+      ],
+    ] as const) {
+      await expect(
+        executor.prepare({ kind, summary: "测试", steps: [create, step] }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    }
     const preview = await executor.prepare({
       kind: "create_story",
       summary: "测试",
@@ -936,6 +951,67 @@ describe("PC-03 OperationStateStore 端口", () => {
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
       expect(provider.upstreamWriteCount()).toBe(2);
     }
+  });
+
+  it("B1-C 内存底座普通评论 readback 要求实际收到与匹配的动作，未知时不重发", async () => {
+    const provider = createMemoryBusinessProvider({
+      currentUser: users[0],
+      stories: [storySeed],
+      writeFaults: { "story.comment": [{ kind: "unknown" }] },
+    });
+    const { clock: tick, advance } = ticking();
+    const store = createInMemoryOperationStore({
+      instanceHash: provider.instanceHash,
+      account: "dev",
+      clock: tick,
+    });
+    const executor = new OperationExecutor({
+      store,
+      baseUrl: memoryBaseUrl,
+      config,
+      gateway: provider.createOperationGateway({
+        account: "dev",
+        storyRoles: store.storyRoles,
+      }),
+      clock: tick,
+    });
+    const plan = {
+      kind: "set_story_meta",
+      summary: "留言",
+      steps: [
+        {
+          action: "story.comment",
+          type: "story",
+          product: 29,
+          id: 31,
+          fields: { comment: { value: "已核对现场情况", origin: "user" } },
+        },
+      ],
+    } as const;
+    const first = await executor.prepare({ ...plan, steps: [...plan.steps] });
+    advance();
+    expect(
+      (await executor.confirm({ opId: first.opId, previewAck: true })).status,
+    ).toBe("unknown");
+    expect(
+      (
+        await executor.confirm({
+          opId: first.opId,
+          previewAck: true,
+          resume: true,
+        })
+      ).status,
+    ).toBe("unknown");
+    expect(provider.upstreamWriteCount()).toBe(0);
+    const second = await executor.prepare({ ...plan, steps: [...plan.steps] });
+    advance();
+    expect(
+      (await executor.confirm({ opId: second.opId, previewAck: true })).status,
+    ).toBe("confirmed");
+    expect((await provider.getStoryDetail(31)).actions).toMatchObject([
+      { actor: "dev", comment: "已核对现场情况" },
+    ]);
+    expect(provider.upstreamWriteCount()).toBe(1);
   });
 
   it("内存实现 transaction 异常时原子回滚（operations / operationSteps / listRecent 零残留）", () => {

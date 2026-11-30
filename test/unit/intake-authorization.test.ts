@@ -161,6 +161,87 @@ describe("提需求职责与字段授权（服务端单一策略）", () => {
     ).toMatchObject({ maintainer: "alice" });
   });
 
+  it("B1-C DS 只能导入表格，每行与单条提需执行同一校验，包括 defaults 与 pair", () => {
+    const batch = (role: PortalRole, source: unknown, defaults?: unknown) =>
+      authorizePortalToolInput(
+        portalRolePage(role),
+        "import_stories",
+        { source, defaults },
+        accounts[role],
+      );
+    expect(
+      batch("DS", {
+        kind: "table",
+        rows: [base, { ...base, pair: { product: "30", module: "8" } }],
+      }).tool,
+    ).toBe("import_stories");
+    for (const role of ["DS", "DM"] as const) {
+      expect(() =>
+        batch(role, { kind: "file", path: "private.csv", format: "csv" }),
+      ).toThrowError(expect.objectContaining({ code: "PERMISSION_DENIED" }));
+      expect(
+        deniedFields(() =>
+          batch(role, {
+            kind: "table",
+            rows: [base, { ...base, states: { activate: true } }],
+          }),
+        ),
+      ).toContain("states");
+      expect(
+        deniedFields(() =>
+          batch(
+            role,
+            { kind: "table", rows: [base] },
+            { states: { activate: true } },
+          ),
+        ),
+      ).toContain("states");
+    }
+  });
+
+  it("B1-B/C 门户白名单按职责、子动作及字段收窄", () => {
+    const auth = (role: PortalRole, tool: string, args: unknown) =>
+      authorizePortalToolInput(
+        portalRolePage(role),
+        tool,
+        args,
+        accounts[role],
+      );
+    for (const role of ["DS", "DM", "RM"] as const) {
+      expect(
+        auth(role, "close_stories", { mode: "story", storyIds: [1] }).tool,
+      ).toBe("close_stories");
+      const cleanup = { mode: "cleanup", cleanup: { scope: {} } };
+      if (role === "RM")
+        expect(auth(role, "close_stories", cleanup).tool).toBe("close_stories");
+      else
+        expect(() => auth(role, "close_stories", cleanup)).toThrowError(
+          expect.objectContaining({ code: "PERMISSION_DENIED" }),
+        );
+    }
+    expect(auth("DS", "assign_story", { storyIds: [1], to: "ds" }).tool).toBe(
+      "assign_story",
+    );
+    for (const role of Object.keys(accounts) as PortalRole[]) {
+      expect(
+        auth(role, "set_story_meta", { storyId: 1, comment: "跟进" }).tool,
+      ).toBe("set_story_meta");
+      const waiver = (rule: string) =>
+        auth(role, "set_story_meta", {
+          storyId: 1,
+          waiver: { rule, reason: "例外" },
+        });
+      if (role === "PM") expect(waiver("R13").tool).toBe("set_story_meta");
+      else
+        expect(() => waiver("R13")).toThrowError(
+          expect.objectContaining({ code: "PERMISSION_DENIED" }),
+        );
+      expect(() => waiver("R06")).toThrowError(
+        expect.objectContaining({ code: "PERMISSION_DENIED" }),
+      );
+    }
+  });
+
   it("门户提需拒绝在创建请求中激活需求", () => {
     expect(
       deniedFields(() =>

@@ -910,7 +910,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 throw new BztError("AUTH_FAILED", "本次会话已结束。");
               return projected;
             }
-            if (grant) session.previews.delete(parsed.data.opId);
+            if (grant && grant.configVersion !== team.version)
+              session.previews.delete(parsed.data.opId);
             throw new BztError("PERMISSION_DENIED", "无权确认该操作计划。");
           }
           if (parsed.data.previewAck !== true)
@@ -924,7 +925,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               "本地操作正在执行，请稍后查询回执。",
               { conflict: true },
             );
+          const actor = wb.portalActor(page.id);
+          let activeSeq: number | undefined;
           const verifyConfirmDispatch = async () => {
+            await verifyDispatchAllowed();
+            try {
+              await wb.checkPortalWrite(opId, actor, activeSeq);
+            } catch (error) {
+              if (!(error instanceof BztError)) throw error;
+              throw new BztError(error.code, error.message, {
+                ...error.details,
+                phase: "pre_send",
+                authRevoked: true,
+              });
+            }
             await verifyDispatchAllowed();
             const record = session.userContext.store.operations.get(opId);
             if (record.expiresAt !== null && clock() >= record.expiresAt)
@@ -942,18 +956,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               await verifyDispatchAllowed();
             }
             result = allTools.confirm_operation.output.parse(
-              await wb.confirmOperation(parsed.data),
+              await wb.confirmOperation(parsed.data, async (seq) => {
+                activeSeq = seq;
+                await verifyConfirmDispatch();
+              }),
             );
           } finally {
             if (session.writeGuards.get(opId) === verifyConfirmDispatch)
               session.writeGuards.delete(opId);
           }
-          session.previews.delete(opId);
-          if (
-            ["confirmed", "partial", "unknown"].includes(
-              z.object({ status: z.string() }).parse(result).status,
-            )
-          )
+          const { status } = z.object({ status: z.string() }).parse(result);
+          if (status !== "partial" && status !== "unknown")
+            session.previews.delete(opId);
+          if (["confirmed", "partial", "unknown"].includes(status))
             session.userContext.snapshots.invalidate();
           const projected = await projectLinks(session, result);
           if (session.revoked)

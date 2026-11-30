@@ -41,18 +41,29 @@ import { IntakeCatalogService } from "./intake-catalog.ts";
 import { IntakeService, type IntakeRouting } from "./intake.ts";
 import { createStoryInputSchema } from "../contracts/tools/create_story.ts";
 import { OperationExecutor } from "./operation.ts";
-import { intakeEntitySelection, type PortalRole } from "./portal-policy.ts";
-
-export interface PortalIntakeGrant {
-  fields: Record<string, string>;
-  month: string;
-  mode: "standard" | "crossModule" | "backfilled";
-  routing: IntakeRouting[];
-}
+import {
+  authorizeCreateStoryInput,
+  intakeEntitySelection,
+  portalRolePage,
+  type PortalRole,
+} from "./portal-policy.ts";
+import {
+  assertPortalActor,
+  type PortalActorScope,
+} from "./portal-story-scope.ts";
 import { RiskService } from "./risk.ts";
 import { ScheduleService } from "./schedule.ts";
 import { TrackingService } from "./tracking.ts";
 import { createZentaoGateway } from "./zentao-gateway.ts";
+
+export interface PortalIntakeGrant {
+  month: string;
+  rows: Array<{
+    fields: Record<string, string>;
+    mode: "standard" | "crossModule" | "backfilled";
+    routing: IntakeRouting[];
+  }>;
+}
 
 export interface WorkbenchRuntime {
   readonly env: ConfigEnv;
@@ -133,7 +144,7 @@ export interface ServerWorkbenchOptions {
   readonly env: ConfigEnv;
   readonly logSink?: (line: string) => void;
   readonly writeCoordinator?: TargetWriteCoordinator;
-  readonly assertBeforeDispatch?: () => void | Promise<void>;
+  readonly assertBeforeDispatch?: (seq?: number) => void | Promise<void>;
 }
 
 export function createServerWorkbench(options: ServerWorkbenchOptions) {
@@ -201,9 +212,23 @@ function assembleFromParts({
     return { ...common, directory, executor, instanceVersion };
   }
 
-  const flow = async () =>
+  const portalActor = (role: PortalRole): PortalActorScope => {
+    if (!viewer || viewer.account !== store.location.account)
+      throw new BztError("PERMISSION_DENIED", "无法确认门户登录账号。");
+    const actor = { role, account: viewer.account };
+    assertPortalActor(config, actor, viewer.account);
+    return actor;
+  };
+  const portalFlow = () =>
+    new FlowService({
+      ...common,
+      directory: new DirectoryService(common),
+      executor: history,
+    });
+  const flow = async (actor?: PortalActorScope) =>
     new FlowService({
       ...(await forWrite()),
+      ...(actor && { directory: new DirectoryService(common) }),
       storyRoles: store.storyRoles,
     });
 
@@ -303,8 +328,18 @@ function assembleFromParts({
     }
   }
 
+  const intakeMode = (data: z.output<typeof createStoryInputSchema>) =>
+    data.backfilled
+      ? "backfilled"
+      : data.crossModule
+        ? "crossModule"
+        : "standard";
+
   return {
     viewer,
+    portalActor,
+    checkPortalWrite: (opId: string, actor: PortalActorScope, seq?: number) =>
+      portalFlow().checkPortalWrite(opId, actor, seq),
     portalReadSources: {
       cache: store.cache,
       currentMonth: () => formatLocalDate(clock(), config.timezone).slice(0, 7),
@@ -415,51 +450,47 @@ function assembleFromParts({
         onResolved: (row) => routing.push(row),
       }).createStory(data);
       remember?.(result.opId, {
-        fields,
         month: workingMonth,
-        routing,
-        mode: data.backfilled
-          ? "backfilled"
-          : data.crossModule
-            ? "crossModule"
-            : "standard",
+        rows: [{ fields, routing, mode: intakeMode(data) }],
       });
       return result;
     },
     async checkIntakeGrant(grant: PortalIntakeGrant, role: PortalRole) {
-      const { fields, mode, month } = grant;
-      await checkIntakeSelection(fields, role, month);
+      const { month, rows } = grant;
       const fresh = new DirectoryService(common);
-      for (const [index, row] of grant.routing.entries()) {
-        const plan =
-          index === 0 ? fields.plan : (fields["pair.plan"] ?? fields.plan);
-        const now = await fresh.resolveCatalogContext(
-          String(row.product),
-          String(row.module),
-          mode,
-          month,
-          plan,
-        );
-        const maintainer =
-          mode === "standard" && fields.maintainer
-            ? fields.maintainer
-            : now.maintainer;
-        const assignTo =
-          mode !== "backfilled" && fields.assignTo
-            ? fields.assignTo
-            : maintainer;
-        if (
-          now.completeness !== "complete" ||
-          now.truncated ||
-          (now.plan?.id ?? null) !== row.plan ||
-          maintainer !== row.maintainer ||
-          assignTo !== row.assignTo ||
-          (now.receiver ?? null) !== row.receiver
-        )
-          throw new BztError(
-            "PLAN_STALE",
-            "归属计划或接收人员已变化，请重新生成预览。",
+      for (const { fields, mode, routing } of rows) {
+        await checkIntakeSelection(fields, role, month);
+        for (const [index, row] of routing.entries()) {
+          const plan =
+            index === 0 ? fields.plan : (fields["pair.plan"] ?? fields.plan);
+          const now = await fresh.resolveCatalogContext(
+            String(row.product),
+            String(row.module),
+            mode,
+            month,
+            plan,
           );
+          const maintainer =
+            mode === "standard" && fields.maintainer
+              ? fields.maintainer
+              : now.maintainer;
+          const assignTo =
+            mode !== "backfilled" && fields.assignTo
+              ? fields.assignTo
+              : maintainer;
+          if (
+            now.completeness !== "complete" ||
+            now.truncated ||
+            (now.plan?.id ?? null) !== row.plan ||
+            maintainer !== row.maintainer ||
+            assignTo !== row.assignTo ||
+            (now.receiver ?? null) !== row.receiver
+          )
+            throw new BztError(
+              "PLAN_STALE",
+              "归属计划或接收人员已变化，请重新生成预览。",
+            );
+        }
       }
     },
     intakeCandidates(input: unknown, role: PortalRole, month?: string) {
@@ -477,8 +508,47 @@ function assembleFromParts({
     async importStories(input: unknown) {
       return new IntakeService(await forWrite()).importStories(input);
     },
-    async assignStory(input: unknown) {
-      return (await flow()).assignStory(input);
+    async importPortalStories(
+      input: unknown,
+      actor: PortalActorScope,
+      month?: string,
+      remember?: (opId: string, grant: PortalIntakeGrant) => void,
+    ) {
+      const { role } = actor;
+      if (role !== "DS" && role !== "DM")
+        throw new BztError("PERMISSION_DENIED", "当前职责无权批量提需。");
+      const page = portalRolePage(role);
+      const workingMonth =
+        month ?? formatLocalDate(clock(), config.timezone).slice(0, 7);
+      const rows: PortalIntakeGrant["rows"] = [];
+      let routing: IntakeRouting[] = [];
+      const service = new IntakeService({
+        ...(await forWrite()),
+        directory: new DirectoryService(common),
+        defaultMonth: workingMonth,
+        async authorizeImportRow(data) {
+          routing = [];
+          authorizeCreateStoryInput(page, data);
+          await checkIntakeSelection(
+            intakeEntitySelection(data),
+            role,
+            workingMonth,
+          );
+        },
+        onResolved: (row) => routing.push(row),
+        onImportedRow: (data) =>
+          rows.push({
+            fields: intakeEntitySelection(data),
+            mode: intakeMode(data),
+            routing,
+          }),
+      });
+      const result = await service.importStories(input);
+      if (result.opId) remember?.(result.opId, { month: workingMonth, rows });
+      return result;
+    },
+    async assignStory(input: unknown, actor?: PortalActorScope) {
+      return (await flow(actor)).assignStory(input, actor);
     },
     async handoffStory(input: unknown) {
       return (await flow()).handoffStory(input);
@@ -486,11 +556,11 @@ function assembleFromParts({
     async rescheduleStory(input: unknown) {
       return (await flow()).rescheduleStory(input);
     },
-    async closeStories(input: unknown) {
-      return (await flow()).closeStories(input);
+    async closeStories(input: unknown, actor?: PortalActorScope) {
+      return (await flow(actor)).closeStories(input, actor);
     },
-    async setStoryMeta(input: unknown) {
-      return (await flow()).setStoryMeta(input);
+    async setStoryMeta(input: unknown, actor?: PortalActorScope) {
+      return (await flow(actor)).setStoryMeta(input, actor);
     },
     async confirmOperation(
       input: ConfirmOperation,

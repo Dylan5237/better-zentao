@@ -34,6 +34,8 @@ export interface StepRequest {
   seq: number;
   step: Readonly<OperationStep>;
   id?: number | undefined;
+  /** 已确认创建时的计划；补挂前不应覆盖外部同时写入的其他计划。 */
+  priorPlan?: readonly number[];
 }
 
 export interface ReverseQuery {

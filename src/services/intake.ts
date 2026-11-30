@@ -51,6 +51,7 @@ import {
   type DirectoryService,
 } from "./directory.ts";
 import type { OperationExecutor } from "./operation.ts";
+import { writeStoryRoleEvidence } from "./portal-story-scope.ts";
 
 export interface IntakeRouting {
   product: number;
@@ -71,6 +72,8 @@ interface IntakeOptions {
   instanceVersion?: string | undefined;
   defaultMonth?: string;
   onResolved?: (routing: IntakeRouting) => void;
+  authorizeImportRow?: (input: CreateStoryInput) => Promise<void>;
+  onImportedRow?: (input: CreateStoryInput) => void;
 }
 
 interface PreparedIntake extends PreparedOperation {
@@ -191,6 +194,8 @@ export class IntakeService {
         "导入参数不合法，每次最多导入 50 行。",
       );
     const { source, defaults, dryRun } = parsed.data;
+    if (this.options.authorizeImportRow && source.kind !== "table")
+      throw new BztError("PERMISSION_DENIED", "门户批量提需只接受表格行。");
     const rows =
       source.kind === "table" ? source.rows : await readImport(source);
     const groups: Group[] = [];
@@ -199,10 +204,10 @@ export class IntakeService {
     for (const [index, row] of rows.entries()) {
       const label = `第 ${index + 1} 行`;
       try {
-        const group = await this.buildGroup(
-          storyInput(mergeRow(row, defaults)),
-          offset,
-        );
+        const data = storyInput(mergeRow(row, defaults));
+        await this.options.authorizeImportRow?.(data);
+        const group = await this.buildGroup(data, offset);
+        this.options.onImportedRow?.(data);
         groups.push(group);
         offset += group.steps.length;
         for (const warning of group.warnings)
@@ -817,10 +822,17 @@ export class IntakeService {
       });
     for (const { seq, action, zentaoId } of done) {
       if (zentaoId === null || !createActions.has(action)) continue;
-      const html = plan.steps[seq - 1]?.fields.spec?.value;
+      const step = plan.steps[seq - 1];
+      const html = step?.fields.spec?.value;
       const tag =
         typeof html === "string" ? parseStoryRoleTag(html) : undefined;
-      if (!tag?.intake) continue;
+      if (!step || !tag?.intake) continue;
+      writeStoryRoleEvidence(
+        store.cache,
+        { id: zentaoId, product: step.product },
+        tag,
+        at,
+      );
       const toId = String(zentaoId);
       saveLink({
         fromType: "intake",

@@ -134,7 +134,7 @@ export async function createTask(
 export async function closeTask(
   client: ZentaoReadClient,
   taskId: number,
-  options?: WriteOptions,
+  options?: WriteOptions & { readonly doneOnly?: boolean },
 ): Promise<TaskWriteReceipt> {
   const { http, opLog } = writeClient(client, "task.close", options);
   const objectId = parse(id, taskId);
@@ -180,6 +180,10 @@ export async function closeTask(
 
   let status: Awaited<ReturnType<typeof readStatus>> | undefined =
     await readStatus();
+  if (options?.doneOnly && status !== "done" && status !== "closed")
+    throw new BztError("RULE_VIOLATION", "任务已不再是完成状态，未执行关闭。", {
+      phase: "pre_send",
+    });
   if (status !== "closed" && status !== "cancel" && status !== "done") {
     status = await apply("/api.php/v2/task/cancel");
     if (status !== "cancel" && status !== "closed")

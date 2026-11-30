@@ -15,6 +15,7 @@ export const closeStoriesInputSchema = z.discriminatedUnion("mode", [
       closedReason: z
         .enum(["done", "cancel", "duplicate", "postponed", "willnotdo"])
         .optional(),
+      comment: text.optional(),
     })
     .strict(),
   z

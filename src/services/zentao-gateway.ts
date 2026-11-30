@@ -193,7 +193,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         throw new BztError("INVALID_INPUT", "此操作只支持研发需求。");
       return storySnapshot(await readStory(id, product), type);
     },
-    async write({ opId, step, id }) {
+    async write({ opId, step, id, priorPlan }) {
       const capability = {
         channel: "mcp",
         instanceVersion,
@@ -220,7 +220,10 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           receipt = await createTask(client, execution, fields, writeOptions);
         } else if (step.action === "task.close") {
           const task = await readTask(requireId(id), step.product);
-          receipt = await closeTask(client, task.id, writeOptions);
+          receipt = await closeTask(client, task.id, {
+            ...writeOptions,
+            doneOnly: fields.doneOnly === true,
+          });
         } else {
           throw new BztError("INVALID_INPUT", "任务类型与操作不匹配。");
         }
@@ -254,6 +257,10 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       }
       if (id !== undefined) {
         const target = await readStory(id, step.product);
+        if (step.action === "story.assign" && target.status === "closed")
+          throw new BztError("RULE_VIOLATION", "已关闭的需求不能重新指派。", {
+            phase: "pre_send",
+          });
         if (
           step.action === "story.assign" &&
           target.assignedTo === fields.assignedTo &&
@@ -282,11 +289,20 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
               "RULE_VIOLATION",
               "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。",
             );
-          if (step.fromStep !== undefined && target.status !== "draft")
-            throw new BztError(
-              "PERMISSION_DENIED",
-              "仅能给本次创建的草稿自动挂接 L3 计划。",
-            );
+          if (step.fromStep !== undefined) {
+            if (target.status !== "draft")
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "仅能给本次创建的草稿自动挂接 L3 计划。",
+              );
+            if (target.plan?.includes(plan.id)) return { id };
+            if (target.plan?.some((value) => !priorPlan?.includes(value)))
+              throw new BztError(
+                "RULE_VIOLATION",
+                "需求已挂接其他计划，未覆盖现有归属。",
+                { phase: "pre_send" },
+              );
+          }
         }
       }
       const receipt = await writeStory(

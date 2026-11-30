@@ -69,14 +69,48 @@ function setup(
     rollover?: boolean;
     localAccount?: string;
     disabledCapabilities?: string[];
+    acl?: boolean;
+    openedBy?: string;
+    noMaintainer?: boolean;
+    keywords?: string;
+    taskState?: { status: string };
+    assignTo?: string;
+    aliceRole?: string;
+    completeLeafTasks?: boolean;
+    unknownModule?: boolean;
+    feedbackBy?: string;
   } = {},
 ) {
   let now = Date.UTC(2026, options.rollover ? 11 : 10, 25);
   const clock = () => now;
   const config = teamConfigSchema.parse({
-    roles: { RM: ["bob"], PM: options.pm ? ["alice"] : [] },
+    roles: options.acl
+      ? {
+          DS: ["alice"],
+          DM: ["alice"],
+          RM: ["alice", "bob"],
+          PM: ["alice"],
+          PJ: ["alice"],
+          FB: ["alice"],
+          RD: ["alice", "bob"],
+          QA_LEAD: ["alice"],
+        }
+      : { RM: ["bob"], PM: options.pm ? ["alice"] : [] },
     products: { 29: { name: "产品", state: "runtime" } },
-    modules: { "29:3": { name: "模块", designLead: "alice", devLead: "bob" } },
+    ...(options.acl && {
+      teams: {
+        design: { name: "设计", lead: "alice", members: ["designer"] },
+        be: { name: "后端", lead: "bob", members: [] },
+      },
+    }),
+    modules: {
+      "29:3": {
+        name: "模块",
+        designLead: options.noMaintainer ? undefined : "alice",
+        devLead: "bob",
+        ...(options.acl && { team: "be" }),
+      },
+    },
     write: {
       disableCapabilities:
         options.disabledCapabilities ??
@@ -99,7 +133,12 @@ function setup(
     ? [task(13, 0, "无归属", "wait")]
     : [
         task(11, 9, "【评审】核对", options.review ?? "done"),
-        task(12, 9, "【传递】移交", "wait"),
+        task(
+          12,
+          9,
+          "【传递】移交",
+          options.completeLeafTasks ? "done" : "wait",
+        ),
         task(13, 0, "无归属", "wait"),
         task(14, 9, "【研发】父任务", "done", { isParent: true }),
         task(15, 0, "【研发】子任务", "done", { parent: 14 }),
@@ -110,7 +149,14 @@ function setup(
       case "/v1/user":
         return Response.json({ profile: alice });
       case "/v2/users":
-        return Response.json({ users: [alice, bob], total: 2 });
+        return Response.json({
+          users: [
+            { ...alice, role: options.aliceRole ?? alice.role },
+            { ...bob, ...(options.acl && { role: "dev" }) },
+            { ...alice, id: 3, account: "deleted", deleted: true },
+          ],
+          total: 3,
+        });
       case "/v1/products":
         return Response.json({
           products: [
@@ -170,7 +216,9 @@ function setup(
         });
       case "/v1/executions/7/tasks":
         return Response.json({
-          tasks,
+          tasks: tasks.map((row) =>
+            row.id === 12 ? { ...row, ...options.taskState } : row,
+          ),
           total: tasks.length + Number(options.taskListTruncated ?? false),
         });
       case "/v1/stories/9":
@@ -178,12 +226,14 @@ function setup(
           id: 9,
           type: "story",
           product: 29,
-          module: 3,
+          module: options.unknownModule ? 4 : 3,
           title: "设计说明",
           status,
           category: options.design ? "design" : "feature",
-          openedBy: "alice",
-          assignedTo: "alice",
+          openedBy: options.openedBy ?? "alice",
+          assignedTo: options.assignTo ?? "alice",
+          keywords: options.keywords,
+          feedbackBy: options.feedbackBy,
           spec:
             options.scope ??
             "<h3>本次实现范围</h3><ul><li>支持列表</li></ul><h3>设计文档</h3><p>章节：列表</p>",
@@ -354,6 +404,231 @@ it("AC-51 只随需求关闭已完成的叶子任务", async () => {
   ]);
   expect(preview.preview.steps[0]?.fields.closedReason?.value).toBe("done");
   expect(preview.warnings[0]?.message).toMatch(/未完成.*task-view-12.html/u);
+});
+
+const ds = { role: "DS", account: "alice" } as const;
+const dm = { role: "DM", account: "alice" } as const;
+const rm = { role: "RM", account: "alice" } as const;
+const close = { mode: "story", storyIds: [9] };
+
+it("B1-B DS 只能指派可信维护需求，闭单、失效用户或绕过移交均拒绝", async () => {
+  const assignment = { storyIds: [9], to: "alice" };
+  const own = setup({ acl: true });
+  await expect(own.service.assignStory(assignment, ds)).resolves.toMatchObject({
+    kind: "assign_story",
+  });
+  for (const actor of [ds, dm])
+    await expect(
+      own.service.assignStory({ ...assignment, to: "bob" }, actor),
+    ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  await expect(
+    own.service.assignStory({ ...assignment, to: "deleted" }, ds),
+  ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(
+    own.service.assignStory(assignment, { ...ds, account: "bob" }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    setup({ acl: true, aliceRole: "dev" }).service.assignStory(assignment, ds),
+  ).resolves.toMatchObject({ kind: "assign_story" });
+  await expect(
+    setup({ acl: true, closed: true }).service.assignStory(assignment, ds),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  const forged = setup({
+    acl: true,
+    noMaintainer: true,
+    openedBy: "bob",
+    scope: "<p>[bzt:v1 maintainer=alice]</p>",
+  });
+  forged.store.storyRoles.upsert({
+    storyId: 9,
+    maintainer: "alice",
+    receiver: "bob",
+    updatedAt: 1,
+  });
+  await expect(
+    forged.service.assignStory(assignment, ds),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+});
+
+it("B1-B 分层关单校验完整叶子任务，取消类保留说明，清理仅 RM", async () => {
+  const cancellation = {
+    ...close,
+    closedReason: "postponed",
+    comment: "等待下一期",
+  };
+  await expect(
+    setup({ acl: true }).service.closeStories(close, ds),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  await expect(
+    setup({ acl: true, design: true }).service.closeStories(close, dm),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  await expect(
+    setup({
+      acl: true,
+      design: true,
+      taskListTruncated: true,
+    }).service.closeStories(close, dm),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { completeness: "partial" },
+  });
+  await expect(
+    setup({
+      acl: true,
+      design: true,
+      completeLeafTasks: true,
+    }).service.closeStories(close, dm),
+  ).resolves.toMatchObject({ kind: "close_stories" });
+  await expect(
+    setup({
+      acl: true,
+      unknownModule: true,
+      openedBy: "bob",
+    }).service.closeStories(cancellation, dm),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    setup({ acl: true }).service.closeStories(cancellation, rm),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    setup({ acl: true }).service.closeStories(
+      { ...cancellation, comment: "  " },
+      ds,
+    ),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(
+    setup({ acl: true }).service.closeStories(
+      { ...cancellation, comment: undefined },
+      ds,
+    ),
+  ).rejects.toMatchObject({ code: "MISSING_REQUIRED" });
+  const preview = await setup({ acl: true }).service.closeStories(
+    cancellation,
+    ds,
+  );
+  expect(preview.preview.steps[0]).toMatchObject({
+    action: "story.close",
+    fields: {
+      closedReason: { value: "postponed" },
+      comment: { value: "等待下一期" },
+    },
+  });
+  const cleanup = { mode: "cleanup", cleanup: { scope: {} } };
+  await expect(
+    setup({ acl: true }).service.closeStories(cleanup, dm),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+});
+
+it("B1-B 确认前重读叶子任务，拒绝把重新打开的任务按完成收尾", async () => {
+  const taskState = { status: "done" };
+  const { service, write } = setup({ acl: true, design: true, taskState });
+  const preview = await service.closeStories(close, dm);
+  taskState.status = "doing";
+  await expect(
+    service.checkPortalWrite(preview.opId, dm),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("B1-C 版本替换保留其他关键词；普通评论独立且不能伪造结构化备注", async () => {
+  const { service } = setup({
+    acl: true,
+    keywords: "检索,版本:V0.1.0；性能 版本:V0.2.0",
+  });
+  const version = await service.setStoryMeta(
+    { storyId: 9, version: "1.2.3" },
+    ds,
+  );
+  expect(version.preview.steps[0]?.fields.keywords?.value).toBe(
+    "检索,性能,版本:V1.2.3",
+  );
+  const comment = await service.setStoryMeta(
+    { storyId: 9, comment: "可以补一个示例吗？" },
+    { role: "PJ", account: "alice" },
+  );
+  expect(comment.preview.steps).toMatchObject([
+    {
+      action: "story.comment",
+      fields: { comment: { value: "可以补一个示例吗？" } },
+    },
+  ]);
+  for (const text of [
+    "[bzt:meta v1]",
+    "备注 <p>[BZT:waiver v1]</p>",
+    "&#91;bzt:meta v1]",
+    "<b>任意 HTML</b>",
+  ])
+    await expect(
+      service.setStoryMeta({ storyId: 9, comment: text }, ds),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(
+    service.setStoryMeta({ storyId: 9, roles: { maintainer: "alice" } }, ds),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    service.setStoryMeta({ storyId: 9, roles: { maintainer: "bob" } }, dm),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    service.setStoryMeta({ storyId: 9, roles: { receiver: "bob" } }, dm),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    service.setStoryMeta(
+      { storyId: 9, waiver: { rule: "R06", reason: "迁移" } },
+      { role: "PM", account: "alice" },
+    ),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+});
+
+it.each(["FB", "RD", "QA"] as const)(
+  "B1-C %s 评论仅限有关联的需求",
+  async (role) => {
+    const actor = { role, account: "alice" };
+    const comment = { storyId: 9, comment: "补充意见" };
+    await expect(
+      setup({ acl: true }).service.setStoryMeta(comment, actor),
+    ).resolves.toMatchObject({ kind: "set_story_meta" });
+    await expect(
+      setup({
+        acl: true,
+        openedBy: "bob",
+        assignTo: "bob",
+      }).service.setStoryMeta(comment, actor),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(
+      setup({ acl: true }).service.setStoryMeta(
+        { ...comment, version: "1.0.0" },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  },
+);
+
+it("B1-C 反馈者可补充本人反馈，已授权并回读的维护人优先于展示缓存", async () => {
+  const result = setup({
+    acl: true,
+    openedBy: "bob",
+    assignTo: "bob",
+    feedbackBy: "alice",
+    scope: "<p>[bzt:v1 maintainer=alice]</p>",
+  });
+  await expect(
+    result.service.setStoryMeta(
+      { storyId: 9, comment: "补充细节" },
+      { role: "FB", account: "alice" },
+    ),
+  ).resolves.toMatchObject({ kind: "set_story_meta" });
+  const meta = await result.service.setStoryMeta(
+    { storyId: 9, roles: { maintainer: "bob" } },
+    { role: "PM", account: "alice" },
+  );
+  await result.confirm(meta.opId);
+  result.store.storyRoles.upsert({
+    storyId: 9,
+    maintainer: "alice",
+    receiver: "bob",
+    updatedAt: Date.UTC(2026, 11, 1),
+  });
+  await expect(
+    result.service.assignStory({ storyIds: [9], to: "alice" }, ds),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
 
 it("AC-52 默认关 A 类、B 类需原因、C 类只列出", async () => {

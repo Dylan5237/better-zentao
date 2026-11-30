@@ -67,6 +67,7 @@ export interface MemoryStorySeed {
   readonly openedDate?: string | null;
   readonly lastEditedDate?: string | null;
   readonly closedDate?: string | null;
+  readonly closedReason?: string | null;
   readonly keywords?: string | null;
 }
 
@@ -189,6 +190,7 @@ interface MemoryStory {
   readonly openedDate: string | null;
   lastEditedDate: string | null;
   readonly closedDate: string | null;
+  closedReason: string | null;
   keywords: string | null;
   linkStories: number[];
 }
@@ -370,6 +372,7 @@ export function createMemoryBusinessProvider(
       openedDate: story.openedDate ?? "2026-11-01 08:00:00",
       lastEditedDate: story.lastEditedDate ?? null,
       closedDate: story.closedDate ?? null,
+      closedReason: story.closedReason ?? null,
       keywords: story.keywords ?? null,
       linkStories: [],
     });
@@ -448,6 +451,7 @@ export function createMemoryBusinessProvider(
       openedBy: story.openedBy ?? undefined,
       openedDate: story.openedDate ?? undefined,
       closedDate: story.closedDate ?? undefined,
+      closedReason: story.closedReason ?? undefined,
       lastEditedDate: story.lastEditedDate ?? undefined,
       keywords: story.keywords ?? undefined,
       deleted: story.deleted,
@@ -493,6 +497,7 @@ export function createMemoryBusinessProvider(
       openedBy: story.openedBy ?? undefined,
       openedDate: story.openedDate ?? undefined,
       closedDate: story.closedDate ?? undefined,
+      closedReason: story.closedReason ?? undefined,
       lastEditedDate: story.lastEditedDate ?? undefined,
       keywords: story.keywords ?? undefined,
       deleted: story.deleted,
@@ -550,10 +555,15 @@ export function createMemoryBusinessProvider(
     async write(request) {
       const { step, id } = request;
       const { action, fields } = step;
-      if (action === "story.edit" && id !== undefined) {
-        const story = requireStory(id);
-        if (story.product !== step.product)
-          throw new BztError("NOT_FOUND", "未找到目标产品内的需求。");
+      const target = id === undefined ? undefined : requireStory(id);
+      if (target && target.product !== step.product)
+        throw new BztError("NOT_FOUND", "未找到目标产品内的需求。");
+      if (action === "story.assign" && target?.status === "closed")
+        throw new BztError("RULE_VIOLATION", "已关闭的需求不能重新指派。", {
+          phase: "pre_send",
+        });
+      if (action === "story.edit" && target) {
+        const story = target;
         if (fields.title !== undefined && fields.title.value !== story.title)
           throw new BztError(
             "CAPABILITY_UNVERIFIED",
@@ -573,11 +583,20 @@ export function createMemoryBusinessProvider(
               "RULE_VIOLATION",
               "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。",
             );
-          if (step.fromStep !== undefined && story.status !== "draft")
-            throw new BztError(
-              "PERMISSION_DENIED",
-              "仅能给本次创建的草稿自动挂接 L3 计划。",
-            );
+          if (step.fromStep !== undefined) {
+            if (story.status !== "draft")
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "仅能给本次创建的草稿自动挂接 L3 计划。",
+              );
+            if (story.plan.includes(plan.id)) return { id: story.id };
+            if (story.plan.some((value) => !request.priorPlan?.includes(value)))
+              throw new BztError(
+                "RULE_VIOLATION",
+                "需求已挂接其他计划，未覆盖现有归属。",
+                { phase: "pre_send" },
+              );
+          }
         }
       }
       const fault = consumeWriteFault(action);
@@ -617,7 +636,17 @@ export function createMemoryBusinessProvider(
           verified = story.status === "active";
           break;
         case "story.close":
-          verified = story.status === "closed";
+          verified =
+            story.status === "closed" &&
+            story.closedReason === step.fields.closedReason?.value;
+          break;
+        case "story.comment":
+          verified = (storyActions.get(story.id) ?? []).some(
+            (action) =>
+              action.id === request.actionId &&
+              action.actor === currentAccount() &&
+              action.comment === step.fields.comment?.value,
+          );
           break;
         case "story.edit":
           verified =
@@ -953,6 +982,7 @@ export function createMemoryBusinessProvider(
       openedDate: "2026-11-24 08:00:00",
       lastEditedDate: null,
       closedDate: null,
+      closedReason: null,
       keywords: null,
       linkStories: [],
     });
@@ -1006,6 +1036,7 @@ export function createMemoryBusinessProvider(
         openedDate: "2026-11-24 08:00:00",
         lastEditedDate: null,
         closedDate: null,
+        closedReason: null,
         keywords: typeof fields.keywords === "string" ? fields.keywords : null,
         linkStories: [],
       });
@@ -1024,6 +1055,7 @@ export function createMemoryBusinessProvider(
       if (typeof fields.plan === "number") next.plan = [fields.plan];
     } else if (step.action === "story.close") {
       next.status = "closed";
+      next.closedReason = accountText.parse(fields.closedReason);
     } else if (step.action === "story.comment") {
       const actionId = nextActionId++;
       const rows = storyActions.get(id) ?? [];

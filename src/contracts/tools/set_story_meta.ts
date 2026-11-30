@@ -21,6 +21,11 @@ export const metaRolesSchema = z
   .strict()
   .refine(({ maintainer, receiver }) => Boolean(maintainer || receiver));
 export const waiverSchema = z.object({ rule: text, reason: text }).strict();
+// D-204：普通评论不接受标记、HTML 或 HTML 实体形式的结构化备注。
+export const plainStoryCommentSchema = text.refine(
+  (value) =>
+    !/\[bzt:|[<>]|&(?:#(?:[0-9]+|x[0-9a-f]+);?|[a-z][a-z0-9]*;)/iu.test(value),
+);
 
 // docs/07 §4.7。
 export const setStoryMetaInputSchema = z
@@ -34,10 +39,13 @@ export const setStoryMetaInputSchema = z
       .strict()
       .optional(),
     version: text.optional(),
+    comment: plainStoryCommentSchema.optional(),
   })
   .strict()
-  .refine(({ stageRequirements, waiver, roles, scope, version }) =>
-    Boolean(stageRequirements || waiver || roles || scope || version),
+  .refine(({ stageRequirements, waiver, roles, scope, version, comment }) =>
+    Boolean(
+      stageRequirements || waiver || roles || scope || version || comment,
+    ),
   );
 
 export type SetStoryMetaInput = z.input<typeof setStoryMetaInputSchema>;

@@ -180,6 +180,7 @@ function fakeZentao(
       | "hide-edited"
       | "corrupt-keywords";
     planOverride?: { product?: number; deleted?: boolean; status?: string };
+    concurrentPlan?: number;
     failNotify?: boolean;
   } = {},
 ) {
@@ -222,6 +223,7 @@ function fakeZentao(
     }
   >();
   const writes: Array<{ method: string; route: string; body: unknown }> = [];
+  const createdReads = new Set<number>();
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     expect(url.origin).toBe(new URL(baseUrl).origin);
@@ -351,6 +353,15 @@ function fakeZentao(
       if (options.hideCreated && storyId !== 31)
         return Response.json({}, { status: 404 });
       const current = stories.get(storyId);
+      if (
+        options.concurrentPlan &&
+        current &&
+        storyId !== 31 &&
+        storyId !== 51
+      ) {
+        if (createdReads.has(storyId)) current.plan = options.concurrentPlan;
+        createdReads.add(storyId);
+      }
       if (
         options.planFault === "hide-edited" &&
         current?.plan === 21 &&
@@ -1354,6 +1365,48 @@ it.each([{ product: 30 }, { status: "closed" }, { deleted: true }])(
     expect(writes.map(({ method }) => method)).toEqual(["POST"]);
   },
 );
+
+it("B1-A 创建已确认后有外部计划写入时不覆盖，目标已挂接时只回读", async () => {
+  for (const plan of [21, 22]) {
+    const { stories, writes } = fakeZentao({ p2: true, concurrentPlan: plan });
+    const { call } = await connect(configuredEnv([], true));
+    const preview = await call("create_story", { ...create, plan: "21" });
+    const opId = opIdOf(preview.value);
+    now += 3001;
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({
+      value: { status: plan === 21 ? "confirmed" : "partial" },
+    });
+    expect(writes.map(({ method }) => method)).toEqual(["POST"]);
+    expect(stories.get([...stories.keys()].at(-1) ?? 0)?.plan).toBe(plan);
+  }
+});
+
+it("B1-C 版本保留其他关键词，普通评论通过已验证配方，结构化标记不发请求", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  stories.set(31, { ...stories.get(31), keywords: "检索,版本:V1.2.3,性能" });
+  const { call } = await connect(configuredEnv([], true));
+  const preview = await call("set_story_meta", {
+    storyId: 31,
+    version: "2.0.0",
+    comment: "补充测试结果",
+  });
+  const opId = opIdOf(preview.value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  expect(stories.get(31)?.keywords).toBe("检索,性能,版本:V2.0.0");
+  expect(writes.map(({ body }) => body)).toEqual([
+    { keywords: "检索,性能,版本:V2.0.0" },
+    { comment: "补充测试结果" },
+  ]);
+  expect(
+    await call("set_story_meta", { storyId: 31, comment: "[bzt:waiver v1]" }),
+  ).toMatchObject({ value: { code: "INVALID_INPUT" } });
+  expect(writes).toHaveLength(2);
+});
 
 it("WP-38 网关回读未生效的计划变更时保留 unknown", async () => {
   const { writes } = fakeZentao({ p2: true, ignorePlanWrite: true });

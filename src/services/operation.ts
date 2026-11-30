@@ -60,7 +60,7 @@ interface ExecutorOptions {
   /** CR-008 §4.4：跨账号同目标写入协调器，可选注入。 */
   writeCoordinator?: TargetWriteCoordinator | undefined;
   /** CR-008 Gate C / CR-009 F-P1-01：派发写请求前的最终会话/授权校验钩子。 */
-  assertBeforeDispatch?: (() => void | Promise<void>) | undefined;
+  assertBeforeDispatch?: ((seq?: number) => void | Promise<void>) | undefined;
   /** CR-009 §4.1（G-02）：能力校验注入，默认为禅道能力注册表。 */
   checkCapability?:
     | ((
@@ -648,13 +648,14 @@ export class OperationExecutor {
     for (const seq of excluded) {
       this.store.operationSteps.update(opId, seq, { state: "skipped" });
     }
-    // 未知步骤先核对回执，再用已确认的写入结果校验其余目标。
+    // 恢复回读前也重新授权，不能借 unknown 回执核对已失去范围的对象。
     for (const row of rows) {
       if (row.state !== "unknown") continue;
       const step = plan.steps[row.seq - 1];
       if (step === undefined) continue;
       const request = this.resolveRequest(opId, row.seq, step);
       if (!request) continue;
+      await this.options.assertBeforeDispatch?.(row.seq);
       if (
         !(await this.reconcile(request, row)) &&
         query.resume &&
@@ -669,10 +670,10 @@ export class OperationExecutor {
     // CR-008 §4.4：同一实例同目标「预检 → 写入 → 回读」串行化，
     // 防止账号 A 与 B 同时通过预检后互相覆盖（F-08）。
     const dispatch = async () => {
-      await this.checkTargets(opId, targets, current, eligible, plan);
       this.checkExpiry(record);
       await this.options.assertBeforeDispatch?.();
-      // 首次异步授权检查返回后、落盘 executedAt 前再次复核过期，避免未派发计划留下 executedAt。
+      await this.checkTargets(opId, targets, current, eligible, plan);
+      // 异步授权和目标检查后再次复核过期，避免未派发计划留下 executedAt。
       this.checkExpiry(record);
       const hadExecutedAt = record.executedAt !== null;
       this.store.operations.updateStatus(opId, {
@@ -682,7 +683,7 @@ export class OperationExecutor {
       try {
         for (const row of eligible) {
           this.checkExpiry(record);
-          await this.options.assertBeforeDispatch?.();
+          await this.options.assertBeforeDispatch?.(row.seq);
           const step = plan.steps[row.seq - 1];
           if (!step) continue;
           if (
@@ -853,7 +854,11 @@ export class OperationExecutor {
     });
     let result: z.infer<typeof writeReceipt>;
     try {
-      result = writeReceipt.parse(await gateway.write(request));
+      result = writeReceipt.parse(
+        await gateway.write(
+          before ? { ...request, priorPlan: before.plan ?? [] } : request,
+        ),
+      );
     } catch (error) {
       if (
         error instanceof BztError &&
@@ -869,15 +874,17 @@ export class OperationExecutor {
       }
       if (
         rejectWrite(error) ||
-        (isIntakePlanEdit(step) &&
-          error instanceof BztError &&
-          (error.code === "RULE_VIOLATION" || error.code === "NOT_FOUND"))
+        (error instanceof BztError &&
+          ((isIntakePlanEdit(step) &&
+            (error.code === "RULE_VIOLATION" || error.code === "NOT_FOUND")) ||
+            (error.code === "RULE_VIOLATION" &&
+              error.details?.phase === "pre_send")))
       ) {
         this.store.operationSteps.update(opId, seq, {
           state: "failed",
           error:
             error instanceof BztError && error.code === "RULE_VIOLATION"
-              ? "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。"
+              ? error.message
               : "禅道明确拒绝执行此步骤。",
         });
         return false;

@@ -76,23 +76,28 @@ export async function dispatchPortalTool(
     case "get_member_schedule":
       return w.schedule.getMemberSchedule(raw, month);
     case "scan_workflow_risks":
-      return w.risk.scanWorkflowRisks(raw);
+      return w.risk.scanWorkflowRisks(raw, w.portalActor(role));
     case "create_story":
       return w.createPortalStory(raw, role, month, rememberIntake);
     case "import_stories":
-      return w.importStories(raw);
+      return w.importPortalStories(
+        raw,
+        w.portalActor(role),
+        month,
+        rememberIntake,
+      );
     case "handoff_story":
       return w.handoffStory(raw);
     case "decompose_stories":
       return w.decomposeStories(raw);
     case "assign_story":
-      return w.assignStory(raw);
+      return w.assignStory(raw, w.portalActor(role));
     case "reschedule_story":
       return w.rescheduleStory(raw);
     case "close_stories":
-      return w.closeStories(raw);
+      return w.closeStories(raw, w.portalActor(role));
     case "set_story_meta":
-      return w.setStoryMeta(raw);
+      return w.setStoryMeta(raw, w.portalActor(role));
     case "confirm_operation":
       return w.confirmOperation(allTools.confirm_operation.input.parse(raw));
     case "get_operation":
@@ -101,6 +106,11 @@ export async function dispatchPortalTool(
 }
 
 const previewId = z.object({ opId: z.string().min(1), preview: z.object({}) });
+const scopedMaintenanceTools = new Set<string>([
+  "assign_story",
+  "close_stories",
+  "set_story_meta",
+]);
 export function runPortalAction(
   execute: (
     tool: PortalTool,
@@ -168,7 +178,8 @@ export function runPortalAction(
     );
     const read = async () =>
       allTools[tool].output.parse(
-        await (reportMonth || (month && tool === "create_story")
+        await (reportMonth ||
+        (month && (tool === "create_story" || tool === "import_stories"))
           ? execute(tool, data, page.id, mode === "sync", reportMonth ?? month)
           : mode === "sync"
             ? execute(tool, data, page.id, true)
@@ -296,6 +307,7 @@ export async function loginPortal(
     };
     let granted = new Set(identity.roles.map(({ id }) => id));
     const previews = new Map<string, PortalRole>();
+    const maintenancePreviews = new Map<string, string>();
     const intakePreviews = new Map<
       string,
       { grant: PortalIntakeGrant; revision: string }
@@ -311,6 +323,7 @@ export async function loginPortal(
       for (const [opId, role] of previews) {
         if (!granted.has(role)) {
           previews.delete(opId);
+          maintenancePreviews.delete(opId);
           intakePreviews.delete(opId);
         }
       }
@@ -342,6 +355,7 @@ export async function loginPortal(
     const call = runPortalAction(
       async (tool, input, role, fresh, month) => {
         const revision = intakeConfigRevision;
+        const previewRevision = configRevision;
         async function verifyIntakeAccess() {
           const roles = await readRoles();
           const details = { phase: "pre_send", authRevoked: true };
@@ -364,6 +378,25 @@ export async function loginPortal(
           const args = allTools.confirm_operation.input.parse(input);
           const { opId } = args;
           const selection = intakePreviews.get(opId);
+          const maintenance = maintenancePreviews.get(opId);
+          if (maintenance !== undefined) {
+            const actor = w.portalActor(role);
+            const verifyMaintenance = async () => {
+              await verifyIntakeAccess();
+              if (maintenance !== configRevision)
+                throw new BztError(
+                  "PLAN_STALE",
+                  "团队配置已变更，请重新生成预览。",
+                  { phase: "pre_send", authRevoked: true },
+                );
+            };
+            const guard = async (seq?: number) => {
+              await verifyMaintenance();
+              await w.checkPortalWrite(opId, actor, seq);
+              await verifyMaintenance();
+            };
+            return w.confirmOperation(args, guard);
+          }
           if (selection) {
             if (selection.revision !== revision)
               throw new BztError(
@@ -386,8 +419,17 @@ export async function loginPortal(
           month,
           (opId, grant) => intakePreviews.set(opId, { grant, revision }),
         );
-        if (tool === "create_story") {
+        if (
+          tool === "create_story" ||
+          tool === "import_stories" ||
+          scopedMaintenanceTools.has(tool)
+        ) {
+          const prepared = previewId.safeParse(result);
           await verifyIntakeAccess();
+          if (scopedMaintenanceTools.has(tool) && prepared.success) {
+            if (previewRevision !== configRevision) return denied();
+            maintenancePreviews.set(prepared.data.opId, previewRevision);
+          }
         }
         return result;
       },

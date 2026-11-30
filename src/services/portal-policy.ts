@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { allTools } from "../contracts/tools/index.ts";
 import type { CreateStoryInput } from "../contracts/tools/create_story.ts";
+import { importStoriesInputSchema } from "../contracts/tools/import_stories.ts";
+import type { SetStoryMetaInput } from "../contracts/tools/set_story_meta.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
 
@@ -32,14 +34,17 @@ const management = [
 ] as const;
 
 export const rolePages = {
-  FB: { label: "业务反馈者", actions: [...personal, "create_story"] },
+  FB: {
+    label: "业务反馈者",
+    actions: [...personal, "create_story", "set_story_meta"],
+  },
   PM: {
     label: "产品管理",
     actions: [...management, "create_story", "set_story_meta"],
   },
   PJ: {
     label: "项目管理",
-    actions: [...management, "create_story", "get_team_work"],
+    actions: [...management, "create_story", "get_team_work", "set_story_meta"],
   },
   DM: {
     label: "设计主管",
@@ -48,9 +53,20 @@ export const rolePages = {
       "assign_story",
       "import_stories",
       "get_member_schedule",
+      "close_stories",
+      "set_story_meta",
     ],
   },
-  DS: { label: "设计人员", actions: design },
+  DS: {
+    label: "设计人员",
+    actions: [
+      ...design,
+      "assign_story",
+      "close_stories",
+      "set_story_meta",
+      "import_stories",
+    ],
+  },
   RM: {
     label: "研发主管",
     actions: [
@@ -65,6 +81,7 @@ export const rolePages = {
       "assign_story",
       "reschedule_story",
       "close_stories",
+      "set_story_meta",
     ],
   },
   RD: {
@@ -77,6 +94,7 @@ export const rolePages = {
       "get_member_schedule",
       "get_plan_progress",
       "scan_workflow_risks",
+      "set_story_meta",
     ],
   },
   QA: {
@@ -88,6 +106,7 @@ export const rolePages = {
       "get_plan_progress",
       "get_monthly_dev_queue",
       "get_member_schedule",
+      "set_story_meta",
     ],
   },
 } as const;
@@ -205,6 +224,24 @@ export function authorizeCreateStoryInput(
   return data;
 }
 
+export function authorizePortalMetaFields(
+  role: PortalRole,
+  data: SetStoryMetaInput,
+) {
+  const manager = role === "PM" || role === "DM" || role === "RM";
+  if (
+    data.scope ||
+    (data.waiver &&
+      (role !== "PM" || data.waiver.rule.toUpperCase() !== "R13")) ||
+    ((data.version || data.stageRequirements) && !manager && role !== "DS") ||
+    (data.roles &&
+      (!manager ||
+        (role === "DM" && data.roles.receiver) ||
+        (role === "RM" && data.roles.maintainer)))
+  )
+    portalDenied();
+}
+
 export const snapshotTools = new Set<string>([
   ...personal,
   "get_team_work",
@@ -288,6 +325,17 @@ export function authorizePortalToolInput(
     throw new BztError("INVALID_INPUT", "请核对表单字段。");
   let data = { ...fields.data };
   if (name === "create_story") data = authorizeCreateStoryInput(page, data);
+  if (name === "import_stories") {
+    const { source, defaults } = importStoriesInputSchema.parse(data);
+    if (source.kind !== "table") portalDenied();
+    if (defaults) authorizeCreateStoryInput(page, defaults);
+    for (const row of source.rows) {
+      const fields = formFields.safeParse(row).data;
+      if (fields) authorizeCreateStoryInput(page, { ...defaults, ...fields });
+    }
+  }
+  if (name === "close_stories" && data.mode === "cleanup" && role !== "RM")
+    portalDenied();
   if (name === "get_my_work") {
     data.markSeen = false;
     if (role === "FB") data.groups = ["raised"];
@@ -335,18 +383,7 @@ export function authorizePortalToolInput(
       ...formFields.parse(data.scope ?? {}),
       month: reportMonth,
     };
-  if (
-    name === "set_story_meta" &&
-    !z
-      .strictObject({
-        storyId: z.number(),
-        waiver: z.strictObject({
-          rule: z.literal("R13"),
-          reason: z.string(),
-        }),
-      })
-      .safeParse(data).success
-  )
-    portalDenied();
+  if (name === "set_story_meta")
+    authorizePortalMetaFields(role, allTools.set_story_meta.input.parse(data));
   return { tool: name, data, reportMonth };
 }
