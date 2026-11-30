@@ -199,6 +199,40 @@ function fixture(
       return Response.json({
         profile: { id: 1, account, realname: "研发", dept: 0, role: "dev" },
       });
+    if (method === "GET" && path === "/api.php/v2/users")
+      return Response.json({
+        users: [
+          {
+            id: 1,
+            account,
+            realname: "研发",
+            dept: 0,
+            role: "dev",
+            pinyin: "",
+            deleted: false,
+          },
+          {
+            id: 2,
+            account: "other",
+            realname: "其他成员",
+            dept: 0,
+            role: "dev",
+            pinyin: "",
+            deleted: false,
+          },
+        ],
+        total: 2,
+      });
+    if (method === "GET" && path === "/api.php/v1/executions")
+      return Response.json({ executions: [execution], total: 1 });
+    if (method === "GET" && path === "/api.php/v1/executions/7/tasks")
+      return Response.json({
+        tasks: [
+          task,
+          { ...task, id: 12, assignedTo: "other", name: "他人负责的任务" },
+        ],
+        total: 2,
+      });
     if (method === "GET" && path === "/api.php/v1/tasks/11")
       return Response.json(task);
     if (method === "GET" && path === "/api.php/v1/stories/31")
@@ -517,10 +551,7 @@ describe("日常人工工时 CLI", () => {
   it("无编号时列出本人工作目录候选并按序号选择", async () => {
     enableEffortCapability();
     const config = await teamConfig({ RD: [account] });
-    fixture();
-    const directory = vi
-      .spyOn(TrackingService.prototype, "getTeamWork")
-      .mockResolvedValue(teamWork());
+    const { fetchMock } = fixture();
     const interaction = prompted([
       "1",
       "2026-11-24",
@@ -531,11 +562,13 @@ describe("日常人工工时 CLI", () => {
     ]);
     const output = runtime(config, interaction.prompt);
 
-    await expect(runCli(["task", "effort"], output)).resolves.toBe(0);
-    expect(directory).toHaveBeenCalledWith({
-      members: [account],
-      view: "all_open",
-    });
+    const code = await runCli(["task", "effort"], output);
+    expect(code, stderrText(output)).toBe(0);
+    const paths = fetchMock.mock.calls.map(
+      ([url]) => new URL(String(url)).pathname,
+    );
+    expect(paths).toContain("/api.php/v1/executions/7/tasks");
+    expect(stdoutText(output)).not.toContain("他人负责的任务");
     expect(interaction.questions[0]).toContain("候选序号");
     expect(stdoutText(output)).toContain("#11");
     expect(receipt(output)).toMatchObject({ status: "confirmed" });
