@@ -4,10 +4,14 @@ import { probeProjectViewDto } from "../core/dto/execution.ts";
 import {
   storyLinkExecutionReceiptDto,
   subtaskReceiptDto,
+  taskActivateFields,
   taskCommentReceiptDto,
   taskActionReceiptDto,
   taskCreateReceiptDto,
   taskExecutionTeamDto,
+  taskEffortColumns,
+  taskEffortFields,
+  taskStartFields,
 } from "../core/dto/task-write.ts";
 import { BztError } from "../core/errors.ts";
 import { assertCapabilityExecutable } from "./capabilities.ts";
@@ -161,7 +165,7 @@ export async function closeTask(
           pathTemplate,
           query: { taskID: objectId },
           objectId,
-          body: {},
+          body: { comment: "" },
           allowReceiptMessage: true,
         },
         taskActionReceiptDto,
@@ -187,6 +191,7 @@ export async function closeTask(
 
   let status: Awaited<ReturnType<typeof readStatus>> | undefined =
     await readStatus();
+  let cancelled = false;
   if (options?.doneOnly && status !== "done" && status !== "closed")
     throw new BztError("RULE_VIOLATION", "任务已不再是完成状态，未执行关闭。", {
       phase: "pre_send",
@@ -200,9 +205,22 @@ export async function closeTask(
     status = await apply("/api.php/v2/task/cancel");
     if (status !== "cancel" && status !== "closed")
       return { status: "unknown" };
+    cancelled = status === "cancel";
   }
-  if (status === "cancel" || status === "done")
-    status = await apply("/api.php/v2/task/close");
+  if (status === "cancel" || status === "done") {
+    try {
+      status = await apply("/api.php/v2/task/close");
+    } catch (error) {
+      // 本步骤已执行取消，撤权只能阻止后续关闭。保留 unknown 供核对，不得记为零派发。
+      if (
+        cancelled &&
+        error instanceof BztError &&
+        error.details?.phase === "pre_send"
+      )
+        return { status: "unknown" };
+      throw error;
+    }
+  }
   return status === "closed"
     ? { status: "accepted", data: { id: objectId } }
     : { status: "unknown" };
@@ -231,19 +249,10 @@ const assignBody = z.strictObject({
   assignedTo: taskCreateBody.shape.assignedTo,
 });
 const commentBody = z.strictObject({ comment: text });
-const effortBody = z.strictObject({
-  date: civilDate,
-  consumed: z.number().positive(),
-  left: z.number().nonnegative(),
-  work: text.optional(),
-});
-const activateBody = z.strictObject({ status: z.enum(["wait", "doing"]) });
 const subtaskBody = taskCreateBody.extend({ parent: id });
 const noFields = z.strictObject({});
 const taskActions = {
-  "task.start": "start",
   "task.pause": "pause",
-  "task.restart": "restart",
   "task.cancel": "cancel",
   "task.activate": "activate",
 } as const;
@@ -266,7 +275,7 @@ export async function writeTaskLifecycle(
     if (objectId !== parent || row.estStarted > row.deadline)
       throw new BztError("INVALID_INPUT", "子任务父级或排期不合法。");
     const body = Object.fromEntries(
-      Object.entries({ ...row, story, module })
+      Object.entries({ ...row, story, module, level: 0, isParent: 0 })
         .filter(([, value]) => value !== undefined)
         .map(([key, value]) => [key, [value]]),
     );
@@ -314,27 +323,55 @@ export async function writeTaskLifecycle(
     );
   if (action === "task.recordEffort" && options?.channel !== "cli")
     throw new BztError("CAPABILITY_CLI_ONLY", "实际工时仅限人工 CLI 登记。");
+  if (
+    action === "task.start" ||
+    action === "task.restart" ||
+    action === "task.recordEffort"
+  ) {
+    const pathTemplate =
+      action === "task.start"
+        ? "/api.php/v1/tasks/{id}/start"
+        : action === "task.restart"
+          ? "/api.php/v1/tasks/{id}/restart"
+          : "/api.php/v1/tasks/{id}/estimate";
+    const body =
+      action === "task.recordEffort"
+        ? taskEffortColumns(parse(taskEffortFields, fields))
+        : parse(taskStartFields, fields);
+    return http.write(
+      {
+        ...opLog,
+        method: "POST",
+        pathTemplate,
+        params: { id: objectId },
+        objectId,
+        body,
+      },
+      taskCreateReceiptDto.refine(({ id }) => id === objectId),
+    );
+  }
+  let executionID: number | undefined;
   let suffix: string;
   let body;
   switch (action) {
     case "task.assign":
       suffix = "assignTo";
       body = parse(assignBody, fields);
+      {
+        const current = await getTaskDetail(client, objectId);
+        if (current.id !== objectId || current.deleted)
+          throw new BztError("NOT_FOUND", "任务归属回读不一致。");
+        executionID = current.execution;
+      }
       break;
-    case "task.recordEffort":
-      suffix = "recordEstimate";
-      body = parse(effortBody, fields);
-      break;
-    case "task.start":
     case "task.pause":
-    case "task.restart":
     case "task.cancel":
     case "task.activate":
       suffix = taskActions[action];
       body =
         action === "task.activate"
-          ? parse(activateBody, fields)
-          : parse(noFields, fields);
+          ? parse(taskActivateFields, fields)
+          : { ...parse(noFields, fields), comment: "" };
       break;
     default:
       throw new BztError("INVALID_INPUT", "无此任务生命周期配方。");
@@ -344,7 +381,10 @@ export async function writeTaskLifecycle(
       ...opLog,
       method: "POST",
       pathTemplate: `/api.php/v2/task/${suffix}`,
-      query: { taskID: objectId },
+      query: {
+        ...(executionID === undefined ? {} : { executionID }),
+        taskID: objectId,
+      },
       objectId,
       body,
       allowReceiptMessage: true,

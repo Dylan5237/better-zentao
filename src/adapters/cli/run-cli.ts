@@ -33,6 +33,7 @@ const help = `用法
   bzt probe write --all --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
   bzt probe write --issue-12 --product 29 [--dry-run] [--config 路径] [--assignee 测试账号] [--out 目录]
       专项单次台账。用户批准后可加 --requirement 4878；有权人亲自录入时加 --manual-facts
+      同时使用 --complete-validation 可按需执行同一需求的实际测试和验收
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
   bzt install-agent <codex|claude|gemini> [--config 路径] [--project 目录] [--dry-run]
@@ -64,32 +65,41 @@ function terminalProbeInput(
     async read(
       action,
       id,
+      plannedNewStory,
     ): Promise<Readonly<Record<string, string | number>> | undefined> {
+      const target = plannedNewStory ? "拟新建的专用送审草稿" : `#${id}`;
       if (
         (
           await ask(
-            `\n#29 ${action} #${id}。本人现场录入请输入“录入”，回车跳过。\n`,
+            `\n#29 ${action} ${target}。本人现场录入请输入“录入”，回车跳过。\n`,
           )
         ).trim() !== "录入"
       )
         return undefined;
+      if (action === "story.submitReview")
+        return { reviewer: (await ask("请选择该需求原生审核人账号 ")).trim() };
       if (action === "story.review")
         return {
-          result: (await ask("审核结论（pass/revert/clarify/reject） ")).trim(),
+          result: (await ask("首次审核结论（pass/clarify） ")).trim(),
           comment: (await ask("审核意见 ")).trim(),
+        };
+      if (action === "task.start")
+        return {
+          realStarted: (await ask("实际开始（YYYY-MM-DD HH:mm:ss） ")).trim(),
+          consumed: await number("禅道已记载的累计已耗工时 "),
+          left: await number("禅道已记载的剩余工时（须大于零） "),
         };
       if (action === "task.recordEffort")
         return {
           date: (await ask("实际工作日期（YYYY-MM-DD） ")).trim(),
           consumed: await number("实际消耗工时 "),
-          left: await number("剩余工时 "),
+          left: await number("剩余工时（大于零，为零请使用单独的完成操作） "),
           work: (await ask("实际工作内容 ")).trim(),
         };
       return {
         realStarted: (await ask("实际开始（YYYY-MM-DD HH:mm:ss） ")).trim(),
         finishedDate: (await ask("实际完成（YYYY-MM-DD HH:mm:ss） ")).trim(),
         currentConsumed: await number("本次实际消耗工时 "),
-        left: await number("完成后的剩余工时 "),
       };
     },
     async confirm({ action, id, route, body }) {
@@ -98,6 +108,17 @@ function terminalProbeInput(
         (
           await ask(
             `\n专用产品 #29 操作预览\n${route}\n${JSON.stringify(body, null, 2)}\n本人确认请输入“${phrase}”，回车跳过。\n`,
+          )
+        ).trim() === phrase
+      );
+    },
+    async approveCompletionStage({ phase, storyId, executionId }) {
+      const name = phase === "test" ? "测试" : "验收";
+      const phrase = `执行${name} #${storyId}`;
+      return (
+        (
+          await ask(
+            `\n#29 需求 #${storyId}，执行 #${executionId}。本人具备权限并能在本轮实际完成该阶段时，输入“${phrase}”创建一条${name}任务。回车跳过。\n`,
           )
         ).trim() === phrase
       );
@@ -147,6 +168,7 @@ export async function runCli(
         all: { type: "boolean" },
         "issue-12": { type: "boolean" },
         "manual-facts": { type: "boolean" },
+        "complete-validation": { type: "boolean" },
         requirement: { type: "string" },
         agent: { type: "string" },
         project: { type: "string" },
@@ -179,6 +201,7 @@ export async function runCli(
         values["visible-tag"] !== undefined ||
         values["issue-12"] !== undefined ||
         values["manual-facts"] !== undefined ||
+        values["complete-validation"] !== undefined ||
         values.requirement !== undefined)) ||
     (!cleanup && !remove && values.story !== undefined) ||
     (!remove && values.confirm !== undefined) ||
@@ -313,6 +336,7 @@ export async function runCli(
             issue12: values["issue-12"],
             requirement: values.requirement,
             manualFacts: values["manual-facts"],
+            completeValidation: values["complete-validation"],
             dryRun: values["dry-run"],
           },
     });

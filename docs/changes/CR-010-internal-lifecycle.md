@@ -16,14 +16,19 @@
 | 候选 | 端点与关键回读 |
 | --- | --- |
 | `story.edit.fields` | `PUT v1/stories/{id}`，校验标题、优先级、模块、类别；模块变更还需单独验证跨模块载荷。 |
-| `story.submitReview` | 由受管设计主管在人工作业入口选择草稿。Memory 按候选流程从 `draft` 进入 `reviewing`，为操作者生成一条送审记录并保留原指派。真实 22.6 端点、审核人必填规则与动作历史待实测。 |
-| `story.change`、`story.review`、`story.reopen` | `POST v2/story/change`、`review`、`activate`，校验保留原页脚、原生版本、状态和明确审核记录。 |
+| `story.submitReview` | 由受管设计主管在人工作业入口选择草稿。Memory 按候选流程从 `draft` 进入 `reviewing`，为操作者生成一条送审记录并保留原指派。原厂 22.6 控制器对应 `story/submitReview`，从原生表单校验测试审核人。专项 POST 只提交明确选择的一名审核人，执行前确认无孪生对象。真实动作、状态及受影响字段回读待实测。 |
+| `story.change` | 读取同一需求原生变更表单，校验版本、`lastEditedDate`、独立无孪生及原有审核配置。用原生“暂不提交”状态 `changing` 保存变更，保留标题颜色、审核人与正文角色页脚，拒绝新增提及。回读版本恰加一、需求状态和当前操作人的 `Changed` 历史。 |
+| `story.review`、`story.reopen` | `POST v2/story/review` 与 `activate`。审核须先有合法送审和待审人证据，重开须先关闭已核实的目标需求，回读原生状态和动作。 |
 | `requirement.linkStory` | `POST v2/requirement/linkStory`，普通写入仍阻断，离线模拟双向关系。既有 #29 配方要求产品内预先准备的测试 UR。 |
-| `story.unlinkStory`、`requirement.unlinkStory` | 仅解除已存在且两端都有维护权限的同产品一条边。UR↔SR 目前只有清理候选 `POST v2/requirement/unlinkStory?storyID={ur}&linkedStoryID={sr}&confirm=yes`，SR↔SR 原生请求待核定。以两端显式关系字段和关系详情回读匹配预览结果，任一端读缺或其他边变化不确认。 |
-| `task.create.subtask` | `POST v2/task/batchCreate`，校验新增 ID 和父、需求、执行、指派及日期；不能使用已验证的单级创建代替。 |
-| `task.edit`、`task.assign` | `PUT v1/tasks/{id}`、`POST v2/task/assignTo`；回读计划字段和单一负责人。移动迭代需另行确认目标执行归属和团队。 |
-| `task.start/pause/restart/cancel/activate` | `POST v2/task/{action}`，仅检查原生流转，不填写真实时间或工时。 |
+| `story.unlinkStory`、`requirement.unlinkStory` | 仅解除已存在且两端都有维护权限的同产品一条边。源码确认原生移除候选为 `POST v2/story/linkStory?storyID={sr}&type=remove&linkedStoryID={sr2}` 和 `POST v2/requirement/linkStory?storyID={ur}&type=remove&linkedStoryID={sr}`。以两端显式关系字段和关系详情回读匹配预览结果，任一端读缺或其他边变化不确认。 |
+| `task.create.subtask` | `POST v2/task/batchCreate`，提交单层叶子列 `level:[0]`、`isParent:[0]`，从详情和执行列表验证恰好新增一条。 |
+| `task.edit`、`task.assign` | `PUT v1/tasks/{id}`、`POST v2/task/assignTo?executionID={execution}&taskID={id}`。回读计划字段和单一负责人，改派对象须属于该执行团队。 |
+| `task.start`、`task.restart` | `POST v1/tasks/{id}/start`、`POST v1/tasks/{id}/restart`。实际开始来自本人确认或原生回读，已耗与正数剩余须与当前任务一致。 |
+| `task.pause/cancel/activate` | `POST v2/task/{action}?taskID={id}`。检查原生状态及事实字段，激活传入恢复状态、已读回的正数剩余及指定负责人。 |
 | `task.comment` | `POST v2/action/comment?objectType=task`，需读到对应评论动作。 |
-| `task.recordEffort` | `POST v2/task/recordEstimate` 候选，验证日期、人员、消耗、剩余的明细回读；通用探查命令因无人工事实输入返回 `not_executed`。 |
+| `task.recordEffort` | `POST v1/tasks/{id}/estimate` 接收日期、消耗、正数剩余、工作内容的单行列式表单。相同路径的 `GET` 返回 `effort` 明细。 |
+| `task.finish` | 专项人工 `POST v1/tasks/{id}/finish` 接收实际开始、实际完成与本次耗时，回读完成状态与新增工时。 |
 
-未决：真实 `story.change/review` 状态归约、审核结论字段/拒绝后的关闭语义、`task.start` 可能的必填项、`task.activate` 的恢复状态和工时明细结构，须再从授权的 #29 脱敏回读核定。现有约束避免以候选写法代填或误报已验证。
+正式变更的原生表单与“暂不提交”分支来自固定的 22.6 源码。当前版本缺少合法审核人配置时，专项跳过正式变更。实际实例的变更状态、版本及审核拒绝后的关闭语义仍待核定。 [原生保存选项](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/js/common.ui.js#L1-L16) · [原生变更验证](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/zen.php#L1364-L1411) · [变更及关联写入行为](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/model.php#L817-L870)
+
+任务路由及表单依据固定版本 22.6 原厂源码，实际实例的权限、动作响应及脱敏回读仍需通过获准的 #29 专项取证。[22.6 API 路由](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/config/apiv1.php#L96-L109)

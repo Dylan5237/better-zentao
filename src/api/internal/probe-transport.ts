@@ -1,17 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Clock } from "../../core/clock.ts";
-import { civilDate } from "../../core/calendar.ts";
+import {
+  civilDate,
+  formatLocalDate,
+  parseZentaoDateTime,
+} from "../../core/calendar.ts";
 import {
   PROBE_APPROVAL_MAX_TTL_MS,
   PROBE_PRODUCT_ID,
   probeSettings,
   resolveZentaoTimeout,
 } from "../../core/config.ts";
-import { zId } from "../../core/dto/common.ts";
+import { zBool, zId, zNullableId } from "../../core/dto/common.ts";
+import { taskEffortColumns } from "../../core/dto/task-write.ts";
+import type { StoryDetail } from "../../core/dto/story.ts";
+import type { Task } from "../../core/dto/task.ts";
+import type { TaskDetail } from "../../core/dto/task.ts";
 import { BztError } from "../../core/errors.ts";
 import { withInstanceWriteLock } from "../../core/http-policy.ts";
 import type { ZentaoReadClient } from "../client.ts";
+import { getStoryChangeForm, prepareStoryChangeBody } from "../story-change.ts";
+import { getTaskExecutionTeam } from "../task-write.ts";
+import { getTaskEfforts, listExecutionTasks } from "../task.ts";
 import { assertNoBusinessError } from "./business-error.ts";
 import {
   assertProbeStoryOwnership,
@@ -22,7 +33,7 @@ import {
   probeDenied,
   readProbeExecutions,
   readProbeExecutionStories,
-  readProbeStoryLinks,
+  readProbeRelationSet,
   readProbeTask,
 } from "./probe-scope.ts";
 import type { ProbeStoryIdentity, VerifiedOwnership } from "./probe-scope.ts";
@@ -33,6 +44,15 @@ import {
   type LifecycleProbeRequest,
 } from "./probe-lifecycle.ts";
 import { getReadClient } from "./read-client.ts";
+import { pageSchema } from "./read-page.ts";
+import {
+  prepareProbeStoryReview,
+  readProbeStoryPair,
+  readProbeStorySubmission,
+  storyPairBaseline,
+  unlinkStoryRequest,
+  type StoryPairBaseline,
+} from "./probe-story-actions.ts";
 
 const draftPath = "/api.php/v2/stories?productID=" + PROBE_PRODUCT_ID;
 const productId = z.literal(PROBE_PRODUCT_ID);
@@ -94,6 +114,11 @@ const editBody = z
   })
   .refine((body) => Object.values(body).some((value) => value !== undefined));
 const linkBody = z.strictObject({ stories: z.tuple([id]) });
+const relationKey = z.string().regex(/^(?:story|requirement|epic):[1-9]\d*$/u);
+const linkBaseline = z.strictObject({
+  forward: z.array(relationKey),
+  reverse: z.array(relationKey),
+});
 const taskFields = {
   module: id,
   story: id,
@@ -101,6 +126,7 @@ const taskFields = {
   type: z.literal("devel"),
   assignedTo: requiredText,
   pri: z.int().min(1).max(4),
+  estimate: z.number().nonnegative().optional(),
   estStarted: civilDate,
   deadline: civilDate,
   desc: requiredText.refine(
@@ -110,6 +136,12 @@ const taskFields = {
   ),
 };
 const taskBody = z.strictObject({ execution: id, ...taskFields });
+const completionTaskBody = taskBody.extend({
+  type: z.literal("test"),
+  desc: requiredText.regex(
+    /<p[^>]*>\s*\[bzt:stage=(?:test|acceptance)\]\s*<\/p\s*>$/u,
+  ),
+});
 const childBody = z.strictObject({
   module: z.tuple([taskFields.module]),
   story: z.tuple([taskFields.story]),
@@ -120,6 +152,30 @@ const childBody = z.strictObject({
   estStarted: z.tuple([taskFields.estStarted]),
   deadline: z.tuple([taskFields.deadline]),
   desc: z.tuple([taskFields.desc]),
+  estimate: z.tuple([z.number().nonnegative()]),
+  level: z.tuple([z.literal(0)]),
+  isParent: z.tuple([z.literal(0)]),
+});
+const taskCloseIdentity = z.strictObject({
+  name: requiredText,
+  alternateName: requiredText.optional(),
+  openedBy: requiredText,
+  story: id,
+  parent: z.union([id, z.null()]),
+  execution: z.literal(ISSUE_12_PROBE_SCOPE.execution),
+  project: z.literal(ISSUE_12_PROBE_SCOPE.project),
+  module: z.literal(ISSUE_12_PROBE_SCOPE.module),
+  status: z.enum(["wait", "doing", "pause", "cancel", "done"]),
+  children: z
+    .array(
+      z.strictObject({
+        id,
+        name: requiredText,
+        alternateName: requiredText.optional(),
+        openedBy: requiredText,
+      }),
+    )
+    .max(6),
 });
 const extendedRequests = [
   z.strictObject({
@@ -132,12 +188,15 @@ const extendedRequests = [
     action: z.literal("story.linkStory"),
     ...storyRef,
     body: linkBody,
+    baseline: storyPairBaseline.optional(),
   }),
+  unlinkStoryRequest,
   z.strictObject({
     action: z.literal("requirement.linkStory"),
     productId,
     id: z.literal(ISSUE_12_PROBE_SCOPE.requirement),
     body: linkBody,
+    baseline: linkBaseline,
   }),
   z.strictObject({
     action: z.literal("requirement.unlinkStory"),
@@ -152,6 +211,12 @@ const extendedRequests = [
     body: taskBody,
   }),
   z.strictObject({
+    action: z.literal("task.create"),
+    ...storyRef,
+    phase: z.enum(["test", "acceptance"]),
+    body: completionTaskBody,
+  }),
+  z.strictObject({
     action: z.enum(["task.create", "task.create.subtask"]),
     ...storyRef,
     candidate: z.literal("batch"),
@@ -163,6 +228,7 @@ const extendedRequests = [
     ...storyRef,
     candidate: z.enum(["cancel", "v2"]).optional(),
     body: z.strictObject({ comment }),
+    identity: taskCloseIdentity.optional(),
   }),
 ] as const;
 export type ExtendedProbeRequest = z.input<(typeof extendedRequests)[number]>;
@@ -178,6 +244,11 @@ const writeRequest = z.union([
     action: z.literal("story.close"),
     ...storyRef,
     body: z.strictObject({ closedReason: z.literal("cancel"), comment }),
+  }),
+  z.strictObject({
+    action: z.literal("story.close.done"),
+    ...storyRef,
+    body: z.strictObject({ closedReason: z.literal("done") }),
   }),
   z.strictObject({
     action: z.literal("story.comment"),
@@ -240,6 +311,12 @@ function routeFor(request: ProbeRequest): ProbeRoute {
   }
   const { id } = request;
   switch (request.action) {
+    case "story.close.done":
+      return postRoute(
+        `/api.php/v1/stories/${id}/close`,
+        "/api.php/v1/stories/{id}/close",
+        id,
+      );
     case "story.linkExecution":
       return request.candidate === "v2"
         ? postRoute(
@@ -257,10 +334,19 @@ function routeFor(request: ProbeRequest): ProbeRoute {
       const path = `/api.php/v2/${request.action.split(".")[0]}/linkStory`;
       return postRoute(`${path}?storyID=${id}`, path, id);
     }
-    case "requirement.unlinkStory": {
-      const path = "/api.php/v2/requirement/unlinkStory";
+    case "story.unlinkStory": {
+      const path = "/api.php/v2/story/linkStory";
       return postRoute(
-        `${path}?storyID=${id}&linkedStoryID=${request.linkedStoryId}&confirm=yes`,
+        `${path}?storyID=${id}&type=remove&linkedStoryID=${request.linkedStoryId}`,
+        path,
+        id,
+      );
+    }
+    case "requirement.unlinkStory": {
+      // ZenTao 22.6 requirement::linkStory delegates the remove branch to story::linkStory.
+      const path = "/api.php/v2/requirement/linkStory";
+      return postRoute(
+        `${path}?storyID=${id}&type=remove&linkedStoryID=${request.linkedStoryId}`,
         path,
         id,
       );
@@ -333,6 +419,11 @@ export function getProbeWriteRoute(input: unknown): string {
 interface ProbePreflight {
   isPlanOpen(instance: string, planId: number): boolean;
   isAssigneeActive(instance: string, account: string): boolean;
+  isStoryDoneEligible?(story: StoryDetail): Promise<boolean>;
+  canCreateCompletionStage?(
+    phase: "test" | "acceptance",
+    story: StoryDetail,
+  ): boolean;
 }
 
 interface ProbeWriteContext {
@@ -346,6 +437,7 @@ interface ProbeWriteContext {
   readonly client?: ZentaoReadClient;
   readonly issue12?: boolean;
   readonly allowIssue12Requirement?: boolean;
+  readonly issue12Reviewer?: string | undefined;
 }
 
 interface ProbeSender {
@@ -368,6 +460,7 @@ const approvals = new WeakMap<
     route: string;
     action: ProbeRequest["action"];
     bodyHash: string;
+    preflightProof?: string;
     expiresAt: number;
   }
 >();
@@ -386,6 +479,8 @@ const receipts = new WeakMap<
     };
     nextStoryTitle?: { id: number; title: string };
     nextTaskName?: { id: number; name: string };
+    linkedRequirementStory?: number;
+    linkedIssueStory?: boolean;
     sessionToken: string;
   }
 >();
@@ -400,10 +495,62 @@ const currentProbeTasks = new WeakMap<
     NonNullable<NonNullable<ReturnType<typeof receipts.get>>["taskIdentity"]>
   >
 >();
+interface RequirementLinkAttempt {
+  readonly baseline: z.output<typeof linkBaseline>;
+  accepted: boolean;
+  unlinkAttempted: boolean;
+}
 const attemptedRequirementLinks = new WeakMap<
   ZentaoReadClient,
-  Map<number, "link" | "unlink">
+  Map<number, RequirementLinkAttempt>
 >();
+
+function exactLinks(
+  actual: readonly string[],
+  expected: readonly string[],
+): boolean {
+  return (
+    actual.length === expected.length &&
+    actual.every((id) => expected.includes(id))
+  );
+}
+
+interface IssueStoryLinkAttempt {
+  readonly id: number;
+  readonly peer: number;
+  readonly baseline: StoryPairBaseline;
+  accepted: boolean;
+  unlinkAttempted: boolean;
+}
+const attemptedIssueStoryLinks = new WeakMap<
+  ZentaoReadClient,
+  IssueStoryLinkAttempt
+>();
+const attemptedStorySubmissions = new WeakSet<ZentaoReadClient>();
+
+function exactStoryPair(
+  actual: StoryPairBaseline,
+  expected: StoryPairBaseline,
+): boolean {
+  return (["forward", "reverse"] as const).every(
+    (side) =>
+      actual[side].length === expected[side].length &&
+      actual[side].every((link) => expected[side].includes(link)),
+  );
+}
+
+function encodePreflightProof(request: ProbeRequest): string | undefined {
+  if (request.action === "story.change") return JSON.stringify(request.basis);
+  if (
+    request.action === "requirement.linkStory" ||
+    (request.action === "story.linkStory" && request.baseline !== undefined)
+  )
+    return JSON.stringify(request.baseline);
+  if (request.action === "task.close" && request.identity)
+    return JSON.stringify(request.identity);
+  if (request.action === "task.create" && "phase" in request)
+    return request.phase;
+}
 const unknownWrite = Object.freeze({
   status: "unknown",
   retryable: false,
@@ -421,7 +568,16 @@ function ensureApprovalLifetime(expiresAt: number, now: number): void {
   }
 }
 
-function encodeBody(body: ProbeRequest["body"]): string {
+function encodeBody(request: ProbeRequest): string {
+  const { action } = request;
+  const body =
+    action === "task.recordEffort"
+      ? taskEffortColumns(request.body)
+      : action === "task.pause" ||
+          action === "task.cancel" ||
+          action === "task.close"
+        ? { ...request.body, comment: "" }
+        : request.body;
   // 配方只有一层对象及定长数组。数组保留顺序，对象键按字典序写入。
   return JSON.stringify(body, Object.keys(body).sort());
 }
@@ -453,7 +609,8 @@ export function createProbeWriteApproval(
     baseUrl: baseUrl.href,
     route: confirmed.route,
     action: request.action,
-    bodyHash: hashBody(encodeBody(request.body)),
+    bodyHash: hashBody(encodeBody(request)),
+    preflightProof: encodePreflightProof(request),
     expiresAt: confirmed.expiresAt,
   });
   return approval;
@@ -496,6 +653,13 @@ async function assertIdPreflight(
     await assertLifecyclePreflight(options, client, baseUrl, request);
     return;
   }
+  if (request.action === "story.close.done") {
+    if (!client || !options.issue12) throw probeDenied();
+    const current = await assertRunStory(client, baseUrl, request.id, true);
+    if ((await options.preflight?.isStoryDoneEligible?.(current)) !== true)
+      throw probeDenied();
+    return;
+  }
   if (
     request.action === "requirement.linkStory" ||
     request.action === "requirement.unlinkStory"
@@ -510,23 +674,29 @@ async function assertIdPreflight(
     const linking = request.action === "requirement.linkStory";
     const sr = linking ? request.body.stories[0] : request.linkedStoryId;
     await assertRunStory(client, baseUrl, sr, true);
-    const forward = await readProbeStoryLinks(
+    const forward = await readProbeRelationSet(
       client,
       request.id,
       "requirement",
     );
-    const reverse = await readProbeStoryLinks(
-      client,
-      sr,
-      "story",
-      "requirement",
-    );
-    const present = forward.includes(sr) || reverse.includes(request.id);
+    const reverse = await readProbeRelationSet(client, sr, "story");
+    const toStory = `story:${sr}`;
+    const toRequirement = `requirement:${request.id}`;
     const attempt = attemptedRequirementLinks.get(client)?.get(sr);
-    if (
-      linking
-        ? present || attempt !== undefined
-        : !present || attempt !== "link"
+    if (linking) {
+      if (
+        attempt ||
+        forward.includes(toStory) ||
+        reverse.includes(toRequirement) ||
+        !exactLinks(forward, request.baseline.forward) ||
+        !exactLinks(reverse, request.baseline.reverse)
+      )
+        throw probeDenied();
+    } else if (
+      !attempt?.accepted ||
+      attempt.unlinkAttempted ||
+      !exactLinks(forward, [...attempt.baseline.forward, toStory]) ||
+      !exactLinks(reverse, [...attempt.baseline.reverse, toRequirement])
     )
       throw probeDenied();
     return;
@@ -542,17 +712,50 @@ async function assertIdPreflight(
     await assertExecutionPreflight(options, client, baseUrl, request);
     return;
   }
-  if (request.action === "story.linkStory") {
+  if (
+    request.action === "story.linkStory" ||
+    request.action === "story.unlinkStory"
+  ) {
     if (!client || getReadClient(client).baseUrl !== baseUrl.href)
       throw probeDenied();
-    if (request.id === request.body.stories[0]) throw probeDenied();
-    await assertRunStory(
-      client,
-      baseUrl,
-      request.body.stories[0],
-      options.issue12,
-    );
-    await assertRunStory(client, baseUrl, request.id, options.issue12);
+    const linking = request.action === "story.linkStory";
+    const peer = linking ? request.body.stories[0] : request.linkedStoryId;
+    if (request.id === peer) throw probeDenied();
+    const [other, story] = await Promise.all([
+      assertRunStory(client, baseUrl, peer, options.issue12),
+      assertRunStory(client, baseUrl, request.id, options.issue12),
+    ]);
+    if (
+      options.issue12 &&
+      (other.status === "closed" || story.status === "closed")
+    )
+      throw probeDenied();
+    if (linking && !options.issue12 && request.baseline === undefined) return;
+    if (!options.issue12) throw probeDenied();
+    const current = await readProbeStoryPair(client, request.id, peer);
+    const attempt = attemptedIssueStoryLinks.get(client);
+    if (linking) {
+      if (
+        attempt ||
+        !request.baseline ||
+        !exactStoryPair(current, request.baseline) ||
+        [...current.forward, ...current.reverse].some(
+          (link) =>
+            link.endsWith(":" + request.id) || link.endsWith(":" + peer),
+        )
+      )
+        throw probeDenied();
+    } else if (
+      !attempt?.accepted ||
+      attempt.unlinkAttempted ||
+      attempt.id !== request.id ||
+      attempt.peer !== peer ||
+      !exactStoryPair(current, {
+        forward: [...attempt.baseline.forward, "story:" + peer],
+        reverse: [...attempt.baseline.reverse, "story:" + request.id],
+      })
+    )
+      throw probeDenied();
     return;
   }
   let expected: ProbeStoryIdentity | undefined;
@@ -609,7 +812,7 @@ async function assertRunTask(
 ) {
   const expected = currentProbeTasks.get(client)?.get(id);
   if (!expected) throw probeDenied();
-  const task = await readProbeTask(client, id);
+  const task = await readProbeTask(client, id, true);
   const scope = await readProbeExecutions(client, issue12);
   if (
     task.name !== expected.name ||
@@ -629,6 +832,305 @@ async function assertRunTask(
   return task;
 }
 
+function isSingleLeaf(task: TaskDetail) {
+  const expectedPath =
+    task.parent === null ? `,${task.id},` : `,${task.parent},${task.id},`;
+  return (
+    !task.isParent &&
+    !task.children.length &&
+    !task.team.length &&
+    task.mode === null &&
+    task.fromBug === null &&
+    task.path === expectedPath
+  );
+}
+
+async function readTaskChildren(client: ZentaoReadClient, task: TaskDetail) {
+  const list = await listExecutionTasks(client, task.execution);
+  const active = list.items.filter(({ deleted }) => !deleted);
+  if (
+    list.truncated ||
+    !active.some(
+      (row) =>
+        row.id === task.id &&
+        row.parent === task.parent &&
+        row.execution === task.execution &&
+        row.story === task.story,
+    )
+  )
+    throw probeDenied();
+  return active.filter(({ parent }) => parent === task.id);
+}
+
+async function assertRunLeaf(
+  client: ZentaoReadClient,
+  baseUrl: URL,
+  task: TaskDetail,
+  issue12?: boolean,
+) {
+  if (!isSingleLeaf(task) || (await readTaskChildren(client, task)).length)
+    throw probeDenied();
+  if (task.parent === null) return;
+  const parent = await assertRunTask(client, baseUrl, task.parent, issue12);
+  const children = await readTaskChildren(client, parent);
+  if (
+    !parent.isParent ||
+    parent.parent !== null ||
+    parent.story !== task.story ||
+    parent.execution !== task.execution ||
+    parent.team.length ||
+    parent.mode !== null ||
+    parent.fromBug !== null ||
+    parent.path !== `,${parent.id},` ||
+    children.length !== 1 ||
+    children[0]?.id !== task.id ||
+    parent.children.length !== 1 ||
+    parent.children[0]?.id !== task.id
+  )
+    throw probeDenied();
+}
+
+const taskScopeStatus = {
+  id: zId,
+  status: z.string(),
+  deleted: zBool.optional(),
+};
+const leafExecution = z.object({
+  ...taskScopeStatus,
+  project: zId,
+  path: z.string().optional(),
+});
+const projectStatus = z.object({
+  project: z.object({
+    ...taskScopeStatus,
+    parent: zNullableId,
+    path: z.string().optional(),
+  }),
+});
+const programStatus = z.object({ ...taskScopeStatus, parent: zNullableId });
+
+async function assertTaskStatsScope(
+  client: ZentaoReadClient,
+  task: Pick<TaskDetail, "project" | "execution">,
+) {
+  const deny = (message: string) =>
+    new BztError("PERMISSION_DENIED", message, {
+      probeGuard: "taskStatsScope",
+    });
+  const { http } = getReadClient(client);
+  const { project, execution } = task;
+  if (project == null)
+    throw deny("缺少可信的任务所属项目，已跳过可能重算统计的动作。");
+  // Native refreshProjectStats recalculates every execution and each node on its path.
+  const [catalog, detail] = await Promise.all([
+    http
+      .read(
+        {
+          pathTemplate: "/api.php/v1/projects/{id}/executions",
+          params: { id: project },
+          query: { status: "all", limit: 2, page: 1 },
+        },
+        pageSchema("executions", leafExecution),
+      )
+      .catch(() => undefined),
+    http
+      .read(
+        {
+          pathTemplate: "/api.php/v1/executions/{id}",
+          params: { id: execution },
+        },
+        leafExecution,
+      )
+      .catch(() => undefined),
+  ]);
+  if (!catalog || catalog.total !== catalog.items.length)
+    throw deny("缺少完整的项目执行目录，已跳过可能重算统计的动作。");
+  const active = catalog.items.filter(({ deleted }) => !deleted);
+  if (active.some((row) => row.id !== execution || row.project !== project))
+    throw deny("项目含本轮未批准的执行，已跳过可能重算其统计的动作。");
+  if (
+    active.length !== 1 ||
+    detail?.id !== execution ||
+    detail.project !== project ||
+    detail.deleted ||
+    !detail.path ||
+    !/^(?:,[1-9]\d*)+,$/u.test(detail.path) ||
+    !detail.path.endsWith(`,${execution},`)
+  )
+    throw deny("缺少可信的原生执行统计路径，已跳过可能重算统计的动作。");
+  if (
+    detail.path !== `,${execution},` &&
+    detail.path !== `,${project},${execution},`
+  )
+    throw deny(
+      "原生执行统计路径包含本轮未批准的上级，已跳过可能重算其统计的动作。",
+    );
+}
+
+async function assertTaskParentsAlreadyStarted(
+  client: ZentaoReadClient,
+  task: Pick<TaskDetail, "project" | "execution">,
+) {
+  const { http } = getReadClient(client);
+  const execution = await http.read(
+    {
+      pathTemplate: "/api.php/v1/executions/{id}",
+      params: { id: task.execution },
+    },
+    leafExecution,
+  );
+  if (
+    execution.id !== task.execution ||
+    execution.project !== task.project ||
+    execution.status !== "doing" ||
+    execution.deleted
+  )
+    throw probeDenied();
+  const { project } = await http.read(
+    {
+      pathTemplate: "/api.php/v2/project/view",
+      query: { projectID: execution.project },
+    },
+    projectStatus,
+  );
+  if (
+    project.id !== execution.project ||
+    project.status !== "doing" ||
+    project.deleted
+  )
+    throw probeDenied();
+  if (project.parent === null) return;
+  // syncProgramStatus consumes the DB path, so verify that exact ancestry and every status.
+  if (!project.path || !/^(?:,[1-9]\d*)+,$/u.test(project.path))
+    throw probeDenied();
+  const path = project.path.slice(1, -1).split(",").map(Number);
+  if (
+    path.length > 16 ||
+    new Set(path).size !== path.length ||
+    path.pop() !== project.id ||
+    path.at(-1) !== project.parent
+  )
+    throw probeDenied();
+  for (const [position, id] of path.entries()) {
+    const program = await http.read(
+      {
+        pathTemplate: "/api.php/v1/programs/{id}",
+        params: { id },
+      },
+      programStatus,
+    );
+    if (
+      program.id !== id ||
+      program.parent !== (path[position - 1] ?? null) ||
+      !["doing", "suspended", "closed", "done"].includes(program.status) ||
+      program.deleted
+    )
+      throw probeDenied();
+  }
+}
+
+export async function assertProbeCompletionScope(client: ZentaoReadClient) {
+  await assertTaskParentsAlreadyStarted(client, ISSUE_12_PROBE_SCOPE);
+  await assertTaskStatsScope(client, ISSUE_12_PROBE_SCOPE);
+}
+
+async function assertTaskActionFacts(
+  options: ProbeWriteContext,
+  client: ZentaoReadClient,
+  task: TaskDetail,
+  request: LifecycleProbeRequest,
+) {
+  const { action } = request;
+  if (action === "task.edit") {
+    if (
+      !["wait", "doing", "pause"].includes(task.status) ||
+      (task.status === "wait" && task.consumed !== 0)
+    )
+      throw probeDenied();
+    if (
+      request.body.estimate !== task.estimate ||
+      (task.status === "wait" &&
+        request.body.estimate > 0 &&
+        task.left !== request.body.estimate)
+    )
+      await assertTaskStatsScope(client, task);
+    if (task.status === "doing")
+      await assertTaskParentsAlreadyStarted(client, task);
+    return;
+  }
+  if (action === "task.activate") {
+    const { body } = request;
+    if (
+      task.left !== body.left ||
+      body.assignedTo !== getReadClient(client).account ||
+      (body.status === "doing" && task.realStarted == null) ||
+      body.status !==
+        (task.realStarted == null && task.status === "cancel"
+          ? "wait"
+          : "doing")
+    )
+      throw probeDenied();
+    return;
+  }
+  if (
+    action !== "task.start" &&
+    action !== "task.restart" &&
+    action !== "task.recordEffort" &&
+    action !== "task.finish"
+  )
+    return;
+  const { account, timezone } = getReadClient(client);
+  if (
+    task.assignedTo !== account ||
+    task.consumed === null ||
+    task.left == null ||
+    task.left <= 0
+  )
+    throw probeDenied();
+  const now = options.clock();
+  if (action === "task.start" || action === "task.restart") {
+    const { body } = request;
+    const began = parseZentaoDateTime(body.realStarted, timezone);
+    if (
+      began == null ||
+      began > now ||
+      body.assignedTo !== task.assignedTo ||
+      body.consumed !== task.consumed ||
+      body.left !== task.left ||
+      (action === "task.restart"
+        ? began !== task.realStarted
+        : task.realStarted != null && began !== task.realStarted)
+    )
+      throw probeDenied();
+  } else {
+    if (task.realStarted == null || task.realStarted > now) throw probeDenied();
+    if (action === "task.recordEffort") {
+      const { date } = request.body;
+      const entries = await getTaskEfforts(client, task.id);
+      if (
+        date < formatLocalDate(task.realStarted, timezone) ||
+        date > formatLocalDate(now, timezone) ||
+        entries.some((row) => row.date > date)
+      )
+        throw probeDenied();
+    } else {
+      const { body } = request;
+      const began = parseZentaoDateTime(body.realStarted, timezone);
+      const ended = parseZentaoDateTime(body.finishedDate, timezone);
+      if (
+        began !== task.realStarted ||
+        ended == null ||
+        ended > now ||
+        task.consumed + body.currentConsumed <= 0
+      )
+        throw probeDenied();
+    }
+  }
+  await assertTaskParentsAlreadyStarted(client, task);
+  if (action === "task.recordEffort" || action === "task.finish")
+    await assertTaskStatsScope(client, task);
+}
+
 async function assertLifecyclePreflight(
   options: ProbeWriteContext,
   client: ZentaoReadClient,
@@ -639,16 +1141,92 @@ async function assertLifecyclePreflight(
   if (
     action === "story.edit.fields" ||
     action === "story.change" ||
+    action === "story.submitReview" ||
     action === "story.review" ||
     action === "story.reopen"
   ) {
     const story = await assertRunStory(client, baseUrl, id, options.issue12);
-    if (
-      action === "story.review" &&
-      (!options.issue12 ||
-        !["draft", "reviewing", "changing"].includes(story.status))
-    )
-      throw probeDenied();
+    if (action === "story.change") {
+      const form = await getStoryChangeForm(client, id);
+      if (
+        story.module === null ||
+        story.module === undefined ||
+        story.version !== request.basis.version ||
+        story.lastEditedDate !== request.basis.editedAt ||
+        request.body.reviewer.some(
+          (reviewer) =>
+            (reviewer !== getReadClient(client).account &&
+              reviewer !== options.issue12Reviewer) ||
+            !options.preflight?.isAssigneeActive(baseUrl.href, reviewer),
+        )
+      )
+        throw probeDenied();
+      const body = prepareStoryChangeBody(
+        form,
+        { id, product: PROBE_PRODUCT_ID, module: story.module },
+        request.basis,
+        request.body,
+      );
+      if (encodeBody({ ...request, body }) !== encodeBody(request))
+        throw probeDenied();
+    }
+    if (action === "story.submitReview") {
+      const [reviewer] = request.body.reviewer;
+      if (
+        !options.issue12 ||
+        story.status !== "draft" ||
+        attemptedStorySubmissions.has(client) ||
+        (reviewer !== getReadClient(client).account &&
+          reviewer !== options.issue12Reviewer) ||
+        !options.preflight?.isAssigneeActive(baseUrl.href, reviewer)
+      )
+        throw probeDenied();
+      const form = await readProbeStorySubmission(client, id, reviewer);
+      if (form.status !== "draft" || !form.reviewerAllowed) throw probeDenied();
+    }
+    if (action === "story.review") {
+      if (
+        !options.issue12 ||
+        story.status !== "reviewing" ||
+        story.version !== 1
+      )
+        throw probeDenied();
+      const account = getReadClient(client).account;
+      const form = await readProbeStorySubmission(client, id);
+      const submitted = form.actions.reduce(
+        (max, entry) =>
+          entry.actor === account &&
+          entry.action.toLowerCase() === "submitreview" &&
+          entry.history?.some(
+            ({ field, old, new: next }) =>
+              field === "status" && old === "draft" && next === "reviewing",
+          )
+            ? Math.max(max, entry.id)
+            : max,
+        0,
+      );
+      if (
+        form.status !== "reviewing" ||
+        form.currentReviewers.length !== 1 ||
+        form.currentReviewers[0] !== account ||
+        submitted === 0 ||
+        form.actions.some(
+          ({ action, actor, id }) =>
+            id > submitted &&
+            actor === account &&
+            action.toLowerCase() === "reviewed",
+        )
+      )
+        throw probeDenied();
+      const body = await prepareProbeStoryReview(
+        client,
+        id,
+        request.body.result,
+        request.body.comment,
+      );
+      if (encodeBody({ ...request, body }) !== encodeBody(request))
+        throw probeDenied();
+    }
     if (
       action === "story.edit.fields" &&
       request.body.module !== undefined &&
@@ -678,11 +1256,12 @@ async function assertLifecyclePreflight(
     const allowed = from[action];
     if (allowed && !allowed.includes(task.status)) throw probeDenied();
   }
+  if (action === "task.start" && !options.issue12) throw probeDenied();
   if (action === "task.finish" && (!options.issue12 || task.status !== "doing"))
     throw probeDenied();
   if (
     action === "task.recordEffort" &&
-    (!options.issue12 || !["doing", "pause"].includes(task.status))
+    (!options.issue12 || task.status !== "doing")
   )
     throw probeDenied();
   if (action === "task.edit") {
@@ -715,10 +1294,34 @@ async function assertLifecyclePreflight(
   }
   if (
     action === "task.assign" &&
-    options.preflight?.isAssigneeActive(
-      baseUrl.href,
-      request.body.assignedTo,
-    ) !== true
+    (request.executionId !== task.execution ||
+      !["wait", "doing", "pause"].includes(task.status) ||
+      options.preflight?.isAssigneeActive(
+        baseUrl.href,
+        request.body.assignedTo,
+      ) !== true ||
+      !(await getTaskExecutionTeam(client, task.execution)).includes(
+        request.body.assignedTo,
+      ))
+  )
+    throw probeDenied();
+  await assertTaskActionFacts(options, client, task, request);
+  await assertRunLeaf(client, baseUrl, task, options.issue12);
+  const latest = await readProbeTask(client, id, true);
+  if (
+    !isSingleLeaf(latest) ||
+    latest.name !== task.name ||
+    latest.parent !== task.parent ||
+    latest.story !== task.story ||
+    latest.project !== task.project ||
+    latest.execution !== task.execution ||
+    latest.module !== task.module ||
+    latest.openedBy !== task.openedBy ||
+    latest.assignedTo !== task.assignedTo ||
+    latest.status !== task.status ||
+    latest.realStarted !== task.realStarted ||
+    latest.consumed !== task.consumed ||
+    latest.left !== task.left
   )
     throw probeDenied();
 }
@@ -738,6 +1341,105 @@ async function assertExecutionPreflight(
     }
   >,
 ): Promise<void> {
+  if (request.action === "task.close" && options.issue12) {
+    const { identity, candidate } = request;
+    if (!identity || (candidate !== "cancel" && candidate !== "v2"))
+      throw probeDenied();
+    if (
+      candidate === "cancel"
+        ? !["wait", "doing", "pause"].includes(identity.status)
+        : !["cancel", "done"].includes(identity.status)
+    )
+      throw probeDenied();
+    const { executions } = await readProbeExecutions(client, true);
+    if (
+      !executions.some(
+        ({ id, project }) =>
+          id === identity.execution && project === identity.project,
+      )
+    )
+      throw probeDenied();
+    await assertRunStory(client, baseUrl, identity.story, true);
+    const registered = new Map(
+      identity.children.map((child) => [child.id, child]),
+    );
+    if (
+      registered.size !== identity.children.length ||
+      (identity.parent !== null && registered.size !== 0)
+    )
+      throw probeDenied();
+    const matchesChild = (
+      child: Pick<
+        Task,
+        | "id"
+        | "name"
+        | "openedBy"
+        | "status"
+        | "isParent"
+        | "deleted"
+        | "parent"
+        | "story"
+        | "execution"
+        | "module"
+        | "project"
+        | "product"
+      >,
+    ) => {
+      const expected = registered.get(child.id);
+      return (
+        expected !== undefined &&
+        !child.deleted &&
+        !child.isParent &&
+        child.status === "closed" &&
+        child.parent === request.id &&
+        child.story === identity.story &&
+        child.execution === identity.execution &&
+        child.module === identity.module &&
+        (child.project == null || child.project === identity.project) &&
+        (child.product == null || child.product === PROBE_PRODUCT_ID) &&
+        child.openedBy === expected.openedBy &&
+        (child.name === expected.name || child.name === expected.alternateName)
+      );
+    };
+    const onlyRegisteredChildren = (children: readonly Task[]) =>
+      children.length === registered.size &&
+      new Set(children.map(({ id }) => id)).size === children.length &&
+      children.every(matchesChild);
+    const page = await listExecutionTasks(client, identity.execution);
+    const active = page.items.filter((task) => !task.deleted);
+    if (
+      page.truncated ||
+      !active.some(({ id }) => id === request.id) ||
+      !onlyRegisteredChildren(
+        active.filter(({ parent }) => parent === request.id),
+      ) ||
+      active.some(({ parent }) => parent != null && registered.has(parent))
+    )
+      throw probeDenied();
+    for (const id of registered.keys()) {
+      const child = await readProbeTask(client, id, true);
+      if (!matchesChild(child) || child.children.some((task) => !task.deleted))
+        throw probeDenied();
+    }
+    // 在所有其他归属检查之后重读任务，避免回读取消与关闭发送之间改挂对象。
+    const latest = await readProbeTask(client, request.id, true);
+    if (
+      latest.story !== identity.story ||
+      latest.parent !== identity.parent ||
+      latest.execution !== identity.execution ||
+      latest.module !== identity.module ||
+      (latest.project != null && latest.project !== identity.project) ||
+      latest.openedBy !== identity.openedBy ||
+      latest.status !== identity.status ||
+      latest.isParent !== registered.size > 0 ||
+      !onlyRegisteredChildren(
+        latest.children.filter((task) => !task.deleted),
+      ) ||
+      (latest.name !== identity.name && latest.name !== identity.alternateName)
+    )
+      throw probeDenied();
+    return;
+  }
   const task =
     request.action === "task.close"
       ? await readProbeTask(client, request.id)
@@ -787,30 +1489,65 @@ async function assertExecutionPreflight(
       options.preflight?.isAssigneeActive(baseUrl.href, assignee) !== true
     )
       throw probeDenied();
-    await assertRunStory(client, baseUrl, story, options.issue12);
+    const subject = await assertRunStory(
+      client,
+      baseUrl,
+      story,
+      options.issue12,
+    );
     if (
       !(await readProbeExecutionStories(client, execution.id)).some(
         ({ id }) => id === story,
       )
     )
       throw probeDenied();
+    if (request.action === "task.create" && "phase" in request) {
+      if (
+        !options.issue12 ||
+        !request.body.desc.includes(`[bzt:stage=${request.phase}]`) ||
+        options.preflight?.canCreateCompletionStage?.(
+          request.phase,
+          subject,
+        ) !== true
+      )
+        throw probeDenied();
+      await assertProbeCompletionScope(client);
+    }
     if (batch) {
-      const parent =
-        request.action === "task.create.subtask"
-          ? await assertRunTask(
-              client,
-              baseUrl,
-              request.parent,
-              options.issue12,
-            )
-          : await readProbeTask(client, request.parent);
+      const parent = await assertRunTask(
+        client,
+        baseUrl,
+        request.parent,
+        options.issue12,
+      );
       if (
         parent.execution !== execution.id ||
         parent.story !== story ||
         parent.module !== module ||
+        parent.project !== execution.project ||
         parent.parent !== null ||
-        parent.status === "closed" ||
-        (parent.project != null && parent.project !== execution.project)
+        !isSingleLeaf(parent) ||
+        parent.status !== "wait" ||
+        parent.consumed !== 0 ||
+        parent.realStarted != null ||
+        (await readTaskChildren(client, parent)).length !== 0 ||
+        (await getTaskEfforts(client, parent.id)).length !== 0
+      )
+        throw probeDenied();
+      await assertTaskStatsScope(client, parent);
+      const latest = await readProbeTask(client, parent.id, true);
+      if (
+        !isSingleLeaf(latest) ||
+        latest.status !== "wait" ||
+        latest.consumed !== 0 ||
+        latest.realStarted != null ||
+        latest.parent !== null ||
+        latest.story !== parent.story ||
+        latest.execution !== parent.execution ||
+        latest.module !== parent.module ||
+        latest.project !== parent.project ||
+        latest.openedBy !== parent.openedBy ||
+        latest.name !== parent.name
       )
         throw probeDenied();
     }
@@ -834,11 +1571,12 @@ async function sendApprovedProbeWrite(
   }
   const request = parseWriteRequest(input);
   const route = routeFor(request);
-  const encodedBody = encodeBody(request.body);
+  const encodedBody = encodeBody(request);
   if (
     request.action !== binding.action ||
     `${route.method} ${route.path}` !== binding.route ||
-    hashBody(encodedBody) !== binding.bodyHash
+    hashBody(encodedBody) !== binding.bodyHash ||
+    encodePreflightProof(request) !== binding.preflightProof
   ) {
     throw probeDenied();
   }
@@ -863,13 +1601,40 @@ async function sendApprovedProbeWrite(
       request.action === "requirement.unlinkStory") &&
     client
   ) {
-    const links =
-      attemptedRequirementLinks.get(client) ??
-      new Map<number, "link" | "unlink">();
-    if (request.action === "requirement.linkStory")
-      links.set(request.body.stories[0], "link");
-    else links.set(request.linkedStoryId, "unlink");
-    attemptedRequirementLinks.set(client, links);
+    if (request.action === "requirement.linkStory") {
+      const links =
+        attemptedRequirementLinks.get(client) ??
+        new Map<number, RequirementLinkAttempt>();
+      links.set(request.body.stories[0], {
+        baseline: request.baseline,
+        accepted: false,
+        unlinkAttempted: false,
+      });
+      attemptedRequirementLinks.set(client, links);
+    } else {
+      const attempt = attemptedRequirementLinks
+        .get(client)
+        ?.get(request.linkedStoryId);
+      if (!attempt) throw probeDenied();
+      attempt.unlinkAttempted = true;
+    }
+  }
+  if (client && options.issue12) {
+    if (request.action === "story.submitReview")
+      attemptedStorySubmissions.add(client);
+    if (request.action === "story.linkStory" && request.baseline) {
+      attemptedIssueStoryLinks.set(client, {
+        id: request.id,
+        peer: request.body.stories[0],
+        baseline: request.baseline,
+        accepted: false,
+        unlinkAttempted: false,
+      });
+    } else if (request.action === "story.unlinkStory") {
+      const attempt = attemptedIssueStoryLinks.get(client);
+      if (!attempt) throw probeDenied();
+      attempt.unlinkAttempted = true;
+    }
   }
   const controller = new AbortController();
   const expired = Promise.withResolvers<typeof unknownWrite>();
@@ -933,6 +1698,12 @@ async function sendApprovedProbeWrite(
           request.action === "task.edit"
             ? { id: request.id, name: request.body.name }
             : undefined,
+        linkedRequirementStory:
+          request.action === "requirement.linkStory"
+            ? request.body.stories[0]
+            : undefined,
+        linkedIssueStory:
+          options.issue12 === true && request.action === "story.linkStory",
         sessionToken,
       });
     }
@@ -1067,6 +1838,20 @@ export async function readProbeWriteResponse(response: Response): Promise<{
     currentProbeStories.set(receipt.client, stories);
   }
   if (receipt && response.ok && !recognizedFailure) {
+    if (
+      receipt.linkedIssueStory &&
+      parsed.success &&
+      (parsed.data.result === "success" || parsed.data.status === "success")
+    ) {
+      const attempt = attemptedIssueStoryLinks.get(receipt.client);
+      if (attempt) attempt.accepted = true;
+    }
+    if (receipt.linkedRequirementStory !== undefined) {
+      const attempt = attemptedRequirementLinks
+        .get(receipt.client)
+        ?.get(receipt.linkedRequirementStory);
+      if (attempt) attempt.accepted = true;
+    }
     if (receipt.taskIdentity && createdTaskIds?.length === 1) {
       const [id] = createdTaskIds;
       const tasks =

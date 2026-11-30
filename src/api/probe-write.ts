@@ -1,8 +1,11 @@
 import { z } from "zod";
 import type { Clock } from "../core/clock.ts";
 import { PROBE_PRODUCT_ID } from "../core/config-checks.ts";
+import type { Action } from "../core/dto/action.ts";
+import type { Bug } from "../core/dto/bug.ts";
 import type { RequiredFieldsMap } from "../core/dto/metadata.ts";
 import { zCount, zId } from "../core/dto/common.ts";
+import type { StoryDetail } from "../core/dto/story.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import type { ZentaoReadClient } from "./client.ts";
@@ -12,11 +15,14 @@ import {
   ISSUE_12_PROBE_SCOPE as issue12Scope,
   readProbeExecutionStories,
   readProbeExecutions,
+  readProbeOpenBugs,
   readProbeOwnership,
+  readProbeRelationSet,
   readProbeStoryLinks,
   readProbeTask,
 } from "./internal/probe-scope.ts";
 import {
+  assertProbeCompletionScope,
   createProbeWriteApproval,
   getProbeWriteRoute,
   readProbeWriteResponse,
@@ -29,6 +35,11 @@ import {
 } from "./internal/probe-lifecycle.ts";
 import type { ManualProbeRequest } from "./internal/probe-lifecycle.ts";
 import type { ExtendedProbeRequest } from "./internal/probe-transport.ts";
+import {
+  prepareProbeStoryReview,
+  readProbeStoryPair,
+  readProbeStorySubmission,
+} from "./internal/probe-story-actions.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { assertSanitizedJson } from "./internal/fixture-sensitivity.ts";
 import { getRequiredFields, listUsers } from "./org.ts";
@@ -36,6 +47,7 @@ import type { SanitizedFixture } from "./probe-capture.ts";
 
 export const ISSUE_12_PROBE_SCOPE = Object.freeze({ ...issue12Scope });
 export type ManualProbeAction = ManualProbeRequest["action"];
+export type ProbeCompletionPhase = "test" | "acceptance";
 
 export function isManualProbeAction(
   action: string,
@@ -49,6 +61,16 @@ export function parseManualProbeRequest(input: {
   productId: 29;
   body?: Readonly<Record<string, string | number>>;
 }): ManualProbeRequest | undefined {
+  if (
+    input.action === "story.submitReview" &&
+    input.body &&
+    Object.keys(input.body).length === 1 &&
+    typeof input.body.reviewer === "string"
+  )
+    return parseManualRequest({
+      ...input,
+      body: { reviewer: [input.body.reviewer] },
+    });
   return parseManualRequest(input);
 }
 
@@ -85,6 +107,7 @@ export type ProbeRequest =
       | ({ id: number } & (
           | { action: "story.assign"; body: { assignedTo: string } }
           | { action: "story.close"; body: { closedReason: "cancel" } }
+          | { action: "story.close.done"; body: { closedReason: "done" } }
           | {
               action: "story.edit";
               body: {
@@ -134,6 +157,11 @@ export interface ProbeWriteResponse {
   readonly manualDeclined?: boolean;
 }
 
+const nativeStoryAck = z.union([
+  z.object({ result: z.literal("success") }),
+  z.object({ status: z.literal("success") }),
+]);
+
 const reportableFields = new Set([
   "assignedTo",
   "category",
@@ -175,7 +203,8 @@ function checkRequired(
       ? fields.story.create
       : request.action === "story.edit"
         ? fields.story.edit
-        : request.action === "story.close"
+        : request.action === "story.close" ||
+            request.action === "story.close.done"
           ? fields.story.close
           : request.action === "task.create" ||
               request.action === "task.create.subtask"
@@ -245,7 +274,13 @@ export async function createProbeWriteSession(
     discoverExecutions: boolean;
     issue12?: boolean;
     allowIssue12Requirement?: boolean;
+    issue12Reviewer?: string;
     confirmManual?: (preview: ProbeManualPreview) => Promise<boolean>;
+    isStoryDoneEligible?: (story: StoryDetail) => Promise<boolean>;
+    canCreateCompletionStage?: (
+      phase: ProbeCompletionPhase,
+      story: StoryDetail,
+    ) => boolean;
   },
 ): Promise<{
   scope?: ProbeWriteScope;
@@ -255,7 +290,40 @@ export async function createProbeWriteSession(
     type: "story" | "requirement",
     linkedType?: "story" | "requirement",
   ) => Promise<readonly number[]>;
-  readTask: (id: number) => Promise<TaskDetail>;
+  readStoryRelationSet: (
+    id: number,
+    type: "story" | "requirement",
+  ) => Promise<readonly string[]>;
+  readTask: (id: number, requireChildren?: boolean) => Promise<TaskDetail>;
+  readOpenBugs: () => Promise<readonly Bug[]>;
+  checkCompletionScope: () => Promise<void>;
+  readStoryPair: (
+    id: number,
+    peer: number,
+  ) => Promise<{ forward: string[]; reverse: string[] }>;
+  readStorySubmission: (
+    id: number,
+    reviewer?: string,
+  ) => Promise<{
+    status: string;
+    assignedTo: string | null;
+    version: number;
+    stage?: string | null;
+    currentReviewers: readonly string[];
+    reviewerAllowed: boolean;
+    actions: readonly Action[];
+  }>;
+  prepareStoryReview: (
+    id: number,
+    result: string,
+    comment: string,
+  ) => Promise<{
+    result: "pass" | "clarify";
+    comment: string;
+    assignedTo: string;
+    estimate: number;
+    pri: number;
+  }>;
   send: (request: ProbeRequest) => Promise<ProbeWriteResponse>;
 }> {
   const { baseUrl } = getReadClient(client);
@@ -308,7 +376,23 @@ export async function createProbeWriteSession(
       ),
     readStoryLinks: (id, type, linkedType) =>
       readProbeStoryLinks(client, id, type, linkedType),
-    readTask: (id) => readProbeTask(client, id),
+    readStoryRelationSet: (id, type) => readProbeRelationSet(client, id, type),
+    readTask: (id, requireChildren) =>
+      readProbeTask(client, id, requireChildren),
+    readOpenBugs: () => readProbeOpenBugs(client),
+    checkCompletionScope: () => assertProbeCompletionScope(client),
+    readStoryPair: (id, peer) => readProbeStoryPair(client, id, peer),
+    async readStorySubmission(id, reviewer) {
+      const form = await readProbeStorySubmission(client, id, reviewer);
+      return {
+        ...form,
+        reviewerAllowed:
+          form.reviewerAllowed &&
+          (reviewer === undefined || isAssigneeActive(reviewer)),
+      };
+    },
+    prepareStoryReview: (id, result, comment) =>
+      prepareProbeStoryReview(client, id, result, comment),
     async send(request) {
       const missingFields = checkRequired(request, required, active);
       if (missingFields.length)
@@ -359,9 +443,12 @@ export async function createProbeWriteSession(
           approval,
           issue12: options.issue12,
           allowIssue12Requirement: options.allowIssue12Requirement,
+          issue12Reviewer: options.issue12Reviewer,
           env: { ZENTAO_TIMEOUT_MS: String(options.timeoutMs) },
           ownership,
           preflight: {
+            isStoryDoneEligible: options.isStoryDoneEligible,
+            canCreateCompletionStage: options.canCreateCompletionStage,
             isPlanOpen: (instance, plan) =>
               instance === baseUrl &&
               (scope?.openPlanIds.includes(plan) ?? false),
@@ -387,7 +474,15 @@ export async function createProbeWriteSession(
         storyId === undefined &&
         !taskIds?.length &&
         (candidateUnavailable || (response.ok && recognizedFailure));
-      const accepted = response.ok && !recognizedFailure;
+      const strictStoryAck =
+        request.action === "story.change" ||
+        request.action === "story.submitReview" ||
+        request.action === "story.unlinkStory" ||
+        (options.issue12 && request.action === "story.linkStory");
+      const accepted =
+        response.ok &&
+        !recognizedFailure &&
+        (!strictStoryAck || nativeStoryAck.safeParse(body).success);
       let fixture: SanitizedFixture | undefined;
       let fixtureFailed = false;
       if (options.capture && accepted && !hasManualWrite) {

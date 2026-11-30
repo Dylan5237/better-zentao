@@ -6,6 +6,7 @@ import {
   type TaskDetail,
 } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
+import { taskEffortDetailDto } from "../core/dto/task-write.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
 import { getReadClient } from "./internal/read-client.ts";
@@ -61,5 +62,18 @@ export async function getTaskDetail(
       schemaFields: Object.keys(schema.in.shape),
     },
     schema,
+  );
+}
+
+/** The task resource does not contain the open-source work-hour list. */
+export function getTaskEfforts(client: ZentaoReadClient, taskId: number) {
+  return getReadClient(client).http.read(
+    {
+      pathTemplate: "/api.php/v1/tasks/{id}/estimate",
+      params: { id: taskId },
+      objectId: taskId,
+      schemaFields: ["effort"],
+    },
+    taskEffortDetailDto(taskId),
   );
 }

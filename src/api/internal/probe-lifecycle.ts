@@ -1,6 +1,18 @@
 import { z } from "zod";
 import { civilDate } from "../../core/calendar.ts";
 import { PROBE_PRODUCT_ID } from "../../core/config-checks.ts";
+import {
+  storyChangeBasisSchema,
+  storyChangeBodySchema,
+} from "../../core/dto/story-change.ts";
+import {
+  taskActionHours,
+  taskActivateFields,
+  taskEffortFields,
+  taskLocalTime,
+  taskStartFields,
+} from "../../core/dto/task-write.ts";
+import { storySubmissionRequest } from "./probe-story-actions.ts";
 
 const id = z.int().positive();
 const ref = { productId: z.literal(PROBE_PRODUCT_ID), id };
@@ -8,41 +20,37 @@ const text = z.string().refine((value) => value.trim() !== "");
 const priority = z.int().min(1).max(4);
 const empty = z.strictObject({});
 const manualText = text.max(2000).regex(/^[^\u0000-\u001f\u007f]+$/u);
-const localTime = z
-  .string()
-  .refine(
-    (value) =>
-      /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/u.test(value) &&
-      civilDate.safeParse(value.slice(0, 10)).success,
-  );
 const manualRequests = [
+  storySubmissionRequest,
+  z.strictObject({
+    ...ref,
+    action: z.literal("task.start"),
+    body: taskStartFields,
+  }),
   z.strictObject({
     ...ref,
     action: z.literal("story.review"),
     body: z.strictObject({
       result: z.enum(["pass", "revert", "clarify", "reject"]),
       comment: manualText,
+      assignedTo: text.optional(),
+      estimate: z.number().nonnegative().optional(),
+      pri: priority.optional(),
     }),
   }),
   z.strictObject({
     ...ref,
     action: z.literal("task.recordEffort"),
-    body: z.strictObject({
-      date: civilDate,
-      consumed: z.number().positive(),
-      left: z.number().nonnegative(),
-      work: manualText,
-    }),
+    body: taskEffortFields.extend({ work: manualText }),
   }),
   z.strictObject({
     ...ref,
     action: z.literal("task.finish"),
     body: z
       .strictObject({
-        realStarted: localTime,
-        finishedDate: localTime,
-        currentConsumed: z.number().nonnegative(),
-        left: z.literal(0),
+        realStarted: taskLocalTime,
+        finishedDate: taskLocalTime,
+        currentConsumed: taskActionHours,
       })
       .refine(({ realStarted, finishedDate }) => realStarted <= finishedDate),
   }),
@@ -81,7 +89,8 @@ export const lifecycleProbeRequests = [
   z.strictObject({
     ...ref,
     action: z.literal("story.change"),
-    body: z.strictObject({ title: text, spec: text, verify: text }),
+    basis: storyChangeBasisSchema,
+    body: storyChangeBodySchema,
   }),
   z.strictObject({ ...ref, action: z.literal("story.reopen"), body: empty }),
   z.strictObject({
@@ -102,17 +111,23 @@ export const lifecycleProbeRequests = [
   z.strictObject({
     ...ref,
     action: z.literal("task.assign"),
+    executionId: id,
     body: z.strictObject({ assignedTo: text.regex(/^[^\s,，、;；]+$/u) }),
   }),
   z.strictObject({
     ...ref,
-    action: z.enum(["task.start", "task.pause", "task.restart", "task.cancel"]),
+    action: z.enum(["task.pause", "task.cancel"]),
     body: empty,
   }),
   z.strictObject({
     ...ref,
+    action: z.literal("task.restart"),
+    body: taskStartFields,
+  }),
+  z.strictObject({
+    ...ref,
     action: z.literal("task.activate"),
-    body: z.strictObject({ status: z.enum(["wait", "doing"]) }),
+    body: taskActivateFields,
   }),
   z.strictObject({
     ...ref,
@@ -128,11 +143,26 @@ export type LifecycleProbeRequest = z.infer<
 
 export function lifecycleProbeRoute(request: LifecycleProbeRequest) {
   const { action, id: objectId } = request;
-  if (action === "task.finish")
+  if (
+    action === "task.start" ||
+    action === "task.restart" ||
+    action === "task.finish" ||
+    action === "task.recordEffort"
+  ) {
+    const suffix =
+      action === "task.recordEffort" ? "estimate" : action.slice(5);
     return {
       method: "POST" as const,
-      path: `/api.php/v1/tasks/${objectId}/finish`,
-      pathTemplate: "/api.php/v1/tasks/{id}/finish",
+      path: `/api.php/v1/tasks/${objectId}/${suffix}`,
+      pathTemplate: `/api.php/v1/tasks/{id}/${suffix}`,
+      objectId,
+    };
+  }
+  if (action === "task.assign")
+    return {
+      method: "POST" as const,
+      path: `/api.php/v2/task/assignTo?executionID=${request.executionId}&taskID=${objectId}`,
+      pathTemplate: "/api.php/v2/task/assignTo",
       objectId,
     };
   if (action === "story.edit.fields" || action === "task.edit") {
@@ -153,15 +183,12 @@ export function lifecycleProbeRoute(request: LifecycleProbeRequest) {
     };
   const paths = {
     "story.change": "story/change",
+    "story.submitReview": "story/submitReview",
     "story.review": "story/review",
     "story.reopen": "story/activate",
-    "task.assign": "task/assignTo",
-    "task.start": "task/start",
     "task.pause": "task/pause",
-    "task.restart": "task/restart",
     "task.cancel": "task/cancel",
     "task.activate": "task/activate",
-    "task.recordEffort": "task/recordEstimate",
   } as const;
   const pathTemplate = `/api.php/v2/${paths[action]}`;
   return {

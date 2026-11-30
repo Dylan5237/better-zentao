@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PROBE_PRODUCT_ID } from "../../core/config.ts";
+import { bugDtoFor } from "../../core/dto/bug.ts";
 import { zId } from "../../core/dto/common.ts";
 import {
   probeExecutionDto,
@@ -7,7 +8,11 @@ import {
   probeProjectViewDto,
 } from "../../core/dto/execution.ts";
 import { walkProductPlans } from "../../core/dto/plan.ts";
-import { requirementDetailDtoFor } from "../../core/dto/story.ts";
+import {
+  requirementDetailDtoFor,
+  storyDetailV2DtoFor,
+} from "../../core/dto/story.ts";
+import { taskDetailDtoFor } from "../../core/dto/task.ts";
 import { BztError } from "../../core/errors.ts";
 import type { ZentaoReadClient } from "../client.ts";
 import { listProductPlans } from "../plan.ts";
@@ -330,19 +335,89 @@ export async function readProbeRequirementDetail(
   return detail;
 }
 
+async function readProbeRelationDetail(
+  client: ZentaoReadClient,
+  id: number,
+  type: "story" | "requirement",
+) {
+  const detail =
+    type === "requirement"
+      ? await readProbeRequirementDetail(client, id)
+      : await getStoryDetailV2(client, id);
+  const { story } = detail;
+  if (story.id !== id || story.product !== PROBE_PRODUCT_ID || story.deleted)
+    throw probeDenied();
+  return detail;
+}
+
+export async function readProbeRelationSet(
+  client: ZentaoReadClient,
+  id: number,
+  type: "story" | "requirement",
+): Promise<readonly string[]> {
+  if (type === "requirement" && id !== ISSUE_12_PROBE_SCOPE.requirement)
+    throw probeDenied();
+  const { http, timezone } = getReadClient(client);
+  const detail = z.union([
+    storyDetailV2DtoFor(timezone),
+    requirementDetailDtoFor(timezone),
+  ]);
+  const snapshot = z
+    .looseObject({
+      relations: z.union([
+        z.array(z.unknown()),
+        z.record(z.string(), z.unknown()),
+      ]),
+    })
+    .transform((value, context) => {
+      const projected = detail.safeParse(value);
+      if (projected.success) return projected.data;
+      context.addIssue({
+        code: "custom",
+        message: "无法投影完整的需求关系回读。",
+      });
+      return z.NEVER;
+    });
+  const { story, relations } = await http.read(
+    {
+      pathTemplate:
+        type === "story"
+          ? "/api.php/v2/story/view"
+          : "/api.php/v2/requirement/view",
+      query: { storyID: id },
+      objectId: id,
+      schemaFields: ["story", "actions", "bugs", "relations"],
+    },
+    snapshot,
+  );
+  if (
+    story.id !== id ||
+    story.product !== PROBE_PRODUCT_ID ||
+    story.type !== type ||
+    story.deleted ||
+    (type === "requirement" && story.status === "closed")
+  )
+    throw probeDenied();
+  if (story.linkStories === undefined || story.linkRequirements === undefined)
+    throw invalidOwnership();
+  return [
+    ...new Set([
+      ...story.linkStories.map((id) => `story:${id}`),
+      ...story.linkRequirements.map((id) => `requirement:${id}`),
+      ...relations.map(
+        (reference) => `${reference.type ?? "story"}:${reference.id}`,
+      ),
+    ]),
+  ];
+}
+
 export async function readProbeStoryLinks(
   client: ZentaoReadClient,
   id: number,
   type: "story" | "requirement",
   linkedType: "story" | "requirement" = "story",
 ) {
-  const detail =
-    type === "requirement"
-      ? await readProbeRequirementDetail(client, id)
-      : await getStoryDetailV2(client, id);
-  const { story, relations } = detail;
-  if (story.id !== id || story.product !== PROBE_PRODUCT_ID || story.deleted)
-    throw probeDenied();
+  const { story, relations } = await readProbeRelationDetail(client, id, type);
   const links =
     linkedType === "story" ? story.linkStories : story.linkRequirements;
   if (
@@ -364,8 +439,44 @@ export async function readProbeStoryLinks(
   ];
 }
 
-export async function readProbeTask(client: ZentaoReadClient, id: number) {
-  const task = await getTaskDetail(client, id);
+async function readProbeTaskTree(client: ZentaoReadClient, id: number) {
+  const { http, timezone } = getReadClient(client);
+  const detail = taskDetailDtoFor(timezone);
+  const tree = z
+    .looseObject({
+      children: z.union([
+        z.array(z.unknown()),
+        z.record(z.string(), z.unknown()),
+      ]),
+    })
+    .transform((value, context) => {
+      const projected = detail.safeParse(value);
+      if (projected.success) return projected.data;
+      context.addIssue({
+        code: "custom",
+        message: "无法投影完整的任务子级回读。",
+      });
+      return z.NEVER;
+    });
+  return http.read(
+    {
+      pathTemplate: "/api.php/v1/tasks/{id}",
+      params: { id },
+      objectId: id,
+      schemaFields: Object.keys(detail.in.shape),
+    },
+    tree,
+  );
+}
+
+export async function readProbeTask(
+  client: ZentaoReadClient,
+  id: number,
+  requireChildren = false,
+) {
+  const task = requireChildren
+    ? await readProbeTaskTree(client, id)
+    : await getTaskDetail(client, id);
   if (
     task.id !== id ||
     task.deleted ||
@@ -373,4 +484,43 @@ export async function readProbeTask(client: ZentaoReadClient, id: number) {
   )
     throw probeDenied();
   return task;
+}
+
+export async function readProbeOpenBugs(client: ZentaoReadClient) {
+  const { http, timezone } = getReadClient(client);
+  let expectedTotal: number | undefined;
+  const schema = pageSchema("bugs", bugDtoFor(timezone)).superRefine(
+    ({ total }, context) => {
+      if (
+        total === undefined ||
+        (expectedTotal !== undefined && total !== expectedTotal)
+      ) {
+        context.addIssue({
+          code: "custom",
+          message: "无法确认缺陷列表的完整总数。",
+        });
+        return;
+      }
+      expectedTotal = total;
+    },
+  );
+  const { items, truncated } = await paginate(
+    http,
+    {
+      pathTemplate: "/api.php/v1/products/{id}/bugs",
+      params: { id: PROBE_PRODUCT_ID },
+      objectId: PROBE_PRODUCT_ID,
+      query: { status: "unclosed" },
+      schemaFields: ["bugs", "total", "pager"],
+    },
+    { mode: "v1", pageSize: 100, schema },
+  );
+  if (
+    truncated ||
+    items.length !== expectedTotal ||
+    new Set(items.map(({ id }) => id)).size !== items.length ||
+    items.some(({ product }) => product !== PROBE_PRODUCT_ID)
+  )
+    throw probeDenied();
+  return items.filter(({ deleted, status }) => !deleted && status !== "closed");
 }
