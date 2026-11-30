@@ -1827,7 +1827,7 @@ export class ManagementService {
       ({ row, owner, roles, tasks, detail }) => {
         if (detail?.children?.length) return false;
         if (!teamFilter) return true;
-        const module = config.modules[`${row.product}/${row.module}`];
+        const module = config.modules[`${row.product}:${row.module}`];
         if (module?.team) return teamIds.includes(module.team);
         return [
           owner,

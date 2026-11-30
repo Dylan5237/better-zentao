@@ -422,6 +422,31 @@ it("AC-54 五桶互斥、未就绪单列，月底提示未开始的需求", asyn
   ]);
 });
 
+it("AC-54 月度研发队列按模块所属团队归集，未配置模块才按人员线索归集", async () => {
+  const teamConfig = teamConfigSchema.parse({
+    ...config,
+    modules: {
+      "29:2": { name: "本组模块", team: "dev" },
+      "29:3": { name: "其他组模块", team: "other" },
+    },
+    teams: {
+      ...config.teams,
+      other: { name: "其他组", lead: "peer", members: [] },
+    },
+  });
+  const { service } = setup({
+    teamConfig,
+    stories: [
+      { ...story, assignedTo: "peer" },
+      { ...story, id: 32, module: 3, assignedTo: "dev" },
+      { ...story, id: 33, module: 4, assignedTo: "dev" },
+    ],
+    tasks: [],
+  });
+  const output = await service.getMonthlyDevQueue({ team: "dev" });
+  expect(output.data.mainPoolIds.sort()).toEqual([31, 33]);
+});
+
 it.each(["tasks", "truncated"])(
   "执行任务读取 %s 时保留缺口与部分结果",
   async (failure) => {
