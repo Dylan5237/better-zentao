@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storyCloseReasonSchema } from "../../core/story-close.ts";
 import { flowMonthSchema } from "./reschedule_story.ts";
 
 export { preparedOperationSchema as closeStoriesOutputSchema } from "../operation.ts";
@@ -12,9 +13,7 @@ export const closeStoriesInputSchema = z.discriminatedUnion("mode", [
     .object({
       mode: z.literal("story"),
       storyIds: z.array(z.int().positive()).min(1).max(100),
-      closedReason: z
-        .enum(["done", "cancel", "duplicate", "postponed", "willnotdo"])
-        .optional(),
+      closedReason: storyCloseReasonSchema.optional(),
       comment: text.optional(),
     })
     .strict(),

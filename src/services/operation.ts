@@ -18,6 +18,7 @@ import { normalizeZentaoBaseUrl } from "../core/base-url.ts";
 import type { Clock } from "../core/clock.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { storyCloseCapability } from "../core/story-close.ts";
 import type {
   OperationLevel,
   OperationRecord,
@@ -415,6 +416,10 @@ export class OperationExecutor {
     for (const [index, step] of plan.steps.entries()) {
       if (step.action !== "read") {
         const capabilities = new Set([step.action]);
+        if (step.action === "story.close")
+          capabilities.add(
+            storyCloseCapability(step.fields.closedReason?.value),
+          );
         if (createsObject.has(step.action) && step.type === "story") {
           if (step.fields.category?.value === "design")
             capabilities.add("story.create.design");

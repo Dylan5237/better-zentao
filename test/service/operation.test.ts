@@ -605,7 +605,11 @@ describe("操作边界与恢复", () => {
       snapshot: updated,
     });
     const { opId } = await executor.prepare(
-      plan(assignStep, { ...assignStep, action: "story.close", fields: {} }),
+      plan(assignStep, {
+        ...assignStep,
+        action: "story.close",
+        fields: { closedReason: field("cancel") },
+      }),
     );
     expect(store.operations.get(opId).planJson).not.toContain(story.spec);
     advance();

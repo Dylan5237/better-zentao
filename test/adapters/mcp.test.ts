@@ -1144,10 +1144,27 @@ it("WP-38 / AC-42–52 从 MCP 确认 P2 写入、反查和通知，并查询全
   });
   for (const task of tasks.values())
     if (task.story === 31) task.status = "done";
+  const writeCount = writes.length;
+  expect(
+    await call("close_stories", {
+      mode: "story",
+      storyIds: [31],
+      closedReason: "done",
+    }),
+  ).toMatchObject({
+    isError: false,
+    value: {
+      level: "W0",
+      opId: "",
+      preview: { steps: [] },
+      warnings: [{ code: "CAPABILITY_UNVERIFIED" }],
+    },
+  });
+  expect(writes).toHaveLength(writeCount);
   await execute("close_stories", {
     mode: "story",
     storyIds: [31],
-    closedReason: "done",
+    closedReason: "cancel",
   });
   expect(
     [...tasks.values()]

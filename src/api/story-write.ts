@@ -6,6 +6,10 @@ import {
   storyWriteReceiptDto,
 } from "../core/dto/story-write.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  storyCloseCapability,
+  storyCloseReasonSchema,
+} from "../core/story-close.ts";
 import { assertCapabilityExecutable } from "./capabilities.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { getReadClient } from "./internal/read-client.ts";
@@ -45,13 +49,7 @@ const editBody = z
   })
   .refine(({ keywords, plan }) => keywords !== undefined || plan !== undefined);
 const closeBody = z.strictObject({
-  closedReason: z.enum([
-    "done",
-    "cancel",
-    "duplicate",
-    "postponed",
-    "willnotdo",
-  ]),
+  closedReason: storyCloseReasonSchema,
   comment: z.string().optional(),
 });
 const linkBody = z.strictObject({ stories: z.tuple([id]) });
@@ -246,16 +244,22 @@ export async function writeStory(
         ? { status: "accepted", data: { id: objectId } }
         : receipt;
     }
-    case "story.close":
+    case "story.close": {
+      const body = parse(closeBody, fields);
+      assertCapabilityExecutable(
+        storyCloseCapability(body.closedReason),
+        capability,
+      );
       return http.write(
         {
           ...target,
           method: "POST",
           pathTemplate: "/api.php/v1/stories/{id}/close",
-          body: parse(closeBody, fields),
+          body,
         },
         storyWriteReceiptDto,
       );
+    }
     case "story.linkStory":
       return http.write(
         {

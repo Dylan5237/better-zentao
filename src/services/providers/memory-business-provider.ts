@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { BztError } from "../../core/errors.ts";
+import { storyCloseCapability } from "../../core/story-close.ts";
 import { currentUserDto, userDto } from "../../core/dto/org.ts";
 import { productDto, productModuleMenuSchema } from "../../core/dto/product.ts";
 import { productPlanDto } from "../../core/dto/plan.ts";
@@ -236,6 +237,10 @@ type MemoryAction = Omit<MemoryStoryActionSeed, "storyId"> & {
 };
 const testCandidates = new Set([
   "story.edit.fields",
+  "story.close.done",
+  "story.close.duplicate",
+  "story.close.postponed",
+  "story.close.willnotdo",
   "story.change",
   "story.review",
   "story.submitReview",
@@ -1169,6 +1174,11 @@ export function createMemoryBusinessProvider(
         ...gateway,
         async write(request) {
           provider.checkCapability(request.step.action, options);
+          if (request.step.action === "story.close")
+            provider.checkCapability(
+              storyCloseCapability(request.step.fields.closedReason?.value),
+              options,
+            );
           return gateway.write(request);
         },
       };

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { assertCapabilityExecutable } from "../../src/api/capabilities.ts";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { writeStory } from "../../src/api/story-write.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
@@ -77,6 +78,7 @@ function setup(
     assignTo?: string;
     aliceRole?: string;
     completeLeafTasks?: boolean;
+    simulatedDone?: boolean;
     unknownModule?: boolean;
     feedbackBy?: string;
   } = {},
@@ -251,7 +253,7 @@ function setup(
   const readback = vi.fn<OperationGateway["readback"]>(async () => ({
     verified: true,
   }));
-  const executor = new OperationExecutor({
+  const liveOptions = {
     store,
     clock,
     baseUrl,
@@ -267,6 +269,14 @@ function setup(
       readback,
       reverseLookup: async () => ({ complete: true, matches: [] }),
     },
+  } satisfies ConstructorParameters<typeof OperationExecutor>[0];
+  const executor = new OperationExecutor({
+    ...liveOptions,
+    ...(options.simulatedDone && {
+      checkCapability: (id, settings) => {
+        if (id !== "story.close.done") assertCapabilityExecutable(id, settings);
+      },
+    }),
   });
   const directory = new DirectoryService({ client, config, clock });
   const service = new FlowService({
@@ -286,7 +296,21 @@ function setup(
     service.recordConfirmed(opId, result);
     return result;
   };
-  return { service, confirm, store, write, executor, readback };
+  return {
+    service,
+    confirm,
+    store,
+    write,
+    executor,
+    readback,
+    confirmWithRealCapabilities: (opId: string) => {
+      now += 3000;
+      return new OperationExecutor(liveOptions).confirm({
+        opId,
+        previewAck: true,
+      });
+    },
+  };
 }
 
 it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传递", async () => {
@@ -394,8 +418,8 @@ it("AC-50 挪月使用目标 L3，确认后只追加一条规范月份记录", a
   ]);
 });
 
-it("AC-51 只随需求关闭已完成的叶子任务", async () => {
-  const { service } = setup();
+it("AC-51 离线显式启用完成关单后，只随需求关闭已完成的叶子任务", async () => {
+  const { service } = setup({ simulatedDone: true });
   const preview = await service.closeStories({ mode: "story", storyIds: [9] });
   expect(preview.preview.steps.map(({ action }) => action)).toEqual([
     "story.close",
@@ -410,6 +434,61 @@ const ds = { role: "DS", account: "alice" } as const;
 const dm = { role: "DM", account: "alice" } as const;
 const rm = { role: "RM", account: "alice" } as const;
 const close = { mode: "story", storyIds: [9] };
+
+it.each([undefined, "done", "duplicate", "postponed", "willnotdo"])(
+  "B1-B 真实底座尚未验证的关闭原因 %s 只给手工回退",
+  async (closedReason) => {
+    const { service, write } = setup({
+      acl: true,
+      design: true,
+      completeLeafTasks: true,
+      version: "22.6",
+    });
+    for (const actor of [dm, undefined]) {
+      const preview = await service.closeStories(
+        { ...close, closedReason, comment: "业务核对" },
+        actor,
+      );
+      expect(preview).toMatchObject({
+        kind: "close_stories",
+        level: "W0",
+        opId: "",
+        preview: { steps: [] },
+        warnings: [
+          {
+            code: "CAPABILITY_UNVERIFIED",
+            message: expect.stringMatching(/禅道.*story-view-9\.html/u),
+          },
+        ],
+        requiresPreviewAck: false,
+      });
+    }
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it("B1-B 可绕过流程服务的执行器仍不能预检未验证关闭原因", async () => {
+  const { executor, write } = setup({ design: true, version: "22.6" });
+  await expect(
+    executor.prepare({
+      kind: "close_stories",
+      summary: "关单",
+      steps: [
+        {
+          action: "story.close",
+          type: "story",
+          id: 9,
+          product: 29,
+          fields: { closedReason: { value: "done", origin: "user" } },
+        },
+      ],
+    }),
+  ).rejects.toMatchObject({
+    code: "CAPABILITY_UNVERIFIED",
+    details: { capability: "story.close.done" },
+  });
+  expect(write).not.toHaveBeenCalled();
+});
 
 it("B1-B DS 只能指派可信维护需求，闭单、失效用户或绕过移交均拒绝", async () => {
   const assignment = { storyIds: [9], to: "alice" };
@@ -450,10 +529,28 @@ it("B1-B DS 只能指派可信维护需求，闭单、失效用户或绕过移�
   ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
 
+it("B1-B 旧版完成关单预览在真实能力复核时被拦截", async () => {
+  const { service, confirmWithRealCapabilities, write } = setup({
+    acl: true,
+    design: true,
+    completeLeafTasks: true,
+    simulatedDone: true,
+  });
+  const preview = await service.closeStories(close, dm);
+  expect(preview.opId).not.toBe("");
+  await expect(confirmWithRealCapabilities(preview.opId)).rejects.toMatchObject(
+    {
+      code: "CAPABILITY_UNVERIFIED",
+      details: { capability: "story.close.done" },
+    },
+  );
+  expect(write).not.toHaveBeenCalled();
+});
+
 it("B1-B 分层关单校验完整叶子任务，取消类保留说明，清理仅 RM", async () => {
   const cancellation = {
     ...close,
-    closedReason: "postponed",
+    closedReason: "cancel",
     comment: "等待下一期",
   };
   await expect(
@@ -477,6 +574,7 @@ it("B1-B 分层关单校验完整叶子任务，取消类保留说明，清理�
       acl: true,
       design: true,
       completeLeafTasks: true,
+      simulatedDone: true,
     }).service.closeStories(close, dm),
   ).resolves.toMatchObject({ kind: "close_stories" });
   await expect(
@@ -508,7 +606,7 @@ it("B1-B 分层关单校验完整叶子任务，取消类保留说明，清理�
   expect(preview.preview.steps[0]).toMatchObject({
     action: "story.close",
     fields: {
-      closedReason: { value: "postponed" },
+      closedReason: { value: "cancel" },
       comment: { value: "等待下一期" },
     },
   });
@@ -520,7 +618,12 @@ it("B1-B 分层关单校验完整叶子任务，取消类保留说明，清理�
 
 it("B1-B 确认前重读叶子任务，拒绝把重新打开的任务按完成收尾", async () => {
   const taskState = { status: "done" };
-  const { service, write } = setup({ acl: true, design: true, taskState });
+  const { service, write } = setup({
+    acl: true,
+    design: true,
+    taskState,
+    simulatedDone: true,
+  });
   const preview = await service.closeStories(close, dm);
   taskState.status = "doing";
   await expect(
@@ -814,7 +917,14 @@ it("扩展需求写入配方并投影互链回执", async () => {
     logSink: () => undefined,
   });
   await writeStory(client, "story.edit", 29, 9, { plan: 21 });
-  await writeStory(client, "story.close", 29, 9, { closedReason: "done" });
+  for (const closedReason of ["done", "duplicate", "postponed", "willnotdo"])
+    await expect(
+      writeStory(client, "story.close", 29, 9, { closedReason }),
+    ).rejects.toMatchObject({
+      code: "CAPABILITY_UNVERIFIED",
+      details: { capability: "story.close." + closedReason },
+    });
+  await writeStory(client, "story.close", 29, 9, { closedReason: "cancel" });
   await expect(
     writeStory(client, "story.linkStory", 29, 9, { stories: [10] }),
   ).resolves.toEqual({ status: "accepted", data: { id: 9 } });
@@ -826,7 +936,7 @@ it("扩展需求写入配方并投影互链回执", async () => {
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
   expect(calls).toEqual([
     ["PUT", "/zentao/api.php/v1/stories/9", { plan: 21 }],
-    ["POST", "/zentao/api.php/v1/stories/9/close", { closedReason: "done" }],
+    ["POST", "/zentao/api.php/v1/stories/9/close", { closedReason: "cancel" }],
     ["POST", "/zentao/api.php/v2/story/linkStory?storyID=9", { stories: [10] }],
   ]);
 });

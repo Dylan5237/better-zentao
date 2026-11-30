@@ -29,7 +29,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **B1-A 创建挂 L3** | `create_story` / `import_stories` 串联 | `story.create` + `story.edit(plan)` | **verified**（组合） | W2（服务端重算） | `story.create.plan` 保持 `unverified`；挂接前校验目标需求与计划同产品且未删除/关闭；挂接后回读 `plan` 且确认 `spec`/`keywords` 未被覆盖；已获 ID 永不重建，部分失败支持安全恢复或手工挂接。 |
 | **B1-B 需求指派** | `assign_story` | `story.assign` | **verified** | W1/W2 | 拒绝 `closed` 需求；DS 限本人可信维护范围；N05 校验草稿/评审中不得直接指派给纯研发接收人（应走 `handoff_story`）；授权人员选择器（支持中文姓名/账号及重名区分）；派发前重验对象与角色。 |
-| **B1-B 需求关闭** | `close_stories` | `story.close` + `task.close` | **verified** | W2 | `cleanup` 仅限 RM；`story` 模式按 DS 本人维护 / DM 设计组受管 / RM 研发受管校验；`done` 关闭禁止草稿、禁止不完整任务读（partial fail-closed）、禁止存在未完成叶子任务；取消类关闭须提供明确业务原因；只关不删。 |
+| **B1-B 需求关闭** | `close_stories` | `story.close`、`story.close.<reason>`、`task.close` | `cancel` 与 `task.close` **verified**。其余需求关闭原因 `unverified` | W2 | `cleanup` 仅限 RM。需求关闭按 DS 本人维护 / DM 设计组受管 / RM 研发受管校验。按完成关闭须已脱离草稿，完整取到叶子任务且无未完成叶子。取消类关闭须说明业务原因。真实未验证原因仅给禅道手工回退。 |
 | **B1-C 元信息与评论** | `set_story_meta` / `story_comment` | `story.edit(keywords)` + `story.comment` | **verified** | W1/W2 | `version` 合并保留原非版本关键词并回读；`stageRequirements` 保留 D-204 审批人校验；R13 豁免仅 PM；`roles` 禁自我扩权；普通评论严禁 `[bzt:` 伪造前缀。 |
 | **B1-C DM 风险扫描** | `scan_workflow_risks` | 只读 | **verified** | W0 | DM 限定本人受管模块/设计组范围（绝非全量巡检）；缺少可信模块/团队映射时 fail-closed 回退 `mine: true`。 |
 | **B1-C DS 批量提需** | `import_stories` | `story.create` + `story.edit(plan)` | **verified** | W2 | DS 仅允许 `source.kind === "table"`（集中端全面禁止 `file` 读服务器本地文件）；逐行执行与 `create_story` 等价的职责字段授权，不继承 DM 管理权限。 |

@@ -69,6 +69,56 @@ async function configure(
   );
 }
 
+it("需求关闭只为已验证的取消原因给出可确认预览", async () => {
+  await configure();
+  const client = browser(await fixture.start({ readOnly: false }));
+  await login(client);
+  fixture.upstream().instances.instanceA.story.status = "active";
+  const closeStory = (closedReason: string) =>
+    client.call({
+      role: "DM",
+      tool: "close_stories",
+      input: {
+        mode: "story",
+        storyIds: [101],
+        closedReason,
+        comment: "业务说明",
+      },
+    });
+  for (const reason of ["done", "duplicate", "postponed", "willnotdo"]) {
+    const unavailable = await closeStory(reason);
+    expect(unavailable.status, JSON.stringify(unavailable.body)).toBe(200);
+    expect(unavailable.body).toMatchObject({
+      level: "W0",
+      opId: "",
+      requiresPreviewAck: false,
+      preview: { steps: [] },
+      warnings: [
+        {
+          code: "CAPABILITY_UNVERIFIED",
+          message: expect.stringMatching(
+            /https:\/\/instancea\.invalid\/story-view-101\.html/u,
+          ),
+        },
+      ],
+    });
+  }
+  expect((await closeStory("cancel")).body).toMatchObject({
+    level: "W2",
+    requiresPreviewAck: true,
+    preview: {
+      steps: [
+        {
+          action: "story.close",
+          fields: { closedReason: { value: "cancel" } },
+        },
+        { action: "task.close" },
+      ],
+    },
+  });
+  expect(businessWrites()).toEqual([]);
+});
+
 it("八类门户职责仍可常规提需并预览 L3，DM 与 DS 可提交表格预检", async () => {
   const roles = ["FB", "PM", "PJ", "DM", "DS", "RM", "RD", "QA"];
   await configure(Object.fromEntries(roles.map((role) => [role, ["alice"]])));

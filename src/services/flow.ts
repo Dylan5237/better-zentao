@@ -35,6 +35,7 @@ import type { ProductPlan } from "../core/dto/plan.ts";
 import type { Task } from "../core/dto/task.ts";
 import type { Bug } from "../core/dto/bug.ts";
 import { BztError } from "../core/errors.ts";
+import { storyCloseCapability } from "../core/story-close.ts";
 import { instanceHashOf } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
@@ -248,6 +249,13 @@ const storedPlan = z.object({
   instanceHash: z.string(),
   plan: operationPlanSchema,
 });
+const closeReasonLabel = {
+  done: "已完成",
+  cancel: "已取消",
+  duplicate: "重复",
+  postponed: "延期",
+  willnotdo: "不做",
+};
 
 function parseInput<T>(schema: z.ZodType<T>, raw: unknown, message: string): T {
   const result = schema.safeParse(raw);
@@ -918,9 +926,34 @@ export class FlowService {
       }
     }
     const summary = `收尾 ${stories.length} 条需求及其已完成的叶子任务。`;
-    return steps.length
-      ? executor.prepare({ kind: "close_stories", summary, steps, warnings })
-      : emptyPreview("close_stories", summary, warnings);
+    if (!steps.length) return emptyPreview("close_stories", summary, warnings);
+    try {
+      return await executor.prepare({
+        kind: "close_stories",
+        summary,
+        steps,
+        warnings,
+      });
+    } catch (error) {
+      if (
+        !(error instanceof BztError) ||
+        error.code !== "CAPABILITY_UNVERIFIED" ||
+        ![storyCloseCapability(reason), "story.close"].includes(
+          String(error.details?.capability),
+        )
+      )
+        throw error;
+      return emptyPreview(
+        "close_stories",
+        `当前禅道实例尚未验证「${closeReasonLabel[reason]}」关闭，请在禅道处理。`,
+        stories
+          .filter(({ status }) => status !== "closed")
+          .map(({ id }) => ({
+            code: error.code,
+            message: `请在禅道核对并关闭需求 #${id}：${this.link("story-view", id)}。`,
+          })),
+      );
+    }
   }
 
   async setStoryMeta(

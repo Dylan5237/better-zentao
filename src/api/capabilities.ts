@@ -59,6 +59,26 @@ const registrations = [
     note: "v1 close，已验证关闭原因为 cancel",
   },
   {
+    id: "story.close.done",
+    state: "unverified",
+    note: "完成关闭的独立写入及回读待 #29 验证",
+  },
+  {
+    id: "story.close.duplicate",
+    state: "unverified",
+    note: "重复关闭的独立写入及回读待验",
+  },
+  {
+    id: "story.close.postponed",
+    state: "unverified",
+    note: "延期关闭的独立写入及回读待验",
+  },
+  {
+    id: "story.close.willnotdo",
+    state: "unverified",
+    note: "不做关闭的独立写入及回读待验",
+  },
+  {
     id: "story.comment",
     state: "verified",
     verifiedOn: "22.6",
