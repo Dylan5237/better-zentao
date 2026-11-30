@@ -623,7 +623,10 @@ export function createMemoryBusinessProvider(
     async write(request) {
       const { step, id } = request;
       const { action, fields } = step;
-      const target = id === undefined ? undefined : requireStory(id);
+      const target =
+        step.type === "story" && id !== undefined
+          ? requireStory(id)
+          : undefined;
       if (target && target.product !== step.product)
         throw new BztError("NOT_FOUND", "未找到目标产品内的需求。");
       if (action === "story.assign" && target?.status === "closed")
@@ -749,14 +752,6 @@ export function createMemoryBusinessProvider(
             story.status === "closed" &&
             story.closedReason === step.fields.closedReason?.value;
           break;
-        case "story.comment":
-          verified = (storyActions.get(story.id) ?? []).some(
-            (action) =>
-              action.id === request.actionId &&
-              action.actor === currentAccount() &&
-              action.comment === step.fields.comment?.value,
-          );
-          break;
         case "story.edit":
           verified =
             (step.fields.keywords === undefined ||
@@ -774,7 +769,8 @@ export function createMemoryBusinessProvider(
           verified =
             step.fields.priorActionId === undefined
               ? actions.some(
-                  ({ id, comment }) =>
+                  ({ id, comment, actor }) =>
+                    actor === currentAccount() &&
                     id === request.actionId &&
                     comment === step.fields.comment?.value,
                 )

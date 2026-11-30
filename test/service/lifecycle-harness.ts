@@ -229,6 +229,11 @@ export function lifecycleHarness(
             },
             users: { hidden: { password: "do-not-export" } },
           },
+          "/api.php/v2/productplan/view": {
+            plan: { ...plan, status: "wait", deleted: false },
+            planStories: [],
+            modulePairs: {},
+          },
           "/api.php/v1/tasks/11": taskRow,
           "/api.php/v1/executions/7": execution,
           "/api.php/v1/executions": { executions: [execution] },

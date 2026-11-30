@@ -704,6 +704,7 @@ export class OperationExecutor {
         plan.lifecycleRole !== undefined,
       );
       if (!request) continue;
+      await lifecycle?.recheck(plan);
       await this.options.assertBeforeDispatch?.(row.seq);
       if (
         !(await this.reconcile(request, row)) &&
@@ -721,8 +722,8 @@ export class OperationExecutor {
     const dispatch = async () => {
       this.checkExpiry(record);
       await this.options.assertBeforeDispatch?.();
-      await this.checkTargets(opId, targets, current, eligible, plan);
       await lifecycle?.recheck(plan);
+      await this.checkTargets(opId, targets, current, eligible, plan);
       // 异步授权和目标检查后再次复核过期，避免未派发计划留下 executedAt。
       this.checkExpiry(record);
       const hadExecutedAt = record.executedAt !== null;
@@ -733,7 +734,6 @@ export class OperationExecutor {
       try {
         for (const row of eligible) {
           this.checkExpiry(record);
-          await this.options.assertBeforeDispatch?.(row.seq);
           const step = plan.steps[row.seq - 1];
           if (!step) continue;
           if (
@@ -753,6 +753,9 @@ export class OperationExecutor {
             plan.lifecycleRole !== undefined,
           );
           if (!request) continue;
+          await lifecycle?.recheck(plan);
+          await this.options.assertBeforeDispatch?.(row.seq);
+          this.checkExpiry(record);
           if (!(await this.runStep(request))) break;
         }
       } catch (error) {
@@ -760,10 +763,6 @@ export class OperationExecutor {
         // 确保后续重复确认继续走过期与授权校验，而非误入幂等 not_executed 返回。
         if (
           !hadExecutedAt &&
-          error instanceof BztError &&
-          (error.code === "PLAN_EXPIRED" ||
-            (error.details?.phase === "pre_send" &&
-              error.details?.authRevoked === true)) &&
           this.store.operationSteps
             .list(opId)
             .every(({ state }) => state === "pending" || state === "skipped")
