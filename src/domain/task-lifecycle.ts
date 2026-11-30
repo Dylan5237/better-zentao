@@ -1,6 +1,19 @@
 import { civilDate } from "../core/calendar.ts";
 import type { Task } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
+import type { Stage } from "./stage.ts";
+
+// docs/03 N06/N07：阶段任务的禅道类型与拆解模板保持同一口径。
+export const taskTypeByStage = {
+  design: "design",
+  review: "discuss",
+  handoff: "request",
+  dev: "devel",
+  interface: "devel",
+  test: "test",
+  acceptance: "test",
+  delivery: "affair",
+} as const satisfies Record<Stage, string>;
 
 export const taskTransitions = [
   "start",

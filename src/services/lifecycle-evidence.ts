@@ -13,6 +13,12 @@ import type { OperationTargetSnapshot } from "./ports/operation-gateway.ts";
 const digest = (fields: unknown[]) =>
   createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 
+const visibleStageTag = /\[bzt:stage=([a-z]+)\]/u;
+
+function stageOfDescription(desc: string | null | undefined) {
+  return visibleStageTag.exec(desc ?? "")?.[1];
+}
+
 export function storyRevision(
   story: StoryDetail | StoryDetailV2["story"] | RequirementDetail["story"],
 ): string {
@@ -299,6 +305,31 @@ export function taskCandidateMatches(
             (fields.work === undefined ||
               row.work?.trim() === fields.work.value),
         ).length === 1
+      );
+    }
+    case "task.create": {
+      const stage =
+        typeof fields.desc?.value === "string"
+          ? stageOfDescription(fields.desc.value)
+          : undefined;
+      const estimate = fields.estimate?.value;
+      return (
+        stage !== undefined &&
+        task.parent === null &&
+        task.mode !== "multi" &&
+        task.mode !== "linear" &&
+        task.name === fields.name?.value &&
+        task.execution === fields.execution?.value &&
+        task.story === fields.story?.value &&
+        task.module === fields.module?.value &&
+        task.type === fields.type?.value &&
+        task.assignedTo === fields.assignedTo?.value &&
+        task.pri === fields.pri?.value &&
+        task.estStarted === fields.estStarted?.value &&
+        task.deadline === fields.deadline?.value &&
+        (estimate === undefined || task.estimate === estimate) &&
+        task.openedBy === account &&
+        stageOfDescription(task.desc) === stage
       );
     }
     case "task.create.subtask":

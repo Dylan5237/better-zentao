@@ -147,6 +147,9 @@ export function lifecycleHarness(
   }[] = [];
   const events: string[] = [];
   const taskRow = { ...task, team: [], children: [], actions: [] };
+  let createdTask: Record<string, unknown> | undefined;
+  let taskCreatePatch:
+    ((body: Record<string, unknown>) => Record<string, unknown>) | undefined;
 
   if (backend === "zentao")
     vi.stubGlobal(
@@ -208,6 +211,27 @@ export function lifecycleHarness(
           Object.assign(taskRow, { status: "closed" });
           return Response.json({ status: "success" });
         }
+        if (method === "POST" && path === "/api.php/v1/executions/7/tasks") {
+          const submitted = JSON.parse(String(init?.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          const body = taskCreatePatch ? taskCreatePatch(submitted) : submitted;
+          createdTask = {
+            ...taskRow,
+            ...body,
+            id: 21,
+            status: "wait",
+            openedBy: account,
+            parent: null,
+            isParent: false,
+            mode: "single",
+            team: [],
+            children: [],
+            actions: [],
+          };
+          return Response.json({ id: 21 }, { status: 201 });
+        }
         const id = Number(url.searchParams.get("storyID"));
         const reads: Record<string, unknown> = {
           "/index.php": { version: "22.6", URAndSR: true },
@@ -236,9 +260,13 @@ export function lifecycleHarness(
             modulePairs: {},
           },
           "/api.php/v1/tasks/11": taskRow,
+          ...(createdTask ? { "/api.php/v1/tasks/21": createdTask } : {}),
           "/api.php/v1/executions/7": execution,
           "/api.php/v1/executions": { executions: [execution] },
-          "/api.php/v1/executions/7/tasks": { tasks: [taskRow], total: 1 },
+          "/api.php/v1/executions/7/tasks": {
+            tasks: createdTask ? [taskRow, createdTask] : [taskRow],
+            total: createdTask ? 2 : 1,
+          },
           "/api.php/v2/project/view": {
             project: { id: 8, status: "doing", multiple: true, products: [42] },
           },
@@ -286,5 +314,12 @@ export function lifecycleHarness(
       typeof provider.upstreamWriteCount === "function"
         ? Number(provider.upstreamWriteCount())
         : events.length,
+    patchTaskCreate: (
+      patch:
+        | ((body: Record<string, unknown>) => Record<string, unknown>)
+        | undefined,
+    ) => {
+      taskCreatePatch = patch;
+    },
   };
 }

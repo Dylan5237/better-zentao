@@ -459,6 +459,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           typeof fields.desc?.value === "string"
             ? visibleStage(fields.desc.value)
             : undefined;
+        const estimate = fields.estimate?.value;
         const verified =
           step.action === "task.close"
             ? task.status === "closed"
@@ -467,8 +468,18 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
               : task.name === fields.name?.value &&
                 task.execution === fields.execution?.value &&
                 task.story === fields.story?.value &&
+                task.module === fields.module?.value &&
+                task.type === fields.type?.value &&
                 task.assignedTo === fields.assignedTo?.value &&
+                task.pri === fields.pri?.value &&
+                task.estStarted === fields.estStarted?.value &&
                 task.deadline === fields.deadline?.value &&
+                (estimate === undefined || task.estimate === estimate) &&
+                task.parent === null &&
+                task.mode !== "multi" &&
+                task.mode !== "linear" &&
+                task.openedBy === account &&
+                (task.product == null || task.product === step.product) &&
                 stage !== undefined &&
                 visibleStage(task.desc) === stage;
         return verified

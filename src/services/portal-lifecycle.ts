@@ -14,6 +14,7 @@ import { assertCapabilityChannel } from "./capability-runtime.ts";
 import { parseLifecycle, type LifecycleOptions } from "./lifecycle-session.ts";
 import type { PortalRole } from "./portal-policy.ts";
 import { StoryLifecycleService } from "./story-lifecycle.ts";
+import { TaskCreateService } from "./task-create.ts";
 import { TaskLifecycleService } from "./task-lifecycle.ts";
 
 const storyPreviews = {
@@ -28,6 +29,7 @@ const storyPreviews = {
 } as const;
 
 const taskPreviews = {
+  create: "create",
   edit: "edit",
   assign: "assign",
   transition: "transition",
@@ -38,7 +40,12 @@ const taskPreviews = {
 
 export type LifecycleKind = "story" | "task";
 type StoryAction = keyof typeof storyPreviews | "history" | "candidates";
-type TaskAction = keyof typeof taskPreviews | "detail" | "candidates";
+type TaskAction =
+  | keyof typeof taskPreviews
+  | "detail"
+  | "candidates"
+  | "create-options"
+  | "create-candidates";
 export type PortalLifecycleRoute =
   { kind: "story"; action: StoryAction } | { kind: "task"; action: TaskAction };
 
@@ -65,6 +72,8 @@ function isTaskAction(action: string): action is TaskAction {
   return (
     action === "detail" ||
     action === "candidates" ||
+    action === "create-options" ||
+    action === "create-candidates" ||
     Object.hasOwn(taskPreviews, action)
   );
 }
@@ -73,7 +82,9 @@ export function isLifecyclePreview(route: PortalLifecycleRoute): boolean {
   return (
     route.action !== "history" &&
     route.action !== "detail" &&
-    route.action !== "candidates"
+    route.action !== "candidates" &&
+    route.action !== "create-options" &&
+    route.action !== "create-candidates"
   );
 }
 
@@ -126,12 +137,16 @@ type PortalLifecycleOptions = Omit<LifecycleOptions, "role" | "channel"> & {
 export function createPortalLifecycle(options: PortalLifecycleOptions) {
   const story = new StoryLifecycleService(options);
   const task = new TaskLifecycleService(options);
+  const taskCreate = new TaskCreateService(options);
 
   async function invoke(
     route: PortalLifecycleRoute,
     input: unknown,
   ): Promise<unknown> {
-    const isRead = route.action === "history" || route.action === "detail";
+    const isRead =
+      route.action === "history" ||
+      route.action === "detail" ||
+      route.action === "create-options";
     assertCapabilityChannel(
       options.channel,
       options.readOnly === true,
@@ -161,6 +176,12 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
         await story[storyPreviews[route.action]](input),
       );
     }
+    if (route.action === "create-options")
+      return taskCreate.createOptions(input);
+    if (route.action === "create-candidates")
+      return withCandidateKinds(await taskCreate.candidates(input));
+    if (route.action === "create")
+      return preparedOperationSchema.parse(await taskCreate.create(input));
     if (route.action === "detail") return task.inspect(input);
     if (route.action === "candidates") {
       const { purpose, ...request } = parseLifecycle(
@@ -270,10 +291,19 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
         "confirm",
       );
       const confirmationOptions = { ...options, assertBeforeDispatch: guard };
+      let kindOfPlan: string | undefined;
+      try {
+        const record = options.store.operations.get(input.opId);
+        kindOfPlan = storedPlan.parse(JSON.parse(record.planJson)).plan.kind;
+      } catch {
+        kindOfPlan = undefined;
+      }
       const service =
         kind === "story"
           ? new StoryLifecycleService(confirmationOptions)
-          : new TaskLifecycleService(confirmationOptions);
+          : kindOfPlan === "task_create"
+            ? new TaskCreateService(confirmationOptions)
+            : new TaskLifecycleService(confirmationOptions);
       return service.confirm(input);
     },
     async recheck(kind: LifecycleKind, opId: string) {
@@ -289,7 +319,13 @@ export function createPortalLifecycle(options: PortalLifecycleOptions) {
         !plan.kind.startsWith(kind + "_")
       )
         throw new BztError("PERMISSION_DENIED", "该操作计划不属于当前职责。");
-      await (kind === "story" ? story : task).recheckAccess(plan);
+      await (
+        kind === "story"
+          ? story
+          : plan.kind === "task_create"
+            ? taskCreate
+            : task
+      ).recheckAccess(plan);
     },
   };
 }
