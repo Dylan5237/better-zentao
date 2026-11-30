@@ -40,6 +40,7 @@
 | **2A 状态流转** | `story_transition` | `story.activate` / `story.reopen` | `activate` **verified**；`reopen` `unverified` | W2 | 草稿激活走已验证 `story.activate`；关闭后重开走 `story.reopen` 门禁；严格按状态机校验合法前置状态。 |
 | **2A 需求关联** | `story_link` | `story.linkStory` / `requirement.linkStory` | SR↔SR **verified**；UR↔SR `unverified` | W2 | SR↔SR 走已验证双向回读；UR↔SR 保持能力门禁直至确认专用测试 UR 并完成 `#29` 实测。 |
 | **2A 解除需求关联** | `story_unlink` | `story.unlinkStory` / `requirement.unlinkStory` | `unverified` | W2 | 人工只选择同产品两端均有权限且已存在的具体边。派发前复核两端，回读双方边均消失、其余边均保留。 |
+| **2B 单条常规任务创建** | `task_create` | `task.create` | 单级创建 **verified**。本次扩展的计划字段回读已通过合成验收，22.6 实例结果以回执为准 | W2 | DM 在受管设计范围、DS 在本人维护范围创建设计阶段任务，RM 在受管研发范围创建任务。从已激活需求及其关联执行选择，按执行团队和职责收窄人员。使用编号和实际字段回读核对创建结果。 |
 | **2B 任务详情** | `get_task_detail` | 只读（`GET v1/tasks/{id}`） | **verified** | W0 | 返回任务详情、父子关系/L4 子任务、预估/已耗/剩余工时及不可信动作历史。 |
 | **2B 任务编辑/改派** | `task_edit` / `task_assign` | `task.edit` / `task.assign` | `unverified` | W2 | 强制 N08 单负责人、日期合法顺序、禁止在编辑中写入 `consumed/realStarted/finishedDate`；`reschedule_story(moveTasks=true)` 在 `task.edit` 未验时保持 `MANUAL_TASK_RESCHEDULE` 提示。 |
 | **2B 任务状态流转** | `task_transition` | `task.start` / `pause` / `restart` / `cancel` / `activate` / `close` / `finish` | `close` **verified**；`finish` **disabled**；其余 `unverified` | W2 / W3(`finish`) | 纯领域状态机校验合法迁移；`task.finish` 保持常规 `disabled`（ADR-30）；关闭只关不删。 |
