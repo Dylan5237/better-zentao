@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allTools } from "../../src/contracts/tools/index.ts";
 // @ts-expect-error Native browser ESM module.
 import { renderWrite } from "../../web/write-views.js";
+// @ts-expect-error Native browser ESM module.
+import { createInContextCopilotController } from "../../web/ai-copilot.js";
 import {
   estimateStoryCategory,
   isMonthPlanQuery,
@@ -418,6 +420,7 @@ async function fill(root: ElementStub, values: Record<string, string>) {
 async function selectCandidate(root: ElementStub, name: string, value: string) {
   const picker = control(root, `${name}.picker`);
   picker.value = value;
+  await picker.emit("input");
   await picker.emit("change");
   await vi.advanceTimersByTimeAsync(0);
 }
@@ -457,6 +460,84 @@ afterEach(() => {
 });
 
 describe("CR-009 §12 提需求四步向导", () => {
+  it("已有预览时一次原生选择即可更改业务归属，旧模块随即失效", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root, writer } = mountWizard(call, "DM", { canQuery: false });
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, {
+      title: "部门筛选",
+      "spec.scope": "筛选",
+      verify: "数量一致",
+    });
+    writer.wizard.goToStep(4);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(call).toHaveBeenLastCalledWith(
+      "create_story",
+      expect.objectContaining({ product: "29", module: "3" }),
+    );
+    for (const [product, module] of [
+      ["30", "8"],
+      ["29", "3"],
+    ] as const) {
+      await buttonByText(root, "上一步").emit("click");
+      await buttonByText(root, "上一步").emit("click");
+      await selectCandidate(root, "product", product);
+      expect(control(root, "product").value).toBe(product);
+      expect(control(root, "module").value).toBe(module);
+      expect(root.findAll((e) => e.name === "previewAck")).toHaveLength(0);
+      writer.wizard.goToStep(4);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenLastCalledWith(
+        "create_story",
+        expect.objectContaining({ product, module }),
+      );
+    }
+  });
+
+  it("重新进入已提交的业务时只显示回执，不提示补填空草稿", async () => {
+    const record = {
+      role: "FB",
+      account: "alice",
+      tool: "create_story",
+      opId: "op-wiz-1",
+    };
+    storage.set(
+      'bzt.portal.operation.["alice","FB","create_story"]',
+      JSON.stringify(record),
+    );
+    const call = vi.fn<Call>(async () => ({ data: confirmedReceipt() }));
+    const { root, writer } = mountWizard(call, "FB", {
+      intakeVariant: "standard",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.wizard.getStep()).toBe(4);
+    expect(root.textContent).toContain("已确认");
+    expect(root.querySelector(".intake-validation-box")?.hidden).toBe(true);
+    expect(root.querySelector(".intake-dup-box")?.hidden).toBe(true);
+    expect(call).toHaveBeenCalledExactlyOnceWith("get_operation", {
+      opId: "op-wiz-1",
+    });
+  });
+
+  it("切换向导步骤会刷新 AI 当前现场并保留同一草稿版本", async () => {
+    const { writer } = mountWizard(vi.fn<Call>());
+    const update = vi.fn();
+    const controller = createInContextCopilotController({ onUpdate: update });
+    controller.bindForm(writer.draftBridge);
+    const revision = writer.draftBridge.getDraftSnapshot().revision;
+    for (const step of [3, 4, 2]) {
+      writer.wizard.goToStep(step, { skipAutoPreview: true });
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          wizardMeta: expect.objectContaining({ step }),
+        }),
+      );
+      expect(writer.draftBridge.getDraftSnapshot().revision).toBe(revision);
+    }
+  });
+
   it("IW-01: 常规先走设计四步完整闭环（查重 + 预检 + 确认 + 回执后续入口）", async () => {
     const onOpenStory = vi.fn();
     const onDecompose = vi.fn();

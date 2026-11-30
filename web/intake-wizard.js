@@ -158,6 +158,7 @@ export function buildIntakeWizard({
   markManualEdit,
   updateForm,
   onResetForm,
+  onStepChange,
   onTriggerPreview,
   onClearPreview,
   hasValidPreview,
@@ -766,8 +767,7 @@ export function buildIntakeWizard({
     if (!issues.length) return;
     const first = issues[0];
     if (first.step !== currentStep) {
-      currentStep = first.step;
-      sync();
+      goToStep(first.step, { skipAutoPreview: true });
     }
     renderValidationBox(issues);
     focusVisibleField(first.field, first.step);
@@ -922,6 +922,7 @@ export function buildIntakeWizard({
   }
 
   async function enterReviewStep(force = false) {
+    if (hasActiveReceipt()) return;
     const issues = [...validateStep(2), ...validateStep(3)];
     renderValidationBox(issues);
     if (issues.length) {
@@ -930,15 +931,17 @@ export function buildIntakeWizard({
     }
     staleNotice.hidden = true;
     void runDuplicateCheck(force);
-    if (force || (!hasValidPreview() && !hasActiveReceipt())) {
+    if (force || !hasValidPreview()) {
       await onTriggerPreview();
     }
   }
 
   function goToStep(step, opts = {}) {
     const clamped = Math.max(1, Math.min(4, step));
+    const changed = currentStep !== clamped;
     currentStep = clamped;
     sync();
+    if (changed) onStepChange?.();
     if (currentStep === 4 && !opts.skipAutoPreview) {
       void enterReviewStep(false);
     }
@@ -1004,6 +1007,7 @@ export function buildIntakeWizard({
       item.button.disabled = locked && item.step !== 4;
       item.num.textContent = isDone ? "✓" : String(item.step);
       item.summary.textContent = stepSummaries[item.step];
+      item.summary.hidden = hasActiveReceipt() && item.step < 4;
     }
 
     for (const [step, panel] of stepPanels.entries()) {
@@ -1164,7 +1168,13 @@ export function buildIntakeWizard({
     missingSectionWarn.hidden = !docVal || Boolean(secVal);
 
     // 5. Step 4 过期与按钮状态；在步骤 2/3 时若仍有未消除的校验提示且当前步已通过则自动收起
-    if (currentStep === 4) {
+    const reviewingReceipt = currentStep === 4 && hasActiveReceipt();
+    step4Head.hidden = reviewingReceipt;
+    dupBox.hidden = reviewingReceipt;
+    if (reviewingReceipt) {
+      validationBox.hidden = true;
+      staleNotice.hidden = true;
+    } else if (currentStep === 4) {
       const allIssues = [...validateStep(2), ...validateStep(3)];
       if (allIssues.length) {
         renderValidationBox(allIssues);

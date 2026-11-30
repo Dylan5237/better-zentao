@@ -1500,6 +1500,9 @@ function buildForm(make, tool, role, initial, options) {
       markManualEdit: (fieldName) => markManualEdit?.(fieldName),
       updateForm,
       onResetForm: () => resetForm(),
+      onStepChange: () => {
+        for (const update of draftSubscribers.values()) update?.();
+      },
       onTriggerPreview: () => options.onTriggerPreview?.(),
       onClearPreview: () => options.onClearPreview?.(),
       hasValidPreview: () => Boolean(options.hasValidPreview?.()),
@@ -1948,6 +1951,11 @@ function buildForm(make, tool, role, initial, options) {
   }
 
   function setLocked(value) {
+    // 原生选择器先发 input，再发 change。撤销旧预览时保留控件中尚待 change 接收的新值。
+    if (locked === value) {
+      wizard?.sync();
+      return;
+    }
     locked = value;
     fieldset.disabled = value;
     submit.disabled = value;
@@ -2042,12 +2050,12 @@ function buildForm(make, tool, role, initial, options) {
   const userEditedFields = new Set();
   const aiFilledFields = new Set();
   const aiUndoStack = [];
-  const draftSubscribers = new Set();
+  const draftSubscribers = new Map();
 
   function emitDraftChange(changedField = null) {
     const snap = getDraftSnapshot();
     options.onDraftChange?.(snap, changedField);
-    for (const listener of draftSubscribers) {
+    for (const listener of draftSubscribers.keys()) {
       listener(snap, changedField);
     }
   }
@@ -2371,8 +2379,8 @@ function buildForm(make, tool, role, initial, options) {
     hasAiUndo: () => aiUndoStack.length > 0,
     getWizardMeta: () => wizard?.getMeta?.() ?? null,
     onExternalPrefill: () => wizard?.onExternalPrefill?.(),
-    subscribe(listener) {
-      draftSubscribers.add(listener);
+    subscribe(listener, onStepChange) {
+      draftSubscribers.set(listener, onStepChange);
       return () => draftSubscribers.delete(listener);
     },
   };

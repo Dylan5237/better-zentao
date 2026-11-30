@@ -210,7 +210,7 @@ export function createInContextCopilotController({
             : [];
         }
         notify();
-      });
+      }, notify);
     }
     notify();
   }
