@@ -439,6 +439,11 @@ function fakeZentao(lifecycle = false, createTask = false) {
         if (path === "/api.php/v1/tasks/118" && createdTask)
           return Response.json(createdTask);
         if (path === "/api.php/v1/tasks/117") return Response.json(task);
+        if (
+          path === "/api.php/v1/tasks/117/estimate" ||
+          (path === "/api.php/v1/tasks/118/estimate" && createdTask)
+        )
+          return Response.json({ effort: [] });
         if (path === "/api.php/v1/executions")
           return Response.json({
             executions: [execution, foreignExecution],

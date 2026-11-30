@@ -72,6 +72,10 @@ export function taskEffortDetailDto(taskId: number) {
     );
 }
 
+export type TaskEffort = z.output<
+  ReturnType<typeof taskEffortDetailDto>
+>[number];
+
 // The v2 actions return an envelope, with the target ID supplied by the request.
 const actionReceipt = z
   .object({

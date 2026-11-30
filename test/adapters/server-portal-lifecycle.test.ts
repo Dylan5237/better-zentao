@@ -267,7 +267,7 @@ it("CR-010 生命周期入口要求登录和同源 CSRF，读回真实对象并�
   const detailsTask = await client.send(taskDetail, taskForm());
   expect(detailsTask.body).toMatchObject({
     id: 117,
-    effort: { estimate: 3, consumed: 2, left: 0 },
+    effort: { estimate: 3, consumed: 2, left: 0, records: [] },
     actions: expect.arrayContaining([
       expect.objectContaining({
         action: "transition",
@@ -298,6 +298,19 @@ it("CR-010 生命周期入口要求登录和同源 CSRF，读回真实对象并�
     (await client.send(closeTask, taskForm({ ...task, action: "finish" })))
       .body,
   ).toMatchObject({ code: "CAPABILITY_DISABLED" });
+  const startTask = {
+    ...task,
+    action: "start",
+    realStarted: "2026-11-26 08:30:00",
+    left: 2,
+  };
+  expect(
+    (await client.send(closeTask, taskForm(startTask))).body,
+  ).toMatchObject({ code: "CAPABILITY_UNVERIFIED" });
+  expect(
+    (await client.send(closeTask, taskForm({ ...startTask, consumed: 0 })))
+      .body,
+  ).toMatchObject({ code: "INVALID_INPUT" });
   expect(
     (
       await client.send(

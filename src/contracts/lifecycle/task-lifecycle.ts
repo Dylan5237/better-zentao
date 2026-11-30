@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { civilDate } from "../../core/calendar.ts";
+import {
+  taskEffortFields,
+  taskLocalTime,
+  taskRemainingHours,
+} from "../../core/dto/task-write.ts";
 
 const id = z.int().positive();
 const text = z.string().trim().min(1);
@@ -46,34 +51,33 @@ export const taskLifecycleContracts = {
       ),
     ),
   task_assign: z.object({ ...target, assignedTo: account }).strict(),
-  task_transition: z
-    .object({
+  task_transition: z.discriminatedUnion("action", [
+    z.strictObject({
       ...target,
-      action: z.enum([
-        "start",
-        "pause",
-        "restart",
-        "cancel",
-        "activate",
-        "close",
-        "finish",
-      ]),
+      action: z.literal("start"),
+      realStarted: taskLocalTime.optional(),
+      left: taskRemainingHours.optional(),
+    }),
+    z.strictObject({
+      ...target,
+      action: z.literal("restart"),
+      left: taskRemainingHours.optional(),
+    }),
+    z.strictObject({
+      ...target,
+      action: z.literal("activate"),
       activateTo: z.enum(["wait", "doing"]).optional(),
-    })
-    .strict()
-    .refine(
-      ({ action, activateTo }) =>
-        activateTo === undefined || action === "activate",
-    ),
-  task_record_effort: z
-    .object({
+      left: taskRemainingHours.optional(),
+    }),
+    z.strictObject({
       ...target,
-      date: civilDate,
-      consumed: z.number().positive(),
-      left: z.number().nonnegative(),
-      work: comment.optional(),
-    })
-    .strict(),
+      action: z.enum(["pause", "cancel", "close", "finish"]),
+    }),
+  ]),
+  task_record_effort: taskEffortFields.extend({
+    ...target,
+    work: comment.max(2000),
+  }),
   task_comment: z.object({ ...target, comment }).strict(),
   task_create: z
     .object({
@@ -97,3 +101,7 @@ export const taskLifecycleContracts = {
     .object({ parentId: id, subtasks: z.array(subtask).min(1).max(50) })
     .strict(),
 };
+
+export type TaskTransitionInput = z.infer<
+  typeof taskLifecycleContracts.task_transition
+>;

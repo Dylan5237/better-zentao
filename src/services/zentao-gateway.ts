@@ -8,7 +8,12 @@ import {
 } from "../api/story.ts";
 import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { getPlanDetail } from "../api/plan.ts";
-import { getTaskDetail, listExecutionTasks } from "../api/task.ts";
+import {
+  getTaskDetail,
+  getTaskEfforts,
+  getTaskWorkState,
+  listExecutionTasks,
+} from "../api/task.ts";
 import {
   closeTask,
   createTask,
@@ -24,11 +29,14 @@ import {
 } from "../api/requirement-write.ts";
 import {
   assertStoryUnlinkUnchanged,
+  matchesStoryReviewConclusion,
   matchesStoryReviewSubmission,
   matchingNewAction,
   storyCandidateMatches,
   storyRevision,
   storyUnlinkEvidence,
+  assertTaskEffortWriteBasis,
+  assertTaskWriteBasis,
   taskCandidateMatches,
   taskLifecycleSnapshot,
 } from "./lifecycle-evidence.ts";
@@ -36,6 +44,12 @@ import { writeStory } from "../api/story-write.ts";
 import type { OperationStep } from "../contracts/operation.ts";
 import type { StoryDetail } from "../core/dto/story.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  assertTaskEditFacts,
+  assertTaskSubtaskExecution,
+  assertTaskWorkStarted,
+  needsRunningTaskScope,
+} from "../domain/task-lifecycle.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { parseStoryRoleTag } from "../domain/story-html-spec.ts";
 import type { OperationGateway, OperationTargetSnapshot } from "./operation.ts";
@@ -252,11 +266,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       delete fields.notify;
       delete fields.priorActionId;
       delete fields.priorEffortId;
-      if (step.action === "story.change") {
-        delete fields.priorInvariant;
-      } else {
+      delete fields.priorEffortRevision;
+      delete fields.priorTaskRevision;
+      delete fields.expectedRealStartedAt;
+      delete fields.expectedConsumed;
+      delete fields.expectedEditFacts;
+      delete fields.expectedEditLeft;
+      delete fields.priorInvariant;
+      const storyWorkflow =
+        step.action === "story.submitReview" || step.action === "story.review";
+      if (!storyWorkflow && step.action !== "story.change")
         delete fields.priorVersion;
-      }
+      if (storyWorkflow && !lifecycle)
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "审核须使用人工生命周期操作。",
+          { phase: "pre_send" },
+        );
       const expectedStatus = fields.expectedStatus;
       delete fields.expectedStatus;
       const writeOptions = {
@@ -279,14 +305,29 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           receipt = await createTask(client, execution, fields, writeOptions);
         } else if (step.action === "task.close") {
           const task = await readTask(requireId(id), step.product);
+          assertTaskWriteBasis(task, step);
           receipt = await closeTask(
             client,
             task.id,
-            { ...writeOptions, doneOnly: fields.doneOnly === true },
+            {
+              ...writeOptions,
+              doneOnly: fields.doneOnly === true,
+              assertCurrent: (current) => assertTaskWriteBasis(current, step),
+            },
             expectedStatus === "closed",
           );
         } else if (step.action === "task.create.subtask" && id === undefined) {
-          const parent = await readTask(requireId(fields.parent), step.product);
+          const parentId = requireId(fields.parent);
+          const workState = await getTaskWorkState(
+            client,
+            requireId(fields.execution),
+          ).catch(() => {
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "无法确认当前执行仍可安全拆分。",
+            );
+          });
+          const parent = await readTask(parentId, step.product);
           if (
             parent.story !== fields.story ||
             parent.execution !== fields.execution ||
@@ -298,6 +339,14 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
               "PERMISSION_DENIED",
               "任务父级或所属范围已变化。",
             );
+          try {
+            assertTaskSubtaskExecution(parent, workState);
+          } catch {
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "无法确认当前执行和父任务仍可安全拆分。",
+            );
+          }
           delete fields.title;
           receipt = await writeTaskLifecycle(
             client,
@@ -307,7 +356,47 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
             writeOptions,
           );
         } else {
-          const task = await readTask(requireId(id), step.product);
+          let task = await readTask(requireId(id), step.product);
+          if (step.action === "task.edit") {
+            try {
+              assertTaskEditFacts(
+                task,
+                typeof fields.estimate === "number"
+                  ? fields.estimate
+                  : undefined,
+              );
+            } catch {
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "禅道普通编辑可能改动实际事实，已停止派发。",
+              );
+            }
+          }
+          if (needsRunningTaskScope(step.action)) {
+            try {
+              assertTaskWorkStarted(
+                task,
+                await getTaskWorkState(client, task.execution),
+              );
+            } catch {
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "无法确认任务上级均已开始，已停止派发。",
+              );
+            }
+          }
+          if (step.action === "task.recordEffort") {
+            const efforts = await getTaskEfforts(client, task.id).catch(() => {
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "无法核验当前工时明细，已停止登记。",
+              );
+            });
+            assertTaskEffortWriteBasis(efforts, step);
+          }
+          if (needsRunningTaskScope(step.action))
+            task = await readTask(task.id, step.product);
+          assertTaskWriteBasis(task, step);
           if (step.action === "task.activate" && expectedStatus !== undefined)
             fields.status = expectedStatus;
           receipt = await writeTaskLifecycle(
@@ -478,11 +567,15 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
             ? visibleStage(fields.desc.value)
             : undefined;
         const estimate = fields.estimate?.value;
+        const efforts =
+          step.action === "task.recordEffort"
+            ? await getTaskEfforts(client, task.id)
+            : undefined;
         const verified =
-          step.action === "task.close"
+          step.action === "task.close" && fields.priorTaskRevision === undefined
             ? task.status === "closed"
             : step.action !== "task.create"
-              ? taskCandidateMatches(task, request, account)
+              ? taskCandidateMatches(task, request, account, efforts)
               : task.name === fields.name?.value &&
                 task.execution === fields.execution?.value &&
                 task.story === fields.story?.value &&
@@ -598,9 +691,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           break;
         case "story.review": {
           const view = detail ?? (await readStoryV2(zentaoId, step.product));
-          verified =
-            view.story.status === step.fields.expectedStatus?.value &&
-            matchingNewAction(view.actions, request, account, "reviewed");
+          verified = matchesStoryReviewConclusion(view, request, account);
           break;
         }
         case "story.close":

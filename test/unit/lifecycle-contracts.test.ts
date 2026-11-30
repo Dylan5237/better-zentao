@@ -63,11 +63,37 @@ describe("B-01 内部动作的严格输入边界", () => {
         action: "finish",
       }).success,
     ).toBe(true);
+    const actual = {
+      taskId: 1,
+      realStarted: "2026-11-24 10:12:30",
+      left: 1.25,
+    };
+    expect(
+      taskLifecycleContracts.task_transition.safeParse({
+        ...actual,
+        action: "start",
+      }).success,
+    ).toBe(true);
+    expect(
+      taskLifecycleContracts.task_transition.safeParse({
+        ...actual,
+        action: "restart",
+      }).success,
+    ).toBe(false);
+    expect(
+      taskLifecycleContracts.task_transition.safeParse({
+        ...actual,
+        action: "start",
+        consumed: 0,
+      }).success,
+    ).toBe(false);
     expect(
       taskLifecycleContracts.task_record_effort.safeParse({
         taskId: 1,
+        date: "2026-11-24",
         consumed: 1,
         left: 0,
+        work: "处理联调",
       }).success,
     ).toBe(false);
     expect(

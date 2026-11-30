@@ -51,7 +51,7 @@ const transitionLabels = {
 const reviewLabels = {
   pass: "通过",
   revert: "退回",
-  clarify: "需澄清",
+  clarify: "有待明确",
   reject: "拒绝",
 };
 const historyLabels = {
@@ -1218,7 +1218,7 @@ function makeCandidate({ make, ctx, kind, targetId, definition, onManual }) {
   search.type = "search";
   search.name = `${definition.name}.search`;
   search.placeholder =
-    definition.kind === "person"
+    definition.kind === "person" || definition.candidate === "reviewer"
       ? "输入中文姓名或账号查找"
       : "输入名称或编号查找更多候选";
   const status = make("span", "", "intake-candidate-status");
@@ -1250,15 +1250,17 @@ function makeCandidate({ make, ctx, kind, targetId, definition, onManual }) {
 
   function refresh() {
     const hint =
-      definition.kind === "person"
-        ? "请选择目录中的人员"
-        : definition.kind === "module"
-          ? "请选择模块"
-          : definition.kind === "plan"
-            ? "请选择 L3 计划"
-            : definition.kind === "execution"
-              ? "请选择执行迭代"
-              : "请选择关联对象";
+      definition.candidate === "reviewer"
+        ? "请选择审核人"
+        : definition.kind === "person"
+          ? "请选择目录中的人员"
+          : definition.kind === "module"
+            ? "请选择模块"
+            : definition.kind === "plan"
+              ? "请选择 L3 计划"
+              : definition.kind === "execution"
+                ? "请选择执行迭代"
+                : "请选择关联对象";
     const options = [make("option", hint)];
     options[0].value = "";
     for (const item of items) {
@@ -1682,7 +1684,7 @@ function createSpec({ kind, action, entry, data, targetId, allowed }) {
     if (action === "edit") return storyEditSpec(data, targetId, allowed);
     if (action === "change") return storyChangeSpec(data, targetId, allowed);
     if (action === "submit-review")
-      return storySubmitReviewSpec(data, targetId);
+      return storySubmitReviewSpec(data, targetId, entry);
     if (action === "review") return storyReviewSpec(data, targetId, entry);
     if (action === "transition")
       return storyTransitionSpec(data, targetId, entry);
@@ -1907,18 +1909,29 @@ function storyChangeSpec(data, storyId, allowed) {
   };
 }
 
-function storySubmitReviewSpec(data, storyId) {
+function storySubmitReviewSpec(data, storyId, entry) {
   return {
     tool: "story_submit_review",
     targetId: storyId,
     title: "提交需求送审",
-    hint: `当前原生状态：${storyStatus[data?.nativeStatus] ?? text(data?.nativeStatus, "未知")}。审核人由服务端按可信证据确认，前端不指定；是否已送审只以操作回执与服务端回读为准，工作台不推断。`,
-    notice:
-      "该能力若标记为未验证，请先在禅道网页手工提交送审；工作台不会把预检当作已送审。",
+    hint: `当前原生状态：${storyStatus[data?.nativeStatus] ?? text(data?.nativeStatus, "未知")}。请选择当前需求的有效审核人。`,
     ai: false,
-    fields: [],
-    collect() {
-      return { storyId };
+    fields: [
+      {
+        name: "reviewer",
+        label: "审核人",
+        kind: "candidate",
+        candidate: "reviewer",
+        required: true,
+        prefill: entry?.defaultReviewer,
+      },
+    ],
+    prepare({ values }) {
+      if (!values.reviewer)
+        throw fieldError("请选择当前需求的审核人。", "reviewer");
+    },
+    collect({ values }) {
+      return { storyId, reviewer: values.reviewer };
     },
   };
 }
@@ -1966,22 +1979,18 @@ function storyUnlinkSpec(data, storyId, entry) {
   };
 }
 
-function reviewChoices(entries) {
-  const transitions = entries
-    .map((entry) => entry?.transition)
-    .filter((value) => typeof value === "string" && reviewLabels[value]);
-  return transitions.length
-    ? [...new Set(transitions)]
-    : Object.keys(reviewLabels);
-}
-
 function storyReviewSpec(data, storyId, entry) {
-  const results = reviewChoices([entry]);
+  const results = (Array.isArray(entry?.results) ? entry.results : []).filter(
+    (result) => result === "pass" || result === "clarify",
+  );
+  if (!results.length) return undefined;
   return {
     tool: "story_review",
     targetId: storyId,
     title: "登记审核结论",
     hint: `当前原生状态：${storyStatus[data?.nativeStatus] ?? text(data?.nativeStatus, "未知")}。审核结论与意见属于事实性字段，只能由有权人员本人录入。`,
+    notice:
+      "退回会撤回已保存的版本。拒绝涉及关闭和重复需求关系。这两类结论请在禅道处理。",
     factual: true,
     ai: false,
     fields: [
@@ -1990,14 +1999,17 @@ function storyReviewSpec(data, storyId, entry) {
         label: "审核结论",
         kind: "select",
         required: true,
-        choices: results.map((value) => [value, reviewLabels[value]]),
+        choices: [
+          ["", "请选择审核结论"],
+          ...results.map((value) => [value, reviewLabels[value]]),
+        ],
       },
       {
         name: "comment",
         label: "审核意见",
         kind: "textarea",
         required: true,
-        placeholder: "写明通过、退回、需澄清或拒绝的实际依据。",
+        placeholder: "请填写实际依据。",
       },
     ],
     prepare({ values }) {
@@ -2306,33 +2318,83 @@ function taskAssignSpec(data, taskId) {
 function taskTransitionSpec(data, taskId, entry) {
   const action = entry?.transition;
   if (!action) return undefined;
+  const allowed = new Set(Array.isArray(entry.fields) ? entry.fields : []);
+  const required = new Set(
+    Array.isArray(entry.requiredFields) ? entry.requiredFields : [],
+  );
   const fields = [];
-  if (action === "activate")
+  if (action === "start" && allowed.has("realStarted"))
+    fields.push({
+      name: "realStarted",
+      label: "实际开始",
+      kind: "text",
+      placeholder: "YYYY-MM-DD HH:mm:ss",
+      required: required.has("realStarted"),
+    });
+  const statuses = Array.isArray(entry.activateStatuses)
+    ? entry.activateStatuses.filter(
+        (status) => status === "wait" || status === "doing",
+      )
+    : [];
+  if (action === "activate") {
+    if (!allowed.has("activateTo") || !statuses.length) return undefined;
     fields.push({
       name: "activateTo",
       label: "恢复为",
       kind: "select",
-      choices: [
-        ["", "按禅道默认"],
-        ["wait", "待开始"],
-        ["doing", "进行中"],
-      ],
-      prefill: "",
+      choices: statuses.map((status) => [status, taskStatus[status]]),
+      required: true,
     });
+  }
+  if (allowed.has("left"))
+    fields.push({
+      name: "left",
+      label: "剩余工时",
+      kind: "number",
+      step: "0.01",
+      min: 0.01,
+      required: required.has("left"),
+      placeholder: required.has("left")
+        ? undefined
+        : `留空沿用 ${hours(data?.effort?.left)}`,
+    });
+  const startHint =
+    typeof entry.recordedStart === "string"
+      ? `沿用禅道记录的实际开始 ${entry.recordedStart}。`
+      : allowed.has("realStarted")
+        ? `请按业务时区 ${text(entry.timezone)} 填写实际开始。`
+        : "";
   return {
     tool: "task_transition",
     targetId: taskId,
     title: `任务流转 · ${transitionLabels[action] ?? action}`,
-    hint: `当前状态：${taskStatus[data?.status] ?? text(data?.status, "未知")}。服务端会再次校验状态机与能力门禁。`,
+    hint: `当前状态：${taskStatus[data?.status] ?? text(data?.status, "未知")}。${startHint}`,
     ai: false,
     fields,
+    prepare({ values }) {
+      if (
+        values.realStarted &&
+        !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u.test(values.realStarted)
+      )
+        throw fieldError(
+          "请按 YYYY-MM-DD HH:mm:ss 填写实际开始。",
+          "realStarted",
+        );
+      if (
+        values.left &&
+        (!/^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/u.test(values.left) ||
+          !Number.isFinite(Number(values.left)) ||
+          Number(values.left) <= 0)
+      )
+        throw fieldError("剩余工时须为正数，最多两位小数。", "left");
+    },
     collect({ values }) {
       return {
         taskId,
         action,
-        ...(action === "activate" && values.activateTo
-          ? { activateTo: values.activateTo }
-          : {}),
+        ...(values.realStarted ? { realStarted: values.realStarted } : {}),
+        ...(values.activateTo ? { activateTo: values.activateTo } : {}),
+        ...(values.left ? { left: Number(values.left) } : {}),
       };
     },
   };

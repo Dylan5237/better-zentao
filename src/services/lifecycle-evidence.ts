@@ -7,7 +7,12 @@ import type {
   StoryDetailV2,
 } from "../core/dto/story.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
+import type { TaskEffort } from "../core/dto/task-write.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  taskHasEditSensitiveFacts,
+  taskLifecycleOwner,
+} from "../domain/task-lifecycle.ts";
 import type { OperationTargetSnapshot } from "./ports/operation-gateway.ts";
 
 const digest = (fields: unknown[]) =>
@@ -78,23 +83,87 @@ export function taskLifecycleSnapshot(
     revision: digest([
       task.id,
       task.product,
+      task.project,
       task.name,
       task.execution,
       task.story,
       task.parent,
+      task.fromBug,
       task.isParent,
       task.module,
       task.mode,
       task.type,
+      task.status,
+      task.assignedTo,
+      taskLifecycleOwner(task),
+      taskEditFactsRevision(task),
       task.pri,
       task.estStarted,
       task.deadline,
       task.estimate,
       task.consumed,
       task.left,
+      task.team.map(({ account }) => account).sort(),
       task.children.map(({ id }) => id).sort((a, b) => a - b),
     ]),
   };
+}
+
+export function taskEditFactsRevision(task: TaskDetail): string {
+  return digest([
+    task.status,
+    task.openedBy ?? null,
+    task.assignedTo ?? null,
+    task.openedDate ?? null,
+    task.assignedDate ?? null,
+    task.consumed,
+    task.realStarted ?? null,
+    task.finishedBy ?? null,
+    task.finishedDate ?? null,
+    task.canceledBy ?? null,
+    task.canceledDate ?? null,
+    task.closedBy ?? null,
+    task.closedDate ?? null,
+    task.closedReason || null,
+  ]);
+}
+
+export function taskEffortRevision(entries: readonly TaskEffort[]): string {
+  return digest(
+    [...entries]
+      .sort((a, b) => a.id - b.id)
+      .map(({ id, account, date, consumed, left, work }) => [
+        id,
+        account,
+        date,
+        consumed,
+        left,
+        work,
+      ]),
+  );
+}
+
+export function assertTaskWriteBasis(
+  task: TaskDetail,
+  step: OperationStep,
+): void {
+  const prior = step.fields.priorTaskRevision?.value;
+  if (
+    prior !== undefined &&
+    taskLifecycleSnapshot(task, step.product).revision !== prior
+  )
+    throw new BztError(
+      "PERMISSION_DENIED",
+      "任务状态或事实已变化，请重新预检。",
+    );
+}
+
+export function assertTaskEffortWriteBasis(
+  entries: readonly TaskEffort[],
+  step: OperationStep,
+): void {
+  if (taskEffortRevision(entries) !== step.fields.priorEffortRevision?.value)
+    throw new BztError("PERMISSION_DENIED", "工时明细已变化，请重新预检。");
 }
 
 export function lifecycleHistory(actions: readonly Action[]) {
@@ -151,6 +220,35 @@ export function matchingNewAction(
   );
 }
 
+export function storySubmissionInvariants(
+  story: StoryDetailV2["story"],
+): string {
+  return digest([
+    storyChangeInvariants(story),
+    story.title,
+    story.spec,
+    story.verify,
+    story.version,
+  ]);
+}
+
+export function matchesStoryReviewConclusion(
+  detail: StoryDetailV2,
+  request: Parameters<typeof matchingNewAction>[1],
+  account: string,
+): boolean {
+  const { fields } = request.step;
+  const { story, actions } = detail;
+  return (
+    story.status === fields.expectedStatus?.value &&
+    story.version === fields.priorVersion?.value &&
+    story.assignedTo === fields.assignedTo?.value &&
+    story.pri === fields.pri?.value &&
+    story.estimate === fields.estimate?.value &&
+    matchingNewAction(actions, request, account, "reviewed")
+  );
+}
+
 export function matchesStoryReviewSubmission(
   detail: StoryDetailV2,
   {
@@ -168,6 +266,10 @@ export function matchesStoryReviewSubmission(
   if (
     step.fields.expectedStatus?.value !== "reviewing" ||
     detail.story.status !== "reviewing" ||
+    detail.reviewers.length !== 1 ||
+    detail.reviewers[0] !== step.fields.reviewer?.value ||
+    storySubmissionInvariants(detail.story) !==
+      step.fields.priorInvariant?.value ||
     typeof prior !== "number"
   )
     return false;
@@ -297,45 +399,67 @@ export function taskCandidateMatches(
   task: TaskDetail,
   request: { step: OperationStep; actionId?: number; attemptedAt?: number },
   account: string,
+  efforts?: readonly TaskEffort[],
 ): boolean {
   const {
     step: { action, fields },
   } = request;
+  const sameFacts = () =>
+    (task.realStarted ?? null) === fields.expectedRealStartedAt?.value &&
+    task.consumed === fields.expectedConsumed?.value;
   switch (action) {
     case "task.edit":
-      return matchesFields(task, fields, [
-        "name",
-        "estStarted",
-        "deadline",
-        "estimate",
-        "pri",
-        "module",
-        "execution",
-      ]);
+      return (
+        !taskHasEditSensitiveFacts(task) &&
+        (fields.expectedEditFacts === undefined ||
+          taskEditFactsRevision(task) === fields.expectedEditFacts.value) &&
+        (fields.expectedEditLeft === undefined ||
+          task.left === fields.expectedEditLeft.value) &&
+        matchesFields(task, fields, [
+          "name",
+          "estStarted",
+          "deadline",
+          "estimate",
+          "pri",
+          "module",
+          "execution",
+        ])
+      );
     case "task.assign":
       return task.assignedTo === fields.assignedTo?.value;
     case "task.start":
-    case "task.pause":
     case "task.restart":
-    case "task.cancel":
     case "task.activate":
-      return task.status === fields.expectedStatus?.value;
+      return (
+        task.status === fields.expectedStatus?.value &&
+        task.assignedTo === fields.assignedTo?.value &&
+        task.left === fields.left?.value &&
+        sameFacts()
+      );
+    case "task.pause":
+    case "task.cancel":
+    case "task.close":
+      return task.status === fields.expectedStatus?.value && sameFacts();
     case "task.comment":
       return matchingNewAction(task.actions, request, account, "commented");
     case "task.recordEffort": {
       const prior = fields.priorEffortId?.value;
+      if (typeof prior !== "number" || !efforts) return false;
+      const added = efforts.filter(({ id }) => id > prior);
+      const row = added[0];
       return (
-        typeof prior === "number" &&
-        task.efforts?.filter(
-          (row) =>
-            row.id > prior &&
-            row.account === account &&
-            row.date === fields.date?.value &&
-            row.consumed === fields.consumed?.value &&
-            row.left === fields.left?.value &&
-            (fields.work === undefined ||
-              row.work?.trim() === fields.work.value),
-        ).length === 1
+        added.length === 1 &&
+        taskEffortRevision(efforts.filter(({ id }) => id <= prior)) ===
+          fields.priorEffortRevision?.value &&
+        row?.account === account &&
+        row.date === fields.date?.value &&
+        row.consumed === fields.consumed?.value &&
+        row.left === fields.left?.value &&
+        row.work?.trim() === fields.work?.value &&
+        task.status === "doing" &&
+        task.assignedTo === account &&
+        task.left === fields.left?.value &&
+        sameFacts()
       );
     }
     case "task.create": {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { civilDate } from "../core/calendar.ts";
 import { probeProjectViewDto } from "../core/dto/execution.ts";
+import type { TaskDetail } from "../core/dto/task.ts";
 import {
   storyLinkExecutionReceiptDto,
   subtaskReceiptDto,
@@ -144,15 +145,19 @@ export async function createTask(
 export async function closeTask(
   client: ZentaoReadClient,
   taskId: number,
-  options?: WriteOptions & { readonly doneOnly?: boolean },
+  options?: WriteOptions & {
+    readonly doneOnly?: boolean;
+    readonly assertCurrent?: (task: TaskDetail) => void;
+  },
   terminalOnly = false,
 ): Promise<TaskWriteReceipt> {
   const { http, opLog } = writeClient(client, "task.close", options);
   const objectId = parse(id, taskId);
-  async function readStatus() {
+  async function readStatus(beforeWrite = false) {
     const task = await getTaskDetail(client, objectId);
     if (task.id !== objectId || task.deleted)
       throw new BztError("NOT_FOUND", "未找到待关闭的任务。");
+    if (beforeWrite) options?.assertCurrent?.(task);
     return task.status;
   }
 
@@ -190,7 +195,7 @@ export async function closeTask(
   }
 
   let status: Awaited<ReturnType<typeof readStatus>> | undefined =
-    await readStatus();
+    await readStatus(true);
   let cancelled = false;
   if (options?.doneOnly && status !== "done" && status !== "closed")
     throw new BztError("RULE_VIOLATION", "任务已不再是完成状态，未执行关闭。", {

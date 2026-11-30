@@ -35,8 +35,8 @@
 | **B1-C DS 批量提需** | `import_stories` | `story.create` + `story.edit(plan)` | **verified** | W2 | DS 仅允许 `source.kind === "table"`（集中端全面禁止 `file` 读服务器本地文件）；逐行执行与 `create_story` 等价的职责字段授权，不继承 DM 管理权限。 |
 | **2A 常规字段编辑** | `story_edit` | `story.edit` / `story.edit.fields` | `plan/keywords` **verified**；其他字段 `unverified` | W2 | 仅修改 `plan`/`version` 走已验证 `story.edit`；修改 `title`/`pri`/`module`/`category` 走 `story.edit.fields` 门禁，禁止修改 `spec` 或任意 `status`。 |
 | **2A 正式正文变更** | `story_change` | `story.change` | `unverified` | W2 | 局部更新 `background/scope/notInScope/designRef` 并保留 `[bzt:v1 ...]` 页脚。原生“暂不提交”保存为 `changing`，保留既有审核人和标题颜色。实际表单配置、版本递增及变更历史须在 #29 核定。 |
-| **2A 草稿送审** | `story_submit_review` | `story.submitReview` | `unverified` | W2 | 仅设计主管在受管范围发起，从草稿进入评审是离线候选。预览仅接收需求编号，审核流程、人员要求和动作历史须在 #29 核定。 |
-| **2A 需求审核** | `story_review` | `story.review` | `unverified` | W2 | 审核结论（`pass/revert/clarify/reject`）与意见为事实性字段，**严禁 AI 编造或代确认**；有权角色只能在原生待审状态（`reviewing`）记录结论。结论适用版本、可用审核人及关闭语义须实测。 |
+| **2A 草稿送审** | `story_submit_review` | `story.submitReview` | `unverified` | W2 | 仅设计主管在受管范围从草稿送审。预览选择原生有效目录与职责范围相交的审核人，只有唯一可信默认时可省略选择。真实 22.6 仍待 #29 核对审核人和动作历史。 |
+| **2A 需求审核** | `story_review` | `story.review` | `unverified` | W2 | 唯一待审人本人录入「通过」或「有待明确」及意见，服务端保留原指派、优先级和估算。退回涉及版本撤回，拒绝涉及关闭与重复需求关系，均由禅道原生界面处理。真实表单与回读仍须实测。 |
 | **2A 状态流转** | `story_transition` | `story.activate` / `story.reopen` | `activate` **verified**；`reopen` `unverified` | W2 | 草稿激活走已验证 `story.activate`；关闭后重开走 `story.reopen` 门禁；严格按状态机校验合法前置状态。 |
 | **2A 需求关联** | `story_link` | `story.linkStory` / `requirement.linkStory` | SR↔SR **verified**；UR↔SR `unverified` | W2 | SR↔SR 走已验证双向回读；UR↔SR 保持能力门禁直至确认专用测试 UR 并完成 `#29` 实测。 |
 | **2A 解除需求关联** | `story_unlink` | `story.unlinkStory` / `requirement.unlinkStory` | `unverified` | W2 | 人工只选择同产品两端均有权限且已存在的具体边。派发前复核两端，回读双方边均消失、其余边均保留。 |

@@ -1,20 +1,42 @@
 import { z } from "zod";
-import { taskLifecycleContracts as contract } from "../contracts/lifecycle/task-lifecycle.ts";
+import {
+  taskLifecycleContracts as contract,
+  type TaskTransitionInput,
+} from "../contracts/lifecycle/task-lifecycle.ts";
 import type { OperationPlan, OperationStep } from "../contracts/operation.ts";
+import {
+  formatLocalDate,
+  formatLocalDateTime,
+  parseZentaoDateTime,
+} from "../core/calendar.ts";
 import { BztError } from "../core/errors.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
+import {
+  taskActionHours,
+  taskEffortFields,
+  taskRemainingHours,
+} from "../core/dto/task-write.ts";
 import { detectStage } from "../domain/stage.ts";
 import {
   assertEffortInput,
   assertSingleAssignee,
   assertTaskDates,
+  assertTaskFlowLeaf,
+  assertTaskEditFacts,
+  assertTaskWorkStarted,
+  assertTaskSubtaskExecution,
+  needsRunningTaskScope,
   taskTransition,
+  taskLifecycleOwner,
   taskTransitions,
   type TaskLifecycleAction,
+  type TaskTransition,
 } from "../domain/task-lifecycle.ts";
 import {
   latestId,
   lifecycleHistory,
+  taskEffortRevision,
+  taskEditFactsRevision,
   taskLifecycleSnapshot,
 } from "./lifecycle-evidence.ts";
 import {
@@ -46,6 +68,11 @@ const taskCandidateRequest = z.strictObject({
   kind: z.enum(["person", "module", "execution"]),
   ...lifecycleCandidateFilters,
 });
+const taskEditEvidenceFields = new Set([
+  "priorTaskRevision",
+  "expectedEditFacts",
+  "expectedEditLeft",
+]);
 
 export class TaskLifecycleService extends LifecycleSession {
   constructor(options: LifecycleOptions) {
@@ -99,8 +126,8 @@ export class TaskLifecycleService extends LifecycleSession {
     throw new BztError("NOT_FOUND", "未确认任务的产品归属。");
   }
 
-  private managedTeams(target: Target) {
-    const { task, product, module } = target;
+  private managedTeams(target: Target, assignee = target.task.assignedTo) {
+    const { product, module } = target;
     const configured = this.config.modules[`${product}:${module ?? 0}`];
     const dominantLead =
       configured?.devLead ?? this.config.moduleDefaults[product]?.devLead;
@@ -115,7 +142,7 @@ export class TaskLifecycleService extends LifecycleSession {
                 team.executionKinds?.some(
                   (kind) => kind === "dev" || kind === "ui",
                 ))) &&
-          teamContains(team, task.assignedTo),
+          teamContains(team, assignee),
       )
       .map(([, team]) => team);
   }
@@ -135,7 +162,11 @@ export class TaskLifecycleService extends LifecycleSession {
     executionTeam = () => this.provider.getExecutionTeam(target.task.execution),
   ) {
     const { task, product, module } = target;
-    const own = task.assignedTo === this.account;
+    const assignee =
+      action === "read" || action === "transition"
+        ? taskLifecycleOwner(task)
+        : task.assignedTo;
+    const own = assignee === this.account;
     if (this.role === "PM" && action === "read") return;
     if (this.role === "RD" && own && action !== "assign") return;
     if (this.role === "PJ" && own && action === "read") return;
@@ -170,26 +201,20 @@ export class TaskLifecycleService extends LifecycleSession {
         account: this.account,
       });
       if (
-        task.assignedTo !== null &&
-        task.assignedTo !== undefined &&
-        team.includes(task.assignedTo) &&
-        ([this.account, ...designers].includes(task.assignedTo) ||
-          (task.type !== "test" &&
-            this.config.roles.DS?.includes(task.assignedTo)))
+        assignee &&
+        team.includes(assignee) &&
+        ([this.account, ...designers].includes(assignee) ||
+          (task.type !== "test" && this.config.roles.DS?.includes(assignee)))
       )
         return;
     }
     if (
       this.role === "RM" &&
-      this.managedTeams(target).length &&
+      this.managedTeams(target, assignee).length &&
       (action !== "effort" || own)
     ) {
       const team = await executionTeam();
-      if (
-        task.assignedTo &&
-        team.includes(task.assignedTo) &&
-        team.includes(this.account)
-      )
+      if (assignee && team.includes(assignee) && team.includes(this.account))
         return;
     }
     throw new BztError("PERMISSION_DENIED", "当前职责无权对该任务执行此操作。");
@@ -198,7 +223,7 @@ export class TaskLifecycleService extends LifecycleSession {
   private async allowedAssignees(target: Target) {
     const team = await this.provider.getExecutionTeam(target.task.execution);
     if (this.role === "RM") {
-      const teams = this.managedTeams(target);
+      const teams = this.managedTeams(target, taskLifecycleOwner(target.task));
       return team.filter((account) =>
         teams.some((team) => teamContains(team, account)),
       );
@@ -260,7 +285,9 @@ export class TaskLifecycleService extends LifecycleSession {
   private async validateEdit(target: Target, fields: OperationStep["fields"]) {
     if (
       Object.keys(fields).some(
-        (field) => !this.editFields(target).includes(field),
+        (field) =>
+          !taskEditEvidenceFields.has(field) &&
+          !this.editFields(target).includes(field),
       )
     )
       throw new BztError("PERMISSION_DENIED", "当前职责无权修改该任务字段。");
@@ -359,10 +386,23 @@ export class TaskLifecycleService extends LifecycleSession {
     return this.detail(target);
   }
 
-  private detail(target: Target) {
-    const { actions, efforts, estimate, consumed, left, children, ...task } =
+  private readEfforts(taskId: number) {
+    return this.provider.getTaskEfforts(taskId).catch(() => null);
+  }
+
+  private async detail(
+    target: Target,
+    effortRead = this.readEfforts(target.task.id),
+  ) {
+    const { actions, estimate, consumed, left, children, ...task } =
       target.task;
     const gaps: { source: string; reason: string }[] = [];
+    const efforts = await effortRead;
+    if (efforts === null)
+      gaps.push({
+        source: `task:${task.id}:effort`,
+        reason: "无法从禅道工时明细接口确认记录。",
+      });
     if (
       task.isParent &&
       !children.some((child) => child.parent === task.id && !child.deleted)
@@ -400,15 +440,18 @@ export class TaskLifecycleService extends LifecycleSession {
     const team = () =>
       (members ??= this.provider.getExecutionTeam(target.task.execution));
     await this.access(target, "read", team);
-    return {
-      ...this.detail(target),
-      actions: await this.availableActions(target, team),
-    };
+    const effortRead = this.readEfforts(taskId);
+    const [detail, actions] = await Promise.all([
+      this.detail(target, effortRead),
+      this.availableActions(target, team, effortRead),
+    ]);
+    return { ...detail, actions };
   }
 
   private async availableActions(
     target: Target,
     team: () => Promise<readonly string[]>,
+    effortRead: ReturnType<TaskLifecycleService["readEfforts"]>,
   ) {
     const check = this.capabilityChecker();
     return Promise.all([
@@ -418,6 +461,7 @@ export class TaskLifecycleService extends LifecycleSession {
           await this.access(target, "edit", team);
           await check("task.edit");
           this.active(target.task);
+          assertTaskEditFacts(target.task);
         },
       ),
       this.availability(
@@ -439,23 +483,67 @@ export class TaskLifecycleService extends LifecycleSession {
       this.availability({ action: "create-subtasks" }, async () => {
         await this.access(target, "subtasks", team);
         await check("task.create.subtask");
-        this.subtaskParent(target);
+        await this.subtaskParent(target);
       }),
       this.availability({ action: "record-effort" }, async () => {
         this.assertHumanEffort();
         await this.access(target, "effort", team);
         await check("task.recordEffort");
-        this.active(target.task);
-        this.single(target.task);
+        this.effortTask(target.task);
+        await this.workStarted(target.task);
+        if ((await effortRead) === null)
+          throw new BztError(
+            "ZENTAO_SCHEMA_MISMATCH",
+            "无法读取专用工时明细，当前不能登记工时。",
+          );
       }),
       ...taskTransitions.map((transition) =>
-        this.availability({ action: "transition", transition }, async () => {
-          await check(`task.${transition}`);
-          await this.access(target, "transition", team);
-          taskTransition(target.task.status, transition);
-        }),
+        this.transitionAvailability(target, transition, check, team),
       ),
     ]);
+  }
+
+  private async transitionAvailability(
+    target: Target,
+    transition: TaskTransition,
+    check: (capability: string) => Promise<void>,
+    team: () => Promise<readonly string[]>,
+  ) {
+    let choices:
+      ReturnType<TaskLifecycleService["transitionChoices"]> | undefined;
+    const entry = await this.availability(
+      { action: "transition", transition },
+      async () => {
+        await check(`task.${transition}`);
+        await this.access(target, "transition", team);
+        const available = this.transitionChoices(target.task, transition);
+        if (needsRunningTaskScope(`task.${transition}`))
+          await this.workStarted(target.task);
+        if (
+          transition === "activate" &&
+          target.task.status === "closed" &&
+          available.assignedTo
+        )
+          await this.assignees(target, [available.assignedTo]);
+        choices = available;
+      },
+    );
+    if (!choices) return entry;
+    const {
+      fields,
+      requiredFields,
+      activateStatuses,
+      recordedStart,
+      timezone,
+    } = choices;
+    return {
+      ...entry,
+      fields,
+      requiredFields,
+      activateStatuses,
+      recordedStart,
+      timezone,
+    };
   }
 
   async candidates(raw: unknown, purpose?: "subtasks") {
@@ -477,7 +565,7 @@ export class TaskLifecycleService extends LifecycleSession {
       if (purpose === "subtasks" || this.role === "RD") {
         await this.access(target, "subtasks");
         await check("task.create.subtask");
-        this.subtaskParent(target);
+        await this.subtaskParent(target);
       } else {
         await this.access(target, "assign");
         await check("task.assign");
@@ -504,6 +592,7 @@ export class TaskLifecycleService extends LifecycleSession {
       throw new BztError("PERMISSION_DENIED", "当前职责无权修改该任务字段。");
     await check("task.edit");
     this.active(target.task);
+    assertTaskEditFacts(target.task);
     const needle = query.toLowerCase();
     const matches = (id: number, label: string) =>
       String(id) === needle || label.toLowerCase().includes(needle);
@@ -568,12 +657,19 @@ export class TaskLifecycleService extends LifecycleSession {
     const target = await this.target(taskId);
     await this.access(target, "edit");
     this.active(target.task);
+    const expectedLeft = assertTaskEditFacts(target.task, patch.estimate);
     assertTaskDates(
       patch.estStarted ?? target.task.estStarted,
       patch.deadline ?? target.task.deadline,
     );
     const fields = lifecycleFields(patch);
     await this.validateEdit(target, fields);
+    fields.priorTaskRevision = this.taskBasis(target);
+    fields.expectedEditFacts = lifecycleField(
+      taskEditFactsRevision(target.task),
+      "derived",
+    );
+    fields.expectedEditLeft = lifecycleField(expectedLeft, "derived");
     return executor.prepare(
       this.plan("task_edit", target, [this.step(target, "task.edit", fields)]),
     );
@@ -598,18 +694,21 @@ export class TaskLifecycleService extends LifecycleSession {
   }
 
   async transition(raw: unknown) {
-    const { taskId, action, activateTo } = parseLifecycle(
-      contract.task_transition,
-      raw,
-    );
+    const input = parseLifecycle(contract.task_transition, raw);
+    const { taskId, action } = input;
+    this.assertHumanTransition(action);
     const ability = `task.${action}`;
     const executor = await this.forWrite(ability);
     const target = await this.target(taskId);
     await this.access(target, "transition");
-    const status = taskTransition(target.task.status, action, activateTo);
-    const fields: OperationStep["fields"] = {
-      expectedStatus: lifecycleField(status, "derived"),
-    };
+    const fields = this.transitionFields(target, input);
+    if (needsRunningTaskScope(ability)) await this.workStarted(target.task);
+    if (
+      action === "activate" &&
+      target.task.status === "closed" &&
+      typeof fields.assignedTo?.value === "string"
+    )
+      await this.assignees(target, [fields.assignedTo.value]);
     return executor.prepare(
       this.plan("task_transition", target, [
         this.step(target, ability, fields),
@@ -618,30 +717,242 @@ export class TaskLifecycleService extends LifecycleSession {
   }
 
   async recordEffort(raw: unknown) {
+    this.assertHumanEffort();
     const { taskId, ...entry } = parseLifecycle(
       contract.task_record_effort,
       raw,
     );
     assertEffortInput(this.options.channel, entry);
-    this.assertHumanEffort();
     const executor = await this.forWrite("task.recordEffort");
     const target = await this.target(taskId);
     await this.access(target, "effort");
-    this.active(target.task);
-    this.single(target.task);
-    const fields = lifecycleFields({
-      ...entry,
-      work:
-        entry.work === undefined ? undefined : plainLifecycleText(entry.work),
-    });
-    fields.priorEffortId = lifecycleField(
-      latestId(target.task.efforts ?? []),
+    const { actualStart, consumed } = this.effortTask(target.task);
+    await this.workStarted(target.task);
+    const efforts = await this.provider.getTaskEfforts(taskId);
+    if (
+      entry.date < formatLocalDate(actualStart, this.config.timezone) ||
+      entry.date >
+        formatLocalDate(this.options.clock(), this.config.timezone) ||
+      efforts.some(({ date }) => date > entry.date)
+    )
+      throw new BztError(
+        "INVALID_INPUT",
+        "登记日期须在实际开始与今天之间，并且不早于最后一条工时记录。",
+      );
+    const fields = lifecycleFields(
+      parseLifecycle(taskEffortFields, {
+        ...entry,
+        work: plainLifecycleText(entry.work),
+      }),
+    );
+    fields.priorTaskRevision = this.taskBasis(target);
+    fields.expectedConsumed = lifecycleField(
+      Number((consumed + entry.consumed).toFixed(2)),
+      "derived",
+    );
+    fields.expectedRealStartedAt = lifecycleField(actualStart, "derived");
+    fields.priorEffortId = lifecycleField(latestId(efforts), "derived");
+    fields.priorEffortRevision = lifecycleField(
+      taskEffortRevision(efforts),
       "derived",
     );
     return executor.prepare(
       this.plan("task_record_effort", target, [
         this.step(target, "task.recordEffort", fields),
       ]),
+    );
+  }
+
+  private taskBasis(target: Target) {
+    return lifecycleField(
+      taskLifecycleSnapshot(target.task, target.product).revision ?? "",
+      "derived",
+    );
+  }
+
+  private assertHumanTransition(action: TaskTransition) {
+    if (action === "finish")
+      throw new BztError(
+        "CAPABILITY_DISABLED",
+        "普通入口暂不开放任务完成，请在禅道处理。",
+      );
+    if (action === "start" && !["gui", "cli"].includes(this.options.channel))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "开始任务须由有权操作者本人核对实际开始时间。",
+      );
+  }
+
+  private knownConsumed(task: TaskDetail): number {
+    const value = taskActionHours.safeParse(task.consumed);
+    if (!value.success)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "禅道尚无可核对的已耗工时，请在禅道处理。",
+      );
+    return value.data;
+  }
+
+  private transitionChoices(task: TaskDetail, action: TaskTransition) {
+    this.assertHumanTransition(action);
+    assertTaskFlowLeaf(task, action);
+    const defaultStatus = taskTransition(task.status, action);
+    const fields: string[] = [];
+    const requiredFields: string[] = [];
+    if (action !== "start" && action !== "restart" && action !== "activate")
+      return { defaultStatus, fields, requiredFields };
+
+    const assignedTo =
+      action === "activate" ? taskLifecycleOwner(task) : task.assignedTo;
+    if (!assignedTo || assignedTo === "closed")
+      throw new BztError(
+        "RULE_VIOLATION",
+        "无法确认此任务的负责人，请在禅道处理。",
+      );
+    assertSingleAssignee(assignedTo);
+    const consumed = this.knownConsumed(task);
+    const nativeStart = task.realStarted ?? null;
+    const timezone = this.config.timezone;
+    const recordedStart =
+      nativeStart === null
+        ? undefined
+        : formatLocalDateTime(nativeStart, timezone);
+    if (
+      nativeStart !== null &&
+      (nativeStart > this.options.clock() ||
+        parseZentaoDateTime(recordedStart, timezone) !== nativeStart)
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "禅道记录的实际开始时间无法可靠复用，请在禅道处理。",
+      );
+    if (
+      !recordedStart &&
+      (action === "restart" ||
+        (action === "activate" && defaultStatus === "doing"))
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "此动作需要禅道已记录的实际开始时间。",
+      );
+    if (action === "start" && !recordedStart) {
+      fields.push("realStarted");
+      requiredFields.push("realStarted");
+    }
+    const activateStatuses =
+      action !== "activate"
+        ? undefined
+        : defaultStatus === "doing"
+          ? (["doing"] as const)
+          : recordedStart
+            ? (["wait", "doing"] as const)
+            : (["wait"] as const);
+    if (activateStatuses) fields.push("activateTo");
+    fields.push("left");
+    if (!taskRemainingHours.safeParse(task.left).success)
+      requiredFields.push("left");
+    return {
+      defaultStatus,
+      fields,
+      requiredFields,
+      activateStatuses,
+      recordedStart,
+      assignedTo,
+      consumed,
+      timezone,
+    };
+  }
+
+  private transitionFields(
+    target: Target,
+    input: TaskTransitionInput,
+  ): OperationStep["fields"] {
+    const { task } = target;
+    const { action } = input;
+    const choice = this.transitionChoices(task, action);
+    const activateTo =
+      input.action === "activate" ? input.activateTo : undefined;
+    if (
+      activateTo !== undefined &&
+      !choice.activateStatuses?.some((status) => status === activateTo)
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "当前任务没有足够的原生记录支持该激活状态。",
+      );
+    const fields: OperationStep["fields"] = {
+      expectedStatus: lifecycleField(
+        activateTo ?? choice.defaultStatus,
+        "derived",
+      ),
+      priorTaskRevision: this.taskBasis(target),
+      expectedRealStartedAt: lifecycleField(
+        task.realStarted ?? null,
+        "derived",
+      ),
+      expectedConsumed: lifecycleField(task.consumed, "derived"),
+    };
+    if (action !== "start" && action !== "restart" && action !== "activate")
+      return fields;
+    const left = taskRemainingHours.safeParse(input.left ?? task.left);
+    if (!left.success)
+      throw new BztError("INVALID_INPUT", "请填写正数剩余工时，最多两位小数。");
+    if (!choice.assignedTo || choice.consumed === undefined)
+      throw new BztError("RULE_VIOLATION", "任务缺少可信的负责人或已耗工时。");
+    fields.assignedTo = lifecycleField(choice.assignedTo, "derived");
+    fields.left = lifecycleField(
+      left.data,
+      input.left === undefined ? "derived" : "user",
+    );
+    if (action === "activate") return fields;
+
+    const enteredStart = action === "start" ? input.realStarted : undefined;
+    const time = choice.recordedStart ?? enteredStart;
+    const actualStart = parseZentaoDateTime(time, this.config.timezone);
+    if (!time || actualStart === null || actualStart > this.options.clock())
+      throw new BztError(
+        "INVALID_INPUT",
+        "请按业务时区填写有效且不晚于现在的实际开始时间。",
+      );
+    if (
+      choice.recordedStart &&
+      enteredStart &&
+      enteredStart !== choice.recordedStart
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "实际开始时间已由禅道记录，请复用该记录。",
+      );
+    fields.realStarted = lifecycleField(
+      time,
+      choice.recordedStart ? "derived" : "user",
+    );
+    fields.expectedRealStartedAt = lifecycleField(actualStart, "derived");
+    fields.consumed = lifecycleField(choice.consumed, "derived");
+    return fields;
+  }
+
+  private effortTask(task: TaskDetail) {
+    assertTaskFlowLeaf(task, "effort");
+    if (
+      task.status !== "doing" ||
+      task.realStarted == null ||
+      task.realStarted > this.options.clock()
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "只能在禅道已记录实际开始的进行中任务上登记工时。",
+      );
+    return {
+      actualStart: task.realStarted,
+      consumed: this.knownConsumed(task),
+    };
+  }
+
+  private async workStarted(task: TaskDetail) {
+    assertTaskWorkStarted(
+      task,
+      await this.provider.getTaskWorkState(task.execution),
     );
   }
 
@@ -671,7 +982,7 @@ export class TaskLifecycleService extends LifecycleSession {
     const executor = await this.forWrite("task.create.subtask");
     const target = await this.target(parentId);
     await this.access(target, "subtasks");
-    const { task, module, stage } = this.subtaskParent(target);
+    const { task, module, stage } = await this.subtaskParent(target);
     const accounts = subtasks.map(({ assignedTo }) => assignedTo);
     await this.assignees(target, accounts);
     const steps = subtasks.map((subtask) => {
@@ -716,7 +1027,7 @@ export class TaskLifecycleService extends LifecycleSession {
     );
   }
 
-  private subtaskParent(target: Target) {
+  private async subtaskParent(target: Target) {
     const { task, module, executions } = target;
     const phase = detectStage(task, {
       prefixes: this.config.naming.taskPrefix,
@@ -735,6 +1046,10 @@ export class TaskLifecycleService extends LifecycleSession {
       );
     this.active(task);
     this.single(task);
+    assertTaskSubtaskExecution(
+      task,
+      await this.provider.getTaskWorkState(task.execution),
+    );
     return { task, module, stage: phase.stage };
   }
 
@@ -774,12 +1089,20 @@ export class TaskLifecycleService extends LifecycleSession {
       if (reference.type !== "task" || reference.product !== target.product)
         throw new BztError("PLAN_STALE", "任务归属已变化，请重新预检。");
       await this.access(target, action);
-      if (action === "subtasks") this.subtaskParent(target);
+      if (action === "subtasks") await this.subtaskParent(target);
       if (action === "assign") this.single(target.task);
-      const recipients = plan.steps.flatMap(({ fields }) => {
-        const account = fields.assignedTo?.value;
-        return typeof account === "string" ? [account] : [];
-      });
+      const recipients = plan.steps.flatMap(
+        ({ action: capability, fields }) => {
+          if (
+            capability !== "task.assign" &&
+            capability !== "task.create.subtask" &&
+            !(capability === "task.activate" && target.task.status === "closed")
+          )
+            return [];
+          const account = fields.assignedTo?.value;
+          return typeof account === "string" ? [account] : [];
+        },
+      );
       if (recipients.length) await this.assignees(target, recipients);
       for (const step of plan.steps)
         if (step.action === "task.edit")

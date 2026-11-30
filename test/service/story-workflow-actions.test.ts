@@ -13,6 +13,7 @@ import { lifecycleHarness, spec } from "./lifecycle-harness.ts";
 const error = (code: string) => expect.objectContaining({ code });
 const candidates = [
   "story.submitReview",
+  "story.review",
   "story.unlinkStory",
   "requirement.unlinkStory",
 ] as const;
@@ -29,6 +30,7 @@ const stories = [
     id: 31,
     status: "draft",
     assignedTo: "design",
+    reviewerCandidates: ["manager", "design", "other"],
     version: 3,
     plan: [22],
     linkStories: [32, 33],
@@ -84,10 +86,16 @@ describe("B-01 送审和解除关系的内部契约", () => {
     expect(
       storyLifecycleContracts.story_submit_review.parse({ storyId: 31 }),
     ).toEqual({ storyId: 31 });
+    expect(
+      storyLifecycleContracts.story_submit_review.parse({
+        storyId: 31,
+        reviewer: "manager",
+      }),
+    ).toEqual({ storyId: 31, reviewer: "manager" });
     for (const extra of [
       { status: "active" },
       { result: "pass" },
-      { reviewer: "manager" },
+      { reviewer: ["manager"] },
     ])
       expect(
         storyLifecycleContracts.story_submit_review.safeParse({
@@ -153,6 +161,85 @@ it.each(["zentao", "memory"] as const)(
       ).rejects.toMatchObject(error("CAPABILITY_UNVERIFIED"));
     }
     expect(h.writes()).toBe(0);
+  },
+);
+
+it("普通流程从原生目录与需求范围取交集，多个合法审核人须显式选择", async () => {
+  const h = memory({
+    stories: [
+      {
+        ...stories[0],
+        id: 31,
+        product: 42,
+        module: 2,
+        title: "需求",
+        assignedTo: "design",
+        version: 1,
+        pri: 3,
+        reviewerCandidates: ["manager", "pm", "design", "other"],
+      },
+    ],
+  });
+  const listing = await h.service.candidates({ storyId: 31, kind: "reviewer" });
+  expect(
+    listing.items.map((item) => "account" in item && item.account).sort(),
+  ).toEqual(["manager", "pm"]);
+  await expect(h.service.submitReview({ storyId: 31 })).rejects.toMatchObject(
+    error("MISSING_REQUIRED"),
+  );
+  await expect(
+    h.service.submitReview({ storyId: 31, reviewer: "design" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  const plan = await h.service.submitReview({ storyId: 31, reviewer: "pm" });
+  await expect(h.confirm(plan.opId)).resolves.toMatchObject({
+    status: "confirmed",
+  });
+  expect((await h.provider.getStoryDetailV2(31)).reviewers).toEqual(["pm"]);
+  await expect(
+    h.service.review({ storyId: 31, result: "pass", comment: "已核对" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(1);
+});
+
+it.each([
+  [1, null, "draft"],
+  [3, "design", "changing"],
+] as const)(
+  "审核由唯一待审人录入，原生澄清状态按既有变更证据归约：%s",
+  async (version, changedBy, status) => {
+    const h = memory({
+      stories: [
+        {
+          ...common,
+          id: 31,
+          status: "reviewing",
+          assignedTo: "design",
+          pri: 2,
+          estimate: 4,
+          version,
+          changedBy,
+          reviewers: ["manager"],
+        },
+      ],
+    });
+    await expect(
+      h.service.review({ storyId: 31, result: "reject", comment: "不接受" }),
+    ).rejects.toMatchObject(error("CAPABILITY_DISABLED"));
+    const plan = await h.service.review({
+      storyId: 31,
+      result: "clarify",
+      comment: "补充依据",
+    });
+    await expect(h.confirm(plan.opId)).resolves.toMatchObject({
+      status: "confirmed",
+    });
+    expect((await h.provider.getStoryDetailV2(31)).story).toMatchObject({
+      status,
+      assignedTo: "design",
+      pri: 2,
+      estimate: 4,
+    });
+    expect(h.writes()).toBe(1);
   },
 );
 
@@ -489,7 +576,20 @@ it("B-03 禅道适配器只有读到本人新增的草稿送审状态记录才�
   const { opId } = await h.service.submitReview({ storyId: 31 });
   const step = storedStep(h, opId);
   const { details, gateway, assertReadOnly } = readbackGateway();
-  const story = { ...common, id: 31, type: "story", status: "reviewing" };
+  const story = {
+    ...common,
+    id: 31,
+    type: "story",
+    status: "reviewing",
+    version: 3,
+    assignedTo: "design",
+    openedBy: "manager",
+    plan: "22",
+    pri: null,
+    keywords: null,
+    feedbackBy: null,
+    reviewer: ["manager"],
+  };
   const action = {
     id: 50,
     actor: "manager",
@@ -511,6 +611,11 @@ it("B-03 禅道适配器只有读到本人新增的草稿送审状态记录才�
   details.set(31, { story, actions: [] });
   expect(await readback()).toEqual({ verified: false });
   details.set(31, { story, actions: [{ ...action, actor: "other" }] });
+  expect(await readback()).toEqual({ verified: false });
+  details.set(31, {
+    story: { ...story, reviewer: ["other"] },
+    actions: [action],
+  });
   expect(await readback()).toEqual({ verified: false });
   details.set(31, { story, actions: [action] });
   expect(await readback()).toMatchObject({

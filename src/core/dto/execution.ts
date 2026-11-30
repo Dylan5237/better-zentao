@@ -81,3 +81,12 @@ export const executionDto = z
   .transform((execution) => brandDto(execution, executionBrand));
 
 export type Execution = z.infer<typeof executionDto>;
+
+export interface TaskWorkState {
+  readonly execution: number;
+  readonly project: number;
+  readonly executionStatus: string;
+  readonly executionType: string;
+  readonly projectStatus: string;
+  readonly programStatuses: readonly string[];
+}

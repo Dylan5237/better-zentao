@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { civilDate as civilEffortDate } from "../calendar.ts";
 import { actionDtoFor } from "./action.ts";
 import {
   brandDto,
@@ -52,6 +51,8 @@ function taskFieldsFor(timezone: string) {
     assignedTo: zAccount.optional(),
     openedBy: zAccount.optional(),
     finishedBy: zAccount.optional(),
+    canceledBy: zAccount.optional(),
+    closedBy: zAccount.optional(),
     closedReason: z.string().nullable().optional(),
     estStarted: zDate,
     deadline: zDate,
@@ -62,6 +63,7 @@ function taskFieldsFor(timezone: string) {
     assignedDate: datetime.optional(),
     realStarted: datetime.optional(),
     finishedDate: datetime.optional(),
+    canceledDate: datetime.optional(),
     closedDate: datetime.optional(),
     lastEditedDate: datetime.optional(),
     deleted: zBool.optional(),
@@ -99,18 +101,6 @@ export function taskDetailDtoFor(timezone: string) {
         .default([]),
       children: zCollection(taskDtoFor(timezone)).default([]),
       actions: zCollection(actionDtoFor(timezone)).default([]),
-      // Candidate detail used for precise effort readback; absence is not a zero total.
-      efforts: zCollection(
-        z.object({
-          id: zId,
-          account: zAccount,
-          date: civilEffortDate,
-          consumed: zHours,
-          left: zHours,
-          work: z.string().nullish(),
-        }),
-        true,
-      ).optional(),
     })
     .transform((task) => brandDto(task, taskDetailBrand));
 }

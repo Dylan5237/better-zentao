@@ -54,15 +54,17 @@ describe("B-01 任务状态和事实字段边界", () => {
     expect(() => assertTaskDates("2028-03-01", "2028-02-29")).toThrow(invalid);
   });
 
-  it("实际工时与日期明确输入，剩余工时可为零，不接受 AI", () => {
-    const input = { date: "2028-02-29", consumed: 0.25, left: 0 };
+  it("实际工时和剩余须为正数且至多两位小数，禁止 AI 代填", () => {
+    const input = { date: "2028-02-29", consumed: 0.25, left: 1 };
     assertEffortInput("cli", input);
     expect(() => assertEffortInput("ai", input)).toThrow(denied);
     for (const patch of [
       { date: "2027-02-29" },
       { consumed: 0 },
+      { consumed: 0.005 },
       { consumed: Infinity },
       { left: -1 },
+      { left: 0 },
       { left: NaN },
     ]) {
       expect(() => assertEffortInput("cli", { ...input, ...patch })).toThrow(

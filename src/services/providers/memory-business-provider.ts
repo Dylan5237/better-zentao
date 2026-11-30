@@ -5,7 +5,14 @@ import { currentUserDto, userDto } from "../../core/dto/org.ts";
 import { productDto, productModuleMenuSchema } from "../../core/dto/product.ts";
 import { productPlanDto } from "../../core/dto/plan.ts";
 import { executionDto } from "../../core/dto/execution.ts";
+import type { TaskWorkState } from "../../core/dto/execution.ts";
 import { taskDtoFor, taskDetailDtoFor } from "../../core/dto/task.ts";
+import {
+  taskActivateFields,
+  taskEffortFields,
+  taskStartFields,
+  type TaskEffort,
+} from "../../core/dto/task-write.ts";
 import { bugDtoFor } from "../../core/dto/bug.ts";
 import {
   storyDtoFor,
@@ -16,14 +23,32 @@ import {
 import type { Task } from "../../core/dto/task.ts";
 import type { Story, StoryDetail } from "../../core/dto/story.ts";
 import type { OperationStep } from "../../contracts/operation.ts";
-import { storySubmitReviewStatus } from "../../domain/story-lifecycle.ts";
+import {
+  storyReviewStatus,
+  storySubmitReviewStatus,
+} from "../../domain/story-lifecycle.ts";
+import {
+  assertNativeStoryWorkflowTarget,
+  assertStoryReviewForm,
+  storyReviewResults,
+  type SupportedStoryReview,
+} from "../../core/dto/story-review.ts";
 import type { OperationGateway } from "../ports/operation-gateway.ts";
+import {
+  assertTaskEditFacts,
+  assertTaskSubtaskExecution,
+  assertTaskWorkStarted,
+  needsRunningTaskScope,
+} from "../../domain/task-lifecycle.ts";
 import type {
   BusinessProvider,
   PagedList,
 } from "../ports/business-provider.ts";
 import {
   assertStoryUnlinkUnchanged,
+  assertTaskEffortWriteBasis,
+  assertTaskWriteBasis,
+  matchesStoryReviewConclusion,
   matchesStoryReviewSubmission,
   matchingNewAction,
   storyCandidateMatches,
@@ -85,6 +110,12 @@ export interface MemoryStorySeed {
   readonly pri?: number | null;
   readonly version?: number | null;
   readonly feedbackBy?: string | null;
+  readonly estimate?: number | null;
+  readonly changedBy?: string | null;
+  readonly reviewers?: readonly string[];
+  readonly reviewerCandidates?: readonly string[];
+  readonly reviewByDefault?: boolean;
+  readonly reviewDateRequired?: boolean;
   readonly linkStories?: readonly number[];
   readonly linkRequirements?: readonly number[];
 }
@@ -104,6 +135,8 @@ export interface MemoryTaskSeed {
   readonly openedBy?: string | null;
   readonly openedDate?: string | null;
   readonly product?: number | null;
+  readonly realStarted?: string | null;
+  readonly finishedDate?: string | null;
   readonly module?: number | null;
   readonly type?: string;
   readonly mode?: Task["mode"];
@@ -228,6 +261,12 @@ interface MemoryStory {
   keywords: string | null;
   linkStories: number[];
   linkRequirements: number[];
+  estimate: number | null;
+  changedBy: string | null;
+  reviewers: string[];
+  reviewerCandidates: string[];
+  reviewByDefault: boolean;
+  reviewDateRequired: boolean;
 }
 
 type MemoryTask = { -readonly [K in keyof MemoryTaskSeed]: MemoryTaskSeed[K] };
@@ -341,17 +380,7 @@ export function createMemoryBusinessProvider(
   const requirements = new Map<number, MemoryStory>();
   const storyActions = new Map<number, MemoryAction[]>();
   const taskActions = new Map<number, MemoryAction[]>();
-  const taskEfforts = new Map<
-    number,
-    {
-      id: number;
-      account: string;
-      date: string;
-      consumed: number;
-      left: number;
-      work?: string;
-    }[]
-  >();
+  const taskEfforts = new Map<number, TaskEffort[]>();
   const tasks = new Map<number, MemoryTask>();
   const bugs = new Map<
     number,
@@ -426,6 +455,12 @@ export function createMemoryBusinessProvider(
       verify: story.verify ?? null,
       plan: [...(story.plan ?? [])],
       executions: [...(story.executions ?? [])],
+      estimate: story.estimate ?? null,
+      changedBy: story.changedBy ?? null,
+      reviewers: [...(story.reviewers ?? [])],
+      reviewerCandidates: [...(story.reviewerCandidates ?? [])],
+      reviewByDefault: story.reviewByDefault ?? true,
+      reviewDateRequired: story.reviewDateRequired ?? false,
       deleted: story.deleted ?? false,
       openedDate: story.openedDate ?? "2026-11-01 08:00:00",
       lastEditedDate: story.lastEditedDate ?? null,
@@ -523,7 +558,7 @@ export function createMemoryBusinessProvider(
         ...storyPlain(story),
         executions: storyExecutions(story),
         tasks: [],
-        reviewer: [],
+        reviewer: story.reviewers,
         linkStories: story.linkStories.join(","),
         linkRequirements: story.linkRequirements.join(","),
         spec: story.spec ?? undefined,
@@ -580,6 +615,8 @@ export function createMemoryBusinessProvider(
       keywords: story.keywords,
       pri: story.pri,
       version: story.version,
+      estimate: story.estimate ?? undefined,
+      changedBy: story.changedBy ?? undefined,
       feedbackBy: story.feedbackBy,
       deleted: story.deleted,
       linkStories: story.linkStories.length
@@ -611,12 +648,31 @@ export function createMemoryBusinessProvider(
     return task;
   }
 
+  function readEfforts(id: number): TaskEffort[] {
+    requireTask(id);
+    checkRead(`task:${id}:effort`);
+    return (taskEfforts.get(id) ?? []).map((entry) => ({ ...entry }));
+  }
+
+  function taskWorkState(id: number): TaskWorkState {
+    checkRead(`execution:${id}`);
+    const execution = executions.get(id);
+    if (!execution) throw new BztError("NOT_FOUND", "内存底座未找到该执行。");
+    return {
+      execution: execution.id,
+      project: execution.project,
+      executionStatus: execution.status,
+      executionType: execution.type,
+      projectStatus: "doing",
+      programStatuses: [],
+    };
+  }
+
   function detailOfTask(task: MemoryTask) {
     return taskDetailDto.parse({
       ...taskPlain(task),
       team: [],
       actions: taskActions.get(task.id) ?? [],
-      efforts: taskEfforts.get(task.id) ?? [],
       children: [...tasks.values()]
         .filter((row) => !row.deleted && row.parent === task.id)
         .map(taskPlain),
@@ -702,6 +758,62 @@ export function createMemoryBusinessProvider(
     async write(request) {
       const { step, id } = request;
       const { action, fields } = step;
+      if (action === "task.create.subtask") {
+        const parent = readTask(
+          positiveId.parse(fields.parent?.value),
+          step.product,
+        );
+        try {
+          assertTaskSubtaskExecution(parent, taskWorkState(parent.execution));
+        } catch {
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "无法确认当前执行和父任务仍可安全拆分。",
+          );
+        }
+      }
+      if (step.type === "task" && id !== undefined && action === "task.edit") {
+        try {
+          const estimate = fields.estimate?.value;
+          assertTaskEditFacts(
+            readTask(id, step.product),
+            typeof estimate === "number" ? estimate : undefined,
+          );
+        } catch {
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "禅道普通编辑可能改动实际事实，已停止派发。",
+          );
+        }
+      }
+      if (
+        step.type === "task" &&
+        id !== undefined &&
+        fields.priorTaskRevision !== undefined
+      ) {
+        const task = readTask(id, step.product);
+        assertTaskWriteBasis(task, step);
+        if (needsRunningTaskScope(action)) {
+          try {
+            assertTaskWorkStarted(task, taskWorkState(task.execution));
+          } catch {
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "无法确认任务上级均已开始，已停止派发。",
+            );
+          }
+        }
+        if (action === "task.recordEffort")
+          assertTaskEffortWriteBasis(
+            await provider.getTaskEfforts(id).catch(() => {
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "无法核验当前工时明细，已停止登记。",
+              );
+            }),
+            step,
+          );
+      }
       const target =
         step.type === "story" && id !== undefined
           ? requireStory(id)
@@ -749,13 +861,57 @@ export function createMemoryBusinessProvider(
           }
         }
       }
-      if (
-        action === "story.submitReview" &&
-        (!request.lifecycle || target?.status !== "draft")
-      )
-        throw new BztError("RULE_VIOLATION", "只有草稿需求可以送审。", {
-          phase: "pre_send",
-        });
+      if (action === "story.submitReview" || action === "story.review") {
+        const evidence = { phase: "pre_send" };
+        if (!request.lifecycle || id === undefined)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "审核须使用人工生命周期操作。",
+            evidence,
+          );
+        const intended = {
+          id,
+          product: step.product,
+          module: positiveId.parse(fields.priorModule?.value),
+          version: positiveId.parse(fields.priorVersion?.value),
+        };
+        if (action === "story.submitReview") {
+          const form = await provider.getStorySubmissionForm(id);
+          assertNativeStoryWorkflowTarget(form, intended);
+          const reviewer = accountText.parse(fields.reviewer?.value);
+          if (
+            form.status !== "draft" ||
+            !form.reviewByDefault ||
+            !form.availableReviewers.includes(reviewer) ||
+            !users.some((user) => user.account === reviewer && !user.deleted)
+          )
+            throw new BztError(
+              "PLAN_STALE",
+              "草稿或审核人资格已变化。",
+              evidence,
+            );
+        } else {
+          const form = await provider.getStoryReviewForm(id);
+          assertNativeStoryWorkflowTarget(form, intended);
+          const current = assertStoryReviewForm(form, currentAccount());
+          const result = fields.result?.value;
+          if (
+            (result !== "pass" && result !== "clarify") ||
+            !form.results.includes(result) ||
+            fields.priorChanged?.value !== Boolean(form.changedBy) ||
+            fields.expectedStatus?.value !==
+              storyReviewStatus(form.status, result, Boolean(form.changedBy)) ||
+            current.assignedTo !== fields.assignedTo?.value ||
+            current.pri !== fields.pri?.value ||
+            current.estimate !== fields.estimate?.value
+          )
+            throw new BztError(
+              "PLAN_STALE",
+              "审核结论或原生表单字段已变化。",
+              evidence,
+            );
+        }
+      }
       const unlink =
         action === "story.unlinkStory" || action === "requirement.unlinkStory"
           ? readUnlinkPair(step, request.lifecycle ? id : undefined)
@@ -811,9 +967,17 @@ export function createMemoryBusinessProvider(
       if (step.type === "task") {
         const task = readTask(zentaoId, step.product);
         const verified =
-          step.action === "task.close"
+          step.action === "task.close" &&
+          step.fields.priorTaskRevision === undefined
             ? task.status === "closed"
-            : taskCandidateMatches(task, request, currentAccount());
+            : taskCandidateMatches(
+                task,
+                request,
+                currentAccount(),
+                step.action === "task.recordEffort"
+                  ? readEfforts(zentaoId)
+                  : undefined,
+              );
         if (!verified) return { verified };
         return {
           verified,
@@ -932,12 +1096,11 @@ export function createMemoryBusinessProvider(
           break;
         case "story.review":
           verified =
-            story.status === step.fields.expectedStatus?.value &&
-            matchingNewAction(
-              storyDetailDtoOf(story).actions ?? [],
+            request.lifecycle === true &&
+            matchesStoryReviewConclusion(
+              storyV2(story),
               request,
               currentAccount(),
-              "reviewed",
             );
           break;
         case "story.linkStory": {
@@ -1121,6 +1284,12 @@ export function createMemoryBusinessProvider(
       checkRead(`task:${taskId}`);
       return detailOfTask(requireTask(taskId));
     },
+    async getTaskEfforts(taskId) {
+      return readEfforts(taskId);
+    },
+    async getTaskWorkState(executionId) {
+      return taskWorkState(executionId);
+    },
     async getExecutionTeam(id) {
       checkRead(`execution:${id}`);
       const execution = executions.get(id);
@@ -1167,6 +1336,58 @@ export function createMemoryBusinessProvider(
       checkRead(`story:${storyId}`);
       return storyV2(requireStory(storyId));
     },
+    async getStorySubmissionForm(id) {
+      checkRead(`story:${id}`);
+      const story = requireStory(id);
+      const { actions } = storyV2(story);
+      return {
+        id,
+        product: story.product,
+        module: positiveId.parse(story.module),
+        version: positiveId.parse(story.version),
+        type: "story",
+        status: story.status,
+        hasTwins: false,
+        deleted: story.deleted,
+        assignedTo: story.assignedTo,
+        currentReviewers: [...story.reviewers],
+        availableReviewers: [...story.reviewerCandidates],
+        reviewByDefault: story.reviewByDefault,
+        actions,
+      };
+    },
+    async getStoryReviewForm(id) {
+      checkRead(`story:${id}`);
+      const story = requireStory(id);
+      const results: SupportedStoryReview[] = [...storyReviewResults];
+      return {
+        id,
+        product: story.product,
+        module: positiveId.parse(story.module),
+        version: positiveId.parse(story.version),
+        type: "story",
+        status: story.status,
+        hasTwins: false,
+        deleted: story.deleted,
+        hasParent: false,
+        changedBy: story.changedBy,
+        pri: story.pri ?? 0,
+        estimate: story.estimate,
+        assignedTo: story.assignedTo,
+        results,
+        dateRequired: story.reviewDateRequired,
+        singlePendingReviewer:
+          story.reviewers.length === 1 ? (story.reviewers[0] ?? null) : null,
+        retained:
+          story.assignedTo && story.pri && story.estimate !== null
+            ? {
+                assignedTo: story.assignedTo,
+                estimate: story.estimate,
+                pri: story.pri,
+              }
+            : null,
+      };
+    },
     async listProductRequirements(productId) {
       checkRead(`requirements:${productId}`);
       return page(
@@ -1186,6 +1407,14 @@ export function createMemoryBusinessProvider(
         ...gateway,
         async write(request) {
           provider.checkCapability(request.step.action, options);
+          if (
+            request.step.action === "task.recordEffort" &&
+            options.channel !== "cli"
+          )
+            throw new BztError(
+              "CAPABILITY_CLI_ONLY",
+              "实际工时仅限人工 CLI 登记。",
+            );
           if (request.step.action === "story.close")
             provider.checkCapability(
               storyCloseCapability(request.step.fields.closedReason?.value),
@@ -1343,6 +1572,12 @@ export function createMemoryBusinessProvider(
         linkRequirements: [],
         pri: typeof fields.pri === "number" ? fields.pri : null,
         version: 1,
+        estimate: typeof fields.estimate === "number" ? fields.estimate : null,
+        changedBy: null,
+        reviewers: [],
+        reviewerCandidates: [],
+        reviewByDefault: true,
+        reviewDateRequired: false,
         feedbackBy:
           typeof fields.feedbackBy === "string" ? fields.feedbackBy : null,
       });
@@ -1369,6 +1604,7 @@ export function createMemoryBusinessProvider(
     } else if (step.action === "story.change") {
       next.status = "changing";
       next.version = (next.version ?? 0) + 1;
+      next.changedBy = currentAccount();
       if (typeof fields.title === "string") next.title = fields.title;
       if (typeof fields.spec === "string") next.spec = fields.spec;
       if (typeof fields.verify === "string") next.verify = fields.verify;
@@ -1387,6 +1623,7 @@ export function createMemoryBusinessProvider(
       };
     } else if (step.action === "story.submitReview") {
       next.status = storySubmitReviewStatus(story.status);
+      next.reviewers = [accountText.parse(fields.reviewer)];
       stories.set(id, next);
       return {
         id,
@@ -1499,36 +1736,73 @@ export function createMemoryBusinessProvider(
           if (typeof fields[key] === "string") task[key] = fields[key];
         for (const key of ["estimate", "pri", "module", "execution"] as const)
           if (typeof fields[key] === "number") task[key] = fields[key];
+        if (task.estimate != null && task.estimate > 0)
+          task.left = task.estimate;
         break;
       case "task.assign":
         task.assignedTo = accountText.parse(fields.assignedTo);
         break;
-      case "task.close":
+      case "task.close": {
+        const { assignedTo, status } = task;
         task.status = "closed";
+        task.assignedTo = "closed";
+        const actionId = addAction(taskActions, id, "closed", "");
+        const action = taskActions.get(id)?.find((row) => row.id === actionId);
+        if (action && assignedTo)
+          action.history = [
+            { field: "status", old: status, new: "closed" },
+            { field: "assignedTo", old: assignedTo, new: "closed" },
+          ];
         break;
+      }
       case "task.start":
-      case "task.pause":
-      case "task.restart":
-      case "task.cancel":
-      case "task.activate":
-        task.status = z
-          .enum(["wait", "doing", "pause", "cancel"])
-          .parse(fields.expectedStatus);
+      case "task.restart": {
+        const { assignedTo, consumed, left, realStarted } =
+          taskStartFields.parse({
+            assignedTo: fields.assignedTo,
+            consumed: fields.consumed,
+            left: fields.left,
+            realStarted: fields.realStarted,
+          });
+        Object.assign(task, {
+          status: "doing",
+          assignedTo,
+          consumed,
+          left,
+          realStarted,
+        });
         break;
+      }
+      case "task.pause":
+        task.status = "pause";
+        break;
+      case "task.cancel":
+        task.status = "cancel";
+        task.assignedTo = task.openedBy ?? null;
+        break;
+      case "task.activate": {
+        const fieldsToWrite = taskActivateFields.parse({
+          assignedTo: fields.assignedTo,
+          left: fields.left,
+          status: fields.expectedStatus,
+        });
+        Object.assign(task, fieldsToWrite, { finishedDate: null });
+        break;
+      }
       case "task.comment":
         return {
           id,
           actionId: addAction(taskActions, id, "commented", fields.comment),
         };
       case "task.recordEffort": {
-        const { date, consumed, left, work } = z
-          .object({
-            date: z.string(),
-            consumed: z.number().positive(),
-            left: z.number().nonnegative(),
-            work: z.string().optional(),
-          })
-          .parse(fields);
+        const { date, consumed, left, work } = taskEffortFields.parse({
+          date: fields.date,
+          consumed: fields.consumed,
+          left: fields.left,
+          work: fields.work,
+        });
+        if (task.consumed == null)
+          throw new BztError("PERMISSION_DENIED", "任务缺少可信的已耗工时。");
         const rows = taskEfforts.get(id) ?? [];
         rows.push({
           id: nextActionId++,
@@ -1536,10 +1810,10 @@ export function createMemoryBusinessProvider(
           date,
           consumed,
           left,
-          ...(work === undefined ? {} : { work }),
+          work,
         });
         taskEfforts.set(id, rows);
-        task.consumed = (task.consumed ?? 0) + consumed;
+        task.consumed = Number((task.consumed + consumed).toFixed(2));
         task.left = left;
         break;
       }

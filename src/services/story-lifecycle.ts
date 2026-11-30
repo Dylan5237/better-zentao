@@ -4,6 +4,11 @@ import type { OperationPlan, OperationStep } from "../contracts/operation.ts";
 import { calendarMonth, formatLocalDate } from "../core/calendar.ts";
 import { walkProductPlans } from "../core/dto/plan.ts";
 import type { RequirementDetail, StoryDetailV2 } from "../core/dto/story.ts";
+import {
+  assertNativeStoryWorkflowTarget,
+  assertStoryReviewForm,
+  type SupportedStoryReview,
+} from "../core/dto/story-review.ts";
 import { BztError } from "../core/errors.ts";
 import type { Task } from "../core/dto/task.ts";
 import { DirectoryService } from "./directory.ts";
@@ -29,6 +34,7 @@ import {
   lifecycleHistory,
   storyChangeInvariants,
   storyRevision,
+  storySubmissionInvariants,
   storyUnlinkEvidence,
 } from "./lifecycle-evidence.ts";
 import {
@@ -62,7 +68,7 @@ type StoryAction =
 
 const storyCandidateRequest = z.strictObject({
   storyId: z.int().positive(),
-  kind: z.enum(["plan", "module", "story", "requirement"]),
+  kind: z.enum(["plan", "module", "story", "requirement", "reviewer"]),
   ...lifecycleCandidateFilters,
   module: z.int().positive().optional(),
   month: calendarMonth.optional(),
@@ -409,17 +415,119 @@ export class StoryLifecycleService extends LifecycleSession {
       throw new BztError("PERMISSION_DENIED", "此需求操作须由用户本人发起。");
   }
 
+  private workflowTarget(story: Story) {
+    if (!story.module || !story.version)
+      throw new BztError("MISSING_REQUIRED", "缺少可核对的需求模块或版本。");
+    return {
+      id: story.id,
+      product: story.product,
+      module: story.module,
+      version: story.version,
+    };
+  }
+
+  private reviewerInScope(story: StoryScope, account: string): boolean {
+    return (
+      this.config.roles.PM?.includes(account) === true ||
+      (this.config.roles.DM?.includes(account) === true &&
+        managesStoryModule(this.config, { role: "DM", account }, story))
+    );
+  }
+
+  private async submissionDirectory(story: Story) {
+    storySubmitReviewStatus(story.status);
+    const target = this.workflowTarget(story);
+    const [form, directory] = await Promise.all([
+      this.provider.getStorySubmissionForm(story.id),
+      this.provider.listUsers(),
+    ]);
+    assertNativeStoryWorkflowTarget(form, target);
+    if (
+      form.status !== story.status ||
+      form.assignedTo !== (story.assignedTo ?? null)
+    )
+      throw new BztError("PLAN_STALE", "草稿原生状态或指派已变化。");
+    if (!form.reviewByDefault)
+      throw new BztError(
+        "CAPABILITY_DISABLED",
+        "当前禅道表单默认免审，需在禅道确认业务流程。",
+      );
+    if (directory.truncated)
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "审核人目录不完整，无法安全筛选。",
+      );
+    const items = directory.items
+      .filter(
+        ({ account, deleted }) =>
+          !deleted &&
+          form.availableReviewers.includes(account) &&
+          this.reviewerInScope(story, account),
+      )
+      .map(({ account, realname }) => ({
+        account,
+        realname,
+        untrusted: true as const,
+      }));
+    const matches =
+      form.currentReviewers.length === 1
+        ? items.find(({ account }) => account === form.currentReviewers[0])
+        : form.currentReviewers.length === 0 && items.length === 1
+          ? items[0]
+          : undefined;
+    return { items, defaultReviewer: matches?.account };
+  }
+
+  private async nativeReview(story: Story) {
+    storyReviewStatus(story.status, "pass");
+    const target = this.workflowTarget(story);
+    const form = await this.provider.getStoryReviewForm(story.id);
+    assertNativeStoryWorkflowTarget(form, target);
+    const retained = assertStoryReviewForm(form, this.account);
+    if (
+      retained.assignedTo !== story.assignedTo ||
+      retained.pri !== story.pri ||
+      retained.estimate !== story.estimate
+    )
+      throw new BztError("PLAN_STALE", "原生审核字段与当前需求详情不一致。");
+    return { form, retained, target };
+  }
+
   async submitReview(raw: unknown) {
-    const { storyId } = parseLifecycle(contract.story_submit_review, raw);
+    const { storyId, reviewer } = parseLifecycle(
+      contract.story_submit_review,
+      raw,
+    );
     this.assertHumanWorkflow();
     const executor = await this.forWrite("story.submitReview");
     const { story, actions } = await this.story(storyId);
     this.access(story, "submitReview");
+    const { items, defaultReviewer } = await this.submissionDirectory(story);
+    const selected = reviewer ?? defaultReviewer;
+    if (selected === undefined)
+      throw new BztError(
+        "MISSING_REQUIRED",
+        "请从当前需求的有效目录选择审核人。",
+      );
+    if (!items.some(({ account }) => account === selected))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "所选审核人不在当前需求的有效审核范围。",
+      );
+    const { module, version } = this.workflowTarget(story);
     return executor.prepare(
       this.plan("story_submit_review", "提交草稿需求审核。", story, [
         this.step(story, "story.submitReview", {
-          expectedStatus: lifecycleField(
-            storySubmitReviewStatus(story.status),
+          reviewer: lifecycleField(
+            selected,
+            reviewer === undefined ? "default" : "user",
+          ),
+          expectedStatus: lifecycleField("reviewing", "derived"),
+          priorModule: lifecycleField(module, "derived"),
+          priorVersion: lifecycleField(version, "derived"),
+          priorAssignedTo: lifecycleField(story.assignedTo ?? null, "derived"),
+          priorInvariant: lifecycleField(
+            storySubmissionInvariants(story),
             "derived",
           ),
           priorActionId: lifecycleField(latestId(actions), "derived"),
@@ -437,15 +545,27 @@ export class StoryLifecycleService extends LifecycleSession {
     const executor = await this.forWrite("story.review");
     const { story, actions } = await this.story(storyId);
     this.access(story, "review");
-    const fields = lifecycleFields({
-      result,
-      comment: plainLifecycleText(comment),
-    });
-    fields.expectedStatus = lifecycleField(
-      storyReviewStatus(story.status, result),
-      "derived",
-    );
-    fields.priorActionId = lifecycleField(latestId(actions), "derived");
+    storyReviewStatus(story.status, result);
+    const { form, retained, target } = await this.nativeReview(story);
+    if (
+      (result !== "pass" && result !== "clarify") ||
+      !form.results.includes(result)
+    )
+      throw new BztError("RULE_VIOLATION", "当前禅道表单未开放该审核结论。");
+    const fields = {
+      ...lifecycleFields({ result, comment: plainLifecycleText(comment) }),
+      expectedStatus: lifecycleField(
+        storyReviewStatus(story.status, result, Boolean(form.changedBy)),
+        "derived",
+      ),
+      assignedTo: lifecycleField(retained.assignedTo, "derived"),
+      estimate: lifecycleField(retained.estimate, "derived"),
+      pri: lifecycleField(retained.pri, "derived"),
+      priorModule: lifecycleField(target.module, "derived"),
+      priorVersion: lifecycleField(target.version, "derived"),
+      priorChanged: lifecycleField(Boolean(form.changedBy), "derived"),
+      priorActionId: lifecycleField(latestId(actions), "derived"),
+    };
     return executor.prepare(
       this.plan("story_review", "登记人工审核结论。", story, [
         this.step(story, "story.review", fields),
@@ -708,6 +828,43 @@ export class StoryLifecycleService extends LifecycleSession {
     };
   }
 
+  private async reviewAvailability(
+    story: Story,
+    check: (action: string) => Promise<void>,
+  ) {
+    let results: readonly SupportedStoryReview[] = [];
+    const entry = await this.availability({ action: "review" }, async () => {
+      this.assertHumanReview();
+      this.access(story, "review");
+      await check("story.review");
+      results = (await this.nativeReview(story)).form.results;
+    });
+    return { ...entry, results };
+  }
+
+  private async submitReviewAvailability(
+    story: Story,
+    check: (action: string) => Promise<void>,
+  ) {
+    let defaultReviewer: string | undefined;
+    const entry = await this.availability(
+      { action: "submit-review" },
+      async () => {
+        this.assertHumanWorkflow();
+        this.access(story, "submitReview");
+        await check("story.submitReview");
+        const directory = await this.submissionDirectory(story);
+        if (!directory.items.length)
+          throw new BztError(
+            "MISSING_REQUIRED",
+            "当前需求暂无符合原生资格和职责范围的审核人。",
+          );
+        defaultReviewer = directory.defaultReviewer;
+      },
+    );
+    return { ...entry, defaultReviewer };
+  }
+
   private async availableActions(
     story: Story,
     relations: StoryDetailV2["relations"],
@@ -747,18 +904,8 @@ export class StoryLifecycleService extends LifecycleSession {
           assertStoryEditable(story.status, true);
         },
       ),
-      this.availability({ action: "review" }, async () => {
-        this.assertHumanReview();
-        this.access(story, "review");
-        await check("story.review");
-        storyReviewStatus(story.status, "pass");
-      }),
-      this.availability({ action: "submit-review" }, async () => {
-        this.assertHumanWorkflow();
-        this.access(story, "submitReview");
-        await check("story.submitReview");
-        storySubmitReviewStatus(story.status);
-      }),
+      this.reviewAvailability(story, check),
+      this.submitReviewAvailability(story, check),
       this.availability(
         { action: "comment", fields: ["comment"] },
         async () => {
@@ -818,6 +965,24 @@ export class StoryLifecycleService extends LifecycleSession {
     const needle = query.toLowerCase();
     const matches = (id: number, label: string) =>
       String(id) === needle || label.toLowerCase().includes(needle);
+
+    if (kind === "reviewer") {
+      this.assertHumanWorkflow();
+      this.access(story, "submitReview");
+      await check("story.submitReview");
+      const { items } = await this.submissionDirectory(story);
+      const matches = items.filter(
+        ({ account, realname }) =>
+          account.toLowerCase().includes(needle) ||
+          realname.toLowerCase().includes(needle),
+      );
+      return lifecycleCandidates(
+        kind,
+        matches.slice(0, limit),
+        matches.length > limit,
+        [],
+      );
+    }
 
     if (kind === "plan") {
       this.access(story, "planning");
@@ -1069,6 +1234,18 @@ export class StoryLifecycleService extends LifecycleSession {
       )
         throw new BztError("PLAN_STALE", "需求归属已变化，请重新预检。");
       this.access(story, action);
+      if (action === "submitReview") {
+        const reviewer = plan.steps.find((step) => step.id === story.id)?.fields
+          .reviewer?.value;
+        if (
+          typeof reviewer !== "string" ||
+          !this.reviewerInScope(story, reviewer)
+        )
+          throw new BztError(
+            "PLAN_STALE",
+            "审核人的职责范围已变化，请重新预检。",
+          );
+      }
 
       const regular = plan.steps.find(
         (step) => step.action === "story.edit.fields",

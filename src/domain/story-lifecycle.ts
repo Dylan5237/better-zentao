@@ -47,24 +47,28 @@ export function storySubmitReviewStatus(status: string): "reviewing" {
   return "reviewing";
 }
 
-// Candidate review semantics. Confirmation also requires the recorded verdict, not just this state.
-const reviewTransitions = {
-  pass: "active",
-  revert: "active",
-  clarify: "reviewing",
-  reject: "closed",
-} as const;
-
 export function storyReviewStatus(
   status: string,
   result: StoryReviewResult,
+  changed = false,
 ): StoryNativeStatus {
   if (status !== "reviewing")
     throw new BztError(
       "RULE_VIOLATION",
       "只有已送审且处于评审中的需求可以记录审核结论。",
     );
-  return reviewTransitions[result];
+  if (result === "revert")
+    throw new BztError(
+      "CAPABILITY_DISABLED",
+      "退回会撤回已保存的需求版本，请在禅道处理。",
+    );
+  if (result === "reject")
+    throw new BztError(
+      "CAPABILITY_DISABLED",
+      "拒绝涉及关闭权限、关闭原因和可能的重复需求关系，请在禅道处理。",
+    );
+  if (result === "pass") return "active";
+  return changed ? "changing" : "draft";
 }
 
 export function assertStoryEditable(

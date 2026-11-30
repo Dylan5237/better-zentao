@@ -146,7 +146,22 @@ export function lifecycleHarness(
     comment: string;
   }[] = [];
   const events: string[] = [];
-  const taskRow = { ...task, team: [], children: [], actions: [] };
+  const taskRow = {
+    ...task,
+    ...seed?.tasks?.find(({ id }) => id === task.id),
+    team: [],
+    children: [],
+    actions: [],
+  };
+  const taskRequests: { path: string; body: unknown }[] = [];
+  const effortRows: Record<string, unknown>[] = [];
+  let effortReadFailureAfter: number | undefined;
+  let workScope: {
+    executionStatus?: string;
+    projectStatus?: string;
+    programStatus?: string;
+  } = {};
+  let taskEditFactFault = false;
   let createdTask: Record<string, unknown> | undefined;
   let taskCreatePatch:
     ((body: Record<string, unknown>) => Record<string, unknown>) | undefined;
@@ -211,6 +226,81 @@ export function lifecycleHarness(
           Object.assign(taskRow, { status: "closed" });
           return Response.json({ status: "success" });
         }
+        if (method === "PUT" && path === "/api.php/v1/tasks/11") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          taskRequests.push({ path, body });
+          Object.assign(taskRow, body, {
+            realStarted: taskEditFactFault ? "2026-11-24 11:00:00" : null,
+            left:
+              typeof body.estimate === "number" && body.estimate > 0
+                ? body.estimate
+                : taskRow.left,
+          });
+          return Response.json({ id: task.id });
+        }
+        if (
+          method === "POST" &&
+          (path === "/api.php/v1/tasks/11/start" ||
+            path === "/api.php/v1/tasks/11/restart" ||
+            path === "/api.php/v2/task/activate" ||
+            path === "/api.php/v2/task/pause")
+        ) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          taskRequests.push({ path, body });
+          if (path.endsWith("/pause")) {
+            Object.assign(taskRow, { status: "pause" });
+          } else if (path.endsWith("/activate")) {
+            Object.assign(taskRow, body, { finishedDate: null });
+          } else {
+            Object.assign(taskRow, body, { status: "doing" });
+          }
+          return path.startsWith("/api.php/v1")
+            ? Response.json({ id: task.id })
+            : Response.json({ status: "success" });
+        }
+        if (path === "/api.php/v1/tasks/11/estimate") {
+          if (method === "GET")
+            return effortReadFailureAfter !== undefined &&
+              effortRows.length > effortReadFailureAfter
+              ? Response.json({}, { status: 503 })
+              : Response.json({
+                  effort: Object.fromEntries(
+                    effortRows.map((row) => [row.id, row]),
+                  ),
+                });
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            date: [string];
+            consumed: [number];
+            left: [number];
+            work: [string];
+          };
+          taskRequests.push({ path, body });
+          const [consumed] = body.consumed;
+          const [left] = body.left;
+          effortRows.push({
+            id: 100 + effortRows.length,
+            objectID: task.id,
+            objectType: "task",
+            account,
+            date: body.date[0],
+            consumed,
+            left,
+            work: body.work[0],
+          });
+          Object.assign(taskRow, {
+            consumed: Number((Number(taskRow.consumed) + consumed).toFixed(2)),
+            left,
+            // The embedded representation cannot verify the operation if /estimate fails.
+            efforts: effortRows,
+          });
+          return Response.json({ id: task.id });
+        }
         if (method === "POST" && path === "/api.php/v1/executions/7/tasks") {
           const submitted = JSON.parse(String(init?.body ?? "{}")) as Record<
             string,
@@ -261,15 +351,38 @@ export function lifecycleHarness(
           },
           "/api.php/v1/tasks/11": taskRow,
           ...(createdTask ? { "/api.php/v1/tasks/21": createdTask } : {}),
-          "/api.php/v1/executions/7": execution,
+          ...(createdTask
+            ? { "/api.php/v1/tasks/21/estimate": { effort: [] } }
+            : {}),
+          "/api.php/v1/executions/7": {
+            ...execution,
+            ...seed?.executions?.find(({ id }) => id === execution.id),
+            status: workScope.executionStatus ?? execution.status,
+          },
           "/api.php/v1/executions": { executions: [execution] },
           "/api.php/v1/executions/7/tasks": {
             tasks: createdTask ? [taskRow, createdTask] : [taskRow],
             total: createdTask ? 2 : 1,
           },
           "/api.php/v2/project/view": {
-            project: { id: 8, status: "doing", multiple: true, products: [42] },
+            project: {
+              id: 8,
+              status: workScope.projectStatus ?? "doing",
+              multiple: true,
+              products: [42],
+              parent: workScope.programStatus === undefined ? 0 : 44,
+              path: workScope.programStatus === undefined ? ",8," : ",44,8,",
+            },
           },
+          ...(workScope.programStatus === undefined
+            ? {}
+            : {
+                "/api.php/v1/programs/44": {
+                  id: 44,
+                  parent: 0,
+                  status: workScope.programStatus,
+                },
+              }),
         };
         return Response.json(reads[path] ?? {}, {
           status: method === "GET" && reads[path] ? 200 : 404,
@@ -314,6 +427,25 @@ export function lifecycleHarness(
       typeof provider.upstreamWriteCount === "function"
         ? Number(provider.upstreamWriteCount())
         : events.length,
+    nativeTaskWrites: () => taskRequests,
+    updateNativeTask: (patch: Record<string, unknown>) =>
+      Object.assign(taskRow, patch),
+    updateNativeTaskScope: (scope: typeof workScope) => {
+      workScope = scope;
+    },
+    corruptNativeEditFacts: () => {
+      taskEditFactFault = true;
+    },
+    updateNativeEffortVisibility: (visible: boolean) => {
+      effortReadFailureAfter = visible ? undefined : effortRows.length;
+    },
+    addNativeEffort: (row: Record<string, unknown>) =>
+      effortRows.push({
+        ...row,
+        objectID: task.id,
+        objectType: "task",
+        account,
+      }),
     patchTaskCreate: (
       patch:
         | ((body: Record<string, unknown>) => Record<string, unknown>)

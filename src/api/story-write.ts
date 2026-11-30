@@ -6,6 +6,12 @@ import {
   storyWriteReceiptDto,
 } from "../core/dto/story-write.ts";
 import { storyChangeContentSchema } from "../core/dto/story-change.ts";
+import {
+  assertNativeStoryWorkflowTarget,
+  assertStoryReviewForm,
+  storyReviewResults,
+  storyReviewerAccount,
+} from "../core/dto/story-review.ts";
 import { BztError } from "../core/errors.ts";
 import {
   storyCloseCapability,
@@ -19,7 +25,15 @@ import {
   getStoryChangeForm,
   nativeStoryChangePath,
   prepareStoryChangeBody,
+  storyMentionedAccounts,
 } from "./story-change.ts";
+import { listUsers } from "./org.ts";
+import {
+  nativeStoryReviewPath,
+  nativeStorySubmissionPath,
+  readStoryReviewForm,
+  readStorySubmissionForm,
+} from "./story-review.ts";
 
 const id = z.int().positive();
 const text = z.string().refine((value) => value.trim() !== "");
@@ -76,9 +90,21 @@ const changePlan = storyChangeContentSchema.extend({
   priorVersion: id,
   priorEditedAt: id,
 });
-const reviewBody = z.strictObject({
-  result: z.enum(["pass", "revert", "clarify", "reject"]),
+const submitReviewPlan = z.strictObject({
+  reviewer: storyReviewerAccount,
+  priorModule: id,
+  priorVersion: id,
+  priorAssignedTo: storyReviewerAccount.nullable(),
+});
+const reviewPlan = z.strictObject({
+  result: z.enum(storyReviewResults),
   comment: text,
+  assignedTo: storyReviewerAccount,
+  pri: z.int().min(1).max(4),
+  estimate: z.number().nonnegative(),
+  priorModule: id,
+  priorVersion: id,
+  priorChanged: z.boolean(),
 });
 const discardedDeleteReceipt = z.unknown().transform(() => undefined);
 
@@ -220,6 +246,7 @@ export async function writeStory(
         storyWriteReceiptDto,
       );
     case "story.change":
+    case "story.submitReview":
     case "story.review":
     case "story.reopen": {
       let pathTemplate = "/api.php/v2/story/activate";
@@ -237,9 +264,71 @@ export async function writeStory(
           { version: priorVersion, editedAt: priorEditedAt },
           content,
         );
+      } else if (action === "story.submitReview") {
+        const { reviewer, priorModule, priorVersion, priorAssignedTo } = parse(
+          submitReviewPlan,
+          fields,
+        );
+        const [form, directory] = await Promise.all([
+          readStorySubmissionForm(client, objectId),
+          listUsers(client),
+        ]);
+        assertNativeStoryWorkflowTarget(form, {
+          id: objectId,
+          product,
+          module: priorModule,
+          version: priorVersion,
+        });
+        if (
+          form.status !== "draft" ||
+          form.assignedTo !== priorAssignedTo ||
+          !form.reviewByDefault ||
+          !form.availableReviewers.includes(reviewer) ||
+          directory.truncated ||
+          !directory.items.some(
+            (user) => !user.deleted && user.account === reviewer,
+          )
+        )
+          throw new BztError("PLAN_STALE", "草稿状态或审核人资格已变化。", {
+            phase: "pre_send",
+          });
+        pathTemplate = nativeStorySubmissionPath;
+        body = { reviewer: [reviewer] };
       } else if (action === "story.review") {
-        pathTemplate = "/api.php/v2/story/review";
-        body = parse(reviewBody, fields);
+        const { priorModule, priorVersion, priorChanged, ...planned } = parse(
+          reviewPlan,
+          fields,
+        );
+        const form = await readStoryReviewForm(client, objectId);
+        assertNativeStoryWorkflowTarget(form, {
+          id: objectId,
+          product,
+          module: priorModule,
+          version: priorVersion,
+        });
+        const retained = assertStoryReviewForm(
+          form,
+          getReadClient(client).account,
+        );
+        if (
+          !form.results.includes(planned.result) ||
+          priorChanged !== Boolean(form.changedBy) ||
+          retained.assignedTo !== planned.assignedTo ||
+          retained.pri !== planned.pri ||
+          retained.estimate !== planned.estimate ||
+          storyMentionedAccounts(planned.comment).size > 0
+        )
+          throw new BztError(
+            "PLAN_STALE",
+            "审核结论、保留字段或通知范围已变化。",
+            { phase: "pre_send" },
+          );
+        pathTemplate = nativeStoryReviewPath;
+        body = {
+          result: planned.result,
+          comment: planned.comment,
+          ...retained,
+        };
       } else {
         body = parse(z.strictObject({}), fields);
       }

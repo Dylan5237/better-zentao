@@ -119,6 +119,162 @@ it.each(["ready", "twin", "stale", "new-mention"] as const)(
   },
 );
 
+it.each([
+  ["story.submitReview", "ready"],
+  ["story.submitReview", "reviewer-left"],
+  ["story.submitReview", "twins"],
+  ["story.review", "ready"],
+  ["story.review", "reviewer-left"],
+  ["story.review", "date-required"],
+  ["story.review", "parent"],
+  ["story.review", "field-drift"],
+] as const)(
+  "22.6 普通需求原生审核 %s %s 的派发契约",
+  async (action, scenario) => {
+    const submission = action === "story.submitReview";
+    const raw = {
+      id: 31,
+      type: "story",
+      product: 29,
+      module: 564,
+      status: submission ? "draft" : "reviewing",
+      version: 2,
+      twins: scenario === "twins" ? "32" : "",
+      parent: scenario === "parent" ? 32 : 0,
+      changedBy: "designer",
+      assignedTo: "designer",
+      pri: 3,
+      estimate: scenario === "field-drift" ? 5 : 4,
+    };
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      if (init?.method === "POST") return Response.json({ result: "success" });
+      const path = new URL(String(input)).pathname;
+      if (path === "/api.php/v2/users")
+        return Response.json({
+          users: [
+            {
+              id: 1,
+              account: "test-review",
+              realname: "测试审核人",
+              dept: 0,
+              role: null,
+              deleted: false,
+            },
+          ],
+          total: 1,
+        });
+      expect(path).toBe(
+        submission
+          ? "/api.php/v2/story/submitReview"
+          : "/api.php/v2/story/review",
+      );
+      if (submission)
+        return Response.json({
+          story: { ...raw, reviewer: [] },
+          reviewers:
+            scenario === "reviewer-left"
+              ? { another: "另一审核人" }
+              : { "test-review": "审核人" },
+          needReview: "",
+          actions: [],
+        });
+      return Response.json({
+        story: raw,
+        reviewers:
+          scenario === "reviewer-left"
+            ? { another: "" }
+            : { "test-review": "" },
+        isLastOne: true,
+        fields: {
+          result: { options: { pass: "通过", clarify: "有待明确" } },
+          reviewedDate: { required: scenario === "date-required" },
+          assignedTo: { default: "designer" },
+          pri: { default: 3 },
+          estimate: { default: raw.estimate },
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = createZentaoReadClient({
+      baseUrl: "https://write.fixture.test/",
+      account: "test-review",
+      token: "synthetic-review-session",
+      clock: () => 0,
+      logSink: () => {},
+    });
+    const fields: Parameters<typeof writeStory>[4] = submission
+      ? { reviewer: "test-review", priorAssignedTo: "designer" }
+      : {
+          result: "clarify",
+          comment: "补充验收依据",
+          assignedTo: "designer",
+          pri: 3,
+          estimate: 4,
+          priorChanged: true,
+        };
+    const send = () =>
+      writeStory(
+        client,
+        action,
+        29,
+        31,
+        { ...fields, priorModule: 564, priorVersion: 2 },
+        { instanceVersion: "22.6" },
+      );
+    await expect(send()).rejects.toMatchObject({
+      code: "CAPABILITY_UNVERIFIED",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+    const realCheck = capabilities.assertCapabilityExecutable;
+    vi.spyOn(capabilities, "assertCapabilityExecutable").mockImplementation(
+      (id, context) =>
+        id === action
+          ? {
+              ...capabilities.getCapability(id),
+              state: "verified",
+              verifiedOn: "22.6",
+            }
+          : realCheck(id, context),
+    );
+    const posts = () =>
+      fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+    if (scenario !== "ready") {
+      await expect(send()).rejects.toMatchObject({
+        code:
+          scenario === "reviewer-left" && !submission
+            ? "PERMISSION_DENIED"
+            : ["parent", "date-required", "twins"].includes(scenario)
+              ? "CAPABILITY_DISABLED"
+              : "PLAN_STALE",
+      });
+      expect(posts()).toHaveLength(0);
+      return;
+    }
+    await expect(send()).resolves.toEqual({
+      status: "accepted",
+      data: { id: 31 },
+    });
+    expect(posts()).toHaveLength(1);
+    const [url, post] = posts()[0] ?? [];
+    expect(String(url)).toContain(
+      submission
+        ? "/story/submitReview?storyID=31"
+        : "/story/review?storyID=31",
+    );
+    expect(JSON.parse(String(post?.body))).toEqual(
+      submission
+        ? { reviewer: ["test-review"] }
+        : {
+            result: "clarify",
+            comment: "补充验收依据",
+            assignedTo: "designer",
+            pri: 3,
+            estimate: 4,
+          },
+    );
+  },
+);
+
 it("原厂 22.6 两类关系解除分别使用原关联端点的单边移除参数", async () => {
   const fetcher = vi.fn<typeof fetch>(async () =>
     Response.json({ result: "success", password: "raw-fixture-value" }),

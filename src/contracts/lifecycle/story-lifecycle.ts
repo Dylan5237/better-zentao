@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storyReviewerAccount } from "../../core/dto/story-review.ts";
 
 const id = z.int().positive();
 const text = z.string().trim().min(1);
@@ -56,7 +57,10 @@ export const storyLifecycleContracts = {
         patch.spec !== undefined ||
         patch.verify !== undefined,
     ),
-  story_submit_review: z.strictObject(target),
+  story_submit_review: z.strictObject({
+    ...target,
+    reviewer: storyReviewerAccount.optional(),
+  }),
   story_review: z
     .object({
       ...target,

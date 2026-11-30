@@ -555,6 +555,79 @@ describe("Issue #12 Track D 需求与任务生命周期入口", () => {
     expect(root.textContent).toContain("上方需求/任务详情已刷新");
   });
 
+  it("任务开始只提交本人填写的实际时间，激活选项来自准入描述", async () => {
+    const startEntry = {
+      action: "transition",
+      transition: "start",
+      enabled: true,
+      fields: ["realStarted", "left"],
+      requiredFields: ["realStarted"],
+      timezone: "Asia/Shanghai",
+    };
+    const startView = { ...task, status: "wait", actions: [startEntry] };
+    const lifecycle = vi.fn(async (_kind: string, action: string) =>
+      action === "detail" ? startView : prepared("W2"),
+    );
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskDetail(root, ctx, 301);
+    await button(root, "状态流转 · 开始").emit("click");
+    await flush();
+    const start = control(root, "realStarted");
+    expect(start.value).toBe("");
+    expect(control(root, "left").value).toBe("");
+    expect(ctx.bindForm).not.toHaveBeenCalled();
+    start.value = "2026-11-24 10:12:30";
+    await start.emit("input");
+    await root.find((element) => element.tagName === "form").emit("submit");
+    await flush();
+    expect(lifecycle).toHaveBeenCalledWith("task", "transition", {
+      taskId: 301,
+      action: "start",
+      realStarted: "2026-11-24 10:12:30",
+    });
+
+    const activateView = {
+      ...task,
+      status: "cancel",
+      effort: { ...task.effort, left: 0 },
+      actions: [
+        {
+          action: "transition",
+          transition: "activate",
+          enabled: true,
+          fields: ["activateTo", "left"],
+          requiredFields: ["left"],
+          activateStatuses: ["wait"],
+        },
+      ],
+    };
+    const activate = vi.fn(async (_kind: string, action: string) =>
+      action === "detail" ? activateView : prepared("W2"),
+    );
+    const second = new ElementStub("main");
+    await renderTaskDetail(second, context({ lifecycle: activate }), 301);
+    await button(second, "状态流转 · 激活").emit("click");
+    await flush();
+    const choices = control(second, "activateTo");
+    expect(
+      choices
+        .findAll((element) => element.tagName === "option")
+        .map(({ value }) => value),
+    ).toEqual(["wait"]);
+    const remaining = control(second, "left");
+    remaining.value = "1.25";
+    await remaining.emit("input");
+    await second.find((element) => element.tagName === "form").emit("submit");
+    await flush();
+    expect(activate).toHaveBeenCalledWith("task", "transition", {
+      taskId: 301,
+      action: "activate",
+      activateTo: "wait",
+      left: 1.25,
+    });
+  });
+
   it("L4 子任务候选带 purpose=subtasks，提交 parentId 与逐行事实", async () => {
     const plan = prepared("W2");
     const subtaskTask = {
@@ -686,7 +759,7 @@ describe("Issue #12 Track D 需求与任务生命周期入口", () => {
     ).toHaveLength(2);
   });
 
-  it("送审只提交 storyId，不携带前端推断的审核人或状态", async () => {
+  it("送审从授权目录选择审核人，预检提交选中的账号", async () => {
     const submitStory = {
       ...story,
       actions: [{ action: "submit-review", enabled: true }],
@@ -695,25 +768,44 @@ describe("Issue #12 Track D 需求与任务生命周期入口", () => {
     const lifecycle = vi.fn(async (kind: string, action: string) =>
       action === "history" ? submitStory : plan,
     );
-    const ctx = context({ lifecycle });
+    const ctx = context({
+      lifecycle,
+      candidates: async () => ({
+        ok: true,
+        kind: "reviewer",
+        items: [
+          { account: "design-lead", realname: "测试审核人" },
+          { account: "pm", realname: "产品经理" },
+        ],
+        completeness: "complete",
+      }),
+    });
     const root = new ElementStub("main");
     await renderStoryMaintenance(root, ctx, 72);
     await button(root, "提交送审").emit("click");
     await flush();
+    expect(ctx.lifecycleCandidates).toHaveBeenCalledWith(
+      "story",
+      expect.objectContaining({ kind: "reviewer", storyId: 72 }),
+    );
+    const reviewer = control(root, "reviewer");
+    expect(reviewer.value).toBe("");
+    reviewer.value = "design-lead";
+    await reviewer.emit("change");
     const form = root.find((element) => element.tagName === "form");
     await form.emit("submit");
     await flush();
     expect(lifecycle).toHaveBeenLastCalledWith("story", "submit-review", {
       storyId: 72,
+      reviewer: "design-lead",
     });
-    expect(root.textContent).toContain("是否已送审只以操作回执");
   });
 
   it("审核结论按事实性字段人工录入，不绑定 AI 草稿", async () => {
     const reviewStory = {
       ...story,
       nativeStatus: "reviewing",
-      actions: [{ action: "review", enabled: true, transition: "pass" }],
+      actions: [{ action: "review", enabled: true, results: ["pass"] }],
     };
     const plan = prepared("W2", [
       {

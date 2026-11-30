@@ -2762,12 +2762,14 @@ const previewFieldLabels = {
   pairFromStep: "配对关联步骤",
   name: "任务名称",
   estStarted: "预计开始",
+  realStarted: "实际开始",
   deadline: "截止日期",
   estimate: "预计工时",
   consumed: "消耗工时",
   left: "剩余工时",
   work: "工作内容",
   result: "审核结论",
+  reviewer: "审核人",
   comment: "意见或备注",
   assignedTo: "指派给",
   execution: "执行迭代",
@@ -2783,6 +2785,10 @@ const previewFieldLabels = {
 };
 
 function friendlyValue(name, value) {
+  if (name === "result") {
+    if (value === "pass") return "通过";
+    if (value === "clarify") return "有待明确";
+  }
   if (name === "category") {
     if (value === "design") return "设计类（先走设计）";
     if (value === "feature") return "研发类（直接研发）";
@@ -2868,9 +2874,25 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
         (name === "spec" ||
           name === "modules" ||
           (name === "reviewer" && Array.isArray(value) && value.length === 0) ||
-          ["priorActionId", "priorRelations", "expectedRelations"].includes(
-            name,
-          ) ||
+          [
+            "priorActionId",
+            "priorRelations",
+            "expectedRelations",
+            "priorTaskRevision",
+            "priorEffortRevision",
+            "expectedRealStartedAt",
+            "expectedConsumed",
+            "expectedEditFacts",
+            "expectedEditLeft",
+          ].includes(name) ||
+          ((step.action === "story.submitReview" ||
+            step.action === "story.review") &&
+            [
+              "priorModule",
+              "priorAssignedTo",
+              "priorInvariant",
+              "priorChanged",
+            ].includes(name)) ||
           (name === "estimate" && value === 0))
       ) {
         continue;
