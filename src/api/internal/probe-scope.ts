@@ -211,7 +211,20 @@ export async function assertProbeStoryOwnership(
 }
 
 const emptyStoryRelation = z.literal(["", "0", 0, null]);
+const emptyRelationGroup = z.union([z.tuple([]), z.strictObject({})]);
+const noRelatedStories = z.union([
+  z.array(z.object({ id: zId, type: z.enum(["requirement", "epic"]) })),
+  z.strictObject({
+    story: emptyRelationGroup.optional(),
+    requirement: z.unknown().optional(),
+    epic: z.unknown().optional(),
+  }),
+]);
 const standaloneStory = z.object({
+  relations: z
+    .unknown()
+    .transform((value) => noRelatedStories.safeParse(value).success)
+    .optional(),
   story: z.object({
     id: zId,
     type: z.literal("story"),
@@ -256,7 +269,7 @@ export async function assertIsolatedProbeStory(
         pathTemplate: "/api.php/v2/story/view",
         query: { storyID: current.id },
         objectId: current.id,
-        schemaFields: ["story"],
+        schemaFields: ["story", "relations"],
       },
       standaloneStory,
     )
@@ -275,7 +288,9 @@ export async function assertIsolatedProbeStory(
   // 22.6 v1 编辑对省略的 linkStories 传空串，会同时移除对端的反向关联。
   if (
     method === "PUT" &&
-    (!native.story.linkStories || current.linkStories?.length)
+    (native.story.linkStories !== true ||
+      native.relations !== true ||
+      (current.linkStories?.length ?? 0) > 0)
   ) {
     throw new BztError(
       "PERMISSION_DENIED",

@@ -118,6 +118,7 @@ function fakeZentao(
     issue12?: boolean;
     nativeReview?: "ready" | "twin" | "wrong-history" | "exempt" | "self";
     driftForm?: "change" | "submitReview" | "review";
+    changePreservedFields?: boolean;
     requireReviewDate?: boolean;
     nativeChange?:
       "ready" | "no-reviewer" | "twin" | "drift" | "approved-review";
@@ -136,7 +137,7 @@ function fakeZentao(
     ambiguousTaskCreate?: boolean;
     storyCloseScope?: "twin" | "child" | "parent" | "missing";
     storyScopeAfter?: "plan" | "activation" | "finish";
-    nativePutLinks?: "linked" | "missing";
+    nativePutLinks?: "linked" | "missing" | "grouped" | "empty-array";
     cleanupDescendants?: "foreign" | "grandchild" | "incomplete" | "reopened";
     doneClose?:
       | "ready"
@@ -776,8 +777,13 @@ function fakeZentao(
       return respond({
         story: {
           ...story,
-          twins: options.nativeChange === "twin" || lateForm ? "951" : "",
-          color: "#336699",
+          twins:
+            options.nativeChange === "twin" ||
+            (lateForm && !options.changePreservedFields)
+              ? "951"
+              : "",
+          color:
+            lateForm && options.changePreservedFields ? "#338844" : "#336699",
           lastEditedDate:
             options.nativeChange === "drift" ? "2027-01-15 16:00:01" : date,
         },
@@ -796,7 +802,10 @@ function fakeZentao(
                 : [account],
             options: { [account]: "专项测试账号" },
           },
-          color: { default: "#336699" },
+          color: {
+            default:
+              lateForm && options.changePreservedFields ? "#338844" : "#336699",
+          },
           comment: { required: false },
         },
       });
@@ -813,9 +822,9 @@ function fakeZentao(
         story: {
           ...story,
           parent: 0,
-          twins: lateForm ? "951" : "",
+          twins: lateForm && !options.changePreservedFields ? "951" : "",
           changedBy: "",
-          pri: 3,
+          pri: lateForm && options.changePreservedFields ? 2 : 3,
           estimate: 0,
         },
         reviewers: { [account]: "" },
@@ -827,7 +836,7 @@ function fakeZentao(
           reviewedDate: { required: options.requireReviewDate ?? false },
           assignedTo: { default: account },
           estimate: { default: 0 },
-          pri: { default: 3 },
+          pri: { default: lateForm && options.changePreservedFields ? 2 : 3 },
         },
       });
     }
@@ -855,12 +864,16 @@ function fakeZentao(
         story: {
           ...story,
           twins:
-            options.nativeReview === "twin" || (lateForm && id === 103)
+            options.nativeReview === "twin" ||
+            (lateForm && id === 103 && !options.changePreservedFields)
               ? "951"
               : "",
           reviewer: nativeReviewers.get(id) ?? [],
         },
-        reviewers: { [reviewer]: "具备专项权限的测试审核人" },
+        reviewers:
+          lateForm && id === 103 && options.changePreservedFields
+            ? {}
+            : { [reviewer]: "具备专项权限的测试审核人" },
         needReview:
           options.nativeReview === "exempt" ? "checked='checked'" : "",
         actions: story.actions,
@@ -926,11 +939,16 @@ function fakeZentao(
       return respond({
         story: {
           ...(id === requirementId ? requirement : stories.get(id)),
-          ...(id === 101 && options.nativePutLinks
-            ? options.nativePutLinks === "linked"
-              ? { linkStories: "995" }
-              : {}
-            : { linkStories: (storyLinks.get(id) ?? []).join(",") }),
+          ...(id === 101 && options.nativePutLinks === "missing"
+            ? {}
+            : {
+                linkStories:
+                  id === 101 && options.nativePutLinks === "linked"
+                    ? "995"
+                    : id === 101 && options.nativePutLinks === "empty-array"
+                      ? []
+                      : (storyLinks.get(id) ?? []).join(","),
+              }),
           linkRequirements: (requirementLinks.get(id) ?? []).join(","),
           ...(closeScope === "missing"
             ? {}
@@ -944,7 +962,12 @@ function fakeZentao(
         actions: stories.get(id)?.actions ?? [],
         ...(id === requirementId && options.omitRequirementRelations
           ? {}
-          : { relations: [] }),
+          : {
+              relations:
+                id === 101 && options.nativePutLinks === "grouped"
+                  ? { story: { "995": { id: 995, title: "合成关联需求" } } }
+                  : [],
+            }),
       });
     }
     if (
@@ -2396,7 +2419,7 @@ describe("Issue #12 单一 #29 台账", () => {
     }
   });
 
-  it.each(["linked", "missing"] as const)(
+  it.each(["linked", "missing", "grouped"] as const)(
     "原生编辑保留已有关联，互链字段为 %s 时跳过 PUT",
     async (nativePutLinks) => {
       const zen = fakeZentao({
@@ -2428,6 +2451,32 @@ describe("Issue #12 单一 #29 台账", () => {
     },
   );
 
+  it("互链字段与关系表均为空数组时可编辑独立需求", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      nativePutLinks: "empty-array",
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: defaults,
+      });
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "story.edit",
+          storyId: 101,
+          status: "confirmed",
+        }),
+      );
+      expect(zen.stories.get(101)?.plan).toBe(771);
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
   it("激活后关联执行前关系变化，回执写明跳过原因", async () => {
     const zen = fakeZentao({
       issue12: true,
@@ -2456,15 +2505,23 @@ describe("Issue #12 单一 #29 台账", () => {
     }
   });
 
-  it.each(["change", "submitReview", "review"] as const)(
-    "原生 %s 表单在准备后变化，保留发送前跳过回执",
-    async (driftForm) => {
+  it.each(
+    (["change", "submitReview", "review"] as const).flatMap((driftForm) =>
+      [false, true].map((changePreservedFields) => ({
+        driftForm,
+        changePreservedFields,
+      })),
+    ),
+  )(
+    "原生 $driftForm 表单在准备后变化，保留发送前跳过回执（保留字段变化=$changePreservedFields）",
+    async ({ driftForm, changePreservedFields }) => {
       const zen = fakeZentao({
         issue12: true,
         executionProducts: [29],
         nativeReview: "self",
         nativeChange: "approved-review",
         driftForm,
+        changePreservedFields,
       });
       const homeDir = await makeIssue12Home();
       try {
@@ -2492,7 +2549,15 @@ describe("Issue #12 单一 #29 台账", () => {
             storyId: 103,
             status: "not_executed",
             skipped: true,
-            reason: expect.stringContaining("原生表单"),
+            reason: expect.stringContaining(
+              changePreservedFields
+                ? {
+                    change: "变更保留字段",
+                    submitReview: "审核人资格",
+                    review: "审核保留字段",
+                  }[driftForm]
+                : "原生表单",
+            ),
           }),
         );
         expect(zen.sends("/story/" + driftForm)).toEqual([]);

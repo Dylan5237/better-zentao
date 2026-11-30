@@ -1207,6 +1207,14 @@ async function assertTaskActionFacts(
     await assertTaskStatsScope(client, task);
 }
 
+function storyFormChanged(reason: string) {
+  return new BztError(
+    "RULE_VIOLATION",
+    "原生表单" + reason + "，本次操作已跳过。",
+    { probeGuard: "storyNativeForm" },
+  );
+}
+
 // 仅标记发送前的表单读取。请求发出后的同类回读错误仍应进入 unknown。
 function unavailableStoryForm(error: unknown): never {
   if (
@@ -1255,39 +1263,45 @@ async function assertLifecyclePreflight(
             !options.preflight?.isAssigneeActive(baseUrl.href, reviewer),
         )
       )
-        throw probeDenied();
-      const body = prepareStoryChangeBody(
-        form,
-        { id, product: PROBE_PRODUCT_ID, module: story.module },
-        request.basis,
-        request.body,
-      );
+        throw storyFormChanged("的版本、模块、修改时间或审核人已变化");
+      let body;
+      try {
+        body = prepareStoryChangeBody(
+          form,
+          { id, product: PROBE_PRODUCT_ID, module: story.module },
+          request.basis,
+          request.body,
+        );
+      } catch (error) {
+        return unavailableStoryForm(error);
+      }
       if (encodeBody({ ...request, body }) !== encodeBody(request))
-        throw probeDenied();
+        throw storyFormChanged("的变更保留字段与预览不一致");
     }
     if (action === "story.submitReview") {
       const [reviewer] = request.body.reviewer;
       if (
         !options.issue12 ||
-        story.status !== "draft" ||
         attemptedStorySubmissions.has(client) ||
         (reviewer !== getReadClient(client).account &&
-          reviewer !== options.issue12Reviewer) ||
-        !options.preflight?.isAssigneeActive(baseUrl.href, reviewer)
+          reviewer !== options.issue12Reviewer)
       )
         throw probeDenied();
+      if (
+        story.status !== "draft" ||
+        !options.preflight?.isAssigneeActive(baseUrl.href, reviewer)
+      )
+        throw storyFormChanged("的草稿状态或所选审核人资格已变化");
       const form = await readProbeStorySubmission(client, id, reviewer).catch(
         unavailableStoryForm,
       );
-      if (form.status !== "draft" || !form.reviewerAllowed) throw probeDenied();
+      if (form.status !== "draft" || !form.reviewerAllowed)
+        throw storyFormChanged("的草稿状态或所选审核人资格已变化");
     }
     if (action === "story.review") {
-      if (
-        !options.issue12 ||
-        story.status !== "reviewing" ||
-        story.version !== 1
-      )
-        throw probeDenied();
+      if (!options.issue12) throw probeDenied();
+      if (story.status !== "reviewing" || story.version !== 1)
+        throw storyFormChanged("的首次审核状态或版本已变化");
       const account = getReadClient(client).account;
       const form = await readProbeStorySubmission(client, id).catch(
         unavailableStoryForm,
@@ -1316,7 +1330,7 @@ async function assertLifecyclePreflight(
             action.toLowerCase() === "reviewed",
         )
       )
-        throw probeDenied();
+        throw storyFormChanged("的待审人、送审历史或审核状态已变化");
       const body = await prepareProbeStoryReview(
         client,
         id,
@@ -1324,7 +1338,7 @@ async function assertLifecyclePreflight(
         request.body.comment,
       ).catch(unavailableStoryForm);
       if (encodeBody({ ...request, body }) !== encodeBody(request))
-        throw probeDenied();
+        throw storyFormChanged("的审核保留字段与预览不一致");
     }
     if (
       action === "story.edit.fields" &&
