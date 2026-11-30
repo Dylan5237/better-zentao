@@ -246,10 +246,13 @@ function context({
     current: () => true,
     signal: undefined,
     call: vi.fn(async () => receipt),
-    lifecycle: vi.fn(lifecycle),
-    lifecycleCandidates: candidates
-      ? vi.fn(candidates)
-      : vi.fn(async () => people),
+    lifecycle: vi.fn(
+      async (kind: string, action: string, input: Record<string, unknown>) => {
+        if (action === "create-candidates")
+          return candidates ? candidates(kind, input) : people;
+        return lifecycle(kind, action, input);
+      },
+    ),
     bindForm: vi.fn(),
     unbindForm: vi.fn(),
     toast: vi.fn(),
@@ -305,8 +308,9 @@ describe("普通任务创建生产表单", () => {
     expect(root.textContent).toContain("产品 #42");
     expect(root.textContent).toContain("研发需求");
     expect(() => control(root, "storyId.search")).toThrow();
-    expect(ctx.lifecycleCandidates).not.toHaveBeenCalledWith(
+    expect(ctx.lifecycle).not.toHaveBeenCalledWith(
       "task",
+      "create-candidates",
       expect.objectContaining({ kind: "story" }),
     );
 
@@ -316,7 +320,7 @@ describe("普通任务创建生产表单", () => {
     await flush();
     expect(control(root, "estStarted").value).toBe("2026-11-01");
     expect(control(root, "deadline").value).toBe("2026-11-30");
-    expect(ctx.lifecycleCandidates).toHaveBeenCalledWith("task", {
+    expect(ctx.lifecycle).toHaveBeenCalledWith("task", "create-candidates", {
       storyId: 32,
       kind: "person",
       execution: 7,
@@ -462,6 +466,7 @@ describe("普通任务创建生产表单", () => {
     expect(reopened?.applyAiPatch(current).stale).toBe(true);
     expect(ctx.lifecycle.mock.calls.map(([, action]) => action)).toEqual([
       "create-options",
+      "create-candidates",
       "create-options",
     ]);
     expect(ctx.call).not.toHaveBeenCalled();
@@ -544,7 +549,7 @@ describe("普通任务创建生产表单", () => {
     const root = new ElementStub("main");
     await renderTaskCreate(root, ctx);
     await flush();
-    expect(ctx.lifecycleCandidates).toHaveBeenCalledWith("task", {
+    expect(ctx.lifecycle).toHaveBeenCalledWith("task", "create-candidates", {
       kind: "story",
       query: "",
       limit: 40,

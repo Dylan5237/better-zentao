@@ -140,10 +140,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
       "从当前职责可创建任务的已激活需求中搜索选择；服务端会再次核对职责、产品、执行与团队。",
       "page-sub",
     );
-    if (
-      typeof createDirectoryPicker !== "function" ||
-      typeof ctx.lifecycleCandidates !== "function"
-    ) {
+    if (typeof ctx.lifecycle !== "function") {
       notice(card, "当前入口无法读取授权需求目录。", "danger");
       return;
     }
@@ -175,7 +172,11 @@ export async function renderTaskCreate(container, ctx, storyId) {
       emptyHint: "没有找到当前职责可创建任务的已激活需求。",
       requiredHint: "请从授权目录选择需求。",
       load: ({ query }) =>
-        ctx.lifecycleCandidates("task", { kind: "story", query, limit: 40 }),
+        ctx.lifecycle("task", "create-candidates", {
+          kind: "story",
+          query,
+          limit: 40,
+        }),
     });
     card.append(picker.wrapper);
     void picker.load("");
@@ -491,14 +492,14 @@ function createTaskForm({ make, ctx, storyId, options }) {
       setPeopleStatus("请选择执行迭代后读取负责人。");
       return;
     }
-    if (typeof ctx.lifecycleCandidates !== "function") {
+    if (typeof ctx.lifecycle !== "function") {
       setPeopleStatus("当前入口无法读取负责人目录。", "danger");
       retry.hidden = false;
       return;
     }
     setPeopleStatus("正在读取执行团队负责人…");
     try {
-      const result = await ctx.lifecycleCandidates("task", {
+      const result = await ctx.lifecycle("task", "create-candidates", {
         storyId,
         kind: "person",
         execution: id,
