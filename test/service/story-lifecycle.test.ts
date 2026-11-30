@@ -11,6 +11,32 @@ import { lifecycleHarness, spec } from "./lifecycle-harness.ts";
 const error = (code: string) => expect.objectContaining({ code });
 afterEach(() => vi.unstubAllGlobals());
 
+it("已关闭需求详情回读具体原因，与归并后的业务进展分别返回", async () => {
+  const h = lifecycleHarness("memory", "pm", {
+    stories: [
+      {
+        id: 31,
+        product: 42,
+        module: 2,
+        title: "旧版报表",
+        status: "closed",
+        category: "feature",
+        closedReason: "duplicate",
+      },
+    ],
+  });
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "PM",
+    channel: "gui",
+  });
+  await expect(service.inspect({ storyId: 31 })).resolves.toMatchObject({
+    nativeStatus: "closed",
+    progress: "已取消",
+    closedReason: "duplicate",
+  });
+});
+
 describe.each(["memory", "zentao"] as const)(
   "B-03 需求生命周期 (%s)",
   (backend) => {

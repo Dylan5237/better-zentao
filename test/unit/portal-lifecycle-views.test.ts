@@ -687,6 +687,25 @@ describe("Issue #12 Track D 需求与任务生命周期入口", () => {
     });
   });
 
+  it.each([
+    ["cancel", "已取消"],
+    ["duplicate", "重复"],
+    ["postponed", "延期"],
+    ["willnotdo", "不做"],
+  ])("详情展示具体关闭原因 %s", async (closedReason, label) => {
+    const root = new ElementStub("main");
+    const ctx = context({
+      lifecycle: vi.fn(async () => ({
+        ...story,
+        nativeStatus: "closed",
+        progress: "已取消",
+        closedReason,
+      })),
+    });
+    await renderStoryMaintenance(root, ctx, 72);
+    expect(root.textContent).toContain("关闭原因：" + label);
+  });
+
   it("创建回执只读投影只显示实际 L3，不渲染正文/动作/历史", async () => {
     const created = {
       id: 72,

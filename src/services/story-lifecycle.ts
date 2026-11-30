@@ -1159,6 +1159,11 @@ export class StoryLifecycleService extends LifecycleSession {
         ?.split(/[\s,，、;；]+/u)
         .find((word) => word.startsWith(prefix))
         ?.slice(prefix.length) ?? null;
+    if (story.status === "closed" && !story.closedReason)
+      gaps.push({
+        source: `story:${story.id}:closedReason`,
+        reason: "未读到已关闭需求的原生关闭原因。",
+      });
     const seen = new Set(relations.map(({ type, id }) => `${type}:${id}`));
     const references = [
       ...(story.linkStories ?? []).map((id) => ({
@@ -1172,6 +1177,9 @@ export class StoryLifecycleService extends LifecycleSession {
     ];
     return {
       ...storyLifecycleState(story.status, story.stage ?? null, progress),
+      ...(story.status === "closed" && {
+        closedReason: story.closedReason ?? null,
+      }),
       version: story.version ?? null,
       versionTag,
       history: lifecycleHistory(actions),

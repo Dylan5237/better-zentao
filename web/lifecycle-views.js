@@ -8,7 +8,7 @@
  * - 事实性字段（审核结论、人工工时）不绑定 AI 草稿，只能本人填写；
  * - 禅道返回的标题、正文、历史、关联一律按不可信文本渲染。
  */
-import { renderWrite } from "./write-views.js";
+import { renderWrite, storyCloseReasonLabel } from "./write-views.js";
 
 export const TASK_DETAIL_ROLES = new Set(["DM", "DS", "RM", "RD", "QA"]);
 
@@ -435,6 +435,14 @@ function renderStorySummary(host, formHost, ctx, storyId, data, reload) {
     );
     return;
   }
+
+  if (data?.nativeStatus === "closed")
+    node(
+      head,
+      "p",
+      "关闭原因：" + (storyCloseReasonLabel(data.closedReason) || "未读到"),
+      "drawer-sub-meta",
+    );
 
   const readonly = node(host, "details");
   node(readonly, "summary", "当前正文与验收（只读快照）");

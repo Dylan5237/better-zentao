@@ -62,6 +62,18 @@ function field(name, label, kind = "text", options = {}) {
 }
 
 const required = { required: true };
+const closeReasons = new Map([
+  ["done", "已完成"],
+  ["cancel", "已取消"],
+  ["duplicate", "重复"],
+  ["postponed", "延期"],
+  ["willnotdo", "不做"],
+]);
+
+export function storyCloseReasonLabel(value) {
+  return closeReasons.get(value) ?? value;
+}
+
 const storyId = field("storyId", "需求编号", "id", required);
 const storyIds = field("storyIds", "需求编号", "ids", {
   required: true,
@@ -338,14 +350,7 @@ const forms = {
     { ...storyIds, when: storyClose },
     field("closedReason", "关闭原因", "select", {
       when: storyClose,
-      choices: [
-        ["", "选择关闭原因"],
-        ["done", "已完成"],
-        ["cancel", "已取消"],
-        ["duplicate", "重复"],
-        ["postponed", "延期"],
-        ["willnotdo", "不做"],
-      ],
+      choices: [["", "选择关闭原因"], ...closeReasons],
       required: true,
     }),
     field("comment", "关闭说明", "textarea", {
@@ -2811,6 +2816,7 @@ function friendlyValue(name, value) {
     if (value === "pass") return "通过";
     if (value === "clarify") return "有待明确";
   }
+  if (name === "closedReason") return storyCloseReasonLabel(value);
   if (name === "category") {
     if (value === "design") return "设计类（先走设计）";
     if (value === "feature") return "研发类（直接研发）";
