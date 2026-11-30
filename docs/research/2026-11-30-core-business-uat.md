@@ -22,6 +22,8 @@
 
 本次浏览器复验还发现一处来源标签偏差。用户只选 12 月时，系统匹配的 L3 #139 在预检中标为“用户填写”。后续提交分别修正了服务端来源与页面标签，增加了区分默认月份、手选月份和手选计划的回归。[服务端修正](https://github.com/Dylan5237/better-zentao/commit/f3a5fc0) · [界面修正](https://github.com/Dylan5237/better-zentao/commit/0ec61ed)
 
+在 `788c72a` 的无 AI 正式工作台上，设计主管选择报表中心，仅修改计划月份为 12 月。第四步的 W2 预览在 L3 #139 旁显示“按所选月份匹配”，未勾选时“确认执行”按钮禁用。本次只核对预览，没有创建需求。[验收提交](https://github.com/Dylan5237/better-zentao/commit/788c72ad9278f15d80d219b7024d0a42566c2343)
+
 ## 专项操作的离线门禁
 
 提交 `0ffafab` 在独立检出目录通过 lint、TypeScript 类型检查、构建和全部 126 个文件的 2,605 项离线测试。禅道 22.6 的实际接口、所填事实、对象变化和收尾结果需要在获准的产品 #29 上另行取证。[固定提交](https://github.com/Dylan5237/better-zentao/commit/0ffafab517c31e74b610f09f23b9e26d47e63f57) · [专项运行手册](../changes/CR-010-issue-12-probe-runbook.md)
