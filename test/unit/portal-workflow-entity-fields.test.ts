@@ -32,10 +32,11 @@ class TestNode {
   dispatchEvent() {}
 }
 const make = (_tag: string, text?: string) => new TestNode(text);
-const inputs = (items: object[] = []) => ({
+const inputs = (items: object[] = [], extra: Record<string, unknown> = {}) => ({
   ok: true,
   items,
   completeness: "complete",
+  ...extra,
 });
 
 it("移交按需求与目标归属加载接收人，搜索输入不提交为身份", async () => {
@@ -318,4 +319,259 @@ it("目录读取失败后可重试并恢复正式预检", async () => {
   await receiver.load("");
   await vi.waitFor(() => expect(receiver.verified()).toBe(true));
   expect(fields.issue()).toBeUndefined();
+});
+
+it("唯一合法默认接收人显示账号姓名与来源，并可沿用默认预检", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string }) =>
+      request.kind === "person"
+        ? inputs([{ account: "lead", realname: "研发主管" }], {
+            default: {
+              account: "lead",
+              realname: "研发主管",
+              source: "sole-rm",
+            },
+          })
+        : inputs([{ id: 101, title: "需求" }]),
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  story.control.value = "101";
+  await story.load("");
+  await vi.waitFor(() => expect(story.verified()).toBe(true));
+  await receiver.load("");
+  await vi.waitFor(() => expect(receiver.issue()).toBeUndefined());
+  const status = receiver.wrapper.children.find((node: TestNode) =>
+    node.textContent.includes("默认接收人"),
+  );
+  expect(status?.textContent).toContain("默认接收人：研发主管（lead）");
+  expect(status?.textContent).toContain("唯一授权研发主管");
+  expect(receiver.control.value).toBe("");
+  expect(fields.issue()).toBeUndefined();
+});
+
+it("授权目录为空时提示团队/模块配置并阻断预检", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string }) =>
+      request.kind === "person"
+        ? inputs([])
+        : inputs([{ id: 101, title: "需求" }]),
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  story.control.value = "101";
+  await story.load("");
+  await vi.waitFor(() => expect(story.verified()).toBe(true));
+  await receiver.load("");
+  const issue = fields.issue();
+  expect(issue).toMatchObject({ fieldName: "receiver" });
+  expect(issue?.message).toContain("团队");
+  expect(issue?.message).toContain("模块");
+  expect(
+    receiver.wrapper.children.some((node: TestNode) =>
+      node.textContent.includes("没有合法的研发接收人"),
+    ),
+  ).toBe(true);
+});
+
+it("多候选无默认时要求人工选择，手动选人后放行", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string }) =>
+      request.kind === "person"
+        ? inputs([
+            { account: "lead", realname: "研发主管" },
+            { account: "lead2", realname: "研发乙" },
+          ])
+        : inputs([{ id: 101, title: "需求" }]),
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  story.control.value = "101";
+  await story.load("");
+  await vi.waitFor(() => expect(story.verified()).toBe(true));
+  await receiver.load("");
+  expect(fields.issue()).toMatchObject({ fieldName: "receiver" });
+  expect(fields.issue()?.message).toContain("多个合法");
+  receiver.control.value = "lead2";
+  expect(fields.issue()).toBeUndefined();
+});
+
+it("切换目标模块后重新读取接收人默认与来源", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string; module?: number }) => {
+      if (request.kind === "person") {
+        const first = request.module === 3;
+        return inputs(
+          [
+            {
+              account: first ? "leadA" : "leadB",
+              realname: first ? "研发甲" : "研发乙",
+            },
+          ],
+          {
+            default: {
+              account: first ? "leadA" : "leadB",
+              realname: first ? "研发甲" : "研发乙",
+              source: first ? "team" : "module-lead",
+            },
+          },
+        );
+      }
+      if (request.kind === "module")
+        return inputs([
+          { id: 3, name: "模块三" },
+          { id: 4, name: "模块四" },
+        ]);
+      return inputs([{ id: 101, title: "需求" }]);
+    },
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const module = fields.control({
+    name: "feature.module",
+    label: "目标模块",
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  story.control.value = "101";
+  module.control.value = "3";
+  await receiver.load("");
+  const first = receiver.wrapper.children.find((node: TestNode) =>
+    node.textContent.includes("默认接收人"),
+  );
+  expect(first?.textContent).toContain("研发甲（leadA）");
+  expect(first?.textContent).toContain("模块绑定的团队负责人");
+
+  module.control.value = "4";
+  await receiver.load("");
+  const second = receiver.wrapper.children.find((node: TestNode) =>
+    node.textContent.includes("默认接收人"),
+  );
+  expect(second?.textContent).toContain("研发乙（leadB）");
+  expect(second?.textContent).toContain("模块研发负责人");
+});
+
+it("搜索无命中不等于授权目录为空，默认仍可沿用", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string; query: string }) => {
+      if (request.kind === "person") {
+        if (request.query === "zzz") return inputs([]);
+        return inputs([{ account: "lead", realname: "研发主管" }], {
+          default: {
+            account: "lead",
+            realname: "研发主管",
+            source: "sole-rm",
+          },
+        });
+      }
+      return inputs([{ id: 101, title: "需求" }]);
+    },
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  story.control.value = "101";
+  await story.load("");
+  await vi.waitFor(() => expect(story.verified()).toBe(true));
+  await receiver.load("");
+  await receiver.load("zzz");
+  const status = receiver.wrapper.children.find((node: TestNode) =>
+    node.textContent.includes("默认接收人"),
+  );
+  expect(status?.textContent).toContain("默认接收人：研发主管（lead）");
+  expect(
+    receiver.wrapper.children.some((node: TestNode) =>
+      node.textContent.includes("没有合法的研发接收人"),
+    ),
+  ).toBe(false);
+  expect(fields.issue()).toBeUndefined();
+});
+
+it("接收人目录 403 时不退回任意文本并阻止预检", async () => {
+  const lifecycleCandidates = vi.fn(
+    async (_kind: string, request: { kind: string }) => {
+      if (request.kind === "person")
+        throw Object.assign(new Error("当前职责无权执行该操作。"), {
+          code: "PERMISSION_DENIED",
+        });
+      return inputs([{ id: 101, title: "需求" }]);
+    },
+  );
+  const fields = buildLegacyWorkflowFields({
+    make,
+    tool: "handoff_story",
+    role: "DM",
+    initial: {},
+    mode: () => "from_design",
+    options: { lifecycleCandidates },
+  });
+  const story = fields.control({
+    name: "storyId",
+    label: "待移交需求",
+    required: true,
+  });
+  const receiver = fields.control({ name: "receiver", label: "研发接收人" });
+  expect(receiver.control.type).toBe("hidden");
+  story.control.value = "101";
+  await story.load("");
+  await vi.waitFor(() => expect(story.verified()).toBe(true));
+  await receiver.load("");
+  expect(fields.issue()?.message).toContain("无权执行");
 });

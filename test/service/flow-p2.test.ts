@@ -82,23 +82,30 @@ function setup(
     simulatedDone?: boolean;
     unknownModule?: boolean;
     feedbackBy?: string;
+    rm?: string[];
+    moduleTeam?: "be" | "design" | "none";
+    moduleDevLead?: string | null;
   } = {},
 ) {
   let now = Date.UTC(2026, options.rollover ? 11 : 10, 25);
   const clock = () => now;
+  const moduleTeam =
+    options.moduleTeam === "none"
+      ? undefined
+      : (options.moduleTeam ?? (options.acl ? "be" : undefined));
   const config = teamConfigSchema.parse({
     roles: options.acl
       ? {
           DS: ["alice"],
           DM: ["alice"],
-          RM: ["alice", "bob"],
+          RM: options.rm ?? ["alice", "bob"],
           PM: ["alice"],
           PJ: ["alice"],
           FB: ["alice"],
           RD: ["alice", "bob"],
           QA_LEAD: ["alice"],
         }
-      : { RM: ["bob"], PM: options.pm ? ["alice"] : [] },
+      : { RM: options.rm ?? ["bob"], PM: options.pm ? ["alice"] : [] },
     products: { 29: { name: "产品", state: "runtime" } },
     ...(options.acl && {
       teams: {
@@ -110,8 +117,11 @@ function setup(
       "29:3": {
         name: "模块",
         designLead: options.noMaintainer ? undefined : "alice",
-        devLead: "bob",
-        ...(options.acl && { team: "be" }),
+        devLead:
+          options.moduleDevLead === null
+            ? undefined
+            : (options.moduleDevLead ?? "bob"),
+        ...(moduleTeam && { team: moduleTeam }),
       },
     },
     write: {
@@ -314,16 +324,16 @@ function setup(
   };
 }
 
-it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传递", async () => {
-  const { service, confirm, store, write } = setup({ design: true });
+it("AC-47 从设计需求移交，先激活再互链以保留双向关系并提醒人工完成传递", async () => {
+  const { service, confirm, store, write, readback } = setup({ design: true });
   const preview = await service.handoffStory({
     storyId: 9,
     mode: "from_design",
   });
   expect(preview.preview.steps.map(({ action }) => action)).toEqual([
     "story.create",
-    "story.linkStory",
     "story.activate",
+    "story.linkStory",
     "story.assign",
     "story.comment",
   ]);
@@ -339,17 +349,180 @@ it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传�
       }),
     ]),
   );
+  const stored: { plan: { steps: Array<{ fromStep?: number }> } } = JSON.parse(
+    store.operations.get(preview.opId).planJson,
+  );
+  expect(stored.plan.steps.map(({ fromStep }) => fromStep)).toEqual([
+    undefined,
+    1,
+    1,
+    1,
+    1,
+  ]);
   expect(write).not.toHaveBeenCalled();
   expect((await confirm(preview.opId)).status).toBe("confirmed");
+  expect(write.mock.calls.map(([request]) => request.step.action)).toEqual([
+    "story.create",
+    "story.activate",
+    "story.linkStory",
+    "story.assign",
+    "story.comment",
+  ]);
   expect(write.mock.calls.slice(1).map(([request]) => request.id)).toEqual([
     99, 99, 99, 99,
   ]);
+  expect(readback.mock.calls.map(([request]) => request.step.action)).toEqual(
+    expect.arrayContaining([
+      "story.activate",
+      "story.linkStory",
+      "story.assign",
+    ]),
+  );
   expect(store.storyRoles.get(99)).toMatchObject({ receiver: "bob" });
   expect(store.sourceLinks.listFrom("story", "99")).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ relation: "derives", toId: "9" }),
     ]),
   );
+});
+
+it("AC-48 设计移交激活不可用时先新建互链，人工激活后复核关联", async () => {
+  const { service } = setup({ design: true, disabled: true });
+  const preview = await service.handoffStory({
+    storyId: 9,
+    mode: "from_design",
+  });
+  expect(preview.preview.steps.map(({ action }) => action)).toEqual([
+    "story.create",
+    "story.linkStory",
+    "story.assign",
+    "story.comment",
+  ]);
+  expect(preview.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        code: "MANUAL_ACTIVATION",
+        message: expect.stringMatching(/激活后核对并重新关联/u),
+      }),
+    ]),
+  );
+});
+
+it("移交接收人只取目标模块授权人员：团队负责人优先于冲突的开发负责人", async () => {
+  const { service } = setup({
+    design: true,
+    acl: true,
+    moduleTeam: "design",
+  });
+  const preview = await service.handoffStory({
+    storyId: 9,
+    mode: "from_design",
+  });
+  const assignment = preview.preview.steps.find(
+    ({ action }) => action === "story.assign",
+  );
+  expect(assignment?.fields.assignedTo).toMatchObject({
+    value: "alice",
+    origin: "derived",
+  });
+});
+
+it("移交接收人配置矛盾时明确失败，不回退全量 RM", async () => {
+  const { service } = setup({
+    design: true,
+    acl: true,
+    rm: ["bob"],
+    moduleTeam: "design",
+  });
+  await expect(
+    service.handoffStory({ storyId: 9, mode: "from_design" }),
+  ).rejects.toMatchObject({
+    code: "CONFIG_MISSING",
+    message: expect.stringMatching(/团队|模块.*配置/u),
+  });
+});
+
+it("移交显式接收人必须落在目标模块授权范围，跨团队拒绝", async () => {
+  const allowed = setup({ design: true, acl: true });
+  const preview = await allowed.service.handoffStory({
+    storyId: 9,
+    mode: "from_design",
+    receiver: "bob",
+  });
+  const assignment = preview.preview.steps.find(
+    ({ action }) => action === "story.assign",
+  );
+  expect(assignment?.fields.assignedTo).toMatchObject({
+    value: "bob",
+    origin: "user",
+  });
+
+  const denied = setup({ design: true, acl: true });
+  await expect(
+    denied.service.handoffStory({
+      storyId: 9,
+      mode: "from_design",
+      receiver: "alice",
+    }),
+  ).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+    message: expect.stringMatching(/授权的研发范围/u),
+  });
+});
+
+it("移交候选只返回真实授权人员，并附带唯一默认及来源", async () => {
+  const { service } = setup({ design: true, acl: true });
+  const actor = { account: "alice", role: "DM" as const };
+  const result = await service.portalCandidates(
+    {
+      operation: "handoff_story",
+      mode: "from_design",
+      kind: "person",
+      storyId: 9,
+      product: 29,
+      module: 3,
+      query: "",
+      limit: 40,
+    },
+    actor,
+  );
+  expect(result).toMatchObject({
+    completeness: "complete",
+    items: [expect.objectContaining({ account: "bob", realname: "研发甲" })],
+    default: {
+      account: "bob",
+      realname: "研发甲",
+      source: "team",
+    },
+  });
+});
+
+it("移交候选目录为空时返回空列表且不生成默认", async () => {
+  const { service } = setup({
+    design: true,
+    acl: true,
+    rm: ["bob"],
+    moduleTeam: "design",
+  });
+  const actor = { account: "alice", role: "DM" as const };
+  const result = await service.portalCandidates(
+    {
+      operation: "handoff_story",
+      mode: "from_design",
+      kind: "person",
+      storyId: 9,
+      product: 29,
+      module: 3,
+      query: "",
+      limit: 40,
+    },
+    actor,
+  );
+  expect(result).toMatchObject({
+    completeness: "complete",
+    items: [],
+  });
+  expect(result).not.toHaveProperty("default");
 });
 
 it("AC-47 评审未完成、AC-48 缺实现范围时拒绝", async () => {

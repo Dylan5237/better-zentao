@@ -99,8 +99,28 @@ export function buildLegacyWorkflowFields({
             }),
             {
               when: () => storyId() > 0,
-              emptyHint:
-                "默认使用目标模块的研发主管。需要调整时从授权目录选择。",
+              emptyHint: "可直接预览使用默认接收人，或从授权目录改选。",
+              noResultsHint: "无匹配成员，可清空搜索继续选择。",
+              defaultOf: (result) => {
+                const entry = result?.default;
+                if (
+                  !entry ||
+                  typeof entry.account !== "string" ||
+                  !entry.account
+                )
+                  return undefined;
+                return {
+                  account: entry.account,
+                  label: `${entry.realname || entry.account}（${entry.account}）`,
+                  source: entry.source,
+                };
+              },
+              emptyPolicy: "requireDefault",
+              emptyDirectoryError:
+                "目标模块没有合法的研发接收人：请检查模块绑定的团队负责人是否为研发主管，或模块研发负责人配置；团队/模块映射矛盾时请先修正业务配置。",
+              multipleError:
+                "目标模块存在多个合法研发接收人，请明确选择接收人。",
+              singleHint: "请从授权目录选择唯一合法接收人。",
             },
           );
         case "feature.product":

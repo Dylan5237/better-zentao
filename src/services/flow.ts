@@ -329,6 +329,12 @@ const handoffCandidateInput = z.discriminatedUnion("kind", [
   }),
 ]);
 type HandoffCandidates = z.output<typeof handoffCandidateInput>;
+type HandoffRecipientSource = "team" | "module-lead" | "sole-rm";
+type HandoffPerson = {
+  readonly account: string;
+  readonly realname?: string;
+  readonly ambiguous?: boolean;
+};
 type DecomposeTemplate = "design" | "feature" | "next_stage";
 const decomposeCandidateContext = {
   ...lifecycleCandidateFilters,
@@ -683,6 +689,89 @@ export class FlowService {
     return lead ? lead === account : config.roles.RM.length === 1;
   }
 
+  /** 配置默认必须与授权谓词一致：绑定团队时只认团队负责人，忽略会冲突的 devLead。 */
+  private handoffConfiguredRecipient(
+    product: number,
+    module: number,
+  ): { account: string; source: HandoffRecipientSource } | undefined {
+    const { config } = this.options;
+    const configured = config.modules[`${product}:${module}`];
+    const teamId = configured?.team;
+    if (teamId) {
+      const lead = config.teams[teamId]?.lead;
+      return lead ? { account: lead, source: "team" } : undefined;
+    }
+    const lead = configured?.devLead ?? config.moduleDefaults[product]?.devLead;
+    return lead ? { account: lead, source: "module-lead" } : undefined;
+  }
+
+  /** 真实且已授权的目标人员；目录缺失时退回配置账号，由 readPerson 复核真实性。 */
+  private async handoffAuthorizedPeople(
+    product: number,
+    module: number,
+  ): Promise<{
+    people: readonly HandoffPerson[];
+    gaps: readonly { source: string; reason: string }[];
+    truncated: boolean;
+  }> {
+    const { directory, config } = this.options;
+    if (directory.catalogPeople) {
+      const result = await directory.catalogPeople(
+        "",
+        Number.MAX_SAFE_INTEGER,
+        ({ account }) => this.handoffRecipientAllowed(product, module, account),
+      );
+      return {
+        people: result.items,
+        gaps: result.gaps,
+        truncated: result.truncated,
+      };
+    }
+    return {
+      people: (config.roles.RM ?? [])
+        .filter((account) =>
+          this.handoffRecipientAllowed(product, module, account),
+        )
+        .map((account): HandoffPerson => ({ account })),
+      gaps: [],
+      truncated: false,
+    };
+  }
+
+  private handoffDefaultRecipient(
+    product: number,
+    module: number,
+    people: readonly HandoffPerson[],
+  ):
+    | {
+        account: string;
+        realname: string;
+        source: HandoffRecipientSource;
+      }
+    | undefined {
+    if (!people.length) return undefined;
+    const configured = this.handoffConfiguredRecipient(product, module);
+    const match = configured
+      ? people.find(({ account }) => account === configured.account)
+      : undefined;
+    if (configured && match)
+      return {
+        account: match.account,
+        realname: match.realname ?? match.account,
+        source: configured.source,
+      };
+    if (people.length === 1) {
+      const only = people[0];
+      if (!only) return undefined;
+      return {
+        account: only.account,
+        realname: only.realname ?? only.account,
+        source: "sole-rm",
+      };
+    }
+    return undefined;
+  }
+
   private async handoffCandidates(
     input: HandoffCandidates,
     actor: PortalActorScope,
@@ -744,9 +833,30 @@ export class FlowService {
       throw new BztError("MISSING_REQUIRED", "请先选择目标产品的模块。", {
         missing: ["module"],
       });
-    return this.peopleCandidates(query, limit, ({ account }) =>
-      this.handoffRecipientAllowed(product, module, account),
+    if (!this.options.directory.catalogPeople)
+      throw new BztError("CONFIG_MISSING", "当前服务缺少授权人员目录。");
+    const authorized = await this.handoffAuthorizedPeople(product, module);
+    const invalid = authorized.truncated || authorized.gaps.length > 0;
+    const matched = invalid
+      ? []
+      : authorized.people.filter(({ account, realname }) =>
+          this.candidateMatch(query, account, realname ?? account),
+        );
+    const items = matched.slice(0, limit).map((person) => ({
+      account: person.account,
+      realname: person.realname ?? person.account,
+      ambiguous: Boolean(person.ambiguous),
+    }));
+    const resolved = invalid
+      ? undefined
+      : this.handoffDefaultRecipient(product, module, authorized.people);
+    const result = lifecycleCandidates(
+      kind,
+      items,
+      authorized.truncated || matched.length > limit,
+      authorized.gaps,
     );
+    return resolved ? { ...result, default: resolved } : result;
   }
 
   private decomposeMatches(story: ScopedStory, template: DecomposeTemplate) {
@@ -1150,28 +1260,44 @@ export class FlowService {
         "MISSING_REQUIRED",
         "请指定新研发需求所属的有效产品和模块。",
       );
-    const configured = config.modules[`${product}:${module}`];
-    const lead =
-      target?.module?.devLead ??
-      configured?.devLead ??
-      config.moduleDefaults[product]?.devLead;
-    const candidates = config.roles.RM ?? [];
-    const account =
-      input.receiver ??
-      lead ??
-      (candidates.length === 1 ? candidates[0] : undefined);
-    if (!account)
+    const authorized = await this.handoffAuthorizedPeople(product, module ?? 0);
+    if (authorized.truncated || authorized.gaps.length)
       throw new BztError(
-        "MISSING_REQUIRED",
-        "请指定模块的研发主管作为接收人。",
+        "ZENTAO_UNAVAILABLE",
+        "人员目录读取不完整，无法确定合法接收人。",
+        { completeness: "partial", gaps: authorized.gaps },
       );
-    const person = await this.readPerson(account);
-    if (!person) throw new BztError("NOT_FOUND", "未找到移交接收人。");
-    if (
-      scoped &&
-      !this.handoffRecipientAllowed(product, module ?? 0, person.account)
-    )
-      portalDenied();
+    const explicit = input.receiver
+      ? await this.readPerson(input.receiver)
+      : undefined;
+    if (input.receiver && !explicit)
+      throw new BztError("NOT_FOUND", "未找到移交接收人。");
+    let person = explicit;
+    if (!person) {
+      const resolved = this.handoffDefaultRecipient(
+        product,
+        module ?? 0,
+        authorized.people,
+      );
+      if (!resolved) {
+        if (!authorized.people.length)
+          throw new BztError(
+            "CONFIG_MISSING",
+            "目标模块没有合法的研发接收人：请检查模块绑定的团队负责人是否为研发主管，或模块研发负责人配置；团队/模块映射矛盾时请先修正业务配置。",
+          );
+        throw new BztError(
+          "MISSING_REQUIRED",
+          "目标模块存在多个合法研发接收人，请明确选择接收人。",
+        );
+      }
+      person = await this.readPerson(resolved.account);
+      if (!person) throw new BztError("NOT_FOUND", "未找到移交接收人。");
+    }
+    if (!authorized.people.some(({ account }) => account === person.account))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "接收人不在目标模块授权的研发范围内，请检查团队或模块配置。",
+      );
     if (fromDesign && module) {
       const { account: maintainer } = await this.currentUser();
       const ref = feature?.designRef;
@@ -1214,14 +1340,6 @@ export class FlowService {
         },
         cacheKeys: [`stories:${product}`],
       });
-      steps.push({
-        action: "story.linkStory",
-        type: "story",
-        product,
-        fromStep: 1,
-        fields: { stories: field([story.id]) },
-        cacheKeys: [`story:${story.id}`, `stories:${story.product}`],
-      });
     }
     const follow = (
       action: string,
@@ -1246,9 +1364,21 @@ export class FlowService {
       warnings.push({
         code: "MANUAL_ACTIVATION",
         message: fromDesign
-          ? `请在禅道手动激活新建的研发需求，可从原设计需求 ${storyUrl} 查看关联。`
+          ? `请在禅道手动激活新建的研发需求，可从原设计需求 ${storyUrl} 查看关联。手工激活经过普通编辑可能清空刚建立的双向关联，请在激活后核对并重新关联。`
           : `请在禅道手动激活需求 ${storyUrl}。`,
       });
+    if (fromDesign) {
+      // 22.6 v1 激活走普通编辑，会清空未回传的 linkStories；先激活再互链，
+      // 避免刚建立的派生关系被激活覆盖。能力不允许时由上面的提示要求人工复核。
+      steps.push({
+        action: "story.linkStory",
+        type: "story",
+        product,
+        fromStep: 1,
+        fields: { stories: field([story.id]) },
+        cacheKeys: [`story:${story.id}`, `stories:${story.product}`],
+      });
+    }
     if (
       [
         "story.assign",
@@ -1270,7 +1400,7 @@ export class FlowService {
       follow("story.assign", {
         assignedTo: field(
           person.account,
-          input.receiver === person.account ? "user" : "derived",
+          input.receiver !== undefined ? "user" : "derived",
         ),
         notify: field(
           input.notify ?? true,

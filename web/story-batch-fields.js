@@ -25,6 +25,11 @@ const storyStatus = {
   changing: "变更中",
   closed: "已关闭",
 };
+const recipientSourceLabels = {
+  team: "模块绑定的团队负责人",
+  "module-lead": "模块研发负责人",
+  "sole-rm": "唯一授权研发主管",
+};
 
 function fieldFailure(message, fieldName) {
   return Object.assign(new Error(message), { fieldName });
@@ -73,6 +78,11 @@ export function createDirectoryPicker({
   noResultsHint = emptyHint,
   requiredHint = "",
   selectPlaceholder = "全部",
+  defaultOf,
+  emptyPolicy,
+  emptyDirectoryError = "",
+  multipleError = "",
+  singleHint = "",
   signature,
   when,
   load: loadDirectory,
@@ -158,12 +168,23 @@ export function createDirectoryPicker({
   let verifying = false;
   let verifySeq = 0;
   let wasHidden = false;
+  let defaultEntry;
+  let baselineLoaded = false;
+  let baselineComplete = false;
+  let baselineCount = 0;
 
   const value = () => control.value.trim();
   const selectedId = () => (selected[0] ? idOf(selected[0]) : "");
   const currentSignature = () =>
     typeof signature === "function" ? String(signature() ?? "") : "";
   const ready = () => (typeof when === "function" ? when() : true);
+
+  function resetBaseline() {
+    defaultEntry = undefined;
+    baselineLoaded = false;
+    baselineComplete = false;
+    baselineCount = 0;
+  }
 
   function labelsOf(item) {
     return [item.account, item.realname, item.name, item.path, item.title]
@@ -352,6 +373,15 @@ export function createDirectoryPicker({
         // 截断只是数量提示；只有没有 gaps 的完整来源才可作为核验依据。
         if (!error && !gaps.length) verified.add(idOf(item));
       }
+      if (query === "") {
+        baselineLoaded = true;
+        baselineComplete = gaps.length === 0 && !truncated;
+        baselineCount = items.length;
+        defaultEntry =
+          baselineComplete && typeof defaultOf === "function"
+            ? defaultOf(result)
+            : undefined;
+      }
       reconcile();
     } catch (failure) {
       if (run !== seq) return;
@@ -411,6 +441,7 @@ export function createDirectoryPicker({
       verified = new Set();
       verifySeq += 1;
       verifying = false;
+      resetBaseline();
     }
     if (wrapper.hidden) {
       wasHidden = true;
@@ -424,6 +455,7 @@ export function createDirectoryPicker({
       verified = new Set();
       verifySeq += 1;
       verifying = false;
+      resetBaseline();
     }
     if (!ready()) {
       if (spec.required && (selected.length || external)) {
@@ -554,7 +586,9 @@ export function createDirectoryPicker({
         ? `已选：${labelOf(selected[0])}`
         : external
           ? `待核对：${external}`
-          : "";
+          : defaultEntry && emptyPolicy === "requireDefault"
+            ? `默认：${defaultEntry.label}`
+            : "";
       if (text) chips.append(make("span", text, "readonly-muted-note"));
     }
     const unverified = selectedValues().filter((entry) => !verified.has(entry));
@@ -569,6 +603,21 @@ export function createDirectoryPicker({
         : external
           ? "接收人未在当前授权目录中，请重新选择。"
           : "";
+    const noValue = !value();
+    const policyLine =
+      emptyPolicy === "requireDefault" && noValue
+        ? defaultEntry
+          ? `默认接收人：${defaultEntry.label} · 默认来源：${recipientSourceLabels[defaultEntry.source] ?? defaultEntry.source ?? "授权目录"}（授权目录）`
+          : baselineLoaded
+            ? baselineComplete
+              ? baselineCount === 0
+                ? emptyDirectoryError
+                : baselineCount === 1
+                  ? singleHint || "请从授权目录选择唯一合法接收人。"
+                  : multipleError || "目标模块存在多个合法接收人，请明确选择。"
+              : "候选目录不完整，请重试。"
+            : ""
+        : "";
     status.textContent = hidden
       ? ""
       : busy
@@ -583,16 +632,18 @@ export function createDirectoryPicker({
                 ? multiple
                   ? `有 ${unverified.length} 条所选需求尚未通过授权目录核验，请重试或重新选择。`
                   : "所选对象尚未通过授权目录核验，请重试或重新选择。"
-                : truncated
-                  ? "候选较多，请输入关键词缩小范围。"
-                  : notice
-                    ? notice
-                    : selectedLabel ||
-                      (ready() &&
-                      loadedSignature === currentSignature() &&
-                      !items.length
-                        ? noResultsHint
-                        : emptyHint);
+                : policyLine
+                  ? policyLine
+                  : truncated
+                    ? "候选较多，请输入关键词缩小范围。"
+                    : notice
+                      ? notice
+                      : selectedLabel ||
+                        (ready() &&
+                        loadedSignature === currentSignature() &&
+                        !items.length
+                          ? noResultsHint
+                          : emptyHint);
   }
 
   function issue() {
@@ -622,6 +673,27 @@ export function createDirectoryPicker({
       return;
     }
     const current = value();
+    if (!current && emptyPolicy === "requireDefault") {
+      if (defaultEntry && baselineComplete) return;
+      if (!baselineLoaded)
+        return fieldFailure("正在读取候选，请稍候。", spec.name);
+      if (!baselineComplete)
+        return fieldFailure("候选目录不完整，请重试或重新选择。", spec.name);
+      if (baselineCount === 0)
+        return fieldFailure(
+          emptyDirectoryError || "未取得合法的授权接收人。",
+          spec.name,
+        );
+      if (baselineCount === 1)
+        return fieldFailure(
+          singleHint || "请从授权目录选择唯一合法接收人。",
+          spec.name,
+        );
+      return fieldFailure(
+        multipleError || "目标模块存在多个合法接收人，请明确选择。",
+        spec.name,
+      );
+    }
     if (!current)
       return spec.required
         ? fieldFailure(requiredHint || `请选择${spec.label}。`, spec.name)
@@ -707,6 +779,7 @@ export function createDirectoryPicker({
       verified = new Set();
       verifying = false;
       wasHidden = false;
+      resetBaseline();
       control.value = "";
       if (search) search.value = "";
       if (picker) picker.value = "";
