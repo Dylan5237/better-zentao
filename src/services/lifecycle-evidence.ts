@@ -42,6 +42,26 @@ export function storyRevision(
   ]);
 }
 
+export function storyChangeInvariants(
+  story: Parameters<typeof storyRevision>[0],
+): string {
+  return digest([
+    story.id,
+    story.product,
+    story.module,
+    story.category,
+    story.pri,
+    story.stage,
+    story.assignedTo,
+    story.openedBy,
+    story.feedbackBy,
+    story.keywords,
+    story.parentIds,
+    story.plan ?? [],
+    story.executions.map(({ id }) => id).sort((a, b) => a - b),
+  ]);
+}
+
 export function taskLifecycleSnapshot(
   task: TaskDetail,
   product: number,
@@ -99,12 +119,16 @@ export function matchingNewAction(
   actions: readonly Action[],
   request: { step: OperationStep; actionId?: number; attemptedAt?: number },
   account: string,
-  action: "commented" | "reviewed",
+  action: "commented" | "reviewed" | "changed",
 ): boolean {
   const { fields } = request.step;
   const baseline = fields.priorActionId?.value;
   const comment = fields.comment?.value;
-  if (typeof baseline !== "number" || typeof comment !== "string") return false;
+  if (
+    typeof baseline !== "number" ||
+    (typeof comment !== "string" && action !== "changed")
+  )
+    return false;
   const since =
     request.attemptedAt === undefined
       ? undefined
@@ -118,8 +142,10 @@ export function matchingNewAction(
         (request.actionId === undefined
           ? since !== undefined && entry.date !== null && entry.date >= since
           : entry.id === request.actionId) &&
-        (entry.comment?.trim() === comment ||
-          entry.comment?.trim() === `<p>${comment}</p>`) &&
+        (typeof comment === "string"
+          ? entry.comment?.trim() === comment ||
+            entry.comment?.trim() === `<p>${comment}</p>`
+          : !entry.comment?.trim()) &&
         (action !== "reviewed" || entry.reviewResult === fields.result?.value),
     ).length === 1
   );
@@ -154,6 +180,7 @@ export function matchesStoryReviewSubmission(
       (entry) =>
         entry.id > prior &&
         entry.actor === account &&
+        entry.action.toLowerCase() === "submitreview" &&
         entry.reviewResult === undefined &&
         (actionId === undefined
           ? since !== undefined && entry.date !== null && entry.date >= since
@@ -250,8 +277,12 @@ export function storyCandidateMatches(
       return (
         typeof prior === "number" &&
         story.version != null &&
-        story.version > prior &&
-        story.status === "changing" &&
+        story.version === prior + 1 &&
+        story.status === fields.expectedStatus?.value &&
+        typeof fields.priorEditedAt?.value === "number" &&
+        story.lastEditedDate != null &&
+        story.lastEditedDate >= fields.priorEditedAt.value &&
+        storyChangeInvariants(story) === fields.priorInvariant?.value &&
         matchesFields(story, fields, ["title", "spec", "verify"])
       );
     }

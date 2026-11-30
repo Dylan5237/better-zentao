@@ -58,16 +58,16 @@ export async function unlinkRequirementStory(
     body.data.linkedStoryId === objectId.data
   )
     throw new BztError("INVALID_INPUT", "解除用户需求关联的参数不合法。");
-  // Candidate from the #29 cleanup recipe. Acknowledgement cannot confirm removal.
+  // ZenTao 22.6 routes removal through requirement::linkStory.
   const receipt = await getReadClient(client, "write").http.write(
     {
       opId: options.opId,
       method: "POST",
-      pathTemplate: "/api.php/v2/requirement/unlinkStory",
+      pathTemplate: "/api.php/v2/requirement/linkStory",
       query: {
         storyID: objectId.data,
+        type: "remove",
         linkedStoryID: body.data.linkedStoryId,
-        confirm: "yes",
       },
       objectId: objectId.data,
       body: {},

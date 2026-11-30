@@ -493,7 +493,7 @@ it("B-03 禅道适配器只有读到本人新增的草稿送审状态记录才�
   const action = {
     id: 50,
     actor: "manager",
-    action: "syntheticReviewSubmission",
+    action: "submitReview",
     date: "2026-11-24 12:00:00",
     history: [{ field: "status", old: "draft", new: "reviewing" }],
   };

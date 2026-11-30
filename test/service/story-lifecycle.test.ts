@@ -134,7 +134,14 @@ it("内存支持正式变更、评审、重开和关联，按历史回读确认�
   };
   const h = lifecycleHarness("memory", "manager", {
     stories: [
-      { ...common, id: 31, status: "active", version: 2 },
+      {
+        ...common,
+        id: 31,
+        status: "active",
+        version: 2,
+        lastEditedDate: "2026-11-24 12:00:00",
+      },
+      { ...common, id: 35, status: "reviewing", version: 1 },
       { ...common, id: 32, status: "closed" },
       { ...common, id: 33, status: "active" },
     ],
@@ -167,8 +174,15 @@ it("内存支持正式变更、评审、重开和关联，按历史回读确认�
       verify: "新验收",
     }),
   );
-  await apply(
+  await expect(
     service.review({ storyId: 31, result: "pass", comment: "评审通过" }),
+  ).rejects.toMatchObject(error("RULE_VIOLATION"));
+  expect(await service.getHistory({ storyId: 31 })).toMatchObject({
+    version: 3,
+    nativeStatus: "changing",
+  });
+  await apply(
+    service.review({ storyId: 35, result: "pass", comment: "评审通过" }),
   );
   await apply(service.transition({ storyId: 32, action: "reopen" }));
   await apply(service.link({ storyId: 31, kind: "story", targetId: 33 }));
@@ -178,13 +192,15 @@ it("内存支持正式变更、评审、重开和关联，按历史回读确认�
   );
   expect(await service.getHistory({ storyId: 31 })).toMatchObject({
     version: 3,
-    history: expect.arrayContaining([
-      expect.objectContaining({ comment: "评审通过", untrusted: true }),
-    ]),
     links: expect.arrayContaining([
       expect.objectContaining({ id: 33, type: "story" }),
       expect.objectContaining({ id: 34, type: "requirement" }),
     ]),
+  });
+  expect(await service.getHistory({ storyId: 35 })).toMatchObject({
+    history: [
+      expect.objectContaining({ comment: "评审通过", untrusted: true }),
+    ],
   });
 });
 

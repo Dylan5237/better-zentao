@@ -5,6 +5,7 @@ import {
   storyCommentReceiptDto,
   storyWriteReceiptDto,
 } from "../core/dto/story-write.ts";
+import { storyChangeContentSchema } from "../core/dto/story-change.ts";
 import { BztError } from "../core/errors.ts";
 import {
   storyCloseCapability,
@@ -14,6 +15,11 @@ import { assertCapabilityExecutable } from "./capabilities.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { getStoryDetail } from "./story.ts";
+import {
+  getStoryChangeForm,
+  nativeStoryChangePath,
+  prepareStoryChangeBody,
+} from "./story-change.ts";
 
 const id = z.int().positive();
 const text = z.string().refine((value) => value.trim() !== "");
@@ -53,6 +59,7 @@ const closeBody = z.strictObject({
   comment: z.string().optional(),
 });
 const linkBody = z.strictObject({ stories: z.tuple([id]) });
+const unlinkBody = z.strictObject({ linkedStoryId: id });
 const commentBody = z.strictObject({ comment: text });
 const editableFields = z
   .strictObject({
@@ -64,11 +71,10 @@ const editableFields = z
   .refine((fields) =>
     Object.values(fields).some((value) => value !== undefined),
   );
-const changeBody = z.strictObject({
-  title: text,
-  spec: text,
-  verify: z.string(),
-  comment: z.string().optional(),
+const changePlan = storyChangeContentSchema.extend({
+  priorModule: id,
+  priorVersion: id,
+  priorEditedAt: id,
 });
 const reviewBody = z.strictObject({
   result: z.enum(["pass", "revert", "clarify", "reject"]),
@@ -216,24 +222,33 @@ export async function writeStory(
     case "story.change":
     case "story.review":
     case "story.reopen": {
-      const suffix =
-        action === "story.change"
-          ? "change"
-          : action === "story.review"
-            ? "review"
-            : "activate";
-      const body =
-        action === "story.change"
-          ? parse(changeBody, fields)
-          : action === "story.review"
-            ? parse(reviewBody, fields)
-            : parse(z.strictObject({}), fields);
+      let pathTemplate = "/api.php/v2/story/activate";
+      let body;
+      if (action === "story.change") {
+        const { priorModule, priorVersion, priorEditedAt, ...content } = parse(
+          changePlan,
+          fields,
+        );
+        const form = await getStoryChangeForm(client, objectId);
+        pathTemplate = nativeStoryChangePath;
+        body = prepareStoryChangeBody(
+          form,
+          { id: objectId, product, module: priorModule },
+          { version: priorVersion, editedAt: priorEditedAt },
+          content,
+        );
+      } else if (action === "story.review") {
+        pathTemplate = "/api.php/v2/story/review";
+        body = parse(reviewBody, fields);
+      } else {
+        body = parse(z.strictObject({}), fields);
+      }
       const receipt = await http.write(
         {
           ...opLog,
           objectId,
           method: "POST",
-          pathTemplate: `/api.php/v2/story/${suffix}`,
+          pathTemplate,
           query: { storyID: objectId },
           body,
           allowReceiptMessage: true,
@@ -277,6 +292,28 @@ export async function writeStory(
         // The relation endpoint acknowledges the request without returning an object ID.
         storyLinkReceiptDto.transform(() => ({ id: objectId })),
       );
+    case "story.unlinkStory": {
+      const { linkedStoryId } = parse(
+        unlinkBody.refine(({ linkedStoryId }) => linkedStoryId !== objectId),
+        fields,
+      );
+      return http.write(
+        {
+          ...opLog,
+          method: "POST",
+          pathTemplate: "/api.php/v2/story/linkStory",
+          query: {
+            storyID: objectId,
+            type: "remove",
+            linkedStoryID: linkedStoryId,
+          },
+          objectId,
+          body: {},
+          allowReceiptMessage: true,
+        },
+        storyActionReceiptDto.transform(() => ({ id: objectId })),
+      );
+    }
     case "story.comment":
       return http.write(
         {

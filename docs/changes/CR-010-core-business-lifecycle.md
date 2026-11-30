@@ -34,9 +34,9 @@
 | **B1-C DM 风险扫描** | `scan_workflow_risks` | 只读 | **verified** | W0 | DM 限定本人受管模块/设计组范围（绝非全量巡检）；缺少可信模块/团队映射时 fail-closed 回退 `mine: true`。 |
 | **B1-C DS 批量提需** | `import_stories` | `story.create` + `story.edit(plan)` | **verified** | W2 | DS 仅允许 `source.kind === "table"`（集中端全面禁止 `file` 读服务器本地文件）；逐行执行与 `create_story` 等价的职责字段授权，不继承 DM 管理权限。 |
 | **2A 常规字段编辑** | `story_edit` | `story.edit` / `story.edit.fields` | `plan/keywords` **verified**；其他字段 `unverified` | W2 | 仅修改 `plan`/`version` 走已验证 `story.edit`；修改 `title`/`pri`/`module`/`category` 走 `story.edit.fields` 门禁，禁止修改 `spec` 或任意 `status`。 |
-| **2A 正式正文变更** | `story_change` | `story.change` | `unverified` | W2 | 纯领域 `updateStoryHtmlSpec` 局部更新 `background/scope/notInScope/designRef` 且 100% 保留 `[bzt:v1 ...]` 页脚微标签；需经 `#29` 实测 `v2/story/change` 与版本递增回读。 |
+| **2A 正式正文变更** | `story_change` | `story.change` | `unverified` | W2 | 局部更新 `background/scope/notInScope/designRef` 并保留 `[bzt:v1 ...]` 页脚。原生“暂不提交”保存为 `changing`，保留既有审核人和标题颜色。实际表单配置、版本递增及变更历史须在 #29 核定。 |
 | **2A 草稿送审** | `story_submit_review` | `story.submitReview` | `unverified` | W2 | 仅设计主管在受管范围发起，从草稿进入评审是离线候选。预览仅接收需求编号，审核流程、人员要求和动作历史须在 #29 核定。 |
-| **2A 需求审核** | `story_review` | `story.review` | `unverified` | W2 | 审核结论（`pass/revert/clarify/reject`）与意见为事实性字段，**严禁 AI 编造或代确认**；仅允许合法状态（`draft/reviewing/changing`）与有权角色执行。 |
+| **2A 需求审核** | `story_review` | `story.review` | `unverified` | W2 | 审核结论（`pass/revert/clarify/reject`）与意见为事实性字段，**严禁 AI 编造或代确认**；有权角色只能在原生待审状态（`reviewing`）记录结论。结论适用版本、可用审核人及关闭语义须实测。 |
 | **2A 状态流转** | `story_transition` | `story.activate` / `story.reopen` | `activate` **verified**；`reopen` `unverified` | W2 | 草稿激活走已验证 `story.activate`；关闭后重开走 `story.reopen` 门禁；严格按状态机校验合法前置状态。 |
 | **2A 需求关联** | `story_link` | `story.linkStory` / `requirement.linkStory` | SR↔SR **verified**；UR↔SR `unverified` | W2 | SR↔SR 走已验证双向回读；UR↔SR 保持能力门禁直至确认专用测试 UR 并完成 `#29` 实测。 |
 | **2A 解除需求关联** | `story_unlink` | `story.unlinkStory` / `requirement.unlinkStory` | `unverified` | W2 | 人工只选择同产品两端均有权限且已存在的具体边。派发前复核两端，回读双方边均消失、其余边均保留。 |
@@ -83,5 +83,5 @@
 - **跳项与人工边界**：
   - `release.read`：`#29` 发布列表实测为空，非空结构保持 `unverified`。
   - `requirement.linkStory`：项目所有者已确认产品 #29 的专用测试 UR。探查只关联这条指定 UR 和本轮新建的 SR，记录双方原关系，解除本轮新增关系后再从双方回读。实际结果以本次探查回执为准。
-  - 草稿送审及 SR↔SR 解除需要先取得原生请求与脱敏回读证据。UR↔SR 解除目前只有专用清理候选，仍需核定生产配方及观察原有关系是否保留。
+  - 原厂 22.6 源码确认了送审和解除的原生方法。送审限本轮无孪生对象的草稿，操作者选择并确认本轮专用测试审核人。SR↔SR 与 UR↔SR 解除分别在 `story/linkStory` 与 `requirement/linkStory` 的 `type=remove` 分支，只移除本轮确认新增的一条边。常规运行时须等待 #29 脱敏回读证据。[原厂 22.6 控制器](https://github.com/easysoft/zentaopms/blob/9468f64b0f2e9f22fb4fb51b0e63f598c09bb641/module/story/control.php)
   - 人工完成（`task.finish`）、人工工时（`task.recordEffort`）与审核结论（`story.review`）：涉及真实操作者事实输入与确认，严禁 Agent 代填或代确认；无本人输入时跳过并如实列为剩余边界，常规 `task.finish` 禁用策略不自动解除。

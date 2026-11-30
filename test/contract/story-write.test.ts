@@ -1,11 +1,193 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
+import * as capabilities from "../../src/api/capabilities.ts";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { writeStory } from "../../src/api/story-write.ts";
+import { unlinkRequirementStory } from "../../src/api/requirement-write.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it.each(["ready", "twin", "stale", "new-mention"] as const)(
+  "原生正式变更保留既有审核和颜色，拒绝孪生、旧版本时点和新增提及：%s",
+  async (scenario) => {
+    const oldEdited = "2027-01-15 16:00:00";
+    const fetcher = vi.fn<typeof fetch>(async (_resource, request) => {
+      if (request?.method === "POST")
+        return Response.json({ status: "success", data: 31 });
+      return Response.json({
+        story: {
+          id: 31,
+          product: 29,
+          module: 564,
+          type: "story",
+          status: "active",
+          version: 2,
+          twins: scenario === "twin" ? "32" : "",
+          lastEditedDate: oldEdited,
+          title: "测试需求",
+          spec: "<p>原正文</p>",
+          verify: "<p>原验收</p>",
+          color: "#336699",
+        },
+        forceReview: true,
+        needReview: false,
+        fields: {
+          reviewer: {
+            default: ["test-review"],
+            options: { "test-review": "测试审核人" },
+          },
+          color: { default: "#336699" },
+          comment: { required: false },
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = createZentaoReadClient({
+      baseUrl: "https://write.fixture.test/",
+      account: "alice",
+      token: "synthetic-change-session",
+      timezone: "Asia/Shanghai",
+      clock: () => 0,
+      logSink: () => {},
+    });
+    const fields = {
+      priorModule: 564,
+      priorVersion: 2,
+      priorEditedAt: Date.parse(
+        scenario === "stale"
+          ? "2027-01-15T15:59:59+08:00"
+          : "2027-01-15T16:00:00+08:00",
+      ),
+      title: "测试需求",
+      spec:
+        scenario === "new-mention"
+          ? "\u003cspan data-type='mention' class='mention-label' data-id='unexpected'\u003e@user\u003c/span\u003e"
+          : "<p>新正文</p>",
+      verify: "<p>原验收</p>",
+    };
+    const send = () =>
+      writeStory(client, "story.change", 29, 31, fields, {
+        opId: "op_00000000000000000000000001",
+        instanceVersion: "22.6",
+      });
+    await expect(send()).rejects.toMatchObject({
+      code: "CAPABILITY_UNVERIFIED",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const realCheck = capabilities.assertCapabilityExecutable;
+    vi.spyOn(capabilities, "assertCapabilityExecutable").mockImplementation(
+      (id, context) =>
+        id === "story.change"
+          ? {
+              ...capabilities.getCapability(id),
+              state: "verified",
+              verifiedOn: "22.6",
+            }
+          : realCheck(id, context),
+    );
+    if (scenario !== "ready") {
+      await expect(send()).rejects.toMatchObject({
+        code: scenario === "twin" ? "ZENTAO_SCHEMA_MISMATCH" : "RULE_VIOLATION",
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await expect(send()).resolves.toEqual({
+      status: "accepted",
+      data: { id: 31 },
+    });
+    const [url, post] = fetcher.mock.calls[1] ?? [];
+    expect(String(url)).toBe(
+      "https://write.fixture.test/api.php/v2/story/change?storyID=31",
+    );
+    expect(post?.method).toBe("POST");
+    expect(JSON.parse(String(post?.body))).toEqual({
+      title: fields.title,
+      spec: fields.spec,
+      verify: fields.verify,
+      reviewer: ["test-review"],
+      color: "#336699",
+      lastEditedDate: oldEdited,
+      status: "changing",
+    });
+  },
+);
+
+it("原厂 22.6 两类关系解除分别使用原关联端点的单边移除参数", async () => {
+  const fetcher = vi.fn<typeof fetch>(async () =>
+    Response.json({ result: "success", password: "raw-fixture-value" }),
+  );
+  vi.stubGlobal("fetch", fetcher);
+  const client = createZentaoReadClient({
+    baseUrl: "https://write.fixture.test/",
+    account: "alice",
+    token: "synthetic-unlink-session",
+    clock: () => 0,
+    logSink: () => {},
+  });
+  const options = {
+    opId: "op_00000000000000000000000001",
+    instanceVersion: "22.6",
+  };
+  const sr = () =>
+    writeStory(
+      client,
+      "story.unlinkStory",
+      29,
+      31,
+      { linkedStoryId: 32 },
+      options,
+    );
+  const ur = () =>
+    unlinkRequirementStory(client, 4878, { linkedStoryId: 32 }, options);
+  for (const send of [sr, ur])
+    await expect(send()).rejects.toMatchObject({
+      code: "CAPABILITY_UNVERIFIED",
+    });
+  expect(fetcher).not.toHaveBeenCalled();
+
+  // Test the wire shape only. The immutable registry remains unverified.
+  const realCheck = capabilities.assertCapabilityExecutable;
+  vi.spyOn(capabilities, "assertCapabilityExecutable").mockImplementation(
+    (id, context) =>
+      id === "story.unlinkStory" || id === "requirement.unlinkStory"
+        ? {
+            ...capabilities.getCapability(id),
+            state: "verified",
+            verifiedOn: "22.6",
+          }
+        : realCheck(id, context),
+  );
+  await expect(sr()).resolves.toEqual({ status: "accepted", data: { id: 31 } });
+  await expect(ur()).resolves.toEqual({ status: "accepted" });
+  expect(
+    fetcher.mock.calls.map(([resource, init]) => {
+      const url = new URL(String(resource));
+      return [
+        init?.method,
+        url.pathname + url.search,
+        JSON.parse(String(init?.body)),
+      ];
+    }),
+  ).toEqual([
+    [
+      "POST",
+      "/api.php/v2/story/linkStory?storyID=31&type=remove&linkedStoryID=32",
+      {},
+    ],
+    [
+      "POST",
+      "/api.php/v2/requirement/linkStory?storyID=4878&type=remove&linkedStoryID=32",
+      {},
+    ],
+  ]);
+});
 
 it.each([
   ["story.create", "story-create.4850", 4850],

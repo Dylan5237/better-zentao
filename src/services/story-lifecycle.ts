@@ -27,6 +27,7 @@ import {
 import {
   latestId,
   lifecycleHistory,
+  storyChangeInvariants,
   storyRevision,
   storyUnlinkEvidence,
 } from "./lifecycle-evidence.ts";
@@ -358,10 +359,14 @@ export class StoryLifecycleService extends LifecycleSession {
       raw,
     );
     const executor = await this.forWrite("story.change");
-    const { story } = await this.story(storyId);
+    const { story, actions } = await this.story(storyId);
     this.access(story, "change");
     assertStoryEditable(story.status, true);
-    // Formal change candidates may require the full form, not a lossy partial PUT.
+    if (!story.module || !story.version || story.lastEditedDate == null)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "缺少正式变更所需的模块、版本或最后编辑时间。",
+      );
     const body =
       spec === undefined
         ? (story.spec ?? "")
@@ -376,11 +381,26 @@ export class StoryLifecycleService extends LifecycleSession {
           : plainLifecycleText(verify),
       comment: comment === undefined ? undefined : plainLifecycleText(comment),
     });
-    fields.priorVersion = lifecycleField(story.version ?? 0, "derived");
     return executor.prepare(
-      this.plan("story_change", "正式变更研发需求正文或验收。", story, [
-        this.step(story, "story.change", fields),
-      ]),
+      this.plan(
+        "story_change",
+        "保存研发需求的正式变更，等待提交评审。",
+        story,
+        [
+          this.step(story, "story.change", {
+            ...fields,
+            expectedStatus: lifecycleField("changing", "derived"),
+            priorModule: lifecycleField(story.module, "derived"),
+            priorVersion: lifecycleField(story.version, "derived"),
+            priorEditedAt: lifecycleField(story.lastEditedDate, "derived"),
+            priorInvariant: lifecycleField(
+              storyChangeInvariants(story),
+              "derived",
+            ),
+            priorActionId: lifecycleField(latestId(actions), "derived"),
+          }),
+        ],
+      ),
     );
   }
 

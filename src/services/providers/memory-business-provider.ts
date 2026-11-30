@@ -908,6 +908,18 @@ export function createMemoryBusinessProvider(
                 );
           break;
         }
+        case "story.change": {
+          const detail = storyDetailDtoOf(story);
+          verified =
+            storyCandidateMatches(detail, step) &&
+            matchingNewAction(
+              detail.actions ?? [],
+              request,
+              currentAccount(),
+              "changed",
+            );
+          break;
+        }
         case "story.submitReview":
           checkRead(`story:${story.id}`);
           verified =
@@ -1360,12 +1372,25 @@ export function createMemoryBusinessProvider(
       if (typeof fields.title === "string") next.title = fields.title;
       if (typeof fields.spec === "string") next.spec = fields.spec;
       if (typeof fields.verify === "string") next.verify = fields.verify;
+      stories.set(id, next);
+      return {
+        id,
+        actionId: addAction(
+          storyActions,
+          id,
+          "changed",
+          fields.comment ?? null,
+          {
+            history: [{ field: "status", old: story.status, new: next.status }],
+          },
+        ),
+      };
     } else if (step.action === "story.submitReview") {
       next.status = storySubmitReviewStatus(story.status);
       stories.set(id, next);
       return {
         id,
-        actionId: addAction(storyActions, id, "review-submitted", null, {
+        actionId: addAction(storyActions, id, "submitReview", null, {
           history: [{ field: "status", old: story.status, new: next.status }],
         }),
       };

@@ -252,7 +252,11 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       delete fields.notify;
       delete fields.priorActionId;
       delete fields.priorEffortId;
-      delete fields.priorVersion;
+      if (step.action === "story.change") {
+        delete fields.priorInvariant;
+      } else {
+        delete fields.priorVersion;
+      }
       const expectedStatus = fields.expectedStatus;
       delete fields.expectedStatus;
       const writeOptions = {
@@ -335,7 +339,10 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         return receipt.status === "accepted" ? { id: target } : {};
       }
 
-      if (step.action === "requirement.unlinkStory") {
+      if (
+        step.action === "requirement.unlinkStory" ||
+        step.action === "story.unlinkStory"
+      ) {
         if (!lifecycle)
           throw new BztError(
             "PERMISSION_DENIED",
@@ -343,12 +350,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           );
         const [source, target] = await readUnlinkPair(step, requireId(id));
         assertStoryUnlinkUnchanged(source, target, step);
-        const receipt = await unlinkRequirementStory(
-          client,
-          source.story.id,
-          { linkedStoryId: target.story.id },
-          writeOptions,
-        );
+        const edge = { linkedStoryId: target.story.id };
+        const receipt =
+          step.action === "requirement.unlinkStory"
+            ? await unlinkRequirementStory(
+                client,
+                source.story.id,
+                edge,
+                writeOptions,
+              )
+            : await writeStory(
+                client,
+                step.action,
+                step.product,
+                source.story.id,
+                edge,
+                writeOptions,
+              );
         return receipt.status === "accepted" ? { id: source.story.id } : {};
       }
 
@@ -564,9 +582,14 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
               story.plan?.includes(requireId(step.fields.plan.value)) === true);
           break;
         case "story.edit.fields":
-        case "story.change":
         case "story.reopen":
           verified = storyCandidateMatches(story, step);
+          break;
+        case "story.change":
+          verified =
+            detail !== undefined &&
+            storyCandidateMatches(story, step) &&
+            matchingNewAction(detail.actions, request, account, "changed");
           break;
         case "story.submitReview":
           verified =

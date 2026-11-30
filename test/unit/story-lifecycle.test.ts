@@ -35,18 +35,11 @@ describe("B-01 需求状态与正文", () => {
     expect(() => storyTransition("changing", "reopen")).toThrow(violation);
   });
 
-  it.each(["reviewing", "changing"] as const)(
-    "%s 的评审结论独立校验",
-    (status) => {
-      expect(storyReviewStatus(status, "pass")).toBe("active");
-      expect(storyReviewStatus(status, "revert")).toBe(
-        status === "changing" ? "active" : "draft",
-      );
-      expect(storyReviewStatus(status, "clarify")).toBe(status);
-      expect(storyReviewStatus(status, "reject")).toBe("closed");
-      expect(() => storyReviewStatus("active", "pass")).toThrow(violation);
-    },
-  );
+  it("只有送审后的需求能填写审核事实", () => {
+    expect(storyReviewStatus("reviewing", "pass")).toBe("active");
+    expect(() => storyReviewStatus("changing", "pass")).toThrow(violation);
+    expect(() => storyReviewStatus("active", "pass")).toThrow(violation);
+  });
 
   it("换版本时仅替换版本标签，其他关键词不丢失", () => {
     expect(

@@ -49,30 +49,22 @@ export function storySubmitReviewStatus(status: string): "reviewing" {
 
 // Candidate review semantics. Confirmation also requires the recorded verdict, not just this state.
 const reviewTransitions = {
-  reviewing: {
-    pass: "active",
-    revert: "draft",
-    clarify: "reviewing",
-    reject: "closed",
-  },
-  changing: {
-    pass: "active",
-    revert: "active",
-    clarify: "changing",
-    reject: "closed",
-  },
+  pass: "active",
+  revert: "active",
+  clarify: "reviewing",
+  reject: "closed",
 } as const;
 
 export function storyReviewStatus(
   status: string,
   result: StoryReviewResult,
 ): StoryNativeStatus {
-  if (status !== "reviewing" && status !== "changing")
+  if (status !== "reviewing")
     throw new BztError(
       "RULE_VIOLATION",
-      "只有评审中或变更中的需求可以记录审核结论。",
+      "只有已送审且处于评审中的需求可以记录审核结论。",
     );
-  return reviewTransitions[status][result];
+  return reviewTransitions[result];
 }
 
 export function assertStoryEditable(
