@@ -397,6 +397,92 @@ const defaultFeatureStageRequirements = {
   delivery: { required: false },
 } as const;
 
+const legacyStageComment = /^\[bzt:meta v1\]\s+stage\./u;
+const legacyR13WaiverComment =
+  /^\[bzt:waiver v1\][^\r\n]*\brule=(?:R13|RELEASE_GATE)\b/iu;
+
+function readStoredStoryRoles(
+  storyRoles:
+    { readonly get: (id: number) => StoryRoles["stored"] } | undefined,
+  storyId: number,
+): StoryRoles["stored"] {
+  try {
+    return storyRoles?.get(storyId);
+  } catch (error) {
+    if (error instanceof BztError && error.code === "NOT_FOUND")
+      return undefined;
+    throw error;
+  }
+}
+
+function resolveStoryStageApprovers(
+  config: Pick<FlowOptions["config"], "roles" | "modules" | "moduleDefaults">,
+  story: StoryDetail,
+  storedRoles: StoryRoles["stored"],
+): string[] {
+  const configuredModule = config.modules[`${story.product}:${story.module}`];
+  const defaultModule = config.moduleDefaults[story.product];
+  const { maintainer } = resolveStoryRoles({
+    story,
+    stored: storedRoles,
+    module: {
+      maintainer: configuredModule?.designLead ?? defaultModule?.designLead,
+      devLead: configuredModule?.devLead ?? defaultModule?.devLead,
+    },
+  });
+  return [...(config.roles.PM ?? []), maintainer].filter(
+    (account): account is string => Boolean(account),
+  );
+}
+
+/**
+ * docs/04 §2；docs/07 §4.7：
+ * 在生成预览、确认与续跑派发 `story.comment` 前核验阶段要求、角色元数据与 R13 例外写权限。
+ */
+export function verifyStoryMetaWriteAllowed(options: {
+  readonly config: Pick<
+    FlowOptions["config"],
+    "roles" | "modules" | "moduleDefaults"
+  >;
+  readonly store?: Pick<LocalStore, "storyRoles"> | undefined;
+  readonly story: StoryDetail;
+  readonly actor: string;
+  readonly comment: string;
+}): void {
+  const { config, store, story, actor } = options;
+  const text = options.comment.trim();
+  const meta = readNote("meta", text, metadata);
+  if (
+    meta?.stageRequirements !== undefined ||
+    meta?.roles !== undefined ||
+    legacyStageComment.test(text)
+  ) {
+    const approvers = resolveStoryStageApprovers(
+      config,
+      story,
+      readStoredStoryRoles(store?.storyRoles, story.id),
+    );
+    if (!approvers.includes(actor))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "只有产品管理或该需求状态维护人可以修改阶段要求或角色元数据。",
+      );
+  }
+  const waiver = readNote("waiver", text, waiverSchema);
+  const waiverRule = waiver?.rule.toUpperCase();
+  if (
+    waiverRule === "R13" ||
+    waiverRule === "RELEASE_GATE" ||
+    legacyR13WaiverComment.test(text)
+  ) {
+    if (!config.roles.PM?.includes(actor))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "只有产品管理角色可以登记发布门禁例外。",
+      );
+  }
+}
+
 function numericStoryIds(values: readonly (number | string)[]): number[] {
   const ids = new Set<number>();
   for (const value of values) {
@@ -447,23 +533,11 @@ export async function verifyStoryCloseGate(options: {
     })),
   );
   const cachedRequirements = store?.stageRequirements.listByStory(story.id);
-  let storedRoles: StoryRoles["stored"];
-  try {
-    storedRoles = store?.storyRoles.get(story.id);
-  } catch (error) {
-    if (!(error instanceof BztError) || error.code !== "NOT_FOUND") throw error;
-  }
-  const configuredModule = config.modules[`${story.product}:${story.module}`];
-  const defaultModule = config.moduleDefaults[story.product];
-  const { maintainer } = resolveStoryRoles({
+  const stageApprovers = resolveStoryStageApprovers(
+    config,
     story,
-    stored: storedRoles,
-    module: {
-      maintainer: configuredModule?.designLead ?? defaultModule?.designLead,
-      devLead: configuredModule?.devLead ?? defaultModule?.devLead,
-    },
-  });
-  const stageApprovers = [...(config.roles.PM ?? []), maintainer];
+    readStoredStoryRoles(store?.storyRoles, story.id),
+  );
 
   if (story.category === "design") {
     const required = foldStageRequirements(
@@ -1114,12 +1188,10 @@ export class FlowService {
     const story = await this.readStory(client, storyId);
     if (stageRequirements || roles) {
       actor ??= (await this.currentUser()).account;
-      const { maintainer } = resolveStoryRoles({
+      const approvers = resolveStoryStageApprovers(
+        config,
         story,
-        ...this.roleInputs(story),
-      });
-      const approvers = [...(config.roles.PM ?? []), maintainer].filter(
-        (account): account is string => Boolean(account),
+        this.roleInputs(story).stored,
       );
       if (!approvers.includes(actor))
         throw new BztError(

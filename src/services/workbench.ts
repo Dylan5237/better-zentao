@@ -36,7 +36,11 @@ import { DecomposeService } from "./decompose.ts";
 import { ManagementService } from "./management.ts";
 import { NotifyService } from "./notify.ts";
 import { DirectoryService } from "./directory.ts";
-import { FlowService, verifyStoryCloseGate } from "./flow.ts";
+import {
+  FlowService,
+  verifyStoryCloseGate,
+  verifyStoryMetaWriteAllowed,
+} from "./flow.ts";
 import { IntakeService } from "./intake.ts";
 import { OperationExecutor } from "./operation.ts";
 import { RiskService } from "./risk.ts";
@@ -172,6 +176,8 @@ function assembleFromParts({
         readStepId: (opId, seq) => store.operationSteps.get(opId, seq).zentaoId,
         assertStoryCloseAllowed: (story) =>
           verifyStoryCloseGate({ client, config, store, story }),
+        assertStoryCommentAllowed: (story, comment, actor) =>
+          verifyStoryMetaWriteAllowed({ config, store, story, actor, comment }),
       }),
       channel: "mcp",
       instanceVersion,

@@ -30,6 +30,11 @@ interface GatewayOptions {
   instanceVersion: string | undefined;
   readStepId?: (opId: string, seq: number) => number | null | undefined;
   assertStoryCloseAllowed?: (story: StoryDetail) => Promise<void>;
+  assertStoryCommentAllowed?: (
+    story: StoryDetail,
+    comment: string,
+    actor: string,
+  ) => Promise<void> | void;
   storyRoles: {
     get: (id: number) => {
       maintainer?: string | null;
@@ -192,16 +197,26 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       return storySnapshot(await readStory(id, product), type);
     },
     async assertStepReady({ step, id }) {
+      if (step.type !== "story" || id === undefined) return;
       if (
-        step.type === "story" &&
         step.action === "story.close" &&
-        id !== undefined &&
         (step.fields.closedReason?.value === undefined ||
           step.fields.closedReason.value === "done")
       ) {
         const target = await readStory(id, step.product);
         if (target.status !== "closed")
           await options.assertStoryCloseAllowed?.(target);
+      }
+      if (
+        step.action === "story.comment" &&
+        typeof step.fields.comment?.value === "string"
+      ) {
+        const target = await readStory(id, step.product);
+        await options.assertStoryCommentAllowed?.(
+          target,
+          step.fields.comment.value,
+          account,
+        );
       }
     },
     async write({ opId, step, id }) {
@@ -272,6 +287,15 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           target.status !== "closed"
         )
           await options.assertStoryCloseAllowed?.(target);
+        if (
+          step.action === "story.comment" &&
+          typeof fields.comment === "string"
+        )
+          await options.assertStoryCommentAllowed?.(
+            target,
+            fields.comment,
+            account,
+          );
         if (
           step.action === "story.assign" &&
           target.assignedTo === fields.assignedTo &&

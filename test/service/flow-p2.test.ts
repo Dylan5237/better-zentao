@@ -1,11 +1,16 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { writeStory } from "../../src/api/story-write.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { BztError } from "../../src/core/errors.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { DirectoryService } from "../../src/services/directory.ts";
-import { FlowService, verifyStoryCloseGate } from "../../src/services/flow.ts";
+import {
+  FlowService,
+  verifyStoryCloseGate,
+  verifyStoryMetaWriteAllowed,
+} from "../../src/services/flow.ts";
 import {
   OperationExecutor,
   type OperationGateway,
@@ -1451,4 +1456,249 @@ it("D-03 拒绝未授权调用者通过 set_story_meta 改阶段要求或角色�
     message: expect.stringMatching(/交付阶段未完成/u),
   });
   expect(closeWriteCount).toBe(1);
+});
+
+it("D-03 确认与续跑派发 set_story_meta 前重检 PM 与维护人写权限，权限撤销或历史例外预览均拦截且 0 写入", async () => {
+  let now = Date.UTC(2026, 10, 25);
+  const clock = () => now;
+  const pmConfig = teamConfigSchema.parse({
+    roles: { RM: ["bob"], PM: ["alice"] },
+    products: { 29: { name: "产品", state: "runtime" } },
+    modules: {
+      "29:3": { name: "模块", designLead: "other_owner", devLead: "bob" },
+    },
+  });
+  const nonPmConfig = teamConfigSchema.parse({
+    roles: { RM: ["bob"], PM: ["pm_user"] },
+    products: { 29: { name: "产品", state: "runtime" } },
+    modules: {
+      "29:3": { name: "模块", designLead: "other_owner", devLead: "bob" },
+    },
+  });
+  const store = openLocalStore({
+    baseUrl,
+    account: "alice",
+    dbPath: ":memory:",
+    clock,
+  });
+  cleanups.push(() => store.close());
+
+  let storySpec = "<h3>本次实现范围</h3><p>范围</p>";
+  let storyKeywords = "";
+  let failEditOnce = false;
+  let editWriteCount = 0;
+  let commentWriteCount = 0;
+  const comments: {
+    id: number;
+    actor: string;
+    action: string;
+    date: string;
+    comment: string;
+  }[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (request, init) => {
+      const url = new URL(String(request));
+      const path = url.pathname.split("api.php")[1];
+      if (path === "/v1/tokens")
+        return Response.json({ token: "fixture-token" }, { status: 201 });
+      if (path === "/v1/user") return Response.json({ profile: alice });
+      if (path === "/v2/users")
+        return Response.json({ users: [alice, bob], total: 2 });
+      if (path === "/v1/stories/9" && (!init?.method || init.method === "GET"))
+        return Response.json({
+          id: 9,
+          type: "story",
+          product: 29,
+          module: 3,
+          title: "执行期权限校验需求",
+          status: "active",
+          category: "feature",
+          openedBy: "other_owner",
+          assignedTo: "alice",
+          spec: storySpec,
+          keywords: storyKeywords,
+          verify: "验收",
+          plan: 20,
+          executions: [{ id: 7, name: "研发执行" }],
+          actions: comments,
+        });
+      if (path === "/v1/stories/9" && init?.method === "PUT") {
+        editWriteCount++;
+        if (failEditOnce) {
+          failEditOnce = false;
+          return Response.json({ error: "模拟编辑失败" }, { status: 400 });
+        }
+        const body = z
+          .object({ keywords: z.string().optional() })
+          .parse(JSON.parse(String(init.body)));
+        if (body.keywords !== undefined) storyKeywords = body.keywords;
+        return Response.json({ id: 9, keywords: storyKeywords });
+      }
+      if (path === "/v2/action/comment" && init?.method === "POST") {
+        commentWriteCount++;
+        const body = z
+          .object({ comment: z.string().optional() })
+          .parse(JSON.parse(String(init.body)));
+        const id = comments.length + 1;
+        comments.push({
+          id,
+          actor: "alice",
+          action: "commented",
+          date: "2026-11-25 09:05:00",
+          comment: body.comment ?? "",
+        });
+        return Response.json({ data: id });
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const client = createZentaoReadClient({
+    baseUrl,
+    account: "alice",
+    password: "offline",
+    clock,
+    logSink: () => undefined,
+  });
+  const buildServices = (cfg: typeof nonPmConfig) => {
+    const gateway = createZentaoGateway({
+      client,
+      account: "alice",
+      instanceVersion: "22.6",
+      storyRoles: store.storyRoles,
+      assertStoryCloseAllowed: (story) =>
+        verifyStoryCloseGate({ client, config: cfg, store, story }),
+      assertStoryCommentAllowed: (story, comment, actor) =>
+        verifyStoryMetaWriteAllowed({
+          config: cfg,
+          store,
+          story,
+          actor,
+          comment,
+        }),
+    });
+    const executor = new OperationExecutor({
+      store,
+      clock,
+      baseUrl,
+      config: cfg,
+      instanceVersion: "22.6",
+      gateway,
+    });
+    const service = new FlowService({
+      client,
+      directory: new DirectoryService({ client, config: cfg, clock }),
+      executor,
+      config: cfg,
+      store,
+      clock,
+      baseUrl,
+      instanceVersion: "22.6",
+    });
+    return { executor, service };
+  };
+
+  // 1) 预览期持有 PM 权限，确认前 PM 权限被撤销（且非维护人） -> 确认阶段 PERMISSION_DENIED，0 评论写入
+  const { service: pmService, executor: pmExecutor } = buildServices(pmConfig);
+  const { service: nonPmService, executor: nonPmExecutor } =
+    buildServices(nonPmConfig);
+  const previewMeta = await pmService.setStoryMeta({
+    storyId: 9,
+    stageRequirements: { test: { required: false, reason: "免测" } },
+    roles: { receiver: "bob" },
+  });
+  now += 3000;
+  await expect(
+    nonPmExecutor.confirm({ opId: previewMeta.opId, previewAck: true }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(commentWriteCount).toBe(0);
+  expect(store.stageRequirements.listByStory(9)).toEqual([]);
+  expect(() => store.storyRoles.get(9)).toThrow(
+    expect.objectContaining({ code: "NOT_FOUND" }),
+  );
+
+  // 2) 多步操作续跑期间撤销 PM 权限：step 1 story.edit 失败后、resume=true 前失去 PM 权限 -> 续跑被 PERMISSION_DENIED 拦阻
+  const multiStep = await pmService.setStoryMeta({
+    storyId: 9,
+    version: "v1.2.3",
+    stageRequirements: { acceptance: { required: false, reason: "免验收" } },
+    roles: { receiver: "bob" },
+  });
+  now += 3000;
+  failEditOnce = true;
+  const failedAttempt = await pmExecutor.confirm({
+    opId: multiStep.opId,
+    previewAck: true,
+  });
+  expect(failedAttempt.status).toBe("failed");
+  expect(editWriteCount).toBe(1);
+  expect(commentWriteCount).toBe(0);
+
+  await expect(
+    nonPmExecutor.confirm({
+      opId: multiStep.opId,
+      previewAck: true,
+      resume: true,
+    }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(editWriteCount).toBe(1);
+  expect(commentWriteCount).toBe(0);
+  expect(store.stageRequirements.listByStory(9)).toEqual([]);
+
+  // 3) 上游正文维护人标签在确认前变更为他人 -> checkTargets 拦截 PLAN_STALE，0 写入且重预览被 PERMISSION_DENIED 拒绝
+  storySpec =
+    "<h3>本次实现范围</h3><p>范围</p><!-- bzt:v1 maintainer=alice -->";
+  const maintainerPreview = await nonPmService.setStoryMeta({
+    storyId: 9,
+    stageRequirements: { test: { required: false, reason: "维护人免测" } },
+  });
+  now += 3000;
+  storySpec =
+    "<h3>本次实现范围</h3><p>范围</p><!-- bzt:v1 maintainer=other_owner -->";
+  await expect(
+    nonPmExecutor.confirm({ opId: maintainerPreview.opId, previewAck: true }),
+  ).rejects.toMatchObject({ code: "PLAN_STALE" });
+  expect(commentWriteCount).toBe(0);
+  await expect(
+    nonPmService.setStoryMeta({
+      storyId: 9,
+      stageRequirements: { test: { required: false, reason: "重预览尝试" } },
+    }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+
+  // 4) 历史/已预览的 R13 发布例外在 PM 权限被撤销后确认（即使仍是需求维护人） -> PERMISSION_DENIED，0 写入且 waivers 表为空
+  storySpec =
+    "<h3>本次实现范围</h3><p>范围</p><!-- bzt:v1 maintainer=alice -->";
+  const r13Preview = await pmService.setStoryMeta({
+    storyId: 9,
+    waiver: { rule: "release_gate", reason: "发布门禁例外" },
+  });
+  now += 3000;
+  await expect(
+    nonPmExecutor.confirm({ opId: r13Preview.opId, previewAck: true }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(commentWriteCount).toBe(0);
+  expect(store.waivers.listAll()).toEqual([]);
+
+  // 5) 保持合法 PM / 维护人身份确认时正常写入并落库
+  const okPreview = await nonPmService.setStoryMeta({
+    storyId: 9,
+    stageRequirements: { test: { required: false, reason: "合法免测" } },
+    roles: { receiver: "bob" },
+  });
+  now += 3000;
+  const okResult = await nonPmExecutor.confirm({
+    opId: okPreview.opId,
+    previewAck: true,
+  });
+  nonPmService.recordConfirmed(okResult.opId, okResult);
+  expect(okResult.status).toBe("confirmed");
+  expect(commentWriteCount).toBe(1);
+  expect(store.stageRequirements.get(9, "test")).toMatchObject({
+    required: false,
+    decidedBy: "alice",
+  });
+  expect(store.storyRoles.get(9)).toMatchObject({ receiver: "bob" });
 });
