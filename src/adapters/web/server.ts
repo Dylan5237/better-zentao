@@ -131,6 +131,8 @@ const assets = new Map<string, readonly [string, string]>([
     "meridian-home-controls",
     "daily-pages",
     "lifecycle-views",
+    "workflow-entity-fields",
+    "story-batch-fields",
     "task-create-view",
     "intake-wizard",
     "management-pages",

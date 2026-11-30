@@ -109,7 +109,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
   node(
     head,
     "p",
-    "为已激活需求在指定执行创建一条普通单级任务；不套拆解模板，也不创建 L4 子任务。",
+    "为已激活的需求选择执行、负责人和排期。",
     "page-sub",
   );
   if (!allowed) {

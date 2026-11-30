@@ -866,7 +866,7 @@ describe("CR-002 WEB-04 门户写入", () => {
             seq: 2,
             action: "story.edit",
             target: "story#72",
-            fields: { plan: { value: 771, origin: "user" } },
+            fields: { plan: { value: 771, origin: "derived" } },
           },
         ],
       },
@@ -893,6 +893,7 @@ describe("CR-002 WEB-04 门户写入", () => {
     await fill(root, intakeFields);
     await submit(root);
     expect(root.textContent).toContain("L3 挂接预检");
+    expect(root.textContent).toContain("按所选月份匹配");
     expect(root.textContent).toContain("计划 #771");
     expect(button(root, "确认执行").isConnected).toBe(true);
     expect(

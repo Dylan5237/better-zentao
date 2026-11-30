@@ -186,6 +186,7 @@ function context({
         })),
     bindForm: vi.fn(),
     unbindForm: vi.fn(),
+    openCreateTask: vi.fn(),
     toast: vi.fn(),
     close: vi.fn(),
     openStory: vi.fn(),
@@ -750,6 +751,22 @@ describe("Issue #12 Track D 需求与任务生命周期入口", () => {
       result: "pass",
       comment: "范围清晰",
     });
+  });
+
+  it("DM/DS/RM 在故事维护页显示新建常规任务入口并交给专用 GUI", async () => {
+    const lifecycle = vi.fn(async () => story);
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderStoryMaintenance(root, ctx, 72);
+    await button(root, "新建常规任务").emit("click");
+    expect(ctx.openCreateTask).toHaveBeenCalledWith(72);
+
+    const rd = context({ lifecycle });
+    rd.role.id = "RD";
+    const rdRoot = new ElementStub("main");
+    await renderStoryMaintenance(rdRoot, rd, 72);
+    expect(() => button(rdRoot, "新建常规任务")).toThrow();
+    expect(rd.openCreateTask).not.toHaveBeenCalled();
   });
 
   it("需求抽屉的维护页直接读取生命周期快照，任务入口按职责暴露", async () => {

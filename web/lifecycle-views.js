@@ -494,6 +494,23 @@ function renderStorySummary(host, formHost, ctx, storyId, data, reload) {
   if (!count)
     node(actionsCard, "p", "服务端未返回可执行动作。", "empty-inline");
 
+  if (
+    ["DM", "DS", "RM"].includes(ctx.role.id) &&
+    typeof ctx.openCreateTask === "function"
+  ) {
+    const createCard = section(
+      host,
+      "任务创建",
+      "为此需求安排任务的负责人和日期。",
+    );
+    button(
+      createCard,
+      "新建常规任务",
+      () => ctx.openCreateTask(storyId),
+      "btn-secondary btn-sm",
+    );
+  }
+
   historySection(host, data?.history);
   linksSection(host, data?.links);
 }

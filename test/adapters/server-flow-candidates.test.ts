@@ -192,6 +192,14 @@ it("B1-B 需求指派在真实确认入口重验主管范围，收尾目录限�
 
 it("B1-B 移交与批量拆解的已有对象均从有权目录选择", async () => {
   const client = await start();
+  for (const asset of [
+    "/workflow-entity-fields.js",
+    "/story-batch-fields.js",
+  ]) {
+    const module = await client.send(asset);
+    expect(module.status).toBe(200);
+    expect(module.headers.get("content-type")).toContain("text/javascript");
+  }
   const query = (input: object) => client.send(path, { role: "DM", input });
   const handoff = (input: object) =>
     query({ operation: "handoff_story", mode: "activate", ...input });

@@ -4,6 +4,7 @@ import { mountInContextCopilot } from "./ai-copilot.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
+import { renderTaskCreate } from "./task-create-view.js";
 
 const sectionsFor = (role) =>
   prototypeSections(role).filter(({ id }) => id !== "review-board");
@@ -967,6 +968,7 @@ function mountPortal(
   const workspace = byId("workspace");
   const sessionStatus = byId("session-status");
   const syncButton = byId("sync-data");
+  const createTaskButton = byId("create-task");
   const updateLabel = byId("data-update");
   const sessionUpdates =
     typeof BroadcastChannel === "function"
@@ -1086,6 +1088,8 @@ function mountPortal(
       // 后台探测失败时保留已显示的快照和提醒。
     }
   }
+
+  if (createTaskButton) createTaskButton.onclick = () => openCreateTask();
 
   syncButton.onclick = async () => {
     const view = currentView;
@@ -1370,6 +1374,8 @@ function mountPortal(
     showPeriod();
     sidebar.hidden = !role;
     nav.hidden = !role;
+    if (createTaskButton)
+      createTaskButton.hidden = !role || !["DM", "DS", "RM"].includes(role.id);
     if (role) {
       shell.drawSidebar(identity, role);
       const saved = readSavedSection();
@@ -1839,6 +1845,18 @@ function mountPortal(
     activeTask = id;
   }
 
+  function openCreateTask(storyId) {
+    if (!session.role) return;
+    const id =
+      Number.isSafeInteger(storyId) && storyId > 0 ? storyId : undefined;
+    openOverlay(
+      "新建常规任务",
+      false,
+      (content, ctx) => renderTaskCreate(content, ctx, id),
+      true,
+    );
+  }
+
   function viewContext(signal, pageView = false) {
     const scope = session.scope(signal);
     const role = session.role;
@@ -1967,6 +1985,7 @@ function mountPortal(
       openTool,
       openStory,
       openTask,
+      openCreateTask,
       lifecycle: (kind, action, input) => scope.lifecycle(kind, action, input),
       lifecycleCandidates: (kind, input) =>
         scope.lifecycleCandidates(kind, input),
@@ -1995,6 +2014,25 @@ function mountPortal(
               intakePolicy: role.intake,
               loadCandidates: (input, context) =>
                 scope.intakeCandidates(input, context?.month ?? month),
+            }),
+            ...([
+              "assign_story",
+              "close_stories",
+              "handoff_story",
+              "decompose_stories",
+            ].includes(tool) && {
+              lifecycleCandidates: (kind, input) =>
+                scope.lifecycleCandidates(kind, input),
+            }),
+            ...(["handoff_story", "decompose_stories"].includes(tool) && {
+              preview: false,
+              openWorkflowParent(id) {
+                if (id) openTask(id);
+                else {
+                  closeOverlay();
+                  openSection("workbench");
+                }
+              },
             }),
             instanceId: session.identity.instanceId,
             signal,

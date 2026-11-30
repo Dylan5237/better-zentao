@@ -2,6 +2,8 @@ import { icon } from "./meridian-icons.js";
 import { previewSkeleton, receiptSkeleton } from "./daily-skeleton.js";
 import { buildIntakeWizard } from "./intake-wizard.js";
 import { beginSkeleton } from "./skeleton.js";
+import { buildStoryBatchFields } from "./story-batch-fields.js";
+import { buildLegacyWorkflowFields } from "./workflow-entity-fields.js";
 
 const reviewDelayMs = 3000;
 const contextBindingPattern = /^[0-9a-f]{32}$/u;
@@ -382,6 +384,19 @@ function fieldsFor(tool, role) {
       ...forms[tool],
     ];
   }
+  if (tool === "close_stories") {
+    // 只展示当前职责能用的关闭方式：历史任务清理仅 RM；服务端仍会复检。
+    const modes =
+      role === "RM"
+        ? [
+            ["story", "关闭指定需求"],
+            ["cleanup", "查看待关闭任务"],
+          ]
+        : [["story", "关闭指定需求"]];
+    return forms[tool].map((spec) =>
+      spec.name === "mode" ? { ...spec, choices: modes } : spec,
+    );
+  }
   return forms[tool];
 }
 
@@ -500,6 +515,7 @@ function buildForm(make, tool, role, initial, options) {
   let completing = false;
   let locked = false;
   let wizard = null;
+  let entityFields;
   const form = make(
     "form",
     "",
@@ -1533,6 +1549,20 @@ function buildForm(make, tool, role, initial, options) {
     });
   } else {
     const useCandidates = useDirectory;
+    // 业务实体与自由文本共用原表单草稿、预检和回执。
+    const entityFieldOptions = {
+      make,
+      tool,
+      role,
+      initial,
+      options,
+      mode: () => locate("mode")?.control.value,
+      template: () => locate("template")?.control.value,
+      account: options.account,
+    };
+    entityFields =
+      buildStoryBatchFields(entityFieldOptions) ??
+      buildLegacyWorkflowFields(entityFieldOptions);
     const alongsideCatalog = isIntake && !useCandidates && catalog.length > 0;
     if (alongsideCatalog) {
       appendCatalog("", simple ? "涉及平台与功能模块" : "产品与模块");
@@ -1543,6 +1573,12 @@ function buildForm(make, tool, role, initial, options) {
         });
     }
     for (const spec of specs) {
+      const entity = entityFields?.control(spec);
+      if (entity) {
+        fields.push({ spec, wrapper: entity.wrapper, control: entity.control });
+        (spec.advanced ? extra : grid).append(entity.wrapper);
+        continue;
+      }
       if (useCandidates) {
         if (spec.name === "product") {
           appendCandidateSelect(spec, "product", grid, "");
@@ -1643,7 +1679,9 @@ function buildForm(make, tool, role, initial, options) {
       template: templateField?.value,
       intakeMode,
     };
-    children.hidden = !subtasks(selection);
+    children.hidden =
+      !subtasks(selection) || Boolean(entityFields?.subtaskMode);
+    if (entityFields?.subtaskMode) submit.hidden = entityFields.subtaskMode();
     for (const { spec, wrapper, control } of fields) {
       const visible =
         !(simple && spec.advanced && !completing) &&
@@ -1654,6 +1692,7 @@ function buildForm(make, tool, role, initial, options) {
     }
     for (const update of settings) update(selection);
     for (const widget of widgets.values()) widget.refresh();
+    entityFields?.refresh();
     details.hidden = !fields.some(
       ({ spec, wrapper }) => spec.advanced && !wrapper.hidden,
     );
@@ -1700,7 +1739,11 @@ function buildForm(make, tool, role, initial, options) {
     }
   }
 
-  if (tool === "decompose_stories" && role === "RM") {
+  if (
+    tool === "decompose_stories" &&
+    role === "RM" &&
+    !entityFields?.subtaskMode
+  ) {
     let nextChild = 0;
     function appendChild() {
       const index = nextChild++;
@@ -1919,6 +1962,8 @@ function buildForm(make, tool, role, initial, options) {
   function payload() {
     const issue = directoryIssue();
     if (issue) throw issue;
+    const entityIssue = entityFields?.issue();
+    if (entityIssue) throw entityIssue;
     const input = {};
     for (const { spec, control } of fields) {
       if (control.disabled) continue;
@@ -1971,6 +2016,7 @@ function buildForm(make, tool, role, initial, options) {
     locked = value;
     fieldset.disabled = value;
     submit.disabled = value;
+    entityFields?.setLocked(value);
     sync();
   }
 
@@ -1992,6 +2038,7 @@ function buildForm(make, tool, role, initial, options) {
 
   function resetForm() {
     form.reset?.();
+    entityFields?.reset();
     draftOrigin = {};
     for (const group of groups.values()) {
       group.month = "";
@@ -2803,6 +2850,9 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
       make("p", `${plan.level} · 操作编号 ${plan.opId}`, "invariant-note"),
     );
   const steps = make("ol", "", "preview-steps-list");
+  const createsStory = plan.preview.steps.some(
+    (step) => step.action === "story.create",
+  );
   for (const step of plan.preview.steps) {
     const item = make("li", "", "preview-step-card");
     const target = make("div", "", "preview-step-target");
@@ -2835,7 +2885,12 @@ function previewBody(make, output, plan, showHeading, friendly = false) {
         make("strong", friendly ? friendlyValue(name, value) : display(value)),
         make(
           "span",
-          origins[origin],
+          createsStory &&
+            step.action === "story.edit" &&
+            name === "plan" &&
+            origin === "derived"
+            ? "按所选月份匹配"
+            : origins[origin],
           `bzt-badge${origin === "derived" ? " tone-purple" : origin === "default" ? " tone-primary" : ""}`,
         ),
       );
