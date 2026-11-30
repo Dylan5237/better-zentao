@@ -234,7 +234,7 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       expect(await session.call("DM", "get_operation", { opId })).toMatchObject(
         { data: { opId, status: "confirmed" } },
       );
-      expect(fake.writes()).toBe(1);
+      expect(fake.writes()).toBe(2);
       await writeFile(file, JSON.stringify({ ...config, roles: {} }));
       expect(await session.readRoles()).toEqual([]);
       expect(

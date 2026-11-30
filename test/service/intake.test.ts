@@ -225,7 +225,7 @@ it("AC-01/04/05 精确列出规范缺项，校验严格输入及服务端必填"
   });
 });
 
-it("AC-01/10 自领草稿为 W1，计划安全降级，生成业务回执并回读落库", async () => {
+it("AC-01/10 自领草稿为 W1，自动追加 L3 计划挂接，生成业务回执并回读落库", async () => {
   const { service, makeService, store, executor, write } = setup();
   const prepared = await service.createStory({
     ...input,
@@ -246,18 +246,19 @@ it("AC-01/10 自领草稿为 W1，计划安全降级，生成业务回执并回�
             assignedTo: { value: "alice", origin: "default" },
           },
         },
+        {
+          action: "story.edit",
+          fields: {
+            plan: { value: 129, origin: "default" },
+          },
+        },
       ],
     },
   });
   expect(prepared.preview.steps[0]?.fields).not.toHaveProperty("plan");
-  expect(prepared.warnings).toEqual(
-    expect.arrayContaining([
-      {
-        code: "CAPABILITY_UNVERIFIED",
-        message: expect.stringMatching(/129.*手工/u),
-      },
-    ]),
-  );
+  expect(
+    prepared.warnings.filter(({ code }) => code === "CAPABILITY_UNVERIFIED"),
+  ).toEqual([]);
   const [receipt] = prepared.intakes;
   expect(receipt?.message).toMatch(/查.*进度/u);
   expect(receipt?.message).not.toMatch(/禅道|研发需求/u);
@@ -318,6 +319,8 @@ it("AC-06/07 本地配对与回关联可跨服务重启记录", async () => {
           action: "story.linkStory",
           fields: { pairFromStep: { value: 2, origin: "derived" } },
         },
+        { action: "story.edit", fields: { plan: { value: 129 } } },
+        { action: "story.edit", fields: { plan: { value: 130 } } },
       ],
     },
   });
@@ -358,6 +361,8 @@ it("AC-06/07 本地配对与回关联可跨服务重启记录", async () => {
   expect(fallback.preview.steps.map(({ action }) => action)).toEqual([
     "story.create",
     "story.create",
+    "story.edit",
+    "story.edit",
   ]);
   const fallbackResult = await localOnly.confirm(fallback.opId);
   localOnly.service.recordConfirmed(fallback.opId, fallbackResult);
@@ -422,8 +427,14 @@ it.each([true, false])(
     expect(prepared.level).toBe("W2");
     expect(prepared.preview.steps.map(({ action }) => action)).toEqual(
       disableActivate
-        ? ["story.create", "story.assign", "story.comment"]
-        : ["story.create", "story.activate", "story.assign", "story.comment"],
+        ? ["story.create", "story.edit", "story.assign", "story.comment"]
+        : [
+            "story.create",
+            "story.edit",
+            "story.activate",
+            "story.assign",
+            "story.comment",
+          ],
     );
     if (disableActivate)
       expect(
@@ -450,7 +461,7 @@ it("AC-11 同一批跳过坏行、确认有效行；dryRun 不落库", async () 
     requiresPreviewAck: true,
     dryRun: true,
   });
-  expect(preview.preview.steps).toHaveLength(10);
+  expect(preview.preview.steps).toHaveLength(20);
   expect(
     preview.warnings
       .filter(({ code }) => code === "skipped")
@@ -477,7 +488,9 @@ it("AC-11 同一批跳过坏行、确认有效行；dryRun 不落库", async () 
 });
 
 it("本地关联仅登记回读完成的步骤，保留失败和未知创建的原始受理", async () => {
-  const { service, store, confirm, executor, write } = setup();
+  const { service, store, confirm, executor, write } = setup({
+    disableCapabilities: ["story.edit"],
+  });
   const firstWrite = write.getMockImplementation();
   if (!firstWrite) throw new Error("测试缺少写入实现");
   write
@@ -627,7 +640,7 @@ it.each([
       spec: { background: "默认背景" },
     },
   });
-  expect(prepared.preview.steps).toHaveLength(1);
+  expect(prepared.preview.steps).toHaveLength(2);
   expect(prepared.preview.steps[0]?.fields).toMatchObject({
     title: { value: "筛选 & 过滤" },
     spec: { value: expect.stringMatching(/默认背景[\s\S]*按部门筛选/u) },
@@ -687,7 +700,7 @@ it("B1 线性扫描拒绝超长属性及未闭合 XML 注释的 XLSX 且不阻�
       spec: { background: "默认背景" },
     },
   });
-  expect(validRes.preview.steps).toHaveLength(1);
+  expect(validRes.preview.steps).toHaveLength(2);
   expect(Date.now() - start).toBeLessThan(1500);
 });
 
@@ -762,6 +775,14 @@ it("B4/N11 pair 未指定类别时按 N02 推导为设计类且仅推送一条 N
       action: "story.linkStory",
       category: undefined,
     },
+    {
+      action: "story.edit",
+      category: undefined,
+    },
+    {
+      action: "story.edit",
+      category: undefined,
+    },
   ]);
   expect(paired.warnings.filter(({ code }) => code === "N02")).toHaveLength(1);
 
@@ -786,7 +807,7 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
       spec: { background: "默认背景" },
     },
   });
-  expect(fromXlsx.preview.steps).toHaveLength(1);
+  expect(fromXlsx.preview.steps).toHaveLength(2);
   expect(fromXlsx.warnings.filter(({ code }) => code === "skipped")).toEqual(
     [],
   );
@@ -878,4 +899,48 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
       opId: "op_broken_json",
     }),
   ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+});
+
+it("D-01 单条与批量提需均通过 story.edit 自动挂接 L3 计划；挂接失败后仅续跑挂接不重复建单，能力禁用时回退手工提示", async () => {
+  const { service, executor, write } = setup();
+  const impl = write.getMockImplementation();
+  if (!impl) throw new Error("测试缺少写入实现");
+  write
+    .mockImplementationOnce(impl)
+    .mockRejectedValueOnce(
+      new BztError("ZENTAO_BUSINESS_ERROR", "挂接计划暂时失败"),
+    );
+
+  const prepared = await service.createStory({ ...input, plan: "129" });
+  expect(prepared.preview.steps).toMatchObject([
+    { action: "story.create" },
+    { action: "story.edit", fields: { plan: { value: 129, origin: "user" } } },
+  ]);
+
+  const partial = await executor.confirm({ opId: prepared.opId });
+  expect(partial.status).toBe("partial");
+  expect(partial.steps.map(({ state }) => state)).toEqual(["done", "failed"]);
+  const createdId = partial.steps[0]?.zentaoId;
+  expect(createdId).toBe(1001);
+
+  const resumed = await executor.confirm({
+    opId: prepared.opId,
+    resume: true,
+  });
+  expect(resumed.status).toBe("confirmed");
+  expect(resumed.steps.map(({ state }) => state)).toEqual(["done", "done"]);
+  expect(resumed.steps[1]?.zentaoId).toBe(createdId);
+  expect(
+    write.mock.calls.filter(([req]) => req.step.action === "story.create"),
+  ).toHaveLength(1);
+
+  const disabled = setup({ disableCapabilities: ["story.edit"] });
+  const fallback = await disabled.service.createStory(input);
+  expect(fallback.preview.steps.map(({ action }) => action)).toEqual([
+    "story.create",
+  ]);
+  expect(fallback.warnings).toContainEqual({
+    code: "CAPABILITY_UNVERIFIED",
+    message: expect.stringMatching(/129.*手工/u),
+  });
 });

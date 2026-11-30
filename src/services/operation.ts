@@ -156,6 +156,7 @@ const createsObject = new Set([
 const repeatable = new Set([
   "story.assign",
   "story.close",
+  "story.edit",
   "story.linkExecution",
   "story.linkStory",
   "requirement.linkStory",
@@ -264,10 +265,11 @@ function determineLevel(
       (step, index) =>
         step.product === first.product &&
         (index === 0 ||
-          (index === 1 &&
-            step.action === "story.assign" &&
-            step.fromStep === 1 &&
-            step.fields.assignedTo?.value === actor)),
+          (step.fromStep === 1 &&
+            ((step.action === "story.assign" &&
+              step.fields.assignedTo?.value === actor) ||
+              (step.action === "story.edit" &&
+                Object.keys(step.fields).every((key) => key === "plan"))))),
     )
   )
     return "W1";

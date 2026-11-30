@@ -59,6 +59,8 @@ function setup(
   options: {
     design?: boolean;
     closed?: boolean;
+    active?: boolean;
+    closeReady?: boolean;
     review?: string;
     scope?: string;
     disabled?: boolean;
@@ -66,6 +68,9 @@ function setup(
     pm?: boolean;
     onlyOrphan?: boolean;
     taskListTruncated?: boolean;
+    bugListTruncated?: boolean;
+    bugs?: { id: number; story: number; severity: number; status: string }[];
+    linkStories?: number[];
     rollover?: boolean;
     localAccount?: string;
     disabledCapabilities?: string[];
@@ -92,7 +97,7 @@ function setup(
   cleanups.push(() => store.close());
   const status = options.closed
     ? "closed"
-    : options.design
+    : options.design || options.active || options.closeReady
       ? "active"
       : "draft";
   const tasks = options.onlyOrphan
@@ -103,6 +108,12 @@ function setup(
         task(13, 0, "无归属", "wait"),
         task(14, 9, "【研发】父任务", "done", { isParent: true }),
         task(15, 0, "【研发】子任务", "done", { parent: 14 }),
+        ...(options.closeReady
+          ? [
+              task(16, 9, "【测试】回归", "closed"),
+              task(17, 9, "【验收】核对", "closed"),
+            ]
+          : []),
       ];
   const plan = { product: 29, status: "wait", deleted: false };
   const { client } = mockReadClient((url) => {
@@ -173,6 +184,18 @@ function setup(
           tasks,
           total: tasks.length + Number(options.taskListTruncated ?? false),
         });
+      case "/v1/products/29/bugs": {
+        const bugs = (options.bugs ?? []).map((bug) => ({
+          product: 29,
+          title: `Bug #${bug.id}`,
+          deleted: false,
+          ...bug,
+        }));
+        return Response.json({
+          bugs,
+          total: bugs.length + Number(options.bugListTruncated ?? false),
+        });
+      }
       case "/v1/stories/9":
         return Response.json({
           id: 9,
@@ -189,6 +212,7 @@ function setup(
             "<h3>本次实现范围</h3><ul><li>支持列表</li></ul><h3>设计文档</h3><p>章节：列表</p>",
           verify: "核对列表",
           plan: 20,
+          linkStories: options.linkStories?.join(",") ?? "",
           executions: [{ id: 7, name: "研发执行" }],
         });
       default:
@@ -345,7 +369,7 @@ it("AC-50 挪月使用目标 L3，确认后只追加一条规范月份记录", a
 });
 
 it("AC-51 只随需求关闭已完成的叶子任务", async () => {
-  const { service } = setup();
+  const { service } = setup({ closeReady: true });
   const preview = await service.closeStories({ mode: "story", storyIds: [9] });
   expect(preview.preview.steps.map(({ action }) => action)).toEqual([
     "story.close",
@@ -354,6 +378,62 @@ it("AC-51 只随需求关闭已完成的叶子任务", async () => {
   ]);
   expect(preview.preview.steps[0]?.fields.closedReason?.value).toBe("done");
   expect(preview.warnings[0]?.message).toMatch(/未完成.*task-view-12.html/u);
+});
+
+it("D-03 完成关闭门禁拦截未关闭严重 Bug、缺失必需阶段、不完整数据与未移交设计需求，且不被 R13 例外豁免", async () => {
+  const withBug = setup({
+    closeReady: true,
+    pm: true,
+    bugs: [{ id: 901, story: 9, severity: 1, status: "active" }],
+  });
+  const waiverPreview = await withBug.service.setStoryMeta({
+    storyId: 9,
+    waiver: { rule: "release_gate", reason: "紧急发版例外" },
+  });
+  await withBug.confirm(waiverPreview.opId);
+  expect(withBug.store.waivers.listAll()).toHaveLength(1);
+  await expect(
+    withBug.service.closeStories({ mode: "story", storyIds: [9] }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/严重 Bug.*#901/u),
+  });
+  const cancelled = await withBug.service.closeStories({
+    mode: "story",
+    storyIds: [9],
+    closedReason: "cancel",
+  });
+  expect(cancelled.preview.steps[0]?.fields.closedReason?.value).toBe("cancel");
+
+  const missingStages = setup({ active: true });
+  await expect(
+    missingStages.service.closeStories({
+      mode: "story",
+      storyIds: [9],
+      closedReason: "done",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/测试阶段未完成.*验收阶段未完成/u),
+  });
+
+  const truncatedBugs = setup({ closeReady: true, bugListTruncated: true });
+  await expect(
+    truncatedBugs.service.closeStories({ mode: "story", storyIds: [9] }),
+  ).rejects.toMatchObject({
+    details: {
+      completeness: "partial",
+      gaps: [{ source: "bugs:29" }],
+    },
+  });
+
+  const unreadyDesign = setup({ design: true });
+  await expect(
+    unreadyDesign.service.closeStories({ mode: "story", storyIds: [9] }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining("设计需求 #9"),
+  });
 });
 
 it("AC-52 默认关 A 类、B 类需原因、C 类只列出", async () => {

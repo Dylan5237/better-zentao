@@ -37,8 +37,9 @@ import type { Task } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { instanceHashOf, type LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
+import { designProgress, featureProgress } from "../domain/progress.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
-import { detectStage } from "../domain/stage.ts";
+import { detectStage, summarizeStages, type Stage } from "../domain/stage.ts";
 import {
   buildStoryHtmlSpec,
   parseStoryRoleTag,
@@ -697,17 +698,21 @@ export class FlowService {
     );
     const steps: OperationStep[] = [];
     const warnings: Warnings = [];
+    const reason = input.closedReason ?? "done";
+    const reasonOrigin = input.closedReason === undefined ? "default" : "user";
+    const bugsByProduct = new Map<number, ReturnType<typeof listProductBugs>>();
     for (const story of stories) {
-      if (story.status !== "closed")
+      const leafTasks = selectLeafTasks(await this.storyTasks(story));
+      if (story.status !== "closed") {
+        if (reason === "done")
+          await this.assertStoryClosable(story, leafTasks, bugsByProduct);
         steps.push(
           storyStep(story, "story.close", {
-            closedReason: field(
-              input.closedReason ?? "done",
-              input.closedReason === undefined ? "default" : "user",
-            ),
+            closedReason: field(reason, reasonOrigin),
           }),
         );
-      for (const task of selectLeafTasks(await this.storyTasks(story))) {
+      }
+      for (const task of leafTasks) {
         if (task.status === "done") steps.push(taskClose(task, story.product));
         else if (!isTaskFinished(task.status))
           warnings.push({
@@ -720,6 +725,106 @@ export class FlowService {
     return steps.length
       ? executor.prepare({ kind: "close_stories", summary, steps, warnings })
       : emptyPreview("close_stories", summary, warnings);
+  }
+
+  private async assertStoryClosable(
+    story: StoryDetail,
+    leafTasks: readonly FlowTask[],
+    bugsByProduct: Map<number, ReturnType<typeof listProductBugs>>,
+  ): Promise<void> {
+    const { client, config, store } = this.options;
+    const stageLabels: Record<Stage, string> = {
+      design: "设计",
+      review: "评审",
+      handoff: "传递",
+      dev: "研发",
+      interface: "接口",
+      test: "测试",
+      acceptance: "验收",
+      delivery: "交付",
+    };
+    const summary = summarizeStages(
+      leafTasks.map((task) => ({
+        ...task,
+        evidence: { prefixes: config.naming?.taskPrefix },
+      })),
+    );
+    if (story.category === "design") {
+      const hasRelatedFeature =
+        (story.linkStories?.length ?? 0) > 0 ||
+        (store?.sourceLinks
+          .listTo("story", String(story.id))
+          .some(({ relation }) => relation === "derives") ??
+          false);
+      const { progress } = designProgress({
+        status: story.status,
+        stages: summary.stages,
+        hasUnknownTasks: summary.hasUnknownTasks,
+        tasksComplete: true,
+        hasRelatedFeature,
+      });
+      if (progress !== "已移交")
+        throw new BztError(
+          "RULE_VIOLATION",
+          `设计需求 #${story.id} 未满足完成关闭条件（当前进展：${progress}），不能以 done 关闭。如属取消或终止，请显式指定 closedReason。`,
+          { storyId: story.id, progress },
+        );
+      return;
+    }
+    let pending = bugsByProduct.get(story.product);
+    if (!pending) {
+      pending = listProductBugs(client, story.product);
+      bugsByProduct.set(story.product, pending);
+    }
+    const bugs = (
+      await this.completeList(`bugs:${story.product}`, () => pending)
+    ).filter((bug) => bug.story === story.id);
+    const requirements = store?.stageRequirements.listByStory(story.id);
+    const required = requirements
+      ? Object.fromEntries(
+          requirements.map(({ stage, required }) => [stage, required]),
+        )
+      : undefined;
+    // docs/04 §4.4、§6 需求完成关闭门禁复用 featureProgress；R13 发布门禁例外不得豁免需求关闭门禁。
+    const { progress } = featureProgress({
+      status: story.status,
+      closedReason: story.closedReason,
+      stages: summary.stages,
+      hasUnknownTasks: summary.hasUnknownTasks,
+      tasksComplete: true,
+      required,
+      bugs,
+    });
+    if (progress === "可关闭") return;
+    const reasons: string[] = [];
+    if (story.status === "draft" || story.status === "reviewing")
+      reasons.push(`需求尚未激活（当前状态：${story.status}）`);
+    const seriousBugs = bugs.filter(
+      ({ deleted, severity, status }) =>
+        !deleted && (severity === 1 || severity === 2) && status !== "closed",
+    );
+    if (seriousBugs.length)
+      reasons.push(
+        `存在未关闭严重 Bug（${seriousBugs.map(({ id }) => `#${id}`).join("、")}）`,
+      );
+    const defaultReq = new Set<Stage>(["dev", "test", "acceptance"]);
+    for (const stage of [
+      "dev",
+      "interface",
+      "test",
+      "acceptance",
+      "delivery",
+    ] as const) {
+      const need = required?.[stage] ?? defaultReq.has(stage);
+      if (need && summary.stages[stage]?.status !== "completed")
+        reasons.push(`${stageLabels[stage]}阶段未完成`);
+    }
+    if (!reasons.length) reasons.push(`当前进展为「${progress}」`);
+    throw new BztError(
+      "RULE_VIOLATION",
+      `需求 #${story.id} 未满足完成关闭条件（${reasons.join("；")}），不能以 done 关闭。如属取消或终止，请显式指定 closedReason。`,
+      { storyId: story.id, progress, blockers: reasons },
+    );
   }
 
   async setStoryMeta(raw: unknown): Promise<PreparedOperation> {

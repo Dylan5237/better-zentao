@@ -576,8 +576,16 @@ export class IntakeService {
         value: formatVersionTag(input.version),
         origin: "derived",
       };
+    const follows: Draft["follows"] = [];
     if (plan && this.verified("story.create.plan"))
       fields.plan = { value: plan.id, origin: input.plan ? "user" : "default" };
+    else if (plan && this.verified("story.edit"))
+      follows.push({
+        action: "story.edit",
+        fields: {
+          plan: { value: plan.id, origin: input.plan ? "user" : "default" },
+        },
+      });
     else if (plan)
       warnings.push({
         code: "CAPABILITY_UNVERIFIED",
@@ -601,7 +609,6 @@ export class IntakeService {
         "INVALID_INPUT",
         "来源或类别不在目标产品的可选范围内。",
       );
-    const follows: Draft["follows"] = [];
     const affects = [assignTo];
     if (input.states?.activate && receiver) {
       if (this.verified("story.activate"))

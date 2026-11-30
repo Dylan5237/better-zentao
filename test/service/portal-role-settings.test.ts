@@ -309,6 +309,6 @@ describe("CR-003 INIT-02 至 INIT-04 本地门户职责设置", () => {
     const empty = await saveRoles([], reopened.roleSetup.revision);
     expect(empty.roles).toEqual([]);
     expect(await session.readRoles()).toEqual([]);
-    expect(fake.writes()).toBe(1);
+    expect(fake.writes()).toBe(2);
   });
 });

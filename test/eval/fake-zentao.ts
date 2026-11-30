@@ -188,6 +188,28 @@ export function fakeZentao() {
         });
         return Response.json({ id }, { status: 201 });
       }
+      const editMatch =
+        method === "PUT"
+          ? /^\/api\.php\/v1\/stories\/(\d+)$/u.exec(route)
+          : null;
+      if (editMatch) {
+        const id = Number(editMatch[1]);
+        const current = stories.get(id);
+        if (!current) return Response.json({}, { status: 404 });
+        const body = z
+          .object({
+            plan: z.union([z.number(), z.string()]).optional(),
+            keywords: z.string().optional(),
+          })
+          .parse(JSON.parse(String(init?.body)));
+        const updated = {
+          ...current,
+          ...(body.plan !== undefined ? { plan: String(body.plan) } : {}),
+          ...(body.keywords !== undefined ? { keywords: body.keywords } : {}),
+        };
+        stories.set(id, updated);
+        return Response.json(updated, { status: 200 });
+      }
       unexpected = true;
       throw new Error("评测收到未定义的假禅道写入。");
     }

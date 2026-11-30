@@ -386,6 +386,25 @@ describe("WEB-03 原型角色工作台", () => {
       },
     );
     await renderWorkbench(root, ctx);
+    if (id === "DS") {
+      shows(
+        root,
+        `${label}工作台`,
+        "我的研发需求",
+        "次级入口 · 指派给我的待关联用户需求",
+        "一键生成研发需求",
+      );
+      find(root, "button", "一键生成研发需求").click();
+      expect(ctx.navigate).toHaveBeenCalledWith("intake", {
+        requirementId: requirement.id,
+        title: requirement.title,
+        category: "feature",
+        product: "9",
+        module: "12",
+        feedbackBy: story.feedbackBy,
+      });
+      return;
+    }
     shows(
       root,
       `${label}工作台`,
@@ -393,9 +412,7 @@ describe("WEB-03 原型角色工作台", () => {
       "设计完成待移交",
       "待验收与可关闭",
       "现在需要您处理的事项",
-      id === "DM"
-        ? "团队与我维护的需求（按维护人筛选）"
-        : "我维护的需求（移交研发后仍可持续跟进）",
+      "团队与我维护的需求（按维护人筛选）",
     );
     expect(metric(root, "设计完成待移交")).toBe("1");
     find(root, "button", "一键生成研发需求").click();
