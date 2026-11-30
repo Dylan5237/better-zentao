@@ -5,11 +5,13 @@ import { zAccount, zBool, zCollection, zHours, zId } from "./common.ts";
 // 22.6 rounds stored hours to two decimals before deciding whether work is done.
 export const taskActionHours = z.number().nonnegative().multipleOf(0.01);
 export const taskRemainingHours = taskActionHours.refine((hours) => hours > 0);
-export const taskLocalTime = z.string().refine(
-  (value) =>
-    /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/u.test(value) &&
-    civilDate.safeParse(value.slice(0, 10)).success,
-);
+export const taskLocalTime = z
+  .string()
+  .refine(
+    (value) =>
+      /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/u.test(value) &&
+      civilDate.safeParse(value.slice(0, 10)).success,
+  );
 const singleAccount = z.string().regex(/^[^\s,，、;；]+$/u);
 
 export const taskStartFields = z.strictObject({
@@ -50,14 +52,24 @@ const taskEffortRow = z.object({
 });
 
 export function taskEffortDetailDto(taskId: number) {
-  return z.object({ effort: zCollection(taskEffortRow, true) })
-    .refine(({ effort }) =>
-      effort.every(({ objectID, deleted }) => objectID === taskId && !deleted) &&
-      new Set(effort.map(({ id }) => id)).size === effort.length,
+  return z
+    .object({ effort: zCollection(taskEffortRow, true) })
+    .refine(
+      ({ effort }) =>
+        effort.every(
+          ({ objectID, deleted }) => objectID === taskId && !deleted,
+        ) && new Set(effort.map(({ id }) => id)).size === effort.length,
     )
-    .transform(({ effort }) => effort.map(({ id, account, date, consumed, left, work }) => ({
-      id, account, date, consumed, left, work,
-    })));
+    .transform(({ effort }) =>
+      effort.map(({ id, account, date, consumed, left, work }) => ({
+        id,
+        account,
+        date,
+        consumed,
+        left,
+        work,
+      })),
+    );
 }
 
 // The v2 actions return an envelope, with the target ID supplied by the request.
