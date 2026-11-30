@@ -18,11 +18,17 @@ import {
 } from "../api/task-write.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { getRequirementDetail } from "../api/requirement.ts";
-import { linkRequirementStory } from "../api/requirement-write.ts";
 import {
+  linkRequirementStory,
+  unlinkRequirementStory,
+} from "../api/requirement-write.ts";
+import {
+  assertStoryUnlinkUnchanged,
+  matchesStoryReviewSubmission,
   matchingNewAction,
   storyCandidateMatches,
   storyRevision,
+  storyUnlinkEvidence,
   taskCandidateMatches,
   taskLifecycleSnapshot,
 } from "./lifecycle-evidence.ts";
@@ -186,6 +192,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
     );
   }
 
+  function readUnlinkPair(step: OperationStep, id: number) {
+    const peerId = requireId(step.fields.linkedStoryId?.value);
+    if (
+      id === peerId ||
+      (step.action === "requirement.unlinkStory"
+        ? step.type !== "requirement"
+        : step.type !== "story")
+    )
+      throw new BztError("INVALID_INPUT", "解除需求关联的对象不匹配。");
+    return Promise.all([
+      step.type === "requirement"
+        ? readRequirement(id, step.product)
+        : readStoryV2(id, step.product),
+      readStoryV2(peerId, step.product),
+    ]);
+  }
+
   function storySnapshot(
     story: Parameters<typeof storyRevision>[0],
     type: OperationStep["type"],
@@ -310,6 +333,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           writeOptions,
         );
         return receipt.status === "accepted" ? { id: target } : {};
+      }
+
+      if (step.action === "requirement.unlinkStory") {
+        if (!lifecycle)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "解除需求关联须使用生命周期预检。",
+          );
+        const [source, target] = await readUnlinkPair(step, requireId(id));
+        assertStoryUnlinkUnchanged(source, target, step);
+        const receipt = await unlinkRequirementStory(
+          client,
+          source.story.id,
+          { linkedStoryId: target.story.id },
+          writeOptions,
+        );
+        return receipt.status === "accepted" ? { id: source.story.id } : {};
       }
 
       if (fields.category === "design" && step.action !== "story.edit.fields")
@@ -467,6 +507,22 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           ? { verified, snapshot: storySnapshot(requirement.story, step.type) }
           : { verified };
       }
+      if (
+        step.action === "story.unlinkStory" ||
+        step.action === "requirement.unlinkStory"
+      ) {
+        if (!request.lifecycle) return { verified: false };
+        const [source, target] = await readUnlinkPair(step, zentaoId);
+        const evidence = storyUnlinkEvidence(source, target);
+        return evidence !== undefined &&
+          evidence.before === step.fields.expectedRelations?.value
+          ? {
+              verified: true,
+              snapshot: storySnapshot(source.story, step.type),
+              relatedSnapshot: storySnapshot(target.story, "story"),
+            }
+          : { verified: false };
+      }
       const detail = request.lifecycle
         ? await readStoryV2(zentaoId, step.product)
         : undefined;
@@ -500,6 +556,11 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         case "story.change":
         case "story.reopen":
           verified = storyCandidateMatches(story, step);
+          break;
+        case "story.submitReview":
+          verified =
+            detail !== undefined &&
+            matchesStoryReviewSubmission(detail, request, account);
           break;
         case "story.review": {
           const view = detail ?? (await readStoryV2(zentaoId, step.product));

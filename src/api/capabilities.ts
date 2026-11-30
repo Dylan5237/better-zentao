@@ -106,6 +106,21 @@ const registrations = [
     note: "候选 POST v2/story/change，正文、验收、版本及状态待 #29 回读",
   },
   {
+    id: "story.submitReview",
+    state: "unverified",
+    note: "草稿送审的原生端点、必填项及动作回读待 #29 核定",
+  },
+  {
+    id: "story.unlinkStory",
+    state: "unverified",
+    note: "仅解除指定 SR↔SR 关联的原生端点及双向回读待 #29 核定",
+  },
+  {
+    id: "requirement.unlinkStory",
+    state: "unverified",
+    note: "仅有探查清理候选，UR↔SR 的生产配方与双向回读待 #29 核定",
+  },
+  {
     id: "story.review",
     state: "unverified",
     note: "候选 POST v2/story/review，审核结论及状态待 #29 回读",

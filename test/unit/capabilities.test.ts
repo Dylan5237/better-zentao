@@ -10,6 +10,9 @@ const lifecycleCandidates = [
   "story.edit.fields",
   "story.change",
   "story.review",
+  "story.submitReview",
+  "story.unlinkStory",
+  "requirement.unlinkStory",
   "story.reopen",
   "task.create.subtask",
   "task.edit",
@@ -24,7 +27,7 @@ const lifecycleCandidates = [
 ];
 
 describe("WP-05 能力注册表（06 §7）", () => {
-  it("保留原 18 项的状态，新增 14 项候选全部待 #29 验证", () => {
+  it("保留原 18 项的状态，新增 17 项候选全部待 #29 验证", () => {
     for (const id of lifecycleCandidates) {
       expect(getCapability(id)).toMatchObject({
         state: "unverified",

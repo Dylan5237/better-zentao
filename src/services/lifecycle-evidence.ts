@@ -7,6 +7,7 @@ import type {
   StoryDetailV2,
 } from "../core/dto/story.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
+import { BztError } from "../core/errors.ts";
 import type { OperationTargetSnapshot } from "./ports/operation-gateway.ts";
 
 const digest = (fields: unknown[]) =>
@@ -116,6 +117,113 @@ export function matchingNewAction(
         (action !== "reviewed" || entry.reviewResult === fields.result?.value),
     ).length === 1
   );
+}
+
+export function matchesStoryReviewSubmission(
+  detail: StoryDetailV2,
+  {
+    step,
+    actionId,
+    attemptedAt,
+  }: {
+    step: OperationStep;
+    actionId?: number;
+    attemptedAt?: number;
+  },
+  account: string,
+): boolean {
+  const prior = step.fields.priorActionId?.value;
+  if (
+    step.fields.expectedStatus?.value !== "reviewing" ||
+    detail.story.status !== "reviewing" ||
+    typeof prior !== "number"
+  )
+    return false;
+  const since =
+    attemptedAt === undefined
+      ? undefined
+      : Math.floor(attemptedAt / 1000) * 1000 - 60_000;
+  return (
+    detail.actions.filter(
+      (entry) =>
+        entry.id > prior &&
+        entry.actor === account &&
+        entry.reviewResult === undefined &&
+        (actionId === undefined
+          ? since !== undefined && entry.date !== null && entry.date >= since
+          : entry.id === actionId) &&
+        entry.history?.some(
+          ({ field, old, new: next }) =>
+            field === "status" && old === "draft" && next === "reviewing",
+        ),
+    ).length === 1
+  );
+}
+
+type RelationDetail = StoryDetailV2 | RequirementDetail;
+
+function relationKeys({ story, relations }: RelationDetail) {
+  if (story.linkStories === undefined || story.linkRequirements === undefined)
+    return undefined;
+  const keys = new Set([
+    ...story.linkStories.map((id) => `story:${id}`),
+    ...story.linkRequirements.map((id) => `requirement:${id}`),
+  ]);
+  for (const { id, type } of relations)
+    if (type !== undefined) keys.add(`${type}:${id}`);
+  // Untyped view references can duplicate typed link fields. Keep unknown edges
+  // so a malformed or incomplete read cannot silently confirm removal.
+  for (const { id, type } of relations)
+    if (
+      type === undefined &&
+      !keys.has(`story:${id}`) &&
+      !keys.has(`requirement:${id}`) &&
+      !keys.has(`epic:${id}`)
+    )
+      keys.add(`unknown:${id}`);
+  return [...keys].sort();
+}
+
+export function storyUnlinkEvidence(
+  source: RelationDetail,
+  target: RelationDetail,
+) {
+  const from = relationKeys(source);
+  const to = relationKeys(target);
+  if (from === undefined || to === undefined) return undefined;
+  const edge = `story:${target.story.id}`;
+  const reverse = `${source.story.type}:${source.story.id}`;
+  const identity = [
+    source.story.type,
+    source.story.id,
+    target.story.id,
+    source.story.product,
+  ];
+  return {
+    linked: from.includes(edge) && to.includes(reverse),
+    before: digest([...identity, from, to]),
+    after: digest([
+      ...identity,
+      from.filter((key) => key !== edge),
+      to.filter((key) => key !== reverse),
+    ]),
+  };
+}
+
+export function assertStoryUnlinkUnchanged(
+  source: RelationDetail,
+  target: RelationDetail,
+  { fields }: OperationStep,
+): void {
+  const evidence = storyUnlinkEvidence(source, target);
+  if (
+    !evidence?.linked ||
+    evidence.before !== fields.priorRelations?.value ||
+    evidence.after !== fields.expectedRelations?.value
+  )
+    throw new BztError("RULE_VIOLATION", "需求关联已变化，请重新预检。", {
+      phase: "pre_send",
+    });
 }
 
 export function storyCandidateMatches(

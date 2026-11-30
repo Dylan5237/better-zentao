@@ -27,6 +27,11 @@ const spec = z
   .strict()
   .refine((patch) => Object.values(patch).some((value) => value !== undefined));
 
+const storyRelation = z
+  .object({ ...target, kind: z.enum(["story", "requirement"]), targetId: id })
+  .strict()
+  .refine(({ storyId, targetId }) => storyId !== targetId);
+
 export const storyLifecycleContracts = {
   story_edit: edit
     .extend(target)
@@ -51,6 +56,7 @@ export const storyLifecycleContracts = {
         patch.spec !== undefined ||
         patch.verify !== undefined,
     ),
+  story_submit_review: z.strictObject(target),
   story_review: z
     .object({
       ...target,
@@ -62,9 +68,7 @@ export const storyLifecycleContracts = {
     .object({ ...target, action: z.enum(["activate", "reopen"]) })
     .strict(),
   story_comment: z.object({ ...target, comment }).strict(),
-  story_link: z
-    .object({ ...target, kind: z.enum(["story", "requirement"]), targetId: id })
-    .strict()
-    .refine(({ storyId, targetId }) => storyId !== targetId),
+  story_link: storyRelation,
+  story_unlink: storyRelation,
   story_history: z.object(target).strict(),
 };

@@ -35,9 +35,11 @@
 | **B1-C DS 批量提需** | `import_stories` | `story.create` + `story.edit(plan)` | **verified** | W2 | DS 仅允许 `source.kind === "table"`（集中端全面禁止 `file` 读服务器本地文件）；逐行执行与 `create_story` 等价的职责字段授权，不继承 DM 管理权限。 |
 | **2A 常规字段编辑** | `story_edit` | `story.edit` / `story.edit.fields` | `plan/keywords` **verified**；其他字段 `unverified` | W2 | 仅修改 `plan`/`version` 走已验证 `story.edit`；修改 `title`/`pri`/`module`/`category` 走 `story.edit.fields` 门禁，禁止修改 `spec` 或任意 `status`。 |
 | **2A 正式正文变更** | `story_change` | `story.change` | `unverified` | W2 | 纯领域 `updateStoryHtmlSpec` 局部更新 `background/scope/notInScope/designRef` 且 100% 保留 `[bzt:v1 ...]` 页脚微标签；需经 `#29` 实测 `v2/story/change` 与版本递增回读。 |
+| **2A 草稿送审** | `story_submit_review` | `story.submitReview` | `unverified` | W2 | 仅设计主管在受管范围发起，从草稿进入评审是离线候选。预览仅接收需求编号，审核流程、人员要求和动作历史须在 #29 核定。 |
 | **2A 需求审核** | `story_review` | `story.review` | `unverified` | W2 | 审核结论（`pass/revert/clarify/reject`）与意见为事实性字段，**严禁 AI 编造或代确认**；仅允许合法状态（`draft/reviewing/changing`）与有权角色执行。 |
 | **2A 状态流转** | `story_transition` | `story.activate` / `story.reopen` | `activate` **verified**；`reopen` `unverified` | W2 | 草稿激活走已验证 `story.activate`；关闭后重开走 `story.reopen` 门禁；严格按状态机校验合法前置状态。 |
 | **2A 需求关联** | `story_link` | `story.linkStory` / `requirement.linkStory` | SR↔SR **verified**；UR↔SR `unverified` | W2 | SR↔SR 走已验证双向回读；UR↔SR 保持能力门禁直至确认专用测试 UR 并完成 `#29` 实测。 |
+| **2A 解除需求关联** | `story_unlink` | `story.unlinkStory` / `requirement.unlinkStory` | `unverified` | W2 | 人工只选择同产品两端均有权限且已存在的具体边。派发前复核两端，回读双方边均消失、其余边均保留。 |
 | **2B 任务详情** | `get_task_detail` | 只读（`GET v1/tasks/{id}`） | **verified** | W0 | 返回任务详情、父子关系/L4 子任务、预估/已耗/剩余工时及不可信动作历史。 |
 | **2B 任务编辑/改派** | `task_edit` / `task_assign` | `task.edit` / `task.assign` | `unverified` | W2 | 强制 N08 单负责人、日期合法顺序、禁止在编辑中写入 `consumed/realStarted/finishedDate`；`reschedule_story(moveTasks=true)` 在 `task.edit` 未验时保持 `MANUAL_TASK_RESCHEDULE` 提示。 |
 | **2B 任务状态流转** | `task_transition` | `task.start` / `pause` / `restart` / `cancel` / `activate` / `close` / `finish` | `close` **verified**；`finish` **disabled**；其余 `unverified` | W2 / W3(`finish`) | 纯领域状态机校验合法迁移；`task.finish` 保持常规 `disabled`（ADR-30）；关闭只关不删。 |
@@ -81,4 +83,5 @@
 - **跳项与人工边界**：
   - `release.read`：`#29` 发布列表实测为空，非空结构保持 `unverified`。
   - `requirement.linkStory`：项目所有者已确认产品 #29 的专用测试 UR。探查只关联这条指定 UR 和本轮新建的 SR，记录双方原关系，解除本轮新增关系后再从双方回读。实际结果以本次探查回执为准。
+  - 草稿送审及 SR↔SR 解除需要先取得原生请求与脱敏回读证据。UR↔SR 解除目前只有专用清理候选，仍需核定生产配方及观察原有关系是否保留。
   - 人工完成（`task.finish`）、人工工时（`task.recordEffort`）与审核结论（`story.review`）：涉及真实操作者事实输入与确认，严禁 Agent 代填或代确认；无本人输入时跳过并如实列为剩余边界，常规 `task.finish` 禁用策略不自动解除。

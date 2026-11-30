@@ -3,6 +3,7 @@ import { createZentaoReadClient } from "../../src/api/client.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { buildStoryHtmlSpec } from "../../src/domain/story-html-spec.ts";
 import { createInMemoryOperationStore } from "../../src/services/ports/operation-store.ts";
+import { writeStoryRoleEvidence } from "../../src/services/portal-story-scope.ts";
 import {
   createMemoryBusinessProvider,
   type MemoryProviderSeed,
@@ -265,10 +266,17 @@ export function lifecycleHarness(
     instanceHash: provider.instanceHash,
     clock,
   });
+  for (const id of [31, 32])
+    writeStoryRoleEvidence(
+      store.cache,
+      { id, product: 42 },
+      { maintainer: "design" },
+      now,
+    );
   return {
     provider,
     store,
-    config,
+    config: structuredClone(config),
     clock,
     advance: () => {
       now += 4_000;

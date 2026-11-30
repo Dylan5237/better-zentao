@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OperationExecutor } from "../../src/services/operation.ts";
 import { StoryLifecycleService } from "../../src/services/story-lifecycle.ts";
+import { createInMemoryOperationStore } from "../../src/services/ports/operation-store.ts";
+import {
+  readStoryRoleEvidence,
+  writeStoryRoleEvidence,
+} from "../../src/services/portal-story-scope.ts";
 import { lifecycleHarness, spec } from "./lifecycle-harness.ts";
 
 const error = (code: string) => expect.objectContaining({ code });
@@ -288,4 +293,172 @@ it("B-03 历史缺执行任务证据时明确部分完成，不将原生 active 
     completeness: "partial",
     gaps: [{ source: "tasks:7" }],
   });
+});
+
+it.each(["memory", "zentao"] as const)(
+  "B-02 正文和跟踪缓存不能授予本人维护权限（%s）",
+  async (backend) => {
+    const h = lifecycleHarness(backend, "design");
+    h.store.cache.delete("story-role-evidence-v1:31");
+    h.store.storyRoles.upsert({
+      storyId: 31,
+      maintainer: "design",
+      receiver: "lead",
+      updatedAt: h.clock(),
+    });
+    const service = new StoryLifecycleService({
+      ...h,
+      role: "DS",
+      channel: "gui",
+    });
+    await expect(service.getHistory({ storyId: 31 })).rejects.toMatchObject(
+      error("PERMISSION_DENIED"),
+    );
+    await expect(
+      service.comment({ storyId: 31, comment: "无授权" }),
+    ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+    expect(h.writes()).toBe(0);
+  },
+);
+
+it("B-02 预览后接收人失去研发职责时不激活也不指派", async () => {
+  const h = lifecycleHarness("memory", "design");
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  const { opId } = await service.transition({
+    storyId: 31,
+    action: "activate",
+  });
+  h.config.roles.RM = [];
+  h.advance();
+  await expect(
+    service.confirm({ opId, previewAck: true }),
+  ).rejects.toMatchObject(error("MISSING_REQUIRED"));
+  expect(h.writes()).toBe(0);
+  expect((await h.provider.getStoryDetail(31)).status).toBe("draft");
+});
+
+it("B-02 保留受管设计组授权但不继承其他模块的管理权", async () => {
+  const h = lifecycleHarness("memory", "manager");
+  h.config.teams.design = {
+    name: "设计",
+    lead: "manager",
+    members: ["design"],
+  };
+  h.config.modules["42:2"]!.designLead = "design";
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DM",
+    channel: "gui",
+  });
+  const { opId } = await service.comment({ storyId: 31, comment: "请核对" });
+  h.config.modules["42:2"]!.designLead = "other";
+  h.advance();
+  await expect(
+    service.confirm({ opId, previewAck: true }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(0);
+});
+
+it("B-02 详情给出真实字段，可选计划按当前对象授权，读取不落操作记录", async () => {
+  const h = lifecycleHarness("memory", "pm");
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "PM",
+    channel: "gui",
+  });
+  await expect(service.inspect({ storyId: 31 })).resolves.toMatchObject({
+    id: 31,
+    title: "查询",
+    spec,
+    nativeStatus: "draft",
+    actions: expect.arrayContaining([
+      { action: "edit", enabled: true, fields: ["plan", "version"] },
+      expect.objectContaining({ action: "change", enabled: false }),
+    ]),
+    untrusted: true,
+  });
+  await expect(
+    service.candidates({ storyId: 31, kind: "plan" }),
+  ).resolves.toMatchObject({
+    ok: true,
+    kind: "plan",
+    completeness: "complete",
+    items: [expect.objectContaining({ id: 22 })],
+  });
+  await expect(
+    service.candidates({ storyId: 31, kind: "module" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(
+    h.store.operations.listRecent("pm", h.provider.instanceHash, 10),
+  ).toEqual([]);
+  expect(h.writes()).toBe(0);
+});
+
+it("B-02 内存操作库仅在本账号与实例保留已确认角色证据", () => {
+  const location = { account: "design", instanceHash: "fixture-a" };
+  const clock = () => 1_000;
+  const owner = createInMemoryOperationStore({ ...location, clock });
+  const otherAccount = createInMemoryOperationStore({
+    ...location,
+    account: "other",
+    clock,
+  });
+  const otherInstance = createInMemoryOperationStore({
+    ...location,
+    instanceHash: "fixture-b",
+    clock,
+  });
+  const story = { id: 31, product: 42 };
+  writeStoryRoleEvidence(owner.cache, story, { maintainer: "design" }, clock());
+  expect(readStoryRoleEvidence(owner.cache, story)).toMatchObject({
+    maintainer: "design",
+  });
+  expect(
+    readStoryRoleEvidence(owner.cache, { ...story, product: 43 }),
+  ).toBeUndefined();
+  expect(readStoryRoleEvidence(otherAccount.cache, story)).toBeUndefined();
+  expect(readStoryRoleEvidence(otherInstance.cache, story)).toBeUndefined();
+  expect(owner.cache.delete("story-role-evidence-v1:31")).toBe(true);
+  expect(readStoryRoleEvidence(owner.cache, story)).toBeUndefined();
+});
+
+it("B-02 预览使用可信接收人，确认不沿用已变化的合法候选", async () => {
+  const h = lifecycleHarness("memory", "design", {
+    stories: [
+      {
+        id: 31,
+        product: 42,
+        module: 2,
+        title: "查询",
+        status: "draft",
+        spec: spec.replace("receiver=lead", "receiver=other"),
+      },
+    ],
+  });
+  h.config.roles.RM = ["lead", "other"];
+  const service = new StoryLifecycleService({
+    ...h,
+    role: "DS",
+    channel: "gui",
+  });
+  const { opId, preview } = await service.transition({
+    storyId: 31,
+    action: "activate",
+  });
+  expect(preview.steps[1]?.fields.assignedTo).toMatchObject({ value: "lead" });
+  writeStoryRoleEvidence(
+    h.store.cache,
+    { id: 31, product: 42 },
+    { receiver: "other" },
+    h.clock() + 1,
+  );
+  h.advance();
+  await expect(
+    service.confirm({ opId, previewAck: true }),
+  ).rejects.toMatchObject(error("PLAN_STALE"));
+  expect(h.writes()).toBe(0);
 });

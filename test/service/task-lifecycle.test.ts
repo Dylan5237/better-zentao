@@ -227,3 +227,110 @@ it("B-02 RM 仅可把本团队任务指派给目录和执行团队交集中的�
   ).resolves.toMatchObject({ status: "confirmed" });
   expect((await h.provider.getTaskDetail(11)).assignedTo).toBe("lead");
 });
+
+it("B-02 QA_LEAD 映射为 QA，仅能维护本人原生测试任务", async () => {
+  const h = lifecycleHarness("memory", "dev", {
+    tasks: [
+      { ...parent, id: 11, type: "test", name: "测试任务" },
+      {
+        ...parent,
+        id: 12,
+        type: "devel",
+        name: "【测试】开发任务",
+        desc: "<!-- bzt:stage=test -->",
+      },
+      { ...parent, id: 13, type: "test", assignedTo: "other" },
+    ],
+    capabilities: [{ id: "task.edit", state: "verified" }],
+  });
+  h.config.roles.QA_LEAD = ["dev"];
+  const service = new TaskLifecycleService({
+    ...h,
+    role: "QA",
+    channel: "gui",
+  });
+  await expect(service.getTaskDetail({ taskId: 11 })).resolves.toMatchObject({
+    id: 11,
+  });
+  const { opId } = await service.edit({ taskId: 11, deadline: "2026-11-29" });
+  await expect(
+    service.edit({ taskId: 12, deadline: "2026-11-29" }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  await expect(service.getTaskDetail({ taskId: 13 })).rejects.toMatchObject(
+    error("PERMISSION_DENIED"),
+  );
+  h.advance();
+  await expect(
+    service.confirm({ opId, previewAck: true }),
+  ).resolves.toMatchObject({ status: "confirmed" });
+  expect(h.writes()).toBe(1);
+});
+
+it("B-02 缺失真实执行归属的任务不进入生命周期详情或预检", async () => {
+  const h = lifecycleHarness("memory", "dev", {
+    tasks: [{ ...parent, execution: 8 }],
+    capabilities: [{ id: "task.edit", state: "verified" }],
+  });
+  const service = new TaskLifecycleService({
+    ...h,
+    role: "RD",
+    channel: "gui",
+  });
+  await expect(service.getTaskDetail({ taskId: 11 })).rejects.toMatchObject(
+    error("NOT_FOUND"),
+  );
+  await expect(
+    service.edit({ taskId: 11, deadline: "2026-11-29" }),
+  ).rejects.toMatchObject(error("NOT_FOUND"));
+  expect(h.writes()).toBe(0);
+});
+
+it("B-02 人员候选按既有团队范围筛选，确认复核候选与对象", async () => {
+  const h = lifecycleHarness("memory", "lead", {
+    tasks: [parent],
+    capabilities: [{ id: "task.assign", state: "verified" }],
+  });
+  h.config.teams.dev?.members.splice(1, 1);
+  const service = new TaskLifecycleService({
+    ...h,
+    role: "RM",
+    channel: "gui",
+  });
+  const executionTeam = vi.spyOn(h.provider, "getExecutionTeam");
+  await expect(service.inspect({ taskId: 11 })).resolves.toMatchObject({
+    id: 11,
+    actions: expect.arrayContaining([
+      expect.objectContaining({
+        action: "assign",
+        enabled: true,
+        fields: ["assignedTo"],
+      }),
+    ]),
+  });
+  expect(executionTeam).toHaveBeenCalledTimes(1);
+  await expect(
+    service.candidates({ taskId: 11, kind: "person", query: "other" }),
+  ).resolves.toMatchObject({
+    ok: true,
+    completeness: "complete",
+    items: [],
+  });
+  await expect(
+    service.candidates({ taskId: 11, kind: "person", query: "同事2" }),
+  ).resolves.toMatchObject({
+    ok: true,
+    completeness: "complete",
+    items: [expect.objectContaining({ account: "lead" })],
+  });
+  expect(
+    h.store.operations.listRecent("lead", h.provider.instanceHash, 10),
+  ).toEqual([]);
+  const { opId } = await service.assign({ taskId: 11, assignedTo: "lead" });
+  const team = h.config.teams.dev!;
+  team.lead = "other";
+  h.advance();
+  await expect(
+    service.confirm({ opId, previewAck: true }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(0);
+});

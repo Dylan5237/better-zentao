@@ -1,5 +1,7 @@
+import { z } from "zod";
 import { storyLifecycleContracts as contract } from "../contracts/lifecycle/story-lifecycle.ts";
 import type { OperationPlan, OperationStep } from "../contracts/operation.ts";
+import { calendarMonth, formatLocalDate } from "../core/calendar.ts";
 import { walkProductPlans } from "../core/dto/plan.ts";
 import type { RequirementDetail, StoryDetailV2 } from "../core/dto/story.ts";
 import { BztError } from "../core/errors.ts";
@@ -7,35 +9,64 @@ import type { Task } from "../core/dto/task.ts";
 import { DirectoryService } from "./directory.ts";
 import { summarizeStages } from "../domain/stage.ts";
 import { designProgress, featureProgress } from "../domain/progress.ts";
-import { resolveStoryRoles } from "../domain/roles.ts";
 import {
   updateStoryHtmlSpec,
   requireStoryScope,
 } from "../domain/story-html-spec.ts";
 import {
-  assertStoryAccess,
   assertStoryEditable,
   storyLifecycleState,
   storyReviewStatus,
+  storySubmitReviewStatus,
   storyTransition,
   updateStoryVersion,
   type StoryLifecycleAction,
+  type StoryTransition,
 } from "../domain/story-lifecycle.ts";
 import {
   latestId,
   lifecycleHistory,
   storyRevision,
+  storyUnlinkEvidence,
 } from "./lifecycle-evidence.ts";
 import {
   LifecycleSession,
+  lifecycleCandidateFilters,
+  lifecycleCandidates,
   lifecycleField,
   lifecycleFields,
   parseLifecycle,
   plainLifecycleText,
   type LifecycleOptions,
 } from "./lifecycle-session.ts";
+import {
+  managesStoryModule,
+  portalStoryRoles,
+  readStoryRoleEvidence,
+  roleChangeInScope,
+} from "./portal-story-scope.ts";
 
 type Story = StoryDetailV2["story"] | RequirementDetail["story"];
+type StoryScope = Pick<
+  Story,
+  "id" | "product" | "module" | "openedBy" | "assignedTo" | "feedbackBy"
+> &
+  Partial<Pick<Story, "tasks">>;
+type StoryAction =
+  | Exclude<StoryLifecycleAction, "transition">
+  | StoryTransition
+  | "submitReview"
+  | "unlink";
+
+const storyCandidateRequest = z.strictObject({
+  storyId: z.int().positive(),
+  kind: z.enum(["plan", "module", "story", "requirement"]),
+  ...lifecycleCandidateFilters,
+  module: z.int().positive().optional(),
+  month: calendarMonth.optional(),
+});
+
+const planningFields = ["plan", "version"] as const;
 
 export class StoryLifecycleService extends LifecycleSession {
   constructor(options: LifecycleOptions) {
@@ -44,56 +75,131 @@ export class StoryLifecycleService extends LifecycleSession {
 
   private async story(id: number) {
     const detail = await this.provider.getStoryDetailV2(id);
-    if (detail.story.id !== id || detail.story.deleted)
+    if (
+      detail.story.id !== id ||
+      detail.story.type !== "story" ||
+      detail.story.deleted
+    )
       throw new BztError("NOT_FOUND", "未找到该研发需求。");
     return detail;
   }
 
-  private lead(story: Story, module = story.module) {
-    return (
-      this.config.modules[`${story.product}:${module}`]?.designLead ??
-      this.config.moduleDefaults[story.product]?.designLead
+  private actor() {
+    return { role: this.role, account: this.account };
+  }
+
+  private trustedRoles(story: StoryScope) {
+    return portalStoryRoles(
+      this.config,
+      story,
+      readStoryRoleEvidence(this.options.store.cache, story),
     );
   }
 
-  private async access(
-    story: Story,
-    action: StoryLifecycleAction,
-    module = story.module,
-  ) {
-    const lead = this.lead(story, module);
-    const feedback =
-      this.options.role === "FB" && story.openedBy !== this.account;
-    const directory = feedback ? await this.provider.listUsers() : undefined;
-    let stored;
-    try {
-      stored = this.options.store.storyRoles.get(story.id);
-    } catch (error) {
-      if (!(error instanceof BztError) || error.code !== "NOT_FOUND")
+  private raised(story: StoryScope) {
+    if (story.openedBy === this.account || story.feedbackBy === this.account)
+      return true;
+    const { sourceLinks, intake } = this.options.store;
+    return sourceLinks.listTo("story", String(story.id)).some((link) => {
+      if (link.fromType !== "intake" || link.relation !== "source")
+        return false;
+      try {
+        return intake.get(link.fromId).feedbackByAccount === this.account;
+      } catch (error) {
+        if (error instanceof BztError && error.code === "NOT_FOUND")
+          return false;
         throw error;
+      }
+    });
+  }
+
+  private access(story: StoryScope, action: StoryAction) {
+    const role = this.role;
+    if (this.productAllowed(story.product)) {
+      const roles = this.trustedRoles(story);
+      if (role === "DM" && managesStoryModule(this.config, this.actor(), story))
+        return;
+      if (
+        role === "DS" &&
+        roles.maintainer === this.account &&
+        action !== "review" &&
+        action !== "reopen" &&
+        action !== "submitReview"
+      )
+        return;
+      if (
+        role === "PM" &&
+        ["read", "planning", "edit", "review", "reopen", "comment"].includes(
+          action,
+        )
+      )
+        return;
+      if (
+        role === "RM" &&
+        managesStoryModule(this.config, this.actor(), story) &&
+        ["read", "planning", "edit", "comment"].includes(action)
+      )
+        return;
+      if (action === "read" || action === "comment") {
+        if (role === "FB" && this.raised(story)) return;
+        if (
+          (role === "PJ" || role === "RD" || role === "QA") &&
+          (story.openedBy === this.account ||
+            story.assignedTo === this.account ||
+            roles.receiver === this.account ||
+            story.tasks?.some(({ assignedTo }) => assignedTo === this.account))
+        )
+          return;
+      }
     }
-    const roles = resolveStoryRoles({
-      story,
-      ...(stored === undefined ? {} : { stored }),
-      module: {
-        maintainer: lead,
-        devLead:
-          this.config.modules[`${story.product}:${story.module}`]?.devLead ??
-          this.config.moduleDefaults[story.product]?.devLead,
-      },
-      ...(directory?.truncated === false ? { directory: directory.items } : {}),
-    });
-    assertStoryAccess(this.options.role, action, {
-      account: this.account,
-      designLead: lead,
-      maintainer: roles.maintainer,
-      proposer: roles.proposer,
-      feedback: roles.feedback.matches.some(
-        (match) => "account" in match && match.account === this.account,
-      ),
-      productAllowed: this.productAllowed(story.product),
-    });
-    return roles;
+    throw new BztError("PERMISSION_DENIED", "当前职责无权对该需求执行此操作。");
+  }
+
+  private regularFields() {
+    if (this.role === "PM") return ["pri"];
+    if (this.role === "DS") return ["title", "pri"];
+    return ["title", "pri", "module"];
+  }
+
+  private assertRegularFields(fields: readonly string[]) {
+    if (fields.some((field) => !this.regularFields().includes(field)))
+      throw new BztError("PERMISSION_DENIED", "当前职责无权修改该需求字段。");
+  }
+
+  private async receiver(story: StoryScope): Promise<string> {
+    const { receiver } = this.trustedRoles(story);
+    const module = this.config.modules[`${story.product}:${story.module ?? 0}`];
+    const lead =
+      module?.devLead ?? this.config.moduleDefaults[story.product]?.devLead;
+    if (
+      !receiver ||
+      !this.config.roles.RM?.includes(receiver) ||
+      ((lead !== undefined || module?.team !== undefined) &&
+        !roleChangeInScope(
+          this.config,
+          { role: "RM", account: lead ?? receiver },
+          story,
+          "receiver",
+          receiver,
+        ))
+    )
+      throw new BztError(
+        "MISSING_REQUIRED",
+        "需要明确有效的研发接收人才能激活移交。",
+      );
+
+    const directory = await this.provider.listUsers();
+    if (
+      directory.truncated ||
+      !directory.items.some(
+        ({ account, deleted }) => !deleted && account === receiver,
+      )
+    )
+      throw new BztError(
+        "MISSING_REQUIRED",
+        "需要明确有效的研发接收人才能激活移交。",
+      );
+    return receiver;
   }
 
   private plan(
@@ -133,13 +239,33 @@ export class StoryLifecycleService extends LifecycleSession {
   private async validateModule(story: Story, module: number) {
     if (
       !(await this.provider.listProductModules(story.product)).some(
-        ({ id }) => id === module,
+        ({ id, productId }) => id === module && productId === story.product,
       )
     )
       throw new BztError("NOT_FOUND", "目标模块不属于该产品。");
-    if (this.options.role === "DM") await this.access(story, "edit", module);
-    if (this.options.role === "DS" && module !== story.module)
-      throw new BztError("PERMISSION_DENIED", "状态维护人不可跨模块调整归属。");
+    this.access({ ...story, module }, "edit");
+  }
+
+  private directory() {
+    return new DirectoryService({
+      provider: this.provider,
+      config: this.config,
+      clock: this.options.clock,
+    });
+  }
+
+  private async planCatalog(
+    story: Story,
+    module: number | null | undefined,
+    month: string,
+  ) {
+    const modules = await this.provider.listProductModules(story.product);
+    const path = modules.find(
+      ({ id, productId }) => id === module && productId === story.product,
+    )?.name;
+    if (!path)
+      throw new BztError("NOT_FOUND", "未确认需求模块下有效的 L3 计划。");
+    return this.directory().catalogPlans(story.product, path, month);
   }
 
   private async validatePlan(
@@ -147,26 +273,24 @@ export class StoryLifecycleService extends LifecycleSession {
     plan: number,
     module = story.module,
   ) {
-    const modules = await this.provider.listProductModules(story.product);
-    const path = modules.find(({ id }) => id === module)?.name;
     const list = await this.provider.listProductPlans(story.product);
     const selected = [...walkProductPlans(list.items)].find(
       (row) => row.id === plan,
     );
-    if (!path || !selected?.begin || !selected.end || list.truncated)
+    if (!selected?.begin || !selected.end || list.truncated)
       throw new BztError("NOT_FOUND", "未确认需求模块下有效的 L3 计划。");
-    const directory = new DirectoryService({
-      provider: this.provider,
-      config: this.config,
-      clock: this.options.clock,
-    });
-    const allowed = await directory.catalogPlans(
-      story.product,
-      path,
+    const allowed = await this.planCatalog(
+      story,
+      module,
       selected.begin.slice(0, 7),
     );
     if (allowed.truncated || !allowed.items.some(({ id }) => id === plan))
       throw new BztError("NOT_FOUND", "未确认需求模块下有效的 L3 计划。");
+  }
+
+  private assertHumanReview() {
+    if (this.options.channel === "ai" || this.options.channel === "mcp")
+      throw new BztError("PERMISSION_DENIED", "审核结论须由用户本人录入。");
   }
 
   async edit(raw: unknown) {
@@ -181,7 +305,12 @@ export class StoryLifecycleService extends LifecycleSession {
       ...(plan !== undefined || version !== undefined ? ["story.edit"] : []),
     );
     const { story } = await this.story(storyId);
-    await this.access(story, changesRegular ? "edit" : "planning");
+    if (changesRegular) {
+      this.access(story, "edit");
+      this.assertRegularFields(Object.keys(fields));
+    }
+    if (plan !== undefined || version !== undefined)
+      this.access(story, "planning");
     assertStoryEditable(story.status);
     if (regular.module !== undefined)
       await this.validateModule(story, regular.module);
@@ -220,7 +349,7 @@ export class StoryLifecycleService extends LifecycleSession {
     );
     const executor = await this.forWrite("story.change");
     const { story } = await this.story(storyId);
-    await this.access(story, "change");
+    this.access(story, "change");
     assertStoryEditable(story.status, true);
     // Formal change candidates may require the full form, not a lossy partial PUT.
     const body =
@@ -245,16 +374,39 @@ export class StoryLifecycleService extends LifecycleSession {
     );
   }
 
+  private assertHumanWorkflow() {
+    if (this.options.channel === "ai" || this.options.channel === "mcp")
+      throw new BztError("PERMISSION_DENIED", "此需求操作须由用户本人发起。");
+  }
+
+  async submitReview(raw: unknown) {
+    const { storyId } = parseLifecycle(contract.story_submit_review, raw);
+    this.assertHumanWorkflow();
+    const executor = await this.forWrite("story.submitReview");
+    const { story, actions } = await this.story(storyId);
+    this.access(story, "submitReview");
+    return executor.prepare(
+      this.plan("story_submit_review", "提交草稿需求审核。", story, [
+        this.step(story, "story.submitReview", {
+          expectedStatus: lifecycleField(
+            storySubmitReviewStatus(story.status),
+            "derived",
+          ),
+          priorActionId: lifecycleField(latestId(actions), "derived"),
+        }),
+      ]),
+    );
+  }
+
   async review(raw: unknown) {
     const { storyId, result, comment } = parseLifecycle(
       contract.story_review,
       raw,
     );
-    if (this.options.channel === "ai" || this.options.channel === "mcp")
-      throw new BztError("PERMISSION_DENIED", "审核结论须由用户本人录入。");
+    this.assertHumanReview();
     const executor = await this.forWrite("story.review");
     const { story, actions } = await this.story(storyId);
-    await this.access(story, "review");
+    this.access(story, "review");
     const fields = lifecycleFields({
       result,
       comment: plainLifecycleText(comment),
@@ -280,7 +432,7 @@ export class StoryLifecycleService extends LifecycleSession {
       ...(action === "activate" ? ["story.assign"] : []),
     );
     const { story } = await this.story(storyId);
-    const roles = await this.access(story, "transition");
+    this.access(story, action);
     const status = storyTransition(story.status, action);
     const steps = [
       this.step(
@@ -291,27 +443,17 @@ export class StoryLifecycleService extends LifecycleSession {
           : {},
       ),
     ];
+    const affects: string[] = [];
     if (action === "activate") {
       requireStoryScope(story.spec ?? "");
-      const directory = await this.provider.listUsers();
-      if (
-        !roles.receiver ||
-        directory.truncated ||
-        !directory.items.some(
-          ({ account, deleted }) => !deleted && account === roles.receiver,
-        ) ||
-        !this.config.roles.RM?.includes(roles.receiver)
-      )
-        throw new BztError(
-          "MISSING_REQUIRED",
-          "需要明确有效的研发接收人才能激活移交。",
-        );
+      const receiver = await this.receiver(story);
       steps.push(
         this.step(story, "story.assign", {
-          assignedTo: lifecycleField(roles.receiver, "derived"),
+          assignedTo: lifecycleField(receiver, "derived"),
           notify: lifecycleField(true, "derived"),
         }),
       );
+      affects.push(receiver);
     }
     return executor.prepare(
       this.plan(
@@ -320,7 +462,7 @@ export class StoryLifecycleService extends LifecycleSession {
         story,
         steps,
         [],
-        action === "activate" && roles.receiver ? [roles.receiver] : [],
+        affects,
       ),
     );
   }
@@ -329,7 +471,7 @@ export class StoryLifecycleService extends LifecycleSession {
     const { storyId, comment } = parseLifecycle(contract.story_comment, raw);
     const executor = await this.forWrite("story.comment");
     const { story, actions } = await this.story(storyId);
-    await this.access(story, "comment");
+    this.access(story, "comment");
     return executor.prepare(
       this.plan("story_comment", "添加普通需求评论。", story, [
         this.step(story, "story.comment", {
@@ -349,14 +491,19 @@ export class StoryLifecycleService extends LifecycleSession {
       kind === "story" ? "story.linkStory" : "requirement.linkStory";
     const executor = await this.forWrite(capability);
     const { story } = await this.story(storyId);
-    await this.access(story, "link");
+    this.access(story, "link");
     const { story: peer } =
       kind === "story"
         ? await this.story(targetId)
         : await this.provider.getRequirementDetail(targetId);
-    if (peer.id !== targetId || peer.deleted || peer.product !== story.product)
+    if (
+      peer.id !== targetId ||
+      peer.type !== kind ||
+      peer.deleted ||
+      peer.product !== story.product
+    )
       throw new BztError("NOT_FOUND", "关联目标不在本产品范围内。");
-    await this.access(peer, "link");
+    this.access(peer, "link");
     const step =
       kind === "story"
         ? this.step(story, capability, { stories: lifecycleField([targetId]) })
@@ -385,11 +532,321 @@ export class StoryLifecycleService extends LifecycleSession {
     );
   }
 
+  async unlink(raw: unknown) {
+    const { storyId, kind, targetId } = parseLifecycle(
+      contract.story_unlink,
+      raw,
+    );
+    this.assertHumanWorkflow();
+    const capability =
+      kind === "story" ? "story.unlinkStory" : "requirement.unlinkStory";
+    const executor = await this.forWrite(capability);
+    const detail = await this.story(storyId);
+    const { story } = detail;
+    this.access(story, "unlink");
+    const peer =
+      kind === "story"
+        ? await this.story(targetId)
+        : await this.provider.getRequirementDetail(targetId);
+    if (
+      peer.story.id !== targetId ||
+      peer.story.type !== kind ||
+      peer.story.deleted ||
+      peer.story.product !== story.product
+    )
+      throw new BztError("NOT_FOUND", "关联目标不在本产品范围内。");
+    this.access(peer.story, "unlink");
+    const [source, target] = kind === "story" ? [detail, peer] : [peer, detail];
+    const evidence = storyUnlinkEvidence(source, target);
+    if (evidence === undefined)
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "未取得双方完整的需求关联证据。",
+      );
+    if (!evidence.linked)
+      throw new BztError(
+        "RULE_VIOLATION",
+        "只允许解除双方均存在的指定需求关联。",
+      );
+    const step = this.step(story, capability, {
+      linkedStoryId: lifecycleField(
+        target.story.id,
+        kind === "story" ? "user" : "derived",
+      ),
+      priorRelations: lifecycleField(evidence.before, "derived"),
+      expectedRelations: lifecycleField(evidence.after, "derived"),
+    });
+    return executor.prepare(
+      this.plan(
+        "story_unlink",
+        "解除指定的需求关联。",
+        story,
+        [
+          {
+            ...step,
+            id: source.story.id,
+            type: source.story.type,
+            cacheKeys: [
+              `story:${storyId}`,
+              `${kind}:${targetId}`,
+              `stories:${story.product}`,
+              ...(kind === "requirement"
+                ? [`requirements:${story.product}`]
+                : []),
+            ],
+          },
+        ],
+        [
+          {
+            id: peer.story.id,
+            type: kind,
+            product: peer.story.product,
+            revision: storyRevision(peer.story),
+          },
+        ],
+      ),
+    );
+  }
+
+  async inspect(raw: unknown) {
+    const { storyId } = parseLifecycle(contract.story_history, raw);
+    await this.authorize();
+    const detail = await this.story(storyId);
+    const { story } = detail;
+    this.access(story, "read");
+    const [history, actions] = await Promise.all([
+      this.history(detail),
+      this.availableActions(story, detail.relations),
+    ]);
+    return {
+      ...history,
+      id: story.id,
+      product: story.product,
+      title: story.title,
+      module: story.module ?? null,
+      plan: story.plan ?? [],
+      pri: story.pri ?? null,
+      spec: story.spec ?? "",
+      verify: story.verify ?? "",
+      actions,
+    };
+  }
+
+  private async availableActions(
+    story: Story,
+    relations: StoryDetailV2["relations"],
+  ) {
+    const check = this.capabilityChecker();
+    const [regular, planning] = await Promise.all([
+      this.availability(
+        { action: "edit", fields: this.regularFields() },
+        async () => {
+          this.access(story, "edit");
+          await check("story.edit.fields");
+          assertStoryEditable(story.status);
+        },
+      ),
+      this.availability(
+        { action: "edit", fields: planningFields },
+        async () => {
+          this.access(story, "planning");
+          await check("story.edit");
+          assertStoryEditable(story.status);
+        },
+      ),
+    ]);
+    const allowed = [regular, planning].flatMap((entry) =>
+      entry.enabled ? (entry.fields ?? []) : [],
+    );
+    const edit = allowed.length
+      ? { action: "edit", enabled: true as const, fields: allowed }
+      : { ...planning, fields: [] };
+
+    const actions = await Promise.all([
+      this.availability(
+        { action: "change", fields: ["title", "spec", "verify", "comment"] },
+        async () => {
+          this.access(story, "change");
+          await check("story.change");
+          assertStoryEditable(story.status, true);
+        },
+      ),
+      this.availability({ action: "review" }, async () => {
+        this.assertHumanReview();
+        this.access(story, "review");
+        await check("story.review");
+        storyReviewStatus(story.status, "pass");
+      }),
+      this.availability({ action: "submit-review" }, async () => {
+        this.assertHumanWorkflow();
+        this.access(story, "submitReview");
+        await check("story.submitReview");
+        storySubmitReviewStatus(story.status);
+      }),
+      this.availability(
+        { action: "comment", fields: ["comment"] },
+        async () => {
+          this.access(story, "comment");
+          await check("story.comment");
+        },
+      ),
+      ...(["activate", "reopen"] as const).map((transition) =>
+        this.availability({ action: "transition", transition }, async () => {
+          this.access(story, transition);
+          if (transition === "activate") {
+            await check("story.activate", "story.assign");
+            storyTransition(story.status, transition);
+            requireStoryScope(story.spec ?? "");
+            await this.receiver(story);
+          } else {
+            await check("story.reopen");
+            storyTransition(story.status, transition);
+          }
+        }),
+      ),
+      ...(["story", "requirement"] as const).flatMap((kind) => [
+        this.availability({ action: "link", kind }, async () => {
+          this.access(story, "link");
+          await check(
+            kind === "story" ? "story.linkStory" : "requirement.linkStory",
+          );
+        }),
+        this.availability({ action: "unlink", kind }, async () => {
+          this.assertHumanWorkflow();
+          this.access(story, "unlink");
+          await check(
+            kind === "story" ? "story.unlinkStory" : "requirement.unlinkStory",
+          );
+          const references =
+            kind === "story" ? story.linkStories : story.linkRequirements;
+          if (
+            !references?.length &&
+            !relations.some((relation) => relation.type === kind)
+          )
+            throw new BztError("RULE_VIOLATION", "暂无可解除的既有关联。");
+        }),
+      ]),
+    ]);
+    return [edit, ...actions];
+  }
+
+  async candidates(raw: unknown) {
+    const { storyId, kind, module, month, query, limit } = parseLifecycle(
+      storyCandidateRequest,
+      raw,
+    );
+    this.assertWritable();
+    await this.authorize();
+    const { story } = await this.story(storyId);
+    const check = this.capabilityChecker();
+    const needle = query.toLowerCase();
+    const matches = (id: number, label: string) =>
+      String(id) === needle || label.toLowerCase().includes(needle);
+
+    if (kind === "plan") {
+      this.access(story, "planning");
+      await check("story.edit");
+      assertStoryEditable(story.status);
+      if (module !== undefined && module !== story.module) {
+        this.assertRegularFields(["module"]);
+        await check("story.edit.fields");
+        await this.validateModule(story, module);
+      }
+      let requestedMonth = month;
+      if (requestedMonth === undefined && /^[1-9]\d*$/u.test(query)) {
+        const result = await this.provider.listProductPlans(story.product);
+        if (result.truncated) return lifecycleCandidates(kind, [], true, []);
+        requestedMonth = [...walkProductPlans(result.items)]
+          .find(({ id }) => String(id) === query)
+          ?.begin?.slice(0, 7);
+      }
+      const result = await this.planCatalog(
+        story,
+        module ?? story.module,
+        requestedMonth ??
+          formatLocalDate(this.options.clock(), this.config.timezone).slice(
+            0,
+            7,
+          ),
+      );
+      const items = result.items
+        .filter(({ id, title }) => matches(id, title))
+        .map(({ id, title }) => ({ id, title }));
+      return lifecycleCandidates(
+        kind,
+        items.slice(0, limit),
+        result.truncated || items.length > limit,
+        result.gaps,
+      );
+    }
+
+    if (kind === "module") {
+      this.access(story, "edit");
+      this.assertRegularFields(["module"]);
+      await check("story.edit.fields");
+      assertStoryEditable(story.status);
+      const result = await this.directory().catalogModules(story.product);
+      const items = result.items
+        .filter(
+          ({ id, path }) =>
+            matches(id, path) &&
+            this.inCandidateScope({ ...story, module: id }, "edit"),
+        )
+        .map(({ id, path }) => ({ id, path }));
+      return lifecycleCandidates(
+        kind,
+        items.slice(0, limit),
+        result.truncated || items.length > limit,
+        result.gaps,
+      );
+    }
+
+    this.access(story, "link");
+    await check(kind === "story" ? "story.linkStory" : "requirement.linkStory");
+    const result =
+      kind === "story"
+        ? await this.provider.listProductStories(story.product)
+        : await this.provider.listProductRequirements(story.product);
+    const items = result.items
+      .filter(
+        (peer) =>
+          peer.id !== story.id &&
+          peer.type === kind &&
+          !peer.deleted &&
+          peer.product === story.product &&
+          matches(peer.id, peer.title) &&
+          this.inCandidateScope(peer, "link"),
+      )
+      .map(({ id, title }) => ({ id, title }));
+    return lifecycleCandidates(
+      kind,
+      items.slice(0, limit),
+      result.truncated || items.length > limit,
+      [],
+    );
+  }
+
+  private inCandidateScope(story: StoryScope, action: StoryAction) {
+    try {
+      this.access(story, action);
+      return true;
+    } catch (error) {
+      if (error instanceof BztError && error.code === "PERMISSION_DENIED")
+        return false;
+      throw error;
+    }
+  }
+
   async getHistory(raw: unknown) {
     const { storyId } = parseLifecycle(contract.story_history, raw);
     await this.authorize();
-    const { story, actions, relations, bugs } = await this.story(storyId);
-    await this.access(story, "read");
+    const detail = await this.story(storyId);
+    this.access(detail.story, "read");
+    return this.history(detail);
+  }
+
+  private async history({ story, actions, relations, bugs }: StoryDetailV2) {
+    const storyId = story.id;
     const gaps: { source: string; reason: string }[] = [];
     const tasks = new Map<number, Task>();
     for (const { id } of story.executions) {
@@ -497,9 +954,9 @@ export class StoryLifecycleService extends LifecycleSession {
     return feature;
   }
 
-  protected override async recheckAccess(plan: OperationPlan) {
-    await this.authorize();
-    const actions: Record<string, StoryLifecycleAction> = {
+  override async recheckAccess(plan: OperationPlan) {
+    await this.authorizePlan(plan);
+    const actions: Record<string, StoryAction> = {
       story_edit: plan.steps.some(
         ({ action }) => action === "story.edit.fields",
       )
@@ -507,41 +964,62 @@ export class StoryLifecycleService extends LifecycleSession {
         : "planning",
       story_change: "change",
       story_review: "review",
-      story_transition: "transition",
+      story_submit_review: "submitReview",
+      story_unlink: "unlink",
+      story_transition: plan.steps.some(
+        ({ action }) => action === "story.activate",
+      )
+        ? "activate"
+        : "reopen",
       story_comment: "comment",
       story_link: "link",
     };
     const action = actions[plan.kind];
-    if (!action)
+    if (action === undefined)
       throw new BztError("PERMISSION_DENIED", "不支持此需求生命周期操作。");
+    if (action === "review") this.assertHumanReview();
+    if (action === "submitReview" || action === "unlink")
+      this.assertHumanWorkflow();
     for (const target of plan.lifecycleTargets ?? []) {
       const { story } =
         target.type === "requirement"
           ? await this.provider.getRequirementDetail(target.id)
           : await this.story(target.id);
-      const roles = await this.access(story, action);
-      for (const step of plan.steps) {
-        const module = step.fields.module?.value;
-        if (typeof module === "number")
-          await this.validateModule(story, module);
-        const targetPlan = step.fields.plan?.value;
-        if (typeof targetPlan === "number")
+      if (
+        story.id !== target.id ||
+        story.type !== target.type ||
+        story.product !== target.product ||
+        story.deleted
+      )
+        throw new BztError("PLAN_STALE", "需求归属已变化，请重新预检。");
+      this.access(story, action);
+
+      const regular = plan.steps.find(
+        (step) => step.action === "story.edit.fields",
+      );
+      const module = regular?.fields.module?.value;
+      if (regular) this.assertRegularFields(Object.keys(regular.fields));
+      if (typeof module === "number") await this.validateModule(story, module);
+      const planning = plan.steps.find((step) => step.action === "story.edit");
+      if (planning) {
+        this.access(story, "planning");
+        const planId = planning.fields.plan?.value;
+        if (typeof planId === "number")
           await this.validatePlan(
             story,
-            targetPlan,
-            plan.steps
-              .map(({ fields }) => fields.module?.value)
-              .find((module) => typeof module === "number") ?? story.module,
-          );
-        if (
-          step.action === "story.assign" &&
-          step.fields.assignedTo?.value !== roles.receiver
-        )
-          throw new BztError(
-            "PLAN_STALE",
-            "当前研发接收人已变化，请重新预检。",
+            planId,
+            typeof module === "number" ? module : story.module,
           );
       }
+
+      const assignment = plan.steps.find(
+        (step) => step.action === "story.assign",
+      );
+      if (
+        assignment &&
+        assignment.fields.assignedTo?.value !== (await this.receiver(story))
+      )
+        throw new BztError("PLAN_STALE", "当前研发接收人已变化，请重新预检。");
     }
   }
 }

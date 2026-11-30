@@ -153,7 +153,7 @@ export function createInMemoryOperationStore(
 ): OperationStateStore {
   const operations = new Map<string, OperationRecord>();
   const steps = new Map<string, OperationStepRecord[]>();
-  const cacheKeys = new Set<string>();
+  const permanentCache = new Map<string, string>();
   const history: string[] = [];
   const active = new Set<string>();
   const storyRoles = new Map<
@@ -297,10 +297,10 @@ export function createInMemoryOperationStore(
       },
     },
     cache: {
-      delete(key) {
-        const existed = cacheKeys.has(key);
-        cacheKeys.delete(key);
-        return existed;
+      delete: (key) => permanentCache.delete(key),
+      get: (key) => permanentCache.get(key),
+      setPermanent(key, value) {
+        permanentCache.set(key, value);
       },
     },
     storyRoles: {

@@ -14,15 +14,20 @@ import {
 } from "../../core/dto/story.ts";
 import type { Task } from "../../core/dto/task.ts";
 import type { Story, StoryDetail } from "../../core/dto/story.ts";
+import type { OperationStep } from "../../contracts/operation.ts";
+import { storySubmitReviewStatus } from "../../domain/story-lifecycle.ts";
 import type { OperationGateway } from "../ports/operation-gateway.ts";
 import type {
   BusinessProvider,
   PagedList,
 } from "../ports/business-provider.ts";
 import {
+  assertStoryUnlinkUnchanged,
+  matchesStoryReviewSubmission,
   matchingNewAction,
   storyCandidateMatches,
   storyRevision,
+  storyUnlinkEvidence,
   taskCandidateMatches,
   taskLifecycleSnapshot,
 } from "../lifecycle-evidence.ts";
@@ -79,6 +84,8 @@ export interface MemoryStorySeed {
   readonly pri?: number | null;
   readonly version?: number | null;
   readonly feedbackBy?: string | null;
+  readonly linkStories?: readonly number[];
+  readonly linkRequirements?: readonly number[];
 }
 
 export interface MemoryTaskSeed {
@@ -223,11 +230,17 @@ interface MemoryStory {
 }
 
 type MemoryTask = { -readonly [K in keyof MemoryTaskSeed]: MemoryTaskSeed[K] };
-type MemoryAction = Omit<MemoryStoryActionSeed, "storyId"> & { extra?: string };
+type MemoryAction = Omit<MemoryStoryActionSeed, "storyId"> & {
+  extra?: string;
+  history?: readonly { field: string; old: string; new: string }[];
+};
 const testCandidates = new Set([
   "story.edit.fields",
   "story.change",
   "story.review",
+  "story.submitReview",
+  "story.unlinkStory",
+  "requirement.unlinkStory",
   "story.reopen",
   "requirement.linkStory",
   "task.create.subtask",
@@ -414,8 +427,8 @@ export function createMemoryBusinessProvider(
       closedDate: story.closedDate ?? null,
       closedReason: story.closedReason ?? null,
       keywords: story.keywords ?? null,
-      linkStories: [],
-      linkRequirements: [],
+      linkStories: [...(story.linkStories ?? [])],
+      linkRequirements: [...(story.linkRequirements ?? [])],
       version: story.version ?? null,
       pri: story.pri ?? null,
       feedbackBy: story.feedbackBy ?? null,
@@ -496,6 +509,43 @@ export function createMemoryBusinessProvider(
       bugs: [],
       actions: storyActions.get(story.id) ?? [],
       requirements: [],
+    });
+  }
+
+  function storyV2(story: MemoryStory) {
+    return storyDetailV2Dto.parse({
+      story: {
+        ...storyPlain(story),
+        executions: storyExecutions(story),
+        tasks: [],
+        reviewer: [],
+        linkStories: story.linkStories.join(","),
+        linkRequirements: story.linkRequirements.join(","),
+        spec: story.spec ?? undefined,
+        verify: story.verify ?? undefined,
+      },
+      actions: storyActions.get(story.id) ?? [],
+      bugs: [],
+      relations: [
+        ...story.linkStories.map((id) => ({ id, type: "story" })),
+        ...story.linkRequirements.map((id) => ({ id, type: "requirement" })),
+      ],
+    });
+  }
+
+  function requirementDetail(story: MemoryStory) {
+    return requirementDetailDto.parse({
+      story: {
+        ...storyPlain(story),
+        type: "requirement",
+        linkStories: story.linkStories.join(","),
+        linkRequirements: story.linkRequirements.join(","),
+        spec: story.spec,
+        verify: story.verify,
+      },
+      actions: [],
+      bugs: [],
+      relations: story.linkStories.map((id) => ({ id, type: "story" })),
     });
   }
 
@@ -607,6 +657,30 @@ export function createMemoryBusinessProvider(
     return detailOfTask(task);
   }
 
+  function readUnlinkPair(step: OperationStep, id: number | undefined) {
+    const peer = z.int().positive().safeParse(step.fields.linkedStoryId?.value);
+    const isRequirement = step.action === "requirement.unlinkStory";
+    if (
+      id === undefined ||
+      !peer.success ||
+      id === peer.data ||
+      step.type !== (isRequirement ? "requirement" : "story")
+    )
+      throw new BztError("INVALID_INPUT", "解除需求关联的对象不匹配。");
+    checkRead(`${step.type}:${id}`);
+    checkRead(`story:${peer.data}`);
+    const source = isRequirement ? requireRequirement(id) : requireStory(id);
+    const target = requireStory(peer.data);
+    if (source.product !== step.product || target.product !== step.product)
+      throw new BztError("NOT_FOUND", "关联目标不在本产品范围内。");
+    return {
+      source,
+      target,
+      sourceDetail: isRequirement ? requirementDetail(source) : storyV2(source),
+      targetDetail: storyV2(target),
+    };
+  }
+
   const gateway: OperationGateway = {
     async readTarget({ id, product, type }) {
       if (type === "task")
@@ -670,6 +744,34 @@ export function createMemoryBusinessProvider(
           }
         }
       }
+      if (
+        action === "story.submitReview" &&
+        (!request.lifecycle || target?.status !== "draft")
+      )
+        throw new BztError("RULE_VIOLATION", "只有草稿需求可以送审。", {
+          phase: "pre_send",
+        });
+      const unlink =
+        action === "story.unlinkStory" || action === "requirement.unlinkStory"
+          ? readUnlinkPair(step, request.lifecycle ? id : undefined)
+          : undefined;
+      if (unlink)
+        assertStoryUnlinkUnchanged(
+          unlink.sourceDetail,
+          unlink.targetDetail,
+          step,
+        );
+      const apply = () => {
+        if (!unlink) return applyWrite(request);
+        const { source, target } = unlink;
+        const reverse =
+          step.type === "requirement" ? "linkRequirements" : "linkStories";
+        source.linkStories = source.linkStories.filter(
+          (id) => id !== target.id,
+        );
+        target[reverse] = target[reverse].filter((id) => id !== source.id);
+        return { id: source.id };
+      };
       const fault = consumeWriteFault(action);
       if (fault && fault.kind !== "ok") {
         if (fault.kind === "reject")
@@ -690,12 +792,12 @@ export function createMemoryBusinessProvider(
         }
         // externalEdit：写入成功但目标被并发外部修改（触发 PLAN_STALE 场景）。
         upstreamWrites.count += 1;
-        const created = applyWrite(request);
+        const created = apply();
         mutateExternally(request);
         return created;
       }
       upstreamWrites.count += 1;
-      return applyWrite(request);
+      return apply();
     },
     async readback(request) {
       const zentaoId = request.zentaoId;
@@ -720,6 +822,25 @@ export function createMemoryBusinessProvider(
               }
             : {}),
         };
+      }
+      if (
+        step.action === "story.unlinkStory" ||
+        step.action === "requirement.unlinkStory"
+      ) {
+        if (!request.lifecycle) return { verified: false };
+        const { source, target, sourceDetail, targetDetail } = readUnlinkPair(
+          step,
+          zentaoId,
+        );
+        const evidence = storyUnlinkEvidence(sourceDetail, targetDetail);
+        return evidence !== undefined &&
+          evidence.before === step.fields.expectedRelations?.value
+          ? {
+              verified: true,
+              snapshot: snapshot(source, sourceDetail.story.type),
+              relatedSnapshot: snapshot(target, "story"),
+            }
+          : { verified: false };
       }
       if (step.type === "requirement") {
         const requirement = requireRequirement(zentaoId);
@@ -782,6 +903,16 @@ export function createMemoryBusinessProvider(
                 );
           break;
         }
+        case "story.submitReview":
+          checkRead(`story:${story.id}`);
+          verified =
+            request.lifecycle === true &&
+            matchesStoryReviewSubmission(
+              storyV2(story),
+              request,
+              currentAccount(),
+            );
+          break;
         case "story.review":
           verified =
             story.status === step.fields.expectedStatus?.value &&
@@ -1017,23 +1148,7 @@ export function createMemoryBusinessProvider(
     },
     async getStoryDetailV2(storyId) {
       checkRead(`story:${storyId}`);
-      const story = requireStory(storyId);
-      return storyDetailV2Dto.parse({
-        story: {
-          ...storyPlain(story),
-          executions: storyExecutions(story),
-          tasks: [],
-          reviewer: [],
-          spec: story.spec ?? undefined,
-          verify: story.verify ?? undefined,
-        },
-        actions: storyActions.get(storyId) ?? [],
-        bugs: [],
-        relations: [
-          ...story.linkStories.map((id) => ({ id, type: "story" })),
-          ...story.linkRequirements.map((id) => ({ id, type: "requirement" })),
-        ],
-      });
+      return storyV2(requireStory(storyId));
     },
     async listProductRequirements(productId) {
       checkRead(`requirements:${productId}`);
@@ -1047,18 +1162,7 @@ export function createMemoryBusinessProvider(
     },
     async getRequirementDetail(requirementId) {
       checkRead(`requirement:${requirementId}`);
-      const story = requireRequirement(requirementId);
-      return requirementDetailDto.parse({
-        story: {
-          ...storyPlain(story),
-          type: "requirement",
-          spec: story.spec,
-          verify: story.verify,
-        },
-        actions: [],
-        bugs: [],
-        relations: story.linkStories.map((id) => ({ id, type: "story" })),
-      });
+      return requirementDetail(requireRequirement(requirementId));
     },
     createOperationGateway(options) {
       return {
@@ -1246,18 +1350,23 @@ export function createMemoryBusinessProvider(
       if (typeof fields.title === "string") next.title = fields.title;
       if (typeof fields.spec === "string") next.spec = fields.spec;
       if (typeof fields.verify === "string") next.verify = fields.verify;
+    } else if (step.action === "story.submitReview") {
+      next.status = storySubmitReviewStatus(story.status);
+      stories.set(id, next);
+      return {
+        id,
+        actionId: addAction(storyActions, id, "review-submitted", null, {
+          history: [{ field: "status", old: story.status, new: next.status }],
+        }),
+      };
     } else if (step.action === "story.review") {
       next.status = accountText.parse(fields.expectedStatus);
       stories.set(id, next);
       return {
         id,
-        actionId: addAction(
-          storyActions,
-          id,
-          "reviewed",
-          fields.comment,
-          accountText.parse(fields.result),
-        ),
+        actionId: addAction(storyActions, id, "reviewed", fields.comment, {
+          extra: accountText.parse(fields.result),
+        }),
       };
     } else if (step.action === "story.reopen") {
       next.status = "active";
@@ -1290,7 +1399,7 @@ export function createMemoryBusinessProvider(
     id: number,
     action: string,
     text: unknown,
-    extra?: string,
+    evidence?: Pick<MemoryAction, "extra" | "history">,
   ) {
     const actionId = nextActionId++;
     const rows = table.get(id) ?? [];
@@ -1299,8 +1408,9 @@ export function createMemoryBusinessProvider(
       actor: currentAccount(),
       action,
       date: stamp,
-      comment: accountText.parse(text),
-      ...(extra === undefined ? {} : { extra }),
+      comment:
+        text === null && evidence?.history ? null : accountText.parse(text),
+      ...evidence,
     });
     table.set(id, rows);
     return actionId;

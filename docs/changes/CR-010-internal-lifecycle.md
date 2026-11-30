@@ -16,8 +16,10 @@
 | 候选 | 端点与关键回读 |
 | --- | --- |
 | `story.edit.fields` | `PUT v1/stories/{id}`，校验标题、优先级、模块、类别；模块变更还需单独验证跨模块载荷。 |
+| `story.submitReview` | 由受管设计主管在人工作业入口选择草稿。Memory 按候选流程从 `draft` 进入 `reviewing`，为操作者生成一条送审记录并保留原指派。真实 22.6 端点、审核人必填规则与动作历史待实测。 |
 | `story.change`、`story.review`、`story.reopen` | `POST v2/story/change`、`review`、`activate`，校验保留原页脚、原生版本、状态和明确审核记录。 |
 | `requirement.linkStory` | `POST v2/requirement/linkStory`，普通写入仍阻断，离线模拟双向关系。既有 #29 配方要求产品内预先准备的测试 UR。 |
+| `story.unlinkStory`、`requirement.unlinkStory` | 仅解除已存在且两端都有维护权限的同产品一条边。UR↔SR 目前只有清理候选 `POST v2/requirement/unlinkStory?storyID={ur}&linkedStoryID={sr}&confirm=yes`，SR↔SR 原生请求待核定。以两端显式关系字段和关系详情回读匹配预览结果，任一端读缺或其他边变化不确认。 |
 | `task.create.subtask` | `POST v2/task/batchCreate`，校验新增 ID 和父、需求、执行、指派及日期；不能使用已验证的单级创建代替。 |
 | `task.edit`、`task.assign` | `PUT v1/tasks/{id}`、`POST v2/task/assignTo`；回读计划字段和单一负责人。移动迭代需另行确认目标执行归属和团队。 |
 | `task.start/pause/restart/cancel/activate` | `POST v2/task/{action}`，仅检查原生流转，不填写真实时间或工时。 |

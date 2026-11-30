@@ -11,6 +11,8 @@ import type { InvocationChannel } from "./capability-runtime.ts";
 import { OperationExecutor } from "./operation.ts";
 import type { BusinessProvider } from "./ports/business-provider.ts";
 import type { OperationStateStore } from "./ports/operation-store.ts";
+import { type PortalRole } from "./portal-policy.ts";
+import { assertPortalActor } from "./portal-story-scope.ts";
 import type { TargetWriteCoordinator } from "./write-coordinator.ts";
 
 export interface LifecycleOptions {
@@ -21,8 +23,47 @@ export interface LifecycleOptions {
   readonly channel: InvocationChannel;
   readonly role: keyof TeamConfig["roles"];
   readonly readOnly?: boolean;
-  readonly assertBeforeDispatch?: () => void | Promise<void>;
+  readonly assertBeforeDispatch?: (seq?: number) => void | Promise<void>;
   readonly writeCoordinator?: TargetWriteCoordinator;
+}
+
+export type LifecycleAction = Readonly<{
+  action: string;
+  fields?: readonly string[];
+  transition?: string;
+  kind?: string;
+}>;
+
+export type LifecycleAvailability = LifecycleAction &
+  (
+    | { readonly enabled: true }
+    | {
+        readonly enabled: false;
+        readonly code: string;
+        readonly reason: string;
+      }
+  );
+
+export const lifecycleCandidateFilters = {
+  query: z.string().trim().max(120).default(""),
+  limit: z.int().min(1).max(100).default(40),
+};
+
+export function lifecycleCandidates<T>(
+  kind: string,
+  items: readonly T[],
+  truncated: boolean,
+  gaps: readonly { source: string; reason: string }[],
+) {
+  return {
+    ok: true as const,
+    kind,
+    items,
+    truncated,
+    completeness:
+      truncated || gaps.length ? ("partial" as const) : ("complete" as const),
+    gaps,
+  };
 }
 
 export function parseLifecycle<T>(schema: z.ZodType<T>, raw: unknown): T {
@@ -69,15 +110,30 @@ export abstract class LifecycleSession {
     return this.options.config;
   }
 
+  protected get role(): PortalRole {
+    return this.options.role === "QA_LEAD" ? "QA" : this.options.role;
+  }
+
   protected async authorize(): Promise<void> {
-    const { provider, store, config, role } = this.options;
-    const identity = await provider.getCurrentUser();
+    const identity = await this.provider.getCurrentUser();
+    if (this.provider.instanceHash !== this.options.store.location.instanceHash)
+      throw new BztError("PERMISSION_DENIED", "当前身份无权使用该实例。");
+    assertPortalActor(
+      this.config,
+      { role: this.role, account: this.account },
+      identity.account,
+    );
+  }
+
+  protected async authorizePlan(plan: OperationPlan) {
+    this.assertWritable();
+    await this.authorize();
     if (
-      provider.instanceHash !== store.location.instanceHash ||
-      identity.account !== this.account ||
-      !config.roles[role]?.includes(this.account)
+      plan.lifecycleRole !== this.role ||
+      !plan.kind.startsWith(`${this.kind}_`) ||
+      !plan.lifecycleTargets?.length
     )
-      throw new BztError("PERMISSION_DENIED", "当前身份无权使用该职责。");
+      throw new BztError("PERMISSION_DENIED", "仅原职责可操作该生命周期计划。");
   }
 
   protected assertWritable(): void {
@@ -98,13 +154,7 @@ export abstract class LifecycleSession {
     } = this.options;
     const instanceVersion = await provider.resolveInstanceVersion();
     const channel = this.options.channel === "cli" ? "cli" : "mcp";
-    for (const action of actions) {
-      provider.checkCapability(action, { channel, instanceVersion });
-      if (config.write.disableCapabilities.includes(action))
-        throw new BztError("CAPABILITY_DISABLED", "该能力已被团队配置禁用。", {
-          capability: action,
-        });
-    }
+    this.checkCapabilities(instanceVersion, actions);
     return new OperationExecutor({
       store,
       baseUrl: provider.baseUrl,
@@ -123,7 +173,7 @@ export abstract class LifecycleSession {
       checkCapability: (id, opts) => provider.checkCapability(id, opts),
       formatObjectUrl: (type, id) => provider.formatObjectUrl(type, id),
       lifecycle: {
-        role: this.options.role,
+        role: this.role,
         kind: this.kind,
         recheck: (plan) => this.recheckAccess(plan),
       },
@@ -136,12 +186,54 @@ export abstract class LifecycleSession {
   ): OperationPlan {
     return {
       ...plan,
-      lifecycleRole: this.options.role,
+      lifecycleRole: this.role,
       lifecycleTargets: targets,
     };
   }
 
-  protected abstract recheckAccess(plan: OperationPlan): Promise<void>;
+  private checkCapabilities(
+    instanceVersion: string | undefined,
+    actions: readonly string[],
+  ) {
+    const channel = this.options.channel === "cli" ? "cli" : "mcp";
+    for (const action of actions) {
+      this.provider.checkCapability(action, { channel, instanceVersion });
+      if (this.config.write.disableCapabilities.includes(action))
+        throw new BztError("CAPABILITY_DISABLED", "该能力已被团队配置禁用。", {
+          capability: action,
+        });
+    }
+  }
+
+  protected capabilityChecker() {
+    let version: Promise<string | undefined> | undefined;
+    return async (...actions: string[]) => {
+      this.assertWritable();
+      version ??= this.provider.resolveInstanceVersion();
+      this.checkCapabilities(await version, actions);
+    };
+  }
+
+  protected async availability(
+    action: LifecycleAction,
+    check: () => void | Promise<void>,
+  ): Promise<LifecycleAvailability> {
+    try {
+      this.assertWritable();
+      await check();
+      return { ...action, enabled: true };
+    } catch (error) {
+      if (!(error instanceof BztError)) throw error;
+      return {
+        ...action,
+        enabled: false,
+        code: error.code,
+        reason: error.message,
+      };
+    }
+  }
+
+  abstract recheckAccess(plan: OperationPlan): Promise<void>;
 
   async confirm(input: ConfirmOperation) {
     if (this.options.channel === "ai" || this.options.channel === "mcp")

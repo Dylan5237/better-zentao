@@ -40,6 +40,13 @@ export function storyTransition(
   return "active";
 }
 
+// CR-010: submitting a draft is a separate candidate action from recording a verdict.
+export function storySubmitReviewStatus(status: string): "reviewing" {
+  if (status !== "draft")
+    throw new BztError("RULE_VIOLATION", "只有草稿需求可以送审。");
+  return "reviewing";
+}
+
 // Candidate review semantics. Confirmation also requires the recorded verdict, not just this state.
 const reviewTransitions = {
   reviewing: {
