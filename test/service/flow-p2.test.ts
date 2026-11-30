@@ -1254,3 +1254,201 @@ it("D-03 未授权评论作者不得通过结构化评论放宽关闭门禁（�
   });
   expect(closeWriteCount).toBe(1);
 });
+
+it("D-03 拒绝未授权调用者通过 set_story_meta 改阶段要求或角色，且关闭门禁忽略未授权本地缓存（预览/确认/续跑）", async () => {
+  let now = Date.UTC(2026, 10, 25);
+  const clock = () => now;
+  const config = teamConfigSchema.parse({
+    roles: { RM: ["bob"], PM: ["pm_user"] },
+    products: { 29: { name: "产品", state: "runtime" } },
+    modules: { "29:3": { name: "模块", designLead: "alice", devLead: "bob" } },
+  });
+  const unprivileged = {
+    id: 3,
+    account: "unprivileged_user",
+    realname: "普通研发",
+    role: "dev",
+    dept: 0,
+    deleted: false,
+  };
+  const store = openLocalStore({
+    baseUrl,
+    account: "unprivileged_user",
+    dbPath: ":memory:",
+    clock,
+  });
+  cleanups.push(() => store.close());
+
+  let tasks = [
+    task(16, 9, "【测试】回归", "closed"),
+    task(17, 9, "【验收】核对", "closed"),
+  ];
+  let closeWriteCount = 0;
+  let failCloseOnce = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (request, init) => {
+      const url = new URL(String(request));
+      const path = url.pathname.split("api.php")[1];
+      if (path === "/v1/tokens")
+        return Response.json({ token: "fixture-token" }, { status: 201 });
+      if (path === "/v1/user") return Response.json({ profile: unprivileged });
+      if (path === "/v2/users")
+        return Response.json({ users: [alice, bob, unprivileged], total: 3 });
+      if (path === "/v1/executions/7/tasks")
+        return Response.json({ tasks, total: tasks.length });
+      if (path === "/v1/products/29/bugs")
+        return Response.json({ bugs: [], total: 0 });
+      if (path === "/v1/stories/9" && (!init?.method || init.method === "GET"))
+        return Response.json({
+          id: 9,
+          type: "story",
+          product: 29,
+          module: 3,
+          title: "缓存权限校验需求",
+          status: "active",
+          category: "feature",
+          openedBy: "alice",
+          assignedTo: "unprivileged_user",
+          spec: "<h3>本次实现范围</h3><p>范围</p>",
+          verify: "验收",
+          plan: 20,
+          executions: [{ id: 7, name: "研发执行" }],
+          actions: [],
+        });
+      if (path === "/v1/stories/9/close" && init?.method === "POST") {
+        closeWriteCount++;
+        if (failCloseOnce) {
+          failCloseOnce = false;
+          return Response.json({ error: "模拟失败" }, { status: 400 });
+        }
+        return Response.json({ id: 9 });
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const client = createZentaoReadClient({
+    baseUrl,
+    account: "unprivileged_user",
+    password: "offline",
+    clock,
+    logSink: () => undefined,
+  });
+  const gateway = createZentaoGateway({
+    client,
+    account: "unprivileged_user",
+    instanceVersion: "22.6",
+    storyRoles: store.storyRoles,
+    assertStoryCloseAllowed: (story) =>
+      verifyStoryCloseGate({ client, config, store, story }),
+  });
+  const executor = new OperationExecutor({
+    store,
+    clock,
+    baseUrl,
+    config,
+    instanceVersion: "22.6",
+    gateway,
+  });
+  const service = new FlowService({
+    client,
+    directory: new DirectoryService({ client, config, clock }),
+    executor,
+    config,
+    store,
+    clock,
+    baseUrl,
+    instanceVersion: "22.6",
+  });
+
+  // 1) 未授权调用者调用 setStoryMeta 改 stageRequirements 或 roles 均抛出 PERMISSION_DENIED
+  await expect(
+    service.setStoryMeta({
+      storyId: 9,
+      stageRequirements: { test: { required: false, reason: "越权放宽" } },
+    }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    service.setStoryMeta({
+      storyId: 9,
+      roles: { maintainer: "unprivileged_user" },
+    }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(executor.getOperation({ recent: 10 })).toEqual([]);
+
+  // 2) 即使本地缓存已被写入未授权 decidedBy 的 stage_requirements，预览期仍被忽略
+  store.stageRequirements.upsert({
+    storyId: 9,
+    stage: "dev",
+    required: false,
+    waiverReason: "伪造缓存",
+    decidedBy: "unprivileged_user",
+    decidedAt: now,
+  });
+  await expect(
+    service.closeStories({ mode: "story", storyIds: [9] }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/研发阶段未完成/u),
+  });
+  expect(closeWriteCount).toBe(0);
+
+  // 3) 有权作者（PM）缓存 dev.required=false 生效，生成预览
+  store.stageRequirements.upsert({
+    storyId: 9,
+    stage: "dev",
+    required: false,
+    waiverReason: "PM 审批免研发",
+    decidedBy: "pm_user",
+    decidedAt: now + 1,
+  });
+  const preview = await service.closeStories({ mode: "story", storyIds: [9] });
+  now += 3000;
+
+  // 4) 确认期：有权作者恢复 dev.required=true 后，覆盖为未授权缓存（dev.required=false）时，
+  // 由于未授权缓存行被忽略，仍回退到默认必需 dev=true 并阻断确认
+  store.stageRequirements.upsert({
+    storyId: 9,
+    stage: "dev",
+    required: false,
+    waiverReason: "再次伪造缓存",
+    decidedBy: "unprivileged_user",
+    decidedAt: now,
+  });
+  await expect(
+    executor.confirm({ opId: preview.opId, previewAck: true }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/研发阶段未完成/u),
+  });
+  expect(closeWriteCount).toBe(0);
+
+  // 5) 续跑期：补齐研发任务后首次关闭失败，续跑前新增有权缓存 delivery=true、
+  // 或篡改已有的未授权缓存，均按有权规则拦截续跑
+  tasks = [task(15, 9, "【研发】实现", "closed"), ...tasks];
+  failCloseOnce = true;
+  const failed = await executor.confirm({
+    opId: preview.opId,
+    previewAck: true,
+  });
+  expect(failed.status).toBe("failed");
+  expect(closeWriteCount).toBe(1);
+
+  store.stageRequirements.upsert({
+    storyId: 9,
+    stage: "delivery",
+    required: true,
+    waiverReason: "PM 要求交付",
+    decidedBy: "pm_user",
+    decidedAt: now + 10,
+  });
+  await expect(
+    executor.confirm({ opId: preview.opId, previewAck: true, resume: true }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/交付阶段未完成/u),
+  });
+  expect(closeWriteCount).toBe(1);
+});

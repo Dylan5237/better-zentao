@@ -23,39 +23,106 @@ function jsonResult(payload: unknown, isError = false): CallToolResult {
   };
 }
 
-function collectKnownKeys(
-  schema: unknown,
-  keys = new Set<string>(),
-): Set<string> {
-  if (!schema || typeof schema !== "object") return keys;
-  if (Array.isArray(schema)) {
-    for (const item of schema) collectKnownKeys(item, keys);
-    return keys;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function dereferenceSchema(root: unknown, ref: string): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  let current: unknown = root;
+  for (const part of ref.slice(2).split("/")) {
+    const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!isRecord(current) || !Object.hasOwn(current, key)) return undefined;
+    current = current[key];
   }
-  for (const [entryKey, rawValue] of Object.entries(schema)) {
-    const value: unknown = rawValue;
-    if (
-      entryKey === "properties" &&
-      value &&
-      typeof value === "object" &&
-      !Array.isArray(value)
-    ) {
-      for (const [propKey, propSchema] of Object.entries(value)) {
-        keys.add(propKey);
-        collectKnownKeys(propSchema, keys);
+  return current;
+}
+
+function expandSchemaNodes(
+  root: unknown,
+  nodes: readonly unknown[],
+): Record<string, unknown>[] {
+  const queue: unknown[] = [...nodes];
+  const seen = new Set<object>();
+  const expanded: Record<string, unknown>[] = [];
+  while (queue.length) {
+    const node = queue.shift();
+    if (!isRecord(node) || seen.has(node)) continue;
+    seen.add(node);
+    expanded.push(node);
+    if (typeof node.$ref === "string") {
+      const target = dereferenceSchema(root, node.$ref);
+      if (target !== undefined) queue.push(target);
+    }
+    for (const combinator of ["oneOf", "anyOf", "allOf"] as const) {
+      const branches = node[combinator];
+      if (Array.isArray(branches)) {
+        for (const branch of branches) {
+          const item: unknown = branch;
+          queue.push(item);
+        }
       }
-    } else if (
-      entryKey === "items" ||
-      entryKey === "additionalProperties" ||
-      entryKey === "propertyNames" ||
-      entryKey === "oneOf" ||
-      entryKey === "anyOf" ||
-      entryKey === "allOf"
-    ) {
-      collectKnownKeys(value, keys);
     }
   }
-  return keys;
+  return expanded;
+}
+
+export function sanitizeIssuePath(
+  rootSchema: unknown,
+  path: readonly PropertyKey[],
+): string {
+  let current: unknown[] = [rootSchema];
+  const sanitized: string[] = [];
+  for (const segment of path) {
+    const nodes = expandSchemaNodes(rootSchema, current);
+    if (typeof segment === "number") {
+      sanitized.push(String(segment));
+      const next: unknown[] = [];
+      for (const node of nodes) {
+        const items = node.items;
+        if (Array.isArray(items)) {
+          if (segment >= 0 && segment < items.length) next.push(items[segment]);
+        } else if (isRecord(items)) {
+          next.push(items);
+        }
+        const prefixItems = node.prefixItems;
+        if (
+          Array.isArray(prefixItems) &&
+          segment >= 0 &&
+          segment < prefixItems.length
+        )
+          next.push(prefixItems[segment]);
+      }
+      current = next;
+      continue;
+    }
+    if (typeof segment === "string") {
+      const staticMatches: unknown[] = [];
+      for (const node of nodes) {
+        const properties = node.properties;
+        if (isRecord(properties) && Object.hasOwn(properties, segment))
+          staticMatches.push(properties[segment]);
+      }
+      if (staticMatches.length) {
+        sanitized.push(segment);
+        current = staticMatches;
+        continue;
+      }
+      sanitized.push("*");
+      const dynamicNext: unknown[] = [];
+      for (const node of nodes) {
+        if (isRecord(node.additionalProperties))
+          dynamicNext.push(node.additionalProperties);
+        if (isRecord(node.patternProperties))
+          dynamicNext.push(...Object.values(node.patternProperties));
+      }
+      current = dynamicNext;
+      continue;
+    }
+    sanitized.push("*");
+    current = [];
+  }
+  return sanitized.join(".");
 }
 
 function register<Input extends z.ZodType>(
@@ -71,7 +138,6 @@ function register<Input extends z.ZodType>(
     // MCP requires an object at the root, including for unions of strict objects.
     type: "object",
   });
-  const knownKeys = collectKnownKeys(inputSchema);
   return {
     description: contract.description,
     inputSchema,
@@ -86,15 +152,7 @@ function register<Input extends z.ZodType>(
                 hasUnrecognized = true;
                 return [];
               }
-              const safePath = issue.path
-                .map((segment) =>
-                  typeof segment === "number"
-                    ? String(segment)
-                    : typeof segment === "string" && knownKeys.has(segment)
-                      ? segment
-                      : "*",
-                )
-                .join(".");
+              const safePath = sanitizeIssuePath(inputSchema, issue.path);
               return safePath ? [safePath] : [];
             }),
           ),

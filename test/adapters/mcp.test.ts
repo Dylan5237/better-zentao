@@ -10,7 +10,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { createZentaoGateway } from "../../src/services/zentao-gateway.ts";
-import { createMcpServer } from "../../src/adapters/mcp/server.ts";
+import {
+  createMcpServer,
+  sanitizeIssuePath,
+} from "../../src/adapters/mcp/server.ts";
 import { instanceHashOf } from "../../src/core/store/index.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -546,16 +549,82 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
   expect(
     await call("get_operation", { opId: "op_a", recent: 1 }),
   ).toMatchObject({ isError: true, value: { code: "INVALID_INPUT" } });
-  const secretKeyRes = await call("decompose_stories", {
+  const topLevelSecretRes = await call("decompose_stories", {
     template: "design",
     [password]: 1,
+  });
+  expect(topLevelSecretRes).toMatchObject({
+    isError: true,
+    value: {
+      code: "INVALID_INPUT",
+      details: { unrecognizedKeys: true },
+      retryable: false,
+    },
+  });
+  expect(JSON.stringify(topLevelSecretRes.value)).not.toContain(password);
+  const nestedSecretKeyRes = await call("decompose_stories", {
+    template: "design",
     assignees: { [password]: "bob" },
   });
-  expect(secretKeyRes).toMatchObject({
+  expect(nestedSecretKeyRes).toMatchObject({
     isError: true,
-    value: { code: "INVALID_INPUT", retryable: false },
+    value: {
+      code: "INVALID_INPUT",
+      details: { unrecognizedKeys: true },
+      retryable: false,
+    },
   });
-  expect(JSON.stringify(secretKeyRes.value)).not.toContain(password);
+  expect(JSON.stringify(nestedSecretKeyRes.value)).not.toContain(password);
+  const collidingDynamicKeyRes = await call("decompose_stories", {
+    template: "design",
+    assignees: { template: "bob" },
+  });
+  expect(collidingDynamicKeyRes).toMatchObject({
+    isError: true,
+    value: {
+      code: "INVALID_INPUT",
+      details: { unrecognizedKeys: true },
+      retryable: false,
+    },
+  });
+  expect(JSON.stringify(collidingDynamicKeyRes.value)).not.toContain(
+    "assignees.template",
+  );
+  const nestedStaticPathRes = await call("decompose_stories", {
+    template: "feature",
+    dates: { dev: { estStarted: "not-a-date" } },
+  });
+  expect(nestedStaticPathRes).toMatchObject({
+    isError: true,
+    value: {
+      code: "INVALID_INPUT",
+      details: { fields: ["dates.*.estStarted"] },
+      retryable: false,
+    },
+  });
+  const dynamicRecordSchema = {
+    type: "object",
+    properties: {
+      template: { type: "string" },
+      dynamicMap: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          properties: { required: { type: "boolean" } },
+        },
+      },
+    },
+  };
+  expect(sanitizeIssuePath(dynamicRecordSchema, ["dynamicMap", password])).toBe(
+    "dynamicMap.*",
+  );
+  expect(
+    sanitizeIssuePath(dynamicRecordSchema, [
+      "dynamicMap",
+      "template",
+      "required",
+    ]),
+  ).toBe("dynamicMap.*.required");
   expect(await call("resolve_context")).toMatchObject({
     isError: true,
     value: { code: "CONFIG_MISSING", retryable: false },

@@ -1096,14 +1096,15 @@ export class FlowService {
     const { client, config, executor } = this.options;
     const rule = waiver?.rule.toUpperCase();
     const releaseGate = rule === "R13" || rule === "RELEASE_GATE";
-    if (
-      releaseGate &&
-      !config.roles.PM?.includes((await this.currentUser()).account)
-    )
-      throw new BztError(
-        "PERMISSION_DENIED",
-        "只有产品管理角色可以登记发布门禁例外。",
-      );
+    let actor: string | undefined;
+    if (releaseGate) {
+      actor = (await this.currentUser()).account;
+      if (!config.roles.PM?.includes(actor))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "只有产品管理角色可以登记发布门禁例外。",
+        );
+    }
     if (scope)
       throw new BztError(
         "CAPABILITY_UNVERIFIED",
@@ -1111,6 +1112,21 @@ export class FlowService {
         { manual: { kind: "story_spec", id: storyId } },
       );
     const story = await this.readStory(client, storyId);
+    if (stageRequirements || roles) {
+      actor ??= (await this.currentUser()).account;
+      const { maintainer } = resolveStoryRoles({
+        story,
+        ...this.roleInputs(story),
+      });
+      const approvers = [...(config.roles.PM ?? []), maintainer].filter(
+        (account): account is string => Boolean(account),
+      );
+      if (!approvers.includes(actor))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "只有产品管理或该需求状态维护人可以修改阶段要求或角色元数据。",
+        );
+    }
     const warnings: Warnings = [];
     const steps: OperationStep[] = [];
     if (version)

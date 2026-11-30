@@ -616,6 +616,7 @@ export class RiskService {
           : config.stageDefaults.feature,
         overrides,
         story.actions,
+        [...(config.roles.PM ?? []), maintainer],
       );
       const stageTasks = linked.map((task) => ({
         ...task,
