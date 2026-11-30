@@ -50,6 +50,7 @@ import {
 import {
   managesStoryModule,
   portalStoryRoles,
+  readStoryHandoff,
   readStoryRoleEvidence,
   roleChangeInScope,
 } from "./portal-story-scope.ts";
@@ -1135,6 +1136,12 @@ export class StoryLifecycleService extends LifecycleSession {
         : featureProgress({
             ...input,
             closedReason: story.closedReason,
+            handedOff: readStoryHandoff(
+              this.config,
+              story,
+              this.options.store.cache,
+              actions,
+            ).handedOff,
             bugs: bugs.flatMap((bug) =>
               bug.status && bug.severity !== undefined
                 ? [{ status: bug.status, severity: bug.severity }]

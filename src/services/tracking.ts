@@ -84,6 +84,7 @@ import {
   type RuleInput,
 } from "../rules/index.ts";
 import { DirectoryService } from "./directory.ts";
+import { readStoryHandoff } from "./portal-story-scope.ts";
 import {
   cachedWaiverEntries,
   foldRuleWaivers,
@@ -1282,17 +1283,14 @@ function threshold(
 async function evidenceConfig(
   state: TrackingRead,
   story: StoryDetail,
-  {
-    receiver,
-    maintainer,
-  }: Pick<ReturnType<typeof resolveStoryRoles>, "receiver" | "maintainer">,
+  { maintainer }: Pick<ReturnType<typeof resolveStoryRoles>, "maintainer">,
 ) {
   const { config, store } = state.options;
   const defaults =
     story.category === "design"
       ? config.stageDefaults.design
       : config.stageDefaults.feature;
-  const [cachedRequirements, cachedWaivers] = await Promise.all([
+  const [cachedRequirements, cachedWaivers, handoff] = await Promise.all([
     state.read(
       "stageRequirements:" + story.id,
       () => store.stageRequirements?.listByStory(story.id) ?? [],
@@ -1301,12 +1299,10 @@ async function evidenceConfig(
       "waivers:story:" + story.id,
       () => store.waivers?.listByObject("story", String(story.id)) ?? [],
     ),
+    state.read(`storyRoleEvidence:${story.id}`, () =>
+      readStoryHandoff(config, story, store.cache, story.actions),
+    ),
   ]);
-  const handoffs = (story.actions ?? []).flatMap(({ action, date }) =>
-    action.toLowerCase() === "activated" && date != null ? [date] : [],
-  );
-  if (story.assignedTo === receiver && story.assignedDate != null)
-    handoffs.push(story.assignedDate);
   return {
     required: foldStageRequirements(
       defaults,
@@ -1323,7 +1319,8 @@ async function evidenceConfig(
         approvers: [...(config.roles.PM ?? []), maintainer],
       },
     ),
-    handoffAt: handoffs.length ? Math.max(...handoffs) : null,
+    handedOff: handoff?.handedOff ?? null,
+    handoffAt: handoff?.handoffAt ?? null,
   };
 }
 
@@ -1485,6 +1482,7 @@ async function storyEvidence(
       : featureProgress({
           ...story,
           ...stageSummary,
+          handedOff: metadata.handedOff,
           required: metadata.required,
           bugs,
           tasksComplete: tasks.complete,
@@ -2202,8 +2200,6 @@ export class TrackingService {
       if (action && !waiting) {
         if (
           assigned &&
-          (roles.receiver === me.account ||
-            this.options.config.roles.RM?.includes(me.account)) &&
           story.category === "feature" &&
           story.status === "active" &&
           evidence.progress.value === "待接收"

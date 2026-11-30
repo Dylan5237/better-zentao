@@ -27,6 +27,7 @@ const config = teamConfigSchema.parse({
     5: { name: "停用产品", state: "runtime", enabled: false },
     29: { name: "探针产品", state: "other", probeOnly: true },
   },
+  moduleDefaults: { 4: { devLead: "acct_fixture" } },
   snapshot: { collector: "acct_fixture" },
 });
 const plan = {
@@ -56,6 +57,7 @@ const story = {
   title: "内部需求标题",
   spec: "<p>内部正文 https://fixture.test/?token=private-value</p>",
   status: "active",
+  assignedTo: "acct_fixture",
   password: "fixture-secret",
   executions: [execution],
 };

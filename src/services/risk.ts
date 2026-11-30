@@ -54,6 +54,7 @@ import {
   designMembers,
   hasDesignModuleScope,
   managesStoryModule,
+  readStoryHandoff,
   type PortalActorScope,
 } from "./portal-story-scope.ts";
 
@@ -149,15 +150,6 @@ function threshold(workdays: number, fallback: number) {
 
 function bounded(text: string) {
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;
-}
-
-function handoffTime(story: StoryDetail, receiver: string | null) {
-  const activations = (story.actions ?? [])
-    .filter(({ action }) => action.toLowerCase() === "activated")
-    .flatMap(({ date }) => (date == null ? [] : [date]));
-  if (receiver && receiver === story.assignedTo && story.assignedDate != null)
-    activations.push(story.assignedDate);
-  return activations.length ? Math.max(...activations) : null;
 }
 
 export class RiskService {
@@ -641,7 +633,15 @@ export class RiskService {
           devLead: moduleConfig?.devLead ?? defaults?.devLead,
         },
       };
-      const { receiver, maintainer } = resolveStoryRoles({ story, ...roles });
+      const { maintainer } = resolveStoryRoles({ story, ...roles });
+      const handoff = await read(gaps, `storyRoleEvidence:${story.id}`, () =>
+        readStoryHandoff(
+          config,
+          story,
+          this.options.store?.cache,
+          story.actions,
+        ),
+      );
       const waivers = await this.waivers("story", story.id, gaps, {
         actions: story.actions,
         approvers: [...(config.roles.PM ?? []), maintainer],
@@ -727,7 +727,7 @@ export class RiskService {
           linkedStories,
           required,
           waivers,
-          handoffAt: handoffTime(story, receiver),
+          handoffAt: handoff?.handoffAt ?? null,
         },
         { ...storyContext, disabledRules: available },
       );
@@ -767,6 +767,7 @@ export class RiskService {
           progress: featureProgress({
             ...story,
             ...stages,
+            handedOff: handoff?.handedOff ?? null,
             required,
             tasksComplete,
             bugs,

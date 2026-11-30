@@ -422,6 +422,25 @@ it("AC-54 五桶互斥、未就绪单列，月底提示未开始的需求", asyn
   ]);
 });
 
+it("N05 月度队列将已审核但仍在设计侧的需求单列为未就绪", async () => {
+  const { service } = setup({
+    teamConfig: teamConfigSchema.parse({
+      ...config,
+      moduleDefaults: { 29: { designLead: "pm", devLead: "dev" } },
+    }),
+    stories: [
+      { ...story, assignedTo: "pm" },
+      { ...story, id: 32, plan: "" },
+    ],
+    tasks: [],
+  });
+  const { data } = await service.getMonthlyDevQueue({ includeNotReady: true });
+  expect(data.buckets.toReceive).toMatchObject([{ id: 32 }]);
+  expect(data.notReady).toMatchObject([
+    { id: 31, status: "active", progress: { value: "未就绪" } },
+  ]);
+});
+
 it("AC-54 月度研发队列按模块所属团队归集，未配置模块才按人员线索归集", async () => {
   const teamConfig = teamConfigSchema.parse({
     ...config,

@@ -12,6 +12,7 @@ import {
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
+import { writeStoryRoleEvidence } from "../../src/services/portal-story-scope.ts";
 import { TrackingService } from "../../src/services/tracking.ts";
 import { mockReadClient } from "../contract/read-fixture.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
@@ -143,6 +144,7 @@ function setup({
     plan?: string;
     deleted?: boolean;
     assignedDate?: string;
+    actions?: unknown[];
   })[];
   failedExecution?: boolean;
   requirements?: (typeof req)[];
@@ -245,6 +247,185 @@ function paths(fetch: ReturnType<typeof setup>["fetch"]) {
     new URL(String(input)).pathname.replace("/zentao", ""),
   );
 }
+
+it("N05 审核通过仍留在设计侧，工作台、台账和进度均未进入研发接收", async () => {
+  const review = {
+    id: 101,
+    actor: "design",
+    action: "Reviewed",
+    date: "2026-11-12 10:00:00",
+    extra: "pass",
+  };
+  const stories = [
+    {
+      ...story,
+      assignedTo: "design",
+      executions: [],
+      actions: [
+        review,
+        { ...review, id: 102, action: "Commented", comment: "移交研发主管" },
+        { ...review, id: 103, action: "Activated" },
+      ],
+    },
+    { ...story, id: 32, assignedTo: "dev", executions: [], actions: [review] },
+  ];
+  const design = setup({ stories, tasks: [], account: "design" }).service;
+  const work = await design.getMyWork({
+    groups: ["maintained"],
+    markSeen: false,
+  });
+  expect(work.data.maintained).toMatchObject([
+    { id: 31, status: "active", progress: { value: "未就绪" } },
+    { id: 32, status: "active", progress: { value: "待接收" } },
+  ]);
+  expect((await design.queryStories({ type: "story" })).data.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: 31,
+        status: "active",
+        progress: { value: "未就绪", level: "recorded" },
+      }),
+      expect.objectContaining({
+        id: 32,
+        status: "active",
+        progress: { value: "待接收", level: "recorded" },
+      }),
+    ]),
+  );
+  const progress = await design.getStoryProgress({ storyId: 31 });
+  expect(progress.completeness).toBe("complete");
+  expect(progress.data).toMatchObject({
+    progress: { value: "未就绪" },
+    risks: [],
+  });
+  const receiver = setup({ stories, tasks: [] }).service;
+  expect(
+    (await receiver.getMyWork({ groups: ["action"], markSeen: false })).data
+      .action.toReceive,
+  ).toMatchObject([{ id: 32, progress: { value: "待接收" } }]);
+});
+
+it("N05 真实指派保留数据缺口，不会将未读任务当成待接收", async () => {
+  const { service } = setup({
+    stories: [{ ...story, executions: [{ ...execution, id: 9 }] }],
+    tasks: [],
+  });
+  const result = await service.getStoryProgress({ storyId: 31 });
+  expect(result).toMatchObject({
+    completeness: "partial",
+    gaps: expect.arrayContaining([
+      expect.objectContaining({ source: "tasks:9" }),
+    ]),
+    data: { progress: { value: "无法判断" } },
+  });
+});
+
+it("N05 研发主管自提自持和跨模块误指派仍未就绪，兼任人收到实际移交才入队", async () => {
+  const reviewer = {
+    id: 101,
+    actor: "design",
+    action: "Reviewed",
+    date: "2026-11-24 10:30:00",
+    extra: "pass",
+  };
+  const assignment = {
+    id: 102,
+    actor: "design",
+    action: "Assigned",
+    date: "2026-11-24 11:00:00",
+    history: [{ field: "assignedTo", old: "design", new: "dev" }],
+  };
+  const ownReview = {
+    ...story,
+    openedBy: "dev",
+    executions: [],
+    actions: [reviewer],
+  };
+  const teamConfig = teamConfigSchema.parse({
+    ...config,
+    roles: { DM: ["dev"], RM: ["dev", "other"] },
+    moduleDefaults: { 29: { devLead: "dev" } },
+  });
+  const { service } = setup({
+    teamConfig,
+    tasks: [],
+    stories: [
+      ownReview,
+      { ...ownReview, id: 32, assignedTo: "other", openedBy: "design" },
+      { ...ownReview, id: 34, actions: [reviewer, assignment] },
+      {
+        ...ownReview,
+        id: 35,
+        actions: [{ ...assignment, date: "2026-11-24 10:10:00" }, reviewer],
+      },
+    ],
+  });
+  const { data } = await service.queryStories({ type: "story" });
+  expect(
+    Object.fromEntries(
+      data.items.map(({ id, progress }) => [id, progress.value]),
+    ),
+  ).toEqual({
+    31: "未就绪",
+    32: "未就绪",
+    34: "待接收",
+    35: "未就绪",
+  });
+  expect(
+    (await service.getMyWork({ groups: ["action"], markSeen: false })).data
+      .action.toReceive,
+  ).toMatchObject([{ id: 34 }]);
+});
+
+it("N05 本地已确认的接收人和实际指派共同生效，正文标签不提供移交证据", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "other",
+    clock,
+  });
+  try {
+    const assigned = {
+      ...story,
+      assignedTo: "other",
+      executions: [],
+      spec: `${story.spec}<p>[bzt:v1 maintainer=design;receiver=other]</p>`,
+    };
+    const { service } = setup({
+      account: "other",
+      teamConfig: teamConfigSchema.parse({
+        ...config,
+        roles: { DM: ["other"], RM: ["dev", "other"] },
+      }),
+      localStore,
+      useCache: true,
+      tasks: [],
+      stories: [assigned],
+    });
+    expect(
+      (await service.getStoryProgress({ storyId: assigned.id })).data,
+    ).toMatchObject({
+      progress: { value: "未就绪" },
+    });
+    writeStoryRoleEvidence(
+      localStore.cache,
+      assigned,
+      { receiver: "other" },
+      clock(),
+    );
+    expect(
+      (await service.getStoryProgress({ storyId: assigned.id })).data,
+    ).toMatchObject({
+      progress: { value: "待接收" },
+    });
+    expect(
+      (await service.getMyWork({ groups: ["action"], markSeen: false })).data
+        .action.toReceive,
+    ).toMatchObject([{ id: assigned.id, progress: { value: "待接收" } }]);
+  } finally {
+    localStore.close();
+  }
+});
 
 it("AC-20/21/22/25 按到期和就绪状态分组并推进已读游标", async () => {
   const { service } = setup({

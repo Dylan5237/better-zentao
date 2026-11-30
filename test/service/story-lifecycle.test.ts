@@ -234,7 +234,11 @@ it("内存支持正式变更、评审、重开和关联，按历史回读确认�
       expect.objectContaining({ id: 34, type: "requirement" }),
     ]),
   });
-  expect(await service.getHistory({ storyId: 35 })).toMatchObject({
+  const reviewed = await service.getHistory({ storyId: 35 });
+  expect(reviewed.nativeStatus).toBe("active");
+  expect(reviewed.progress).toBe("未就绪");
+  expect(reviewed).toMatchObject({
+    completeness: "complete",
     history: [
       expect.objectContaining({ comment: "评审通过", untrusted: true }),
     ],

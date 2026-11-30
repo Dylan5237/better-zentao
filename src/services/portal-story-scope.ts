@@ -159,6 +159,115 @@ export function portalStoryRoles(
   };
 }
 
+function isDevelopmentTeam(id: string, team: TeamConfig["teams"][string]) {
+  return (
+    id === "fe" ||
+    id === "be" ||
+    id === "dev" ||
+    team.executionKinds?.some((kind) => kind === "dev" || kind === "ui")
+  );
+}
+
+function nativeHandoffTimes(
+  actions: NonNullable<StoryDetail["actions"]>,
+  assignee: string,
+  assignedDate?: number | null,
+  reviewedDate?: number | null,
+) {
+  let handoffAt = assignedDate ?? -Infinity;
+  let actionAt = -Infinity;
+  let reviewAt = reviewedDate ?? -Infinity;
+  for (const { action, date, history } of actions) {
+    if (date == null) continue;
+    const kind = action.toLowerCase();
+    if (kind === "reviewed" || kind === "reviewpassed") {
+      reviewAt = Math.max(reviewAt, date);
+      continue;
+    }
+    if (kind !== "assigned" && kind !== "activated" && kind !== "edited")
+      continue;
+    const changedAssignee = history?.some(
+      ({ field, old, new: value }) =>
+        field === "assignedTo" && !!old && old !== value && value === assignee,
+    );
+    const activatedDraft = history?.some(
+      ({ field, old, new: value }) =>
+        field === "status" && old === "draft" && value === "active",
+    );
+    const reopened = history?.some(
+      ({ field, old }) => field === "status" && old === "closed",
+    );
+    if (changedAssignee || activatedDraft) actionAt = Math.max(actionAt, date);
+    if (kind === "activated" && !reopened)
+      handoffAt = Math.max(handoffAt, date);
+  }
+  const date = Math.max(handoffAt, actionAt);
+  return {
+    handoffAt: Number.isFinite(date) ? date : null,
+    hasActionSinceReview: Number.isFinite(actionAt) && actionAt >= reviewAt,
+  };
+}
+
+// docs/03 N05：研发接收以禅道当前指派和可信接收人配置或回读为准。
+export function readStoryHandoff(
+  config: ScopeConfig,
+  story: Pick<
+    StoryDetail,
+    | "id"
+    | "product"
+    | "module"
+    | "status"
+    | "openedBy"
+    | "assignedTo"
+    | "assignedDate"
+    | "reviewedDate"
+  >,
+  cache?: Parameters<typeof readStoryRoleEvidence>[0],
+  actions: StoryDetail["actions"] = [],
+) {
+  const { status, assignedTo, assignedDate, reviewedDate } = story;
+  const pending = { handedOff: false, handoffAt: null };
+  if (status !== "active" || !assignedTo || assignedTo === "closed")
+    return pending;
+  const { module, designLead, devLead } = moduleConfig(config, story);
+  const confirmed = readStoryRoleEvidence(cache, story);
+  const team = module?.team ? config.teams[module.team] : undefined;
+  const configuredReceiver = module?.team
+    ? team &&
+      (config.roles.RM?.includes(team.lead) ||
+        isDevelopmentTeam(module.team, team))
+      ? team.lead
+      : undefined
+    : devLead;
+  const receiver = confirmed?.receiver ?? configuredReceiver;
+  const fallbackManager =
+    receiver === undefined &&
+    !module?.team &&
+    (config.roles.RM?.includes(assignedTo) ||
+      Object.entries(config.teams).some(
+        ([id, current]) =>
+          current.lead === assignedTo && isDevelopmentTeam(id, current),
+      ));
+  if (assignedTo !== receiver && !fallbackManager) return pending;
+
+  const maintainer = confirmed?.maintainer ?? designLead ?? story.openedBy;
+  const designRole =
+    config.roles.DM?.includes(assignedTo) ||
+    config.roles.DS?.includes(assignedTo);
+  const { handoffAt, hasActionSinceReview } = nativeHandoffTimes(
+    actions,
+    assignedTo,
+    assignedDate,
+    reviewedDate,
+  );
+  if (
+    (assignedTo === maintainer || (fallbackManager && designRole)) &&
+    !hasActionSinceReview
+  )
+    return pending;
+  return { handedOff: true, handoffAt };
+}
+
 export function roleChangeInScope(
   config: ScopeConfig,
   actor: PortalActorScope,
@@ -180,12 +289,7 @@ export function roleChangeInScope(
       account === routing.devLead ||
       Object.entries(config.teams).some(
         ([id, team]) =>
-          (id === "fe" ||
-            id === "be" ||
-            id === "dev" ||
-            team.executionKinds?.some(
-              (kind) => kind === "dev" || kind === "ui",
-            )) &&
+          isDevelopmentTeam(id, team) &&
           team.lead === actor.account &&
           teamContains(team, account),
       )

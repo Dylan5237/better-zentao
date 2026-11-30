@@ -63,6 +63,7 @@ import {
 } from "../domain/task.ts";
 import { evaluateRules, type RuleInput } from "../rules/index.ts";
 import { DirectoryService } from "./directory.ts";
+import { readStoryHandoff } from "./portal-story-scope.ts";
 import {
   cachedWaiverEntries,
   foldRuleWaivers,
@@ -86,6 +87,7 @@ interface ManagementOptions {
       | "stageRequirements"
       | "sourceLinks"
       | "storyRoles"
+      | "cache"
     >
   >;
   calendar?: WorkCalendar;
@@ -794,6 +796,9 @@ async function storyEvidence(
     actions,
     stageRequirementApprovers(config.roles, roles.maintainer),
   );
+  const handoff = await state.read(`storyRoleEvidence:${row.id}`, () =>
+    readStoryHandoff(config, candidate, store?.cache, actions),
+  );
   // docs/04 §4.4。测试任务完成后，严重 Bug 仍可阻止需求退出测试阶段。
   const bugs =
     options.bugs ??
@@ -805,6 +810,7 @@ async function storyEvidence(
   const progress = featureProgress({
     ...candidate,
     ...summary,
+    handedOff: handoff?.handedOff ?? null,
     required,
     bugs,
   }).progress;

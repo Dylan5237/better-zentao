@@ -36,6 +36,7 @@ import {
 import { isDevExecutionInMonth, planOverlapDays } from "../domain/month.ts";
 import { featureProgress, type FeatureProgress } from "../domain/progress.ts";
 import { summarizeStages } from "../domain/stage.ts";
+import { readStoryHandoff } from "./portal-story-scope.ts";
 import {
   foldStageRequirements,
   resolveStoryStageApprovers,
@@ -378,7 +379,7 @@ class SnapshotCapture {
     private readonly client: ZentaoReadClient,
     private readonly config: TeamConfig,
     private readonly store: Pick<LocalStore, "stageRequirements"> &
-      Partial<Pick<LocalStore, "storyRoles">>,
+      Partial<Pick<LocalStore, "storyRoles" | "cache">>,
   ) {}
 
   executions() {
@@ -640,9 +641,21 @@ class SnapshotCapture {
               )
             : undefined;
           const effectiveStory = detail ?? story;
+          const handoff = await readEvidence(
+            this.gaps,
+            `storyRoleEvidence:${story.id}`,
+            async () =>
+              readStoryHandoff(
+                this.config,
+                effectiveStory,
+                this.store.cache,
+                detail?.actions,
+              ),
+          );
           const progress = featureProgress({
             ...effectiveStory,
             ...tasks.stages,
+            handedOff: handoff?.handedOff ?? null,
             required: foldStageRequirements(
               this.config.stageDefaults.feature,
               cachedRequirements,
