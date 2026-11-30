@@ -91,41 +91,41 @@ describe("B-01 内部动作的严格输入边界", () => {
       taskLifecycleContracts.task_create.safeParse({
         storyId: 1,
         execution: 2,
+        stage: "dev",
+        name: "补建任务",
+        assignedTo: "dev",
+      }).success,
+    ).toBe(true);
+    expect(
+      taskLifecycleContracts.task_create.safeParse({
+        storyId: 1,
+        execution: 2,
+        stage: "dev",
+        name: "补建任务",
+        assignedTo: "dev",
+        estStarted: "2026-11-24",
+      }).success,
+    ).toBe(true);
+    expect(
+      taskLifecycleContracts.task_create.safeParse({
+        storyId: 1,
+        execution: 2,
+        stage: "dev",
+        name: "补建任务",
+        assignedTo: "dev",
+        deadline: "2026-11-28",
+      }).success,
+    ).toBe(true);
+    expect(
+      taskLifecycleContracts.task_create.safeParse({
+        storyId: 1,
+        execution: 2,
         stage: "unknown",
         name: "补建任务",
         assignedTo: "dev",
         estStarted: "2026-11-24",
         deadline: "2026-11-28",
       }).success,
-        stage: "dev",
-        name: "补建任务",
-        assignedTo: "dev",
-      }).success,
-    ).toBe(true);
-    expect(
-      taskLifecycleContracts.task_create.safeParse({
-        storyId: 1,
-        execution: 2,
-        stage: "dev",
-        name: "补建任务",
-        assignedTo: "dev",
-        estStarted: "2026-11-24",
-      }).success,
-    ).toBe(true);
-    expect(
-      taskLifecycleContracts.task_create.safeParse({
-        storyId: 1,
-        execution: 2,
-        stage: "dev",
-        name: "补建任务",
-        assignedTo: "dev",
-        deadline: "2026-11-28",
-      }).success,
-    ).toBe(true);
-    expect(
-      taskLifecycleContracts.task_create.safeParse({
-        storyId: 1,
-        execution: 2,
     ).toBe(false);
     expect(
       taskLifecycleContracts.task_create.safeParse({
