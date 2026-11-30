@@ -194,6 +194,19 @@ function stepTarget(step: OperationStep): string {
   return `产品 #${step.product} 的${step.type}`;
 }
 
+function isIntakePlanEdit(step: OperationStep | undefined): boolean {
+  return step?.action === "story.edit" && step.fromStep !== undefined;
+}
+
+function canResume(row: OperationStepRecord, plan: OperationPlan): boolean {
+  return (
+    row.state === "pending" ||
+    (row.state === "failed" &&
+      row.zentaoId === null &&
+      (repeatable.has(row.action) || isIntakePlanEdit(plan.steps[row.seq - 1])))
+  );
+}
+
 function determineLevel(
   plan: OperationPlan,
   actor: string,
@@ -203,6 +216,7 @@ function determineLevel(
   const [first] = plan.steps;
   if (plan.steps.every(({ action }) => action === "read")) return "W0";
   if (plan.steps.some(({ action }) => destructive.has(action))) return "W3";
+  if (plan.steps.some(isIntakePlanEdit)) return "W2";
   if (
     mode === "strict-ai" ||
     first === undefined ||
@@ -426,6 +440,20 @@ export class OperationExecutor {
           );
         continue;
       }
+      if (
+        step.action === "story.edit" &&
+        (isIntakePlanEdit(step) ||
+          plan.kind === "create_story" ||
+          plan.kind === "import_stories") &&
+        (!isIntakePlanEdit(step) ||
+          (plan.kind !== "create_story" && plan.kind !== "import_stories") ||
+          Object.keys(step.fields).length !== 1 ||
+          !idSchema.safeParse(step.fields.plan?.value).success)
+      )
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "提需后续编辑只允许挂接本计划新建需求的 L3 计划。",
+        );
       if (step.fromStep === undefined && step.id !== undefined) continue;
       const source =
         step.fromStep === undefined ? undefined : plan.steps[step.fromStep - 1];
@@ -626,18 +654,18 @@ export class OperationExecutor {
       const step = plan.steps[row.seq - 1];
       if (step === undefined) continue;
       const request = this.resolveRequest(opId, row.seq, step);
-      if (request) await this.reconcile(request, row);
+      if (!request) continue;
+      if (
+        !(await this.reconcile(request, row)) &&
+        query.resume &&
+        isIntakePlanEdit(step)
+      )
+        await this.retryUnchangedPlanEdit(request);
     }
     const current = this.store.operationSteps.list(opId);
     if (current.some(({ state }) => state === "unknown"))
       return this.finish(record, plan);
-    const eligible = current.filter(
-      (row) =>
-        row.state === "pending" ||
-        (row.state === "failed" &&
-          row.zentaoId === null &&
-          repeatable.has(row.action)),
-    );
+    const eligible = current.filter((row) => canResume(row, plan));
     // CR-008 §4.4：同一实例同目标「预检 → 写入 → 回读」串行化，
     // 防止账号 A 与 B 同时通过预检后互相覆盖（F-08）。
     const dispatch = async () => {
@@ -712,8 +740,9 @@ export class OperationExecutor {
     for (const row of rows) {
       if (!resolved.has(row.seq)) continue;
       const step = plan.steps[row.seq - 1];
-      if (!step || step.action === "read" || step.id === undefined) continue;
-      const id = step.id;
+      if (!step || step.action === "read") continue;
+      const id = this.resolveRequest(row.opId, row.seq, step)?.id;
+      if (id === undefined) continue;
       const key = `${step.type}:${id}`;
       targets.set(key, { type: step.type, id });
     }
@@ -808,10 +837,18 @@ export class OperationExecutor {
       });
       return true;
     }
-    // 先持久化不可重发的检查点。崩溃发生于发送前后，恢复都只能核对。
+    // 使用已确认创建的快照作为挂接基线，不能把挂接后的漂移当作原值。
+    const before = isIntakePlanEdit(step)
+      ? parseStored(
+          checkpointSchema,
+          this.store.operationSteps.get(opId, idSchema.parse(step.fromStep))
+            .readbackJson ?? "{}",
+        ).fingerprint
+      : undefined;
+    // 先持久化检查点。恢复只能核对；仅为未变化的新需求补挂幂等计划。
     this.store.operationSteps.update(opId, seq, {
       state: "unknown",
-      readbackJson: JSON.stringify({ attemptedAt }),
+      readbackJson: JSON.stringify({ attemptedAt, fingerprint: before }),
       error: unknownError,
     });
     let result: z.infer<typeof writeReceipt>;
@@ -830,10 +867,18 @@ export class OperationExecutor {
         });
         throw error;
       }
-      if (rejectWrite(error)) {
+      if (
+        rejectWrite(error) ||
+        (isIntakePlanEdit(step) &&
+          error instanceof BztError &&
+          (error.code === "RULE_VIOLATION" || error.code === "NOT_FOUND"))
+      ) {
         this.store.operationSteps.update(opId, seq, {
           state: "failed",
-          error: "禅道明确拒绝执行此步骤。",
+          error:
+            error instanceof BztError && error.code === "RULE_VIOLATION"
+              ? "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。"
+              : "禅道明确拒绝执行此步骤。",
         });
         return false;
       }
@@ -849,6 +894,7 @@ export class OperationExecutor {
         zentaoId,
         readbackJson: JSON.stringify({
           attemptedAt,
+          fingerprint: before,
           actionId: result.actionId,
         }),
       });
@@ -858,6 +904,34 @@ export class OperationExecutor {
     )
       return true;
     return this.reconcile(request, this.store.operationSteps.get(opId, seq));
+  }
+
+  private async retryUnchangedPlanEdit(request: StepRequest): Promise<void> {
+    const { opId, seq, step, id } = request;
+    const row = this.store.operationSteps.get(opId, seq);
+    const { fingerprint: before } = parseStored(
+      checkpointSchema,
+      row.readbackJson ?? "{}",
+    );
+    if (!before || id === undefined) return;
+    let snapshot: Fingerprint;
+    try {
+      snapshot = await this.readSnapshot(getTarget(step, id));
+    } catch {
+      return;
+    }
+    // 有目标计划时只能核对；计划未落库且对象仍与确认创建时一致，才恢复补挂。
+    if (
+      snapshot.plan?.includes(idSchema.parse(step.fields.plan?.value)) ||
+      changedFields(before, snapshot).length
+    )
+      return;
+    this.store.operationSteps.update(opId, seq, {
+      state: "pending",
+      zentaoId: null,
+      readbackJson: null,
+      error: null,
+    });
   }
 
   private async reconcile(
@@ -948,6 +1022,20 @@ export class OperationExecutor {
     }
     if (!receipt.verified) return false;
     const snapshot = receipt.snapshot;
+    if (isIntakePlanEdit(step)) {
+      const { fingerprint: before } = parseStored(
+        checkpointSchema,
+        this.store.operationSteps.get(opId, seq).readbackJson ?? "{}",
+      );
+      if (
+        before &&
+        (!snapshot ||
+          changedFields(before, fingerprint(snapshot)).some(
+            (field) => field !== "plan" && field !== "lastEditedDate",
+          ))
+      )
+        return false;
+    }
     if (
       snapshot &&
       (snapshot.id !== zentaoId ||
@@ -1014,17 +1102,16 @@ export class OperationExecutor {
       steps,
       created,
     };
+    const resume = `confirm_operation(${record.opId}, resume=true)`;
     if (status === "unknown")
-      result.nextActions = ["请在禅道人工核对处理结果，避免重复创建。"];
-    if (
-      status === "partial" &&
-      rows.some(
+      result.nextActions = rows.some(
         (row) =>
-          row.state === "pending" ||
-          (row.state === "failed" && repeatable.has(row.action)),
+          row.state === "unknown" && isIntakePlanEdit(plan.steps[row.seq - 1]),
       )
-    )
-      result.nextActions = [`confirm_operation(${record.opId}, resume=true)`];
+        ? [resume, "无法确认挂接时请在禅道核对已有需求，不要重新创建。"]
+        : ["请在禅道人工核对处理结果，避免重复创建。"];
+    if (status === "partial" && rows.some((row) => canResume(row, plan)))
+      result.nextActions = [resume];
     return result;
   }
 }

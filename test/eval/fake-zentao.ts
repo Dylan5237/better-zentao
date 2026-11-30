@@ -93,7 +93,7 @@ export const draft = {
 };
 
 export function fakeZentao() {
-  const stories = new Map([
+  const stories = new Map<number, typeof story & { plan?: string }>([
     [31, story],
     [32, uncertainStory],
   ]);
@@ -187,6 +187,17 @@ export function fakeZentao() {
           id,
         });
         return Response.json({ id }, { status: 201 });
+      }
+      const edit = /^\/api\.php\/v1\/stories\/(\d+)$/u.exec(route);
+      if (method === "PUT" && edit) {
+        const id = Number(edit[1]);
+        const current = stories.get(id);
+        if (!current) return Response.json({}, { status: 404 });
+        const { plan } = z
+          .strictObject({ plan: z.int().positive() })
+          .parse(JSON.parse(String(init?.body)));
+        stories.set(id, { ...current, plan: String(plan) });
+        return Response.json({ id });
       }
       unexpected = true;
       throw new Error("评测收到未定义的假禅道写入。");

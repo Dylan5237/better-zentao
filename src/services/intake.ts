@@ -94,6 +94,7 @@ type Group = {
 };
 type Draft = {
   step: OperationStep;
+  plan?: Field;
   follows: Array<Pick<OperationStep, "action" | "fields">>;
   affects: string[];
 };
@@ -453,6 +454,18 @@ export class IntakeService {
         code: "CAPABILITY_UNVERIFIED",
         message: `与用户需求 #${input.requirementId} 的关联将在创建回读确认后记录到本地。`,
       });
+    // 先保留连续的创建步骤编号，配对及批量行的后续动作只指向对应的新需求。
+    for (const [index, draft] of drafts.entries()) {
+      if (draft.plan)
+        steps.push({
+          action: "story.edit",
+          fromStep: offset + index + 1,
+          product: draft.step.product,
+          type: "story",
+          fields: { plan: draft.plan },
+          cacheKeys: draft.step.cacheKeys,
+        });
+    }
     for (const [index, draft] of drafts.entries()) {
       const fromStep = offset + index + 1;
       const follow = (action: string, fields: OperationStep["fields"]) => {
@@ -592,9 +605,8 @@ export class IntakeService {
         value: formatVersionTag(input.version),
         origin: "derived",
       };
-    if (plan && this.verified("story.create.plan"))
-      fields.plan = { value: plan.id, origin: input.plan ? "user" : "default" };
-    else if (plan)
+    const attachPlan = plan && this.verified("story.edit") ? plan : undefined;
+    if (plan && !attachPlan)
       warnings.push({
         code: "CAPABILITY_UNVERIFIED",
         message: `已解析${input.plan ? "" : (this.options.defaultMonth ?? "本月") + "默认"} L3 计划 #${plan.id}，请在创建后手工挂入该计划。`,
@@ -673,6 +685,9 @@ export class IntakeService {
         fields,
         cacheKeys: [`stories:${product.id}`],
       },
+      ...(attachPlan && {
+        plan: { value: attachPlan.id, origin: input.plan ? "user" : "default" },
+      }),
       follows,
       affects,
     };

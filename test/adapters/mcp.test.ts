@@ -173,6 +173,13 @@ function fakeZentao(
     pairedProducts?: boolean;
     loseTaskReceipt?: boolean;
     ignorePlanWrite?: boolean;
+    planFault?:
+      | "reject-create"
+      | "reject-edit"
+      | "lose-edit-receipt"
+      | "hide-edited"
+      | "corrupt-keywords";
+    planOverride?: { product?: number; deleted?: boolean; status?: string };
     failNotify?: boolean;
   } = {},
 ) {
@@ -238,6 +245,8 @@ function fakeZentao(
         .parse(JSON.parse(String(init?.body)));
       writes.push({ method, route: route + url.search, body });
       if (route === "/api.php/v2/stories") {
+        if (options.planFault === "reject-create")
+          return Response.json({ message: "离线拒绝创建" }, { status: 400 });
         const id = 31 + stories.size;
         stories.set(id, {
           ...story,
@@ -307,11 +316,18 @@ function fakeZentao(
       }
       if (Number.isFinite(storyId) && method === "PUT") {
         const { plan, ...edits } = body;
+        if (plan !== undefined && options.planFault === "reject-edit")
+          return Response.json({ message: "离线拒绝挂接" }, { status: 400 });
         stories.set(storyId, {
           ...stories.get(storyId),
           ...edits,
           ...(options.ignorePlanWrite || plan === undefined ? {} : { plan }),
+          ...(plan !== undefined && options.planFault === "corrupt-keywords"
+            ? { keywords: "外部改写" }
+            : {}),
         });
+        if (plan !== undefined && options.planFault === "lose-edit-receipt")
+          throw new Error("挂接发送后连接中断");
         return Response.json(stories.get(storyId));
       }
       if (route === "/api.php/v2/action/comment") {
@@ -335,6 +351,12 @@ function fakeZentao(
       if (options.hideCreated && storyId !== 31)
         return Response.json({}, { status: 404 });
       const current = stories.get(storyId);
+      if (
+        options.planFault === "hide-edited" &&
+        current?.plan === 21 &&
+        storyId !== 31
+      )
+        return Response.json({}, { status: 503 });
       return Response.json(
         current && options.p2
           ? {
@@ -382,9 +404,12 @@ function fakeZentao(
       },
       "/api.php/v1/products/29/plans": { plans: options.p2 ? plans : [] },
       "/api.php/v2/productplan/view": {
-        plan: plans.find(
-          ({ id }) => id === Number(url.searchParams.get("planID")),
-        ),
+        plan: {
+          ...plans.find(
+            ({ id }) => id === Number(url.searchParams.get("planID")),
+          ),
+          ...options.planOverride,
+        },
         planStories: [...stories.values()].filter(
           ({ plan }) => String(plan) === url.searchParams.get("planID"),
         ),
@@ -454,7 +479,7 @@ function fakeZentao(
     });
   });
   vi.stubGlobal("fetch", fetcher);
-  return { writes, fetcher, tasks, notifications };
+  return { writes, fetcher, tasks, notifications, stories };
 }
 
 function configuredEnv(disableCapabilities: string[] = [], p2 = false) {
@@ -1228,6 +1253,107 @@ it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回�
       .all(),
   ).toEqual([{ origin: "native" }, { origin: "native" }]);
 });
+
+it.each([
+  [undefined, "confirmed", 2],
+  ["reject-create", "failed", 1],
+  ["reject-edit", "partial", 3],
+  ["hide-edited", "unknown", 2],
+  ["corrupt-keywords", "unknown", 2],
+  ["lose-edit-receipt", "confirmed", 2],
+  ["ignore-edit", "unknown", 3],
+] as const)(
+  "B1-A 草稿挂接：%s → %s，恢复不重建",
+  async (fault, status, count) => {
+    const options: NonNullable<Parameters<typeof fakeZentao>[0]> = {
+      p2: true,
+      ...(fault === "ignore-edit"
+        ? { ignorePlanWrite: true }
+        : fault
+          ? { planFault: fault }
+          : {}),
+    };
+    const { writes, stories } = fakeZentao(options);
+    const { call } = await connect(configuredEnv([], true));
+    const preview = await call("create_story", {
+      ...create,
+      plan: "21",
+      version: "V1.2.3",
+    });
+    expect(preview.value).toMatchObject({
+      level: "W2",
+      preview: {
+        steps: [
+          { action: "story.create" },
+          { action: "story.edit", fields: { plan: { value: 21 } } },
+        ],
+      },
+    });
+    const opId = opIdOf(preview.value);
+    const confirm = (resume = false) =>
+      call("confirm_operation", { opId, previewAck: true, resume });
+    expect(await call("get_operation", { opId })).toMatchObject({
+      value: { data: { status: "not_executed" } },
+    });
+    expect(await call("confirm_operation", { opId })).toMatchObject({
+      value: { code: "PREVIEW_REQUIRED" },
+    });
+    expect(writes).toEqual([]);
+    now += 3001;
+    expect(await confirm()).toMatchObject({ value: { status } });
+    if (fault !== "corrupt-keywords") delete options.planFault;
+    delete options.ignorePlanWrite;
+    const recovered =
+      fault === "reject-edit" ||
+      fault === "hide-edited" ||
+      fault === "ignore-edit"
+        ? "confirmed"
+        : status;
+    expect(await confirm(true)).toMatchObject({ value: { status: recovered } });
+    expect(await confirm()).toMatchObject({ value: { status: recovered } });
+    expect(writes).toHaveLength(count);
+    expect(
+      writes.filter(({ route }) => route.startsWith("/api.php/v2/stories")),
+    ).toHaveLength(1);
+    expect(writes[0]?.body).not.toHaveProperty("plan");
+    if (recovered === "confirmed") {
+      const id = [...stories.keys()].at(-1);
+      expect(id && stories.get(id)).toMatchObject({
+        status: "draft",
+        plan: 21,
+        keywords: "版本:V1.2.3",
+        spec: expect.stringContaining("按部门筛选"),
+      });
+      expect(writes.at(-1)?.body).toEqual({ plan: 21 });
+    }
+  },
+);
+
+it.each([{ product: 30 }, { status: "closed" }, { deleted: true }])(
+  "B1-A 预览后计划归属或状态变化时不发出挂接写入：%j",
+  async (planOverride) => {
+    const options: NonNullable<Parameters<typeof fakeZentao>[0]> = { p2: true };
+    const { writes } = fakeZentao(options);
+    const { call } = await connect(configuredEnv([], true));
+    const opId = opIdOf(
+      (await call("create_story", { ...create, plan: "21" })).value,
+    );
+    options.planOverride = planOverride;
+    now += 3001;
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({
+      value: {
+        status: "partial",
+        steps: [
+          { state: "done" },
+          { state: "failed", error: expect.stringContaining("目标产品") },
+        ],
+      },
+    });
+    expect(writes.map(({ method }) => method)).toEqual(["POST"]);
+  },
+);
 
 it("WP-38 网关回读未生效的计划变更时保留 unknown", async () => {
   const { writes } = fakeZentao({ p2: true, ignorePlanWrite: true });

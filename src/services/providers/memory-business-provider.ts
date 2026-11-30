@@ -119,6 +119,8 @@ export interface MemoryPlanSeed {
   readonly title: string;
   readonly begin?: string | null;
   readonly end?: string | null;
+  readonly status?: string;
+  readonly deleted?: boolean;
 }
 
 export interface MemoryStoryActionSeed {
@@ -264,6 +266,8 @@ export function createMemoryBusinessProvider(
       title: string;
       begin: string | null;
       end: string | null;
+      status: string;
+      deleted: boolean;
     }
   >();
   const executions = new Map<
@@ -335,6 +339,8 @@ export function createMemoryBusinessProvider(
       title: plan.title,
       begin: plan.begin ?? null,
       end: plan.end ?? null,
+      status: plan.status ?? "wait",
+      deleted: plan.deleted ?? false,
     });
   for (const execution of seed.executions ?? [])
     executions.set(execution.id, {
@@ -537,10 +543,43 @@ export function createMemoryBusinessProvider(
           ? parseZentaoDateTime(story.lastEditedDate, timezone)
           : null,
         spec: story.spec,
+        title: story.title,
+        keywords: story.keywords ?? undefined,
       };
     },
     async write(request) {
-      const action = request.step.action;
+      const { step, id } = request;
+      const { action, fields } = step;
+      if (action === "story.edit" && id !== undefined) {
+        const story = requireStory(id);
+        if (story.product !== step.product)
+          throw new BztError("NOT_FOUND", "未找到目标产品内的需求。");
+        if (fields.title !== undefined && fields.title.value !== story.title)
+          throw new BztError(
+            "CAPABILITY_UNVERIFIED",
+            "已验证的编辑配方只允许修改关键词或计划。",
+          );
+        if (fields.plan !== undefined) {
+          const plan = plans.get(positiveId.parse(fields.plan.value));
+          if (
+            !plan ||
+            plan.product !== step.product ||
+            plan.deleted ||
+            plan.status === "closed" ||
+            (step.fromStep !== undefined &&
+              (plan.parent === null || plan.parent === -1))
+          )
+            throw new BztError(
+              "RULE_VIOLATION",
+              "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。",
+            );
+          if (step.fromStep !== undefined && story.status !== "draft")
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "仅能给本次创建的草稿自动挂接 L3 计划。",
+            );
+        }
+      }
       const fault = consumeWriteFault(action);
       if (fault && fault.kind !== "ok") {
         if (fault.kind === "reject")
@@ -611,6 +650,8 @@ export function createMemoryBusinessProvider(
             ? parseZentaoDateTime(story.lastEditedDate, timezone)
             : null,
           spec: story.spec,
+          title: story.title,
+          keywords: story.keywords ?? undefined,
         },
       };
     },
@@ -709,10 +750,10 @@ export function createMemoryBusinessProvider(
               product: plan.product,
               parent: plan.parent,
               title: plan.title,
-              status: "wait",
+              status: plan.status,
               begin: plan.begin ?? "",
               end: plan.end ?? "",
-              deleted: false,
+              deleted: plan.deleted,
               children: [],
             }),
           ),
@@ -839,7 +880,10 @@ export function createMemoryBusinessProvider(
       return "22.6";
     },
     checkCapability(id, options) {
-      const state = capabilityOverrides.get(id) ?? "verified";
+      const state =
+        id === "story.create.plan"
+          ? "unverified"
+          : (capabilityOverrides.get(id) ?? "verified");
       if (state === "unverified")
         throw new BztError(
           "CAPABILITY_UNVERIFIED",
@@ -962,7 +1006,7 @@ export function createMemoryBusinessProvider(
         openedDate: "2026-11-24 08:00:00",
         lastEditedDate: null,
         closedDate: null,
-        keywords: null,
+        keywords: typeof fields.keywords === "string" ? fields.keywords : null,
         linkStories: [],
       });
       return { id: storyId };

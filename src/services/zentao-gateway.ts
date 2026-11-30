@@ -7,6 +7,7 @@ import {
   listProductStories,
 } from "../api/story.ts";
 import { listExecutionsIncludingClosed } from "../api/execution.ts";
+import { getPlanDetail } from "../api/plan.ts";
 import { getTaskDetail, listExecutionTasks } from "../api/task.ts";
 import {
   closeTask,
@@ -91,6 +92,8 @@ function snapshot(
     executions: story.executions.map(({ id }) => id),
     lastEditedDate: story.lastEditedDate,
     spec: story.spec,
+    title: story.title,
+    keywords: story.keywords,
   };
 }
 
@@ -266,6 +269,25 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
             "CAPABILITY_UNVERIFIED",
             "已验证的编辑配方只允许修改关键词或计划。",
           );
+        if (step.action === "story.edit" && fields.plan !== undefined) {
+          const { plan } = await getPlanDetail(client, requireId(fields.plan));
+          if (
+            plan.product !== step.product ||
+            plan.deleted ||
+            plan.status === "closed" ||
+            (step.fromStep !== undefined &&
+              (plan.parent === null || plan.parent === -1))
+          )
+            throw new BztError(
+              "RULE_VIOLATION",
+              "L3 计划不在目标产品内、已删除或已关闭，未执行挂接。",
+            );
+          if (step.fromStep !== undefined && target.status !== "draft")
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "仅能给本次创建的草稿自动挂接 L3 计划。",
+            );
+        }
       }
       const receipt = await writeStory(
         client,

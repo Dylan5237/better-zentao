@@ -292,16 +292,16 @@ it("AC-01/04/05 精确列出规范缺项，校验严格输入及服务端必填"
   });
 });
 
-it("AC-01/10 自领草稿为 W1，计划安全降级，生成业务回执并回读落库", async () => {
-  const { service, makeService, store, executor, write } = setup();
+it("AC-01/10 自领草稿带独立 L3 挂接为 W2，生成业务回执并回读落库", async () => {
+  const { service, makeService, store, executor, confirm, write } = setup();
   const prepared = await service.createStory({
     ...input,
     feedbackBy: "外部反馈者",
     intake: { rawText: "希望按部门查找", channel: "wecom" },
   });
   expect(prepared).toMatchObject({
-    level: "W1",
-    requiresPreviewAck: false,
+    level: "W2",
+    requiresPreviewAck: true,
     preview: {
       affects: ["alice"],
       steps: [
@@ -313,18 +313,18 @@ it("AC-01/10 自领草稿为 W1，计划安全降级，生成业务回执并回�
             assignedTo: { value: "alice", origin: "default" },
           },
         },
+        {
+          action: "story.edit",
+          target: "步骤 1 的story",
+          fields: { plan: { value: 129, origin: "default" } },
+        },
       ],
     },
   });
   expect(prepared.preview.steps[0]?.fields).not.toHaveProperty("plan");
-  expect(prepared.warnings).toEqual(
-    expect.arrayContaining([
-      {
-        code: "CAPABILITY_UNVERIFIED",
-        message: expect.stringMatching(/129.*手工/u),
-      },
-    ]),
-  );
+  expect(
+    prepared.warnings.some(({ message }) => message.includes("手工挂")),
+  ).toBe(false);
   const [receipt] = prepared.intakes;
   expect(receipt?.message).toMatch(/查.*进度/u);
   expect(receipt?.message).not.toMatch(/禅道|研发需求/u);
@@ -334,8 +334,15 @@ it("AC-01/10 自领草稿为 W1，计划安全降级，生成业务回执并回�
     channel: "wecom",
   });
   expect(write).not.toHaveBeenCalled();
-  const result = await executor.confirm({ opId: prepared.opId });
+  await expect(executor.confirm({ opId: prepared.opId })).rejects.toMatchObject(
+    { code: "PREVIEW_REQUIRED" },
+  );
+  const result = await confirm(prepared.opId);
   expect(result.status).toBe("confirmed");
+  expect(write.mock.calls[1]?.[0]).toMatchObject({
+    id: 1001,
+    step: { product: 29, cacheKeys: ["stories:29"] },
+  });
   makeService().recordConfirmed(prepared.opId, result);
   expect(store.sourceLinks.listTo("story", "1001")).toContainEqual(
     expect.objectContaining({
@@ -381,6 +388,8 @@ it("AC-06/07 本地配对与回关联可跨服务重启记录", async () => {
       steps: [
         { action: "story.create" },
         { action: "story.create" },
+        { action: "story.edit", target: "步骤 1 的story" },
+        { action: "story.edit", target: "步骤 2 的story" },
         {
           action: "story.linkStory",
           fields: { pairFromStep: { value: 2, origin: "derived" } },
@@ -425,6 +434,8 @@ it("AC-06/07 本地配对与回关联可跨服务重启记录", async () => {
   expect(fallback.preview.steps.map(({ action }) => action)).toEqual([
     "story.create",
     "story.create",
+    "story.edit",
+    "story.edit",
   ]);
   const fallbackResult = await localOnly.confirm(fallback.opId);
   localOnly.service.recordConfirmed(fallback.opId, fallbackResult);
@@ -489,8 +500,14 @@ it.each([true, false])(
     expect(prepared.level).toBe("W2");
     expect(prepared.preview.steps.map(({ action }) => action)).toEqual(
       disableActivate
-        ? ["story.create", "story.assign", "story.comment"]
-        : ["story.create", "story.activate", "story.assign", "story.comment"],
+        ? ["story.create", "story.edit", "story.assign", "story.comment"]
+        : [
+            "story.create",
+            "story.edit",
+            "story.activate",
+            "story.assign",
+            "story.comment",
+          ],
     );
     if (disableActivate)
       expect(
@@ -502,7 +519,7 @@ it.each([true, false])(
   },
 );
 
-it("常规与补录创建的步骤只包含 story.create，不隐式激活、指派或移交", async () => {
+it("常规与补录创建仅建草稿及挂接计划，不隐式激活、指派或移交", async () => {
   const { service } = setup({ account: "bob" });
   for (const payload of [
     input,
@@ -511,6 +528,7 @@ it("常规与补录创建的步骤只包含 story.create，不隐式激活、指
     const prepared = await service.createStory(payload);
     expect(prepared.preview.steps.map(({ action }) => action)).toEqual([
       "story.create",
+      "story.edit",
     ]);
     expect(prepared.preview.steps[0]?.fields.status?.value).toBe("draft");
     expect(prepared.preview.affects).toEqual(["alice"]);
@@ -532,7 +550,11 @@ it("AC-11 同一批跳过坏行、确认有效行；dryRun 不落库", async () 
     requiresPreviewAck: true,
     dryRun: true,
   });
-  expect(preview.preview.steps).toHaveLength(10);
+  expect(preview.preview.steps).toHaveLength(20);
+  for (const step of preview.preview.steps.filter(
+    ({ action }) => action === "story.edit",
+  ))
+    expect(step.target).toBe(`步骤 ${step.seq - 1} 的story`);
   expect(
     preview.warnings
       .filter(({ code }) => code === "skipped")
@@ -559,7 +581,7 @@ it("AC-11 同一批跳过坏行、确认有效行；dryRun 不落库", async () 
 });
 
 it("本地关联仅登记回读完成的步骤，保留失败和未知创建的原始受理", async () => {
-  const { service, store, confirm, executor, write } = setup();
+  const { service, store, confirm, executor, write } = setup({ noPlan: true });
   const firstWrite = write.getMockImplementation();
   if (!firstWrite) throw new Error("测试缺少写入实现");
   write
@@ -709,7 +731,7 @@ it.each([
       spec: { background: "默认背景" },
     },
   });
-  expect(prepared.preview.steps).toHaveLength(1);
+  expect(prepared.preview.steps).toHaveLength(2);
   expect(prepared.preview.steps[0]?.fields).toMatchObject({
     title: { value: "筛选 & 过滤" },
     spec: { value: expect.stringMatching(/默认背景[\s\S]*按部门筛选/u) },
@@ -769,7 +791,7 @@ it("B1 线性扫描拒绝超长属性及未闭合 XML 注释的 XLSX 且不阻�
       spec: { background: "默认背景" },
     },
   });
-  expect(validRes.preview.steps).toHaveLength(1);
+  expect(validRes.preview.steps).toHaveLength(2);
   expect(Date.now() - start).toBeLessThan(1500);
 });
 
@@ -840,6 +862,8 @@ it("B4/N11 pair 未指定类别时按 N02 推导为设计类且仅推送一条 N
       action: "story.create.design",
       category: { value: "design", origin: "derived" },
     },
+    { action: "story.edit", category: undefined },
+    { action: "story.edit", category: undefined },
     {
       action: "story.linkStory",
       category: undefined,
@@ -868,7 +892,7 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
       spec: { background: "默认背景" },
     },
   });
-  expect(fromXlsx.preview.steps).toHaveLength(1);
+  expect(fromXlsx.preview.steps).toHaveLength(2);
   expect(fromXlsx.warnings.filter(({ code }) => code === "skipped")).toEqual(
     [],
   );
@@ -964,16 +988,35 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
 
 it("CR-009 §12 双建配对计划透传与具体计划缺失阻断", async () => {
   const { service } = setup();
-  // 1. 显式指定主计划与配对计划，各自解析并透传（story.create.plan 未验证时输出对应计划编号提示）
+  // 1. 两个产品的计划与各自创建步骤绑定，绝不将计划字段传给创建配方。
   const explicit = await service.createStory({
     ...input,
     plan: "129",
     pair: { product: "产品乙", module: "权限", plan: "130" },
   });
-  expect(explicit.preview.steps).toHaveLength(3);
-  const planMessages = explicit.warnings.map((w) => w.message).join("\n");
-  expect(planMessages).toContain("#129");
-  expect(planMessages).toContain("#130");
+  expect(
+    explicit.preview.steps.filter(({ action }) => action === "story.edit"),
+  ).toEqual([
+    {
+      seq: expect.any(Number),
+      action: "story.edit",
+      target: "步骤 1 的story",
+      fields: { plan: { value: 129, origin: "user" } },
+    },
+    {
+      seq: expect.any(Number),
+      action: "story.edit",
+      target: "步骤 2 的story",
+      fields: { plan: { value: 130, origin: "user" } },
+    },
+  ]);
+  const disabled = await setup({
+    disableCapabilities: ["story.edit"],
+  }).service.createStory(input);
+  expect(disabled.level).toBe("W1");
+  expect(
+    disabled.warnings.some(({ message }) => /129.*手工挂/u.test(message)),
+  ).toBe(true);
 
   // 2. 主需求指定具体计划编号但未填 pair.plan 时明确阻断，绝不静默回落本月
   await expect(

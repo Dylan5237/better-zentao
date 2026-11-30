@@ -19,6 +19,8 @@ export const targetSnapshot = z.object({
   executions: z.array(idSchema).optional(),
   lastEditedDate: z.int().nullable().optional(),
   spec: z.string().nullable().optional(),
+  keywords: z.string().nullable().optional(),
+  title: z.string().optional(),
 });
 
 export type OperationTargetSnapshot = z.infer<typeof targetSnapshot>;
