@@ -144,6 +144,7 @@ corepack pnpm test
 | [系统架构](docs/05-系统架构.md) · [禅道接口适配](docs/06-禅道接口适配.md) | 系统分层、接口验证与约束 |
 | [工具契约](docs/07-工具契约.md) · [配置说明](docs/08-配置说明.md) | 工具输入输出、个人及团队配置 |
 | [测试与验收](docs/09-测试与验收.md) · [实施计划](docs/10-实施计划.md) | 测试门禁与实施路径 |
+| [Meridian 工作台业务表单设计规范](docs/design/meridian-forms.md) | 自动带出、实体选择、人工与 AI 共用草稿的设计及验收标准 |
 | [需求演进指南](docs/11-需求演进指南.md) · [架构决策](docs/12-决策与待确认.md) · [术语与追溯](docs/13-术语与追溯.md) | 演进、ADR 和需求追溯 |
 | [服务端部署指南](docs/server-deployment.md) · [Server 1.0 需求卡](docs/changes/CR-008-server-multi-user.md) · [2.0 平台与原位协作需求卡](docs/changes/CR-009-platform-2.0-baseline.md) | 集中部署、运维升级与 2.0 架构演进 |
 | [AGENTS.md](AGENTS.md) · [Agent Skill](skills/better-zentao/SKILL.md) | 编码 Agent 守则及使用者 Agent 业务指导 |
