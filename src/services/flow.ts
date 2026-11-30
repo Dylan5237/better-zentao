@@ -419,7 +419,10 @@ function numericStoryIds(values: readonly (number | string)[]): number[] {
  */
 export async function verifyStoryCloseGate(options: {
   readonly client: ZentaoReadClient;
-  readonly config: Pick<FlowOptions["config"], "naming" | "stageDefaults">;
+  readonly config: Pick<
+    FlowOptions["config"],
+    "roles" | "modules" | "moduleDefaults" | "naming" | "stageDefaults"
+  >;
   readonly store?: LocalStore | undefined;
   readonly story: StoryDetail;
   readonly leafTasks?: readonly FlowTask[];
@@ -444,12 +447,30 @@ export async function verifyStoryCloseGate(options: {
     })),
   );
   const cachedRequirements = store?.stageRequirements.listByStory(story.id);
+  let storedRoles: StoryRoles["stored"];
+  try {
+    storedRoles = store?.storyRoles.get(story.id);
+  } catch (error) {
+    if (!(error instanceof BztError) || error.code !== "NOT_FOUND") throw error;
+  }
+  const configuredModule = config.modules[`${story.product}:${story.module}`];
+  const defaultModule = config.moduleDefaults[story.product];
+  const { maintainer } = resolveStoryRoles({
+    story,
+    stored: storedRoles,
+    module: {
+      maintainer: configuredModule?.designLead ?? defaultModule?.designLead,
+      devLead: configuredModule?.devLead ?? defaultModule?.devLead,
+    },
+  });
+  const stageApprovers = [...(config.roles.PM ?? []), maintainer];
 
   if (story.category === "design") {
     const required = foldStageRequirements(
       config.stageDefaults?.design ?? defaultDesignStageRequirements,
       cachedRequirements,
       story.actions,
+      stageApprovers,
     );
     const inbound = store?.sourceLinks.listTo("story", String(story.id)) ?? [];
     const outbound =
@@ -530,6 +551,7 @@ export async function verifyStoryCloseGate(options: {
     config.stageDefaults?.feature ?? defaultFeatureStageRequirements,
     cachedRequirements,
     story.actions,
+    stageApprovers,
   );
   // docs/04 §4.4、§6 需求完成关闭门禁复用 featureProgress 并逐项核对必需阶段；
   // R13 发布门禁例外不得豁免需求关闭门禁。

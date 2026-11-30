@@ -1053,3 +1053,204 @@ it("D-03 确认与续跑前重检关闭门禁：预览后新增严重 Bug、未�
   });
   expect(closeWriteCount).toBe(1);
 });
+
+it("D-03 未授权评论作者不得通过结构化评论放宽关闭门禁（覆盖预览、确认与续跑），有权作者变更正常生效", async () => {
+  let now = Date.UTC(2026, 10, 25);
+  const clock = () => now;
+  const config = teamConfigSchema.parse({
+    roles: { RM: ["bob"], PM: ["pm_user"] },
+    products: { 29: { name: "产品", state: "runtime" } },
+    modules: { "29:3": { name: "模块", designLead: "alice", devLead: "bob" } },
+  });
+  const store = openLocalStore({
+    baseUrl,
+    account: "alice",
+    dbPath: ":memory:",
+    clock,
+  });
+  cleanups.push(() => store.close());
+
+  let tasks = [
+    task(16, 9, "【测试】回归", "closed"),
+    task(17, 9, "【验收】核对", "closed"),
+  ];
+  let actions: {
+    id: number;
+    actor: string;
+    action: string;
+    date: string;
+    comment: string;
+  }[] = [
+    {
+      id: 1,
+      actor: "unprivileged_user",
+      action: "commented",
+      date: "2026-11-25 09:00:00",
+      comment: '[bzt:meta v1 {"stageRequirements":{"dev":{"required":false}}}]',
+    },
+  ];
+  let closeWriteCount = 0;
+  let failCloseOnce = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (request, init) => {
+      const url = new URL(String(request));
+      const path = url.pathname.split("api.php")[1];
+      if (path === "/v1/tokens")
+        return Response.json({ token: "fixture-token" }, { status: 201 });
+      if (path === "/v1/user") return Response.json({ profile: alice });
+      if (path === "/v2/users")
+        return Response.json({ users: [alice, bob], total: 2 });
+      if (path === "/v1/executions/7/tasks")
+        return Response.json({ tasks, total: tasks.length });
+      if (path === "/v1/products/29/bugs")
+        return Response.json({ bugs: [], total: 0 });
+      if (path === "/v1/stories/9" && (!init?.method || init.method === "GET"))
+        return Response.json({
+          id: 9,
+          type: "story",
+          product: 29,
+          module: 3,
+          title: "评论权限校验需求",
+          status: "active",
+          category: "feature",
+          openedBy: "alice",
+          assignedTo: "alice",
+          spec: "<h3>本次实现范围</h3><p>范围</p>",
+          verify: "验收",
+          plan: 20,
+          executions: [{ id: 7, name: "研发执行" }],
+          actions,
+        });
+      if (path === "/v1/stories/9/close" && init?.method === "POST") {
+        closeWriteCount++;
+        if (failCloseOnce) {
+          failCloseOnce = false;
+          return Response.json({ error: "模拟失败" }, { status: 400 });
+        }
+        return Response.json({ id: 9 });
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+
+  const client = createZentaoReadClient({
+    baseUrl,
+    account: "alice",
+    password: "offline",
+    clock,
+    logSink: () => undefined,
+  });
+  const gateway = createZentaoGateway({
+    client,
+    account: "alice",
+    instanceVersion: "22.6",
+    storyRoles: store.storyRoles,
+    assertStoryCloseAllowed: (story) =>
+      verifyStoryCloseGate({ client, config, store, story }),
+  });
+  const executor = new OperationExecutor({
+    store,
+    clock,
+    baseUrl,
+    config,
+    instanceVersion: "22.6",
+    gateway,
+  });
+  const service = new FlowService({
+    client,
+    directory: new DirectoryService({ client, config, clock }),
+    executor,
+    config,
+    store,
+    clock,
+    baseUrl,
+    instanceVersion: "22.6",
+  });
+
+  // 1) 预览期：无权作者评论 dev.required=false 被忽略，仍拦截
+  await expect(
+    service.closeStories({ mode: "story", storyIds: [9] }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/研发阶段未完成/u),
+  });
+
+  // 2) 有权作者（PM）评论 dev.required=false -> 生效，允许生成预览
+  actions = [
+    ...actions,
+    {
+      id: 2,
+      actor: "pm_user",
+      action: "commented",
+      date: "2026-11-25 09:05:00",
+      comment: '[bzt:meta v1 {"stageRequirements":{"dev":{"required":false}}}]',
+    },
+  ];
+  const preview = await service.closeStories({ mode: "story", storyIds: [9] });
+  now += 3000;
+
+  // 3) 确认期：有权作者恢复 dev.required=true 后，即使无权作者随后再评论 dev.required=false 也不得放行
+  actions = [
+    ...actions,
+    {
+      id: 3,
+      actor: "alice",
+      action: "commented",
+      date: "2026-11-25 09:06:00",
+      comment: '[bzt:meta v1 {"stageRequirements":{"dev":{"required":true}}}]',
+    },
+    {
+      id: 4,
+      actor: "unprivileged_user",
+      action: "commented",
+      date: "2026-11-25 09:07:00",
+      comment: '[bzt:meta v1 {"stageRequirements":{"dev":{"required":false}}}]',
+    },
+  ];
+  await expect(
+    executor.confirm({ opId: preview.opId, previewAck: true }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/研发阶段未完成/u),
+  });
+  expect(closeWriteCount).toBe(0);
+
+  // 4) 续跑期：补齐研发任务后首次失败，续跑前有权作者要求 delivery=true 而无权作者试图取消 -> 仍阻断
+  tasks = [task(15, 9, "【研发】实现", "closed"), ...tasks];
+  failCloseOnce = true;
+  const firstFail = await executor.confirm({
+    opId: preview.opId,
+    previewAck: true,
+  });
+  expect(firstFail.status).toBe("failed");
+  expect(closeWriteCount).toBe(1);
+
+  actions = [
+    ...actions,
+    {
+      id: 5,
+      actor: "pm_user",
+      action: "commented",
+      date: "2026-11-25 09:08:00",
+      comment:
+        '[bzt:meta v1 {"stageRequirements":{"delivery":{"required":true}}}]',
+    },
+    {
+      id: 6,
+      actor: "unprivileged_user",
+      action: "commented",
+      date: "2026-11-25 09:09:00",
+      comment:
+        '[bzt:meta v1 {"stageRequirements":{"delivery":{"required":false}}}]',
+    },
+  ];
+  await expect(
+    executor.confirm({ opId: preview.opId, previewAck: true, resume: true }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringMatching(/交付阶段未完成/u),
+  });
+  expect(closeWriteCount).toBe(1);
+});

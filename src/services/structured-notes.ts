@@ -56,11 +56,13 @@ function orderedComments(actions: Actions = []) {
     });
 }
 
-// docs/04 §2：已验证的禅道评论覆盖缓存，缓存只补没有评论的阶段。
+// docs/04 §2：已验证的禅道评论覆盖缓存，缓存只补没有评论的阶段；
+// 指定 approvers 时，仅接受有权作者（如 PM 或状态维护人）的阶段要求评论。
 export function foldStageRequirements(
   defaults: Readonly<Record<string, { required: boolean }>>,
   cached: readonly { stage: string; required: boolean }[] = [],
   actions?: Actions,
+  approvers?: readonly (string | null | undefined)[],
 ) {
   const required = new Map(
     Object.entries(defaults).map(([stage, settings]) => [
@@ -70,7 +72,13 @@ export function foldStageRequirements(
   );
   for (const entry of cached)
     if (required.has(entry.stage)) required.set(entry.stage, entry.required);
-  for (const { text } of orderedComments(actions)) {
+  const allowed = approvers
+    ? new Set(
+        approvers.filter((account): account is string => Boolean(account)),
+      )
+    : undefined;
+  for (const { actor, text } of orderedComments(actions)) {
+    if (allowed && !allowed.has(actor)) continue;
     const settings = readJsonNote("meta", text, stageNote)?.stageRequirements;
     for (const [stage, value] of Object.entries(settings ?? {}))
       if (required.has(stage)) required.set(stage, value.required);

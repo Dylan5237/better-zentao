@@ -23,6 +23,41 @@ function jsonResult(payload: unknown, isError = false): CallToolResult {
   };
 }
 
+function collectKnownKeys(
+  schema: unknown,
+  keys = new Set<string>(),
+): Set<string> {
+  if (!schema || typeof schema !== "object") return keys;
+  if (Array.isArray(schema)) {
+    for (const item of schema) collectKnownKeys(item, keys);
+    return keys;
+  }
+  for (const [entryKey, rawValue] of Object.entries(schema)) {
+    const value: unknown = rawValue;
+    if (
+      entryKey === "properties" &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      for (const [propKey, propSchema] of Object.entries(value)) {
+        keys.add(propKey);
+        collectKnownKeys(propSchema, keys);
+      }
+    } else if (
+      entryKey === "items" ||
+      entryKey === "additionalProperties" ||
+      entryKey === "propertyNames" ||
+      entryKey === "oneOf" ||
+      entryKey === "anyOf" ||
+      entryKey === "allOf"
+    ) {
+      collectKnownKeys(value, keys);
+    }
+  }
+  return keys;
+}
+
 function register<Input extends z.ZodType>(
   contract: { input: Input; output: z.ZodType; description: string },
   run: (services: Workbench, input: z.output<Input>, raw: unknown) => unknown,
@@ -36,32 +71,52 @@ function register<Input extends z.ZodType>(
     // MCP requires an object at the root, including for unions of strict objects.
     type: "object",
   });
+  const knownKeys = collectKnownKeys(inputSchema);
   return {
     description: contract.description,
     inputSchema,
     async call(workbench: ReturnType<typeof createWorkbench>, raw: unknown) {
       const input = contract.input.safeParse(raw);
       if (!input.success) {
-        const invalidFields = [
+        let hasUnrecognized = false;
+        const fields = [
           ...new Set(
-            input.error.issues.flatMap((issue) =>
-              issue.path.length
-                ? [issue.path.join(".")]
-                : issue.code === "unrecognized_keys"
-                  ? issue.keys.map((key) => key.slice(0, 40))
-                  : [],
-            ),
+            input.error.issues.flatMap((issue) => {
+              if (issue.code === "unrecognized_keys") {
+                hasUnrecognized = true;
+                return [];
+              }
+              const safePath = issue.path
+                .map((segment) =>
+                  typeof segment === "number"
+                    ? String(segment)
+                    : typeof segment === "string" && knownKeys.has(segment)
+                      ? segment
+                      : "*",
+                )
+                .join(".");
+              return safePath ? [safePath] : [];
+            }),
           ),
         ].slice(0, 8);
+        const hintParts: string[] = [];
+        if (fields.length) hintParts.push(`请检查字段：${fields.join("、")}`);
+        if (hasUnrecognized)
+          hintParts.push("存在未定义字段，请核对工具输入 Schema");
         return jsonResult(
           {
             ok: false,
             code: "INVALID_INPUT",
-            message: invalidFields.length
-              ? `工具参数不合法，请检查字段：${invalidFields.join("、")}。`
+            message: hintParts.length
+              ? `工具参数不合法（${hintParts.join("；")}）。`
               : "工具参数不合法，请检查输入字段。",
-            ...(invalidFields.length
-              ? { details: { fields: invalidFields } }
+            ...(fields.length || hasUnrecognized
+              ? {
+                  details: {
+                    ...(fields.length ? { fields } : {}),
+                    ...(hasUnrecognized ? { unrecognizedKeys: true } : {}),
+                  },
+                }
               : {}),
             retryable: false,
           },

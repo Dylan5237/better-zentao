@@ -1228,6 +1228,7 @@ async function evidenceConfig(
       defaults,
       cachedRequirements,
       story.actions,
+      [...(config.roles.PM ?? []), maintainer],
     ),
     waivers: foldRuleWaivers(
       "story",

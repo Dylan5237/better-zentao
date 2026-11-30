@@ -546,6 +546,16 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
   expect(
     await call("get_operation", { opId: "op_a", recent: 1 }),
   ).toMatchObject({ isError: true, value: { code: "INVALID_INPUT" } });
+  const secretKeyRes = await call("decompose_stories", {
+    template: "design",
+    [password]: 1,
+    assignees: { [password]: "bob" },
+  });
+  expect(secretKeyRes).toMatchObject({
+    isError: true,
+    value: { code: "INVALID_INPUT", retryable: false },
+  });
+  expect(JSON.stringify(secretKeyRes.value)).not.toContain(password);
   expect(await call("resolve_context")).toMatchObject({
     isError: true,
     value: { code: "CONFIG_MISSING", retryable: false },
