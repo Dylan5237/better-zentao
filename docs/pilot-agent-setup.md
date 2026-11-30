@@ -6,10 +6,12 @@
 ## 1. 环境准备
 
 - **Node.js**：`24.11.0` 及以上（24.x LTS）。
-- **获取并构建仓库**：
+- **获取并构建仓库**（务必先切到试用分支并核对 Issue #9 指定的目标 SHA）：
   ```bash
   git clone https://github.com/Dylan5237/better-zentao.git
   cd better-zentao
+  git checkout feat/1.0-design-pilot
+  # 核对目标试用提交 SHA（见 Issue #9 交付记录）：git rev-parse HEAD
   corepack pnpm install --frozen-lockfile
   corepack pnpm build
   ```
@@ -73,7 +75,7 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 ### 示例 D：部分失败或会话中断后的跨会话恢复
 > 你（新会话）：刚才那批提需操作编号是 `op_01...`，刚才停在哪了？帮我只继续还没完成的部分。
 >
-> Agent：先调用 `get_operation(opId)` 核对已完成、失败与待执行步骤，说明已创建的禅道编号（绝不重提已确认条目），经你明确同意后调用 `confirm_operation(opId, previewAck=true, resume=true)` 仅续跑未完成步骤。
+> Agent：先调用 `get_operation(opId)` 核对已完成、失败与待执行步骤，说明已创建的禅道编号（绝不重提已确认条目）。当满足**同一禅道账号、同一本地操作库（`BZT_HOME`）、操作预览未超过有效期（默认 10 分钟，具体以回执 `expiresAt` 为准）且当前状态允许续跑（如 `partial`；遇到 `unknown` 须先反查核对，不可盲目续跑）**时，经你明确同意后调用 `confirm_operation(opId, previewAck=true, resume=true)` 仅续跑未完成步骤。
 
 ## 5. 试用交付清单
 
@@ -81,13 +83,15 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 | --- | --- | --- |
 | 本地 Agent 技能包 | 19 工具路由、主动澄清、草稿预览与安全防线 | `skills/better-zentao/SKILL.md` |
 | MCP 配置模板 | Codex / Claude Code / Gemini CLI 环境变量与启动模板 | `templates/`（通过 `bzt install-agent` 安装） |
-| 集中只读 Web 工作台 | 团队多角色台账、详情、进度与状态查询（`readOnly: true`） | `bzt web` |
+| 集中只读 Web 工作台（团队共享） | 团队多角色台账、详情、进度与状态查询（由服务端配置启用 `readOnly: true`） | `bzt serve --server-config <server.json>` |
+| 单人本地门户（个人本机） | 单人本机浏览器查看台账与详情 | `bzt web [--config <team.json>] [--port <端口>]` |
 | 员工接入与自检 CLI | 配置自检、一键安装 Skill/MCP 模板 | `bzt doctor --live` / `bzt install-agent` |
 
 ## 6. 安全边界与已知限制（1.0 试用口径）
 
-- **定位分工**：本地 Agent（Skill + MCP）负责受控理解与写入，Web 保持只读跟踪（`readOnly: true`），禅道原生界面负责高危或未开放动作人工兜底。
-- **W2 强制确认**：所有涉及创建、批量导入、任务拆解、移交与关闭的操作均返回 W2 预览与 `opId`，必须由用户在下一轮明确确认后才能调用 `confirm_operation(previewAck=true)`；未确认或过快确认会被服务端拒绝。
+- **定位分工**：本地 Agent（Skill + MCP）负责受控理解与写入，集中 Web 工作台保持只读跟踪（服务端配置 `readOnly: true`），禅道原生界面负责高危或未开放动作人工兜底。
+- **W2 强制确认与预览有效期**：所有涉及创建、批量导入、任务拆解、移交与关闭的操作均返回 W2 预览与 `opId`，必须由用户在下一轮明确确认后才能调用 `confirm_operation(previewAck=true)`；未确认或过快确认会被服务端拒绝。W2 预览默认有效期为 **10 分钟**（`write.planExpiresMinutes`，以回执 `expiresAt` 为准），超期会触发 `PLAN_EXPIRED` 并拦截确认，须重新生成预览。
+- **Web DS 工作台与本地 stdio MCP 的用户需求可见范围边界**：Web DS 职责页在本人禅道 ACL 基础上，由服务端额外收敛为仅显示指派给本人的用户需求（`role="assigned"` / `requirementAssignedToMe`）；本地 stdio MCP 无 Web 职责切换器，按本人禅道账号的**禅道原生 ACL**查询 `type="requirement"`。切换至真实内网禅道前，须先用真实 DS 账号执行 `bzt doctor --live` 与只读查询，核实真实禅道 ACL 下的可见范围符合团队预期后再放行真实使用。
 - **已知能力边界（需在禅道手工处理）**：
   - `requirement.linkStory`（研发需求在禅道内显式挂接用户需求）尚未开放线上自动写回，当前由服务端在创建回读后登记本地关联表，并提示在禅道页面手工补挂；
   - 新建需求默认处于 `draft`（草稿），必须按团队流程在禅道评审/审核激活后才可拆解任务；
