@@ -41,16 +41,33 @@ function register<Input extends z.ZodType>(
     inputSchema,
     async call(workbench: ReturnType<typeof createWorkbench>, raw: unknown) {
       const input = contract.input.safeParse(raw);
-      if (!input.success)
+      if (!input.success) {
+        const invalidFields = [
+          ...new Set(
+            input.error.issues.flatMap((issue) =>
+              issue.path.length
+                ? [issue.path.join(".")]
+                : issue.code === "unrecognized_keys"
+                  ? issue.keys.map((key) => key.slice(0, 40))
+                  : [],
+            ),
+          ),
+        ].slice(0, 8);
         return jsonResult(
           {
             ok: false,
             code: "INVALID_INPUT",
-            message: "工具参数不合法，请检查输入字段。",
+            message: invalidFields.length
+              ? `工具参数不合法，请检查字段：${invalidFields.join("、")}。`
+              : "工具参数不合法，请检查输入字段。",
+            ...(invalidFields.length
+              ? { details: { fields: invalidFields } }
+              : {}),
             retryable: false,
           },
           true,
         );
+      }
       return jsonResult(
         contract.output.parse(
           await run(await workbench.get(), input.data, raw),

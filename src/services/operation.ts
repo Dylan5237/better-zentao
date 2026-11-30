@@ -94,6 +94,7 @@ const readbackReceipt = z.object({
 /** 业务服务注入已投影的 API 调用。校验和反查必须绕过查询缓存。 */
 export interface OperationGateway {
   readTarget(target: Target): Promise<OperationTargetSnapshot>;
+  assertStepReady?(request: StepRequest): Promise<void>;
   write(request: StepRequest): Promise<z.infer<typeof writeReceipt>>;
   readback(
     request: StepRequest & {
@@ -311,7 +312,8 @@ function rejectWrite(error: unknown): boolean {
   if (!(error instanceof BztError)) return false;
   if (
     error.code === "ZENTAO_BUSINESS_ERROR" ||
-    error.code === "PERMISSION_DENIED"
+    error.code === "PERMISSION_DENIED" ||
+    error.code === "RULE_VIOLATION"
   )
     return true;
   return error.code === "AUTH_FAILED" && error.details?.phase === "pre_send";
@@ -678,6 +680,17 @@ export class OperationExecutor {
       await this.checkTargets(opId, targets, current, eligible, plan);
       this.checkExpiry(record);
       this.options.assertBeforeDispatch?.();
+      for (const row of eligible) {
+        const step = plan.steps[row.seq - 1];
+        if (!step) continue;
+        if (
+          step.fromStep !== undefined &&
+          this.store.operationSteps.get(opId, step.fromStep).state === "skipped"
+        )
+          continue;
+        const request = this.resolveRequest(opId, row.seq, step);
+        if (request) await this.options.gateway.assertStepReady?.(request);
+      }
       this.store.operations.updateStatus(opId, {
         status: record.status,
         executedAt: record.executedAt ?? this.options.clock(),

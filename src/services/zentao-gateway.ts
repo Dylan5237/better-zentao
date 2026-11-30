@@ -29,6 +29,7 @@ interface GatewayOptions {
   account: string;
   instanceVersion: string | undefined;
   readStepId?: (opId: string, seq: number) => number | null | undefined;
+  assertStoryCloseAllowed?: (story: StoryDetail) => Promise<void>;
   storyRoles: {
     get: (id: number) => {
       maintainer?: string | null;
@@ -190,6 +191,19 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         throw new BztError("INVALID_INPUT", "此操作只支持研发需求。");
       return storySnapshot(await readStory(id, product), type);
     },
+    async assertStepReady({ step, id }) {
+      if (
+        step.type === "story" &&
+        step.action === "story.close" &&
+        id !== undefined &&
+        (step.fields.closedReason?.value === undefined ||
+          step.fields.closedReason.value === "done")
+      ) {
+        const target = await readStory(id, step.product);
+        if (target.status !== "closed")
+          await options.assertStoryCloseAllowed?.(target);
+      }
+    },
     async write({ opId, step, id }) {
       const capability = {
         channel: "mcp",
@@ -251,6 +265,13 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       }
       if (id !== undefined) {
         const target = await readStory(id, step.product);
+        if (
+          step.action === "story.close" &&
+          (fields.closedReason === undefined ||
+            fields.closedReason === "done") &&
+          target.status !== "closed"
+        )
+          await options.assertStoryCloseAllowed?.(target);
         if (
           step.action === "story.assign" &&
           target.assignedTo === fields.assignedTo &&

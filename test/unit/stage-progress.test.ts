@@ -367,6 +367,28 @@ describe("docs/04 §4.4–4.5 业务进展", () => {
       },
       "可关闭",
     ],
+    [
+      {
+        status: "active",
+        stages: { test: done, acceptance: done },
+      },
+      "无法判断",
+    ],
+    [
+      {
+        status: "active",
+        stages: { dev: cancelled, test: done, acceptance: done },
+      },
+      "无法判断",
+    ],
+    [
+      {
+        status: "active",
+        stages: ready,
+        required: { interface: true },
+      },
+      "无法判断",
+    ],
   ] as const)("研发进展 %#", (input, expected) => {
     expect(featureProgress(input).progress).toBe(expected);
   });
