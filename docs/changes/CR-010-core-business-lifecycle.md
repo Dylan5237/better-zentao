@@ -44,7 +44,7 @@
 | **2B 任务编辑/改派** | `task_edit` / `task_assign` | `task.edit` / `task.assign` | `unverified` | W2 | 强制 N08 单负责人、日期合法顺序、禁止在编辑中写入 `consumed/realStarted/finishedDate`；`reschedule_story(moveTasks=true)` 在 `task.edit` 未验时保持 `MANUAL_TASK_RESCHEDULE` 提示。 |
 | **2B 任务状态流转** | `task_transition` | `task.start` / `pause` / `restart` / `cancel` / `activate` / `close` / `finish` | `close` **verified**；`finish` **disabled**；其余 `unverified` | W2 / W3(`finish`) | 纯领域状态机校验合法迁移；`task.finish` 保持常规 `disabled`（ADR-30）；关闭只关不删。 |
 | **2B L4 子任务** | `decompose_stories(subtasks)` / `task_create_subtasks` | `task.create.subtask` | `unverified` | W2 | RD 限本人负责父任务，RM 限本团队执行；N08 一人一子任务；未通过 `#29` 双向父子回读验证前保持门禁与禅道手工链接回退。 |
-| **2B 人工工时登记** | `task_record_effort` | `task.recordEffort` | `unverified`（仅人工） | W2 | 事实性字段（日期、耗时、剩余工时、工作内容）必须由有权人亲自输入，**AI 渠道无条件拒绝**；需经 `#29` 人工实测与 ADR-30 决策。 |
+| **2B 人工工时登记** | `task_record_effort` | `task.recordEffort` | `unverified`（人工 CLI 专项待实测） | W3 / CLI | 依照工具契约，日期、耗时、剩余工时和工作内容须由有权人亲自输入并确认。Web 与 AI 保留渠道门禁。人工入口的实际可用范围以 #29 实测及 ADR-30 的评审决定为准。 |
 | **只读依赖** | Release 读取 | `release.read` | `unverified` | W0 | `#29` 实测 Release 列表为空，非空结构待后续有效样本验证，继续回退配置发布日历。 |
 
 ---
