@@ -735,9 +735,15 @@ describe("CR-009 §12 提需求四步向导", () => {
     expect(stepBtn(root, 2).parent?.classList.contains("is-done")).toBe(true);
 
     // 重选反馈者后继续预检，已选归属随同一草稿保留。
-    await root
-      .find((el) => el.dataset.candidateAccount === "wang.a")
-      .emit("click");
+    const candidate = root.find(
+      (el) => el.dataset.candidateAccount === "wang.a",
+    );
+    // 点击候选时搜索框会先触发 change；目标按钮必须保留到随后的 click。
+    await control(root, "feedbackBy.search").emit("change");
+    expect(
+      root.find((el) => el.dataset.candidateAccount === "wang.a") === candidate,
+    ).toBe(true);
+    await candidate.emit("click");
     expect(control(root, "feedbackBy").value).toBe("wang.a");
     await buttonByText(root, "下一步：核对并提交").emit("click");
     await vi.advanceTimersByTimeAsync(0);

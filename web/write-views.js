@@ -1113,12 +1113,19 @@ function buildForm(make, tool, role, initial, options) {
       markManualEdit(w.name);
       updateForm();
     });
-    w.refresh = () => {
-      const ready = dependenciesReady(w);
-      search.disabled = locked || !ready;
-      clear.hidden = !search.value;
-      clear.disabled = locked;
-      external.disabled = locked || !search.value.trim() || Boolean(w.selected);
+    let displayedItems = [];
+    let buttonsDisabled;
+    function refreshResults() {
+      const disabled = Boolean(locked || w.busy);
+      // 点击结果时，搜索框先发 change。候选没有变化时保留按钮和键盘焦点。
+      if (
+        disabled === buttonsDisabled &&
+        displayedItems.length === w.items.length &&
+        displayedItems.every((item, index) => item === w.items[index])
+      )
+        return;
+      displayedItems = [...w.items];
+      buttonsDisabled = disabled;
       list.replaceChildren(
         ...w.items.map((item) => {
           const row = make("li");
@@ -1128,7 +1135,7 @@ function buildForm(make, tool, role, initial, options) {
             "intake-candidate-result-btn",
           );
           btn.type = "button";
-          btn.disabled = locked || w.busy;
+          btn.disabled = disabled;
           if (kind === "person") btn.dataset.candidateAccount = item.account;
           else btn.dataset.candidateId = String(item.id);
           btn.addEventListener("click", () => {
@@ -1139,6 +1146,14 @@ function buildForm(make, tool, role, initial, options) {
         }),
       );
       list.hidden = !w.items.length;
+    }
+    w.refresh = () => {
+      const ready = dependenciesReady(w);
+      search.disabled = locked || !ready;
+      clear.hidden = !search.value;
+      clear.disabled = locked;
+      external.disabled = locked || !search.value.trim() || Boolean(w.selected);
+      refreshResults();
       fieldStatus(
         w,
         !ready
