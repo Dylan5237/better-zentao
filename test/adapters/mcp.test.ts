@@ -521,6 +521,191 @@ function configuredEnv(disableCapabilities: string[] = [], p2 = false) {
   };
 }
 
+it("B1 外部工具使用同一已授权职责覆盖整批对象，确认前刷新团队配置", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles = { DS: ["alice"], RM: ["alice"] };
+  config.modules = {
+    "29:3": { name: "设计范围", designLead: "alice", devLead: "bob" },
+    "29:4": { name: "研发范围", designLead: "bob", devLead: "alice" },
+  };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  stories.set(52, { ...stories.get(31), id: 52, module: 4 });
+  const { call } = await connect(env);
+  expect(
+    await call("assign_story", { storyIds: [31, 52], to: "bob" }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  const preview = await call("assign_story", { storyIds: [52], to: "bob" });
+  const opId = opIdOf(preview.value);
+  config.roles = { DS: ["alice"] };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(
+    await call("set_story_meta", { storyId: 52, version: "2.0.0" }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(
+    await call("close_stories", {
+      mode: "story",
+      storyIds: [52],
+      closedReason: "cancel",
+      comment: "已撤回",
+    }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(writes).toEqual([]);
+});
+
+it("B1 已进入网关后撤销职责，实际发送前阻断并保留未执行回执", async () => {
+  const { fetcher, writes } = fakeZentao({ p2: true });
+  const fixture = fetcher.getMockImplementation()!;
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (await call("assign_story", { storyIds: [31], to: "bob" })).value,
+  );
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  let revoked = false;
+  fetcher.mockImplementation(async (input, init) => {
+    if (
+      !revoked &&
+      String(input).endsWith("/stories/31") &&
+      db
+        .prepare(
+          "SELECT state FROM operation_steps WHERE op_id = ? AND seq = 1",
+        )
+        .get(opId)?.state === "unknown"
+    ) {
+      const original = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+      writeFileSync(env.BZT_CONFIG, JSON.stringify({ ...original, roles: {} }));
+      revoked = true;
+    }
+    return fixture(input, init);
+  });
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(revoked).toBe(true);
+  expect(writes).toEqual([]);
+  expect(
+    db.prepare("SELECT state FROM operation_steps WHERE op_id = ?").get(opId)
+      ?.state,
+  ).toBe("pending");
+});
+
+it("B1 回执读取和重放都先绑定实例返回的本人账号", async () => {
+  const { writes, fetcher } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (await call("assign_story", { storyIds: [31], to: "bob" })).value,
+  );
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  const other = await connect({ ...env, ZENTAO_ACCOUNT: "bob" });
+  for (const name of ["get_operation", "confirm_operation"])
+    expect(await other.call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "AUTH_FAILED" },
+    });
+  const fixture = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((input, init) =>
+    String(input).endsWith("/api.php/v1/user")
+      ? Promise.resolve(Response.json({ profile: bob }))
+      : fixture(input, init),
+  );
+  for (const name of ["get_operation", "confirm_operation"])
+    expect(await other.call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "NOT_FOUND" },
+    });
+  expect(writes).toHaveLength(1);
+});
+
+it("B1 既有需求的移交只有经授权确认才能登记接收凭证，历史回执仅供核对", async () => {
+  const { writes } = fakeZentao({ p2: true });
+  const { call } = await connect(configuredEnv());
+  const handoff = {
+    storyId: 31,
+    mode: "activate",
+    receiver: "bob",
+    notify: false,
+  };
+  expect(
+    await call("handoff_story", { ...handoff, receiver: "alice" }),
+  ).toMatchObject({ value: { code: "PERMISSION_DENIED" } });
+  const opId = opIdOf((await call("handoff_story", handoff)).value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  const key = "story-role-evidence-v1:31";
+  const evidence = () =>
+    db.prepare("SELECT value FROM cache_kv WHERE key = ?").get(key)?.value;
+  expect(JSON.parse(String(evidence()))).toMatchObject({
+    receiver: "bob",
+    authority: "scoped-or-created",
+  });
+  const count = writes.length;
+  db.prepare(
+    "UPDATE operations SET plan_json = json_remove(plan_json, '$.plan.flowRole') WHERE op_id = ?",
+  ).run(opId);
+  db.prepare("DELETE FROM cache_kv WHERE key = ?").run(key);
+  expect(await call("confirm_operation", { opId })).toMatchObject({
+    value: { status: "confirmed" },
+  });
+  expect(evidence()).toBeUndefined();
+  expect(writes).toHaveLength(count);
+});
+
+it("B1 清理 B 类按 R14 重新核对原需求，取消及关闭沿用同一授权", async () => {
+  const { stories, tasks, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv([], true);
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles.RM = ["alice"];
+  config.moduleDefaults[29].devLead = "alice";
+  config.teams.dev = { name: "研发组", lead: "alice", members: ["bob"] };
+  config.products[29].projects = [8];
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  const parent = stories.get(51);
+  stories.set(51, { ...parent, status: "closed" });
+  tasks.set(62, { ...tasks.get(62), lastEditedDate: "2026-08-01 10:00:00" });
+  const { call } = await connect(env);
+  const input = {
+    mode: "cleanup",
+    cleanup: {
+      scope: { team: "dev", execution: "7" },
+      classes: ["B"],
+      reason: "已终止需求",
+    },
+  };
+  const opId = opIdOf((await call("close_stories", input)).value);
+  now += 3001;
+  stories.set(51, { ...parent, status: "active" });
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { code: "PLAN_STALE" } });
+  expect(writes).toEqual([]);
+  stories.set(51, { ...parent, status: "closed" });
+  const refreshed = opIdOf((await call("close_stories", input)).value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId: refreshed, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  expect(tasks.get(62)?.status).toBe("closed");
+  expect(writes).toHaveLength(2);
+});
+
 async function connect(env: Record<string, string> = {}) {
   const logs: string[] = [];
   const server = createMcpServer({
@@ -590,7 +775,7 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
 });
 
 it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async () => {
-  const { writes } = fakeZentao();
+  const { writes, stories } = fakeZentao();
   const { call, logs } = await connect(configuredEnv());
   for (const [name, input] of [
     ["resolve_context", { people: ["alice"] }],
@@ -666,12 +851,23 @@ it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async 
   });
   expect(assign).toMatchObject({
     isError: false,
-    value: { warnings: [expect.objectContaining({ code: "R04" })] },
+    value: {
+      level: "W0",
+      opId: "",
+      preview: { steps: [] },
+      warnings: [expect.objectContaining({ code: "R04" })],
+    },
+  });
+  stories.set(31, { ...stories.get(31), status: "active" });
+  const ready = await call("assign_story", {
+    storyIds: [31],
+    to: "bob",
+    comment: "转研发",
   });
   now += 3_001;
   expect(
     await call("confirm_operation", {
-      opId: opIdOf(assign.value),
+      opId: opIdOf(ready.value),
       previewAck: true,
     }),
   ).toMatchObject({ value: { status: "confirmed" } });
@@ -1165,6 +1361,7 @@ it("WP-38 / AC-42–52 从 MCP 确认 P2 写入、反查和通知，并查询全
     mode: "story",
     storyIds: [31],
     closedReason: "cancel",
+    comment: "需求已撤回",
   });
   expect(
     [...tasks.values()]

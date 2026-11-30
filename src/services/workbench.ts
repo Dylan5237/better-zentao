@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   createZentaoReadClient,
@@ -39,10 +40,11 @@ import { DecomposeService } from "./decompose.ts";
 import { ManagementService } from "./management.ts";
 import { NotifyService } from "./notify.ts";
 import { DirectoryService } from "./directory.ts";
-import { FlowService } from "./flow.ts";
+import { FlowService, isScopedFlowKind } from "./flow.ts";
 import { IntakeCatalogService } from "./intake-catalog.ts";
 import { IntakeService, type IntakeRouting } from "./intake.ts";
 import { createStoryInputSchema } from "../contracts/tools/create_story.ts";
+import { handoffStoryInputSchema } from "../contracts/tools/handoff_story.ts";
 import { OperationExecutor } from "./operation.ts";
 import {
   authorizeCreateStoryInput,
@@ -137,10 +139,12 @@ async function assemble(
     store,
     env,
     logSink,
+    loadExternalConfig: () => loadConfig({ ...runtime, optionalTeamConfig }),
   });
 }
 
 export interface ServerWorkbenchOptions {
+  readonly loadExternalConfig?: () => Promise<TeamConfig>;
   readonly client: ZentaoReadClient;
   readonly viewer: Awaited<ReturnType<typeof getCurrentUser>> | undefined;
   readonly config: TeamConfig;
@@ -170,6 +174,7 @@ function assembleFromParts({
   logSink,
   writeCoordinator,
   assertBeforeDispatch,
+  loadExternalConfig,
 }: ServerWorkbenchOptions) {
   const common = { client, config, clock, baseUrl, store };
   const directory = new DirectoryService({
@@ -192,9 +197,11 @@ function assembleFromParts({
   const createExecutor = (
     instanceVersion?: string,
     guard = assertBeforeDispatch,
+    writeConfig = config,
   ) =>
     new OperationExecutor({
       ...common,
+      config: writeConfig,
       gateway: createZentaoGateway({
         client,
         account: store.location.account,
@@ -209,14 +216,20 @@ function assembleFromParts({
     });
   const history = createExecutor();
 
-  async function forWrite(guard = assertBeforeDispatch) {
+  async function forWrite(guard = assertBeforeDispatch, writeConfig = config) {
     // 每次生成或确认计划都刷新版本，防止运行中的实例升级后沿用旧配方。
     const instance = await getInstanceConfig(client);
     const instanceVersion = checkZentaoVersion(instance).ok
       ? instance.version
       : "unverified";
-    const executor = createExecutor(instanceVersion, guard);
-    return { ...common, directory, executor, instanceVersion };
+    const executor = createExecutor(instanceVersion, guard, writeConfig);
+    return {
+      ...common,
+      config: writeConfig,
+      directory,
+      executor,
+      instanceVersion,
+    };
   }
 
   const portalActor = (role: PortalRole): PortalActorScope => {
@@ -238,6 +251,17 @@ function assembleFromParts({
       ...(actor && { directory: new DirectoryService(common) }),
       storyRoles: store.storyRoles,
     });
+
+  function scopedFlow(parts: typeof common & { executor: OperationExecutor }) {
+    return new FlowService({
+      ...parts,
+      directory: new DirectoryService(parts),
+      storyRoles: store.storyRoles,
+    });
+  }
+  async function externalFlow() {
+    return scopedFlow(await forWrite(undefined, await loadExternalConfig?.()));
+  }
 
   async function notifyConfirmed(result: OperationResult) {
     const { kind, planJson } = store.operations.get(result.opId);
@@ -573,39 +597,57 @@ function assembleFromParts({
       return result;
     },
     async assignStory(input: unknown, actor?: PortalActorScope) {
+      if (!actor)
+        return (await externalFlow()).prepareExternal("assign_story", input);
       return (await flow(actor)).assignStory(input, actor);
     },
-    async handoffStory(input: unknown) {
-      return (await flow()).handoffStory(input);
+    async handoffStory(input: unknown, actor?: PortalActorScope) {
+      if (
+        !actor &&
+        handoffStoryInputSchema.safeParse(input).data?.mode === "activate"
+      )
+        return (await externalFlow()).prepareExternal("handoff_story", input);
+      return (await flow(actor)).handoffStory(input, actor);
     },
     async rescheduleStory(input: unknown) {
       return (await flow()).rescheduleStory(input);
     },
     async closeStories(input: unknown, actor?: PortalActorScope) {
+      if (!actor)
+        return (await externalFlow()).prepareExternal("close_stories", input);
       return (await flow(actor)).closeStories(input, actor);
     },
     async setStoryMeta(input: unknown, actor?: PortalActorScope) {
+      if (!actor)
+        return (await externalFlow()).prepareExternal("set_story_meta", input);
       return (await flow(actor)).setStoryMeta(input, actor);
     },
     async confirmOperation(
       input: ConfirmOperation,
-      guard = assertBeforeDispatch,
+      guard?: (seq?: number) => void | Promise<void>,
     ) {
-      let replay = false;
-      try {
-        const existing = store.operations.get(input.opId);
-        replay =
-          existing.executedAt !== null &&
-          (!input.resume ||
-            store.operationSteps
-              .list(input.opId)
-              .every(({ state }) => state === "done" || state === "skipped"));
-      } catch {
-        // 未知 opId 交由执行器统一校验并报错。
-      }
+      const record = store.operations.get(input.opId);
+      const replay =
+        record.executedAt !== null &&
+        (!input.resume ||
+          store.operationSteps
+            .list(input.opId)
+            .every(({ state }) => state === "done" || state === "skipped"));
       if (replay) {
         // 终态重放零上游调用（不刷新实例版本、不重发企微），直接返回本地回执并幂等补写阶段要求缓存。
         const result = await history.confirm(input);
+        if (
+          record.kind === "set_story_meta" &&
+          !z
+            .object({ plan: operationPlanSchema })
+            .parse(JSON.parse(record.planJson)).plan.flowRole
+        )
+          return result;
+        new IntakeService({
+          ...common,
+          directory,
+          executor: history,
+        }).recordConfirmed(result.opId, result);
         new FlowService({
           ...common,
           directory,
@@ -614,7 +656,39 @@ function assembleFromParts({
         }).recordConfirmed(result.opId, result);
         return result;
       }
-      const options = await forWrite(guard);
+      const external = !guard && isScopedFlowKind(record.kind);
+      const writeConfig = external
+        ? ((await loadExternalConfig?.()) ?? config)
+        : config;
+      const dispatchGuard = external
+        ? async (seq?: number) => {
+            await assertBeforeDispatch?.(seq);
+            const current = (await loadExternalConfig?.()) ?? config;
+            if (
+              writeConfig.mode !== current.mode ||
+              !isDeepStrictEqual(writeConfig.write, current.write)
+            )
+              throw new BztError(
+                "PLAN_STALE",
+                "写入配置已变化，请重新生成预览。",
+              );
+            const service = scopedFlow({
+              ...common,
+              config: current,
+              executor: history,
+            });
+            await service.checkPortalWrite(input.opId, undefined, seq);
+            if (
+              loadExternalConfig &&
+              !isDeepStrictEqual(current, await loadExternalConfig())
+            )
+              throw new BztError(
+                "PLAN_STALE",
+                "授权核对期间团队配置发生变化，请重新生成预览。",
+              );
+          }
+        : guard;
+      const options = await forWrite(dispatchGuard, writeConfig);
       const result = await options.executor.confirm(input);
       new IntakeService(options).recordConfirmed(result.opId, result);
       await new FlowService({
@@ -654,7 +728,7 @@ export function createWorkbench(runtime?: WorkbenchRuntime) {
   let pending: Promise<Workbench> | undefined;
   return {
     get() {
-      pending ??= assemble(runtime).catch((error: unknown) => {
+      pending ??= assemble(runtime, true).catch((error: unknown) => {
         pending = undefined;
         throw error;
       });

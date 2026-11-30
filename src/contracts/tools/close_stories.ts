@@ -1,11 +1,10 @@
 import { z } from "zod";
 import { storyCloseReasonSchema } from "../../core/story-close.ts";
-import { flowMonthSchema } from "./reschedule_story.ts";
+import { cleanupSchema } from "../flow-scope.ts";
 
 export { preparedOperationSchema as closeStoriesOutputSchema } from "../operation.ts";
 
 const text = z.string().trim().min(1);
-const cleanupClass = z.enum(["A", "B", "C"]);
 
 // docs/07 §4.6，docs/09 AC-52。
 export const closeStoriesInputSchema = z.discriminatedUnion("mode", [
@@ -20,19 +19,7 @@ export const closeStoriesInputSchema = z.discriminatedUnion("mode", [
   z
     .object({
       mode: z.literal("cleanup"),
-      cleanup: z
-        .object({
-          scope: z
-            .object({
-              team: text.optional(),
-              execution: text.optional(),
-              beforeMonth: flowMonthSchema.optional(),
-            })
-            .strict(),
-          classes: z.array(cleanupClass).optional(),
-          reason: text.optional(),
-        })
-        .strict(),
+      cleanup: cleanupSchema,
     })
     .strict(),
 ]);

@@ -1,4 +1,5 @@
 ﻿import { z } from "zod";
+import { cleanupSchema } from "./flow-scope.ts";
 import type {
   OperationLevel,
   OperationStatus,
@@ -42,6 +43,8 @@ export const operationPlanSchema = z.strictObject({
     .array(z.strictObject({ code: nonempty, message: nonempty }))
     .optional(),
   lifecycleRole: nonempty.optional(),
+  flowRole: nonempty.optional(),
+  flowCleanup: cleanupSchema.optional(),
   lifecycleTargets: z
     .array(
       z.strictObject({

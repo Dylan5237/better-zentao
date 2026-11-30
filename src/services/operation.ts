@@ -18,6 +18,7 @@ import { normalizeZentaoBaseUrl } from "../core/base-url.ts";
 import type { Clock } from "../core/clock.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { operationSendCheck } from "../core/http-policy.ts";
 import { storyCloseCapability } from "../core/story-close.ts";
 import type {
   OperationLevel,
@@ -761,7 +762,31 @@ export class OperationExecutor {
           await lifecycle?.recheck(plan);
           await this.options.assertBeforeDispatch?.(row.seq);
           this.checkExpiry(record);
-          if (!(await this.runStep(request))) break;
+          const guard = this.options.assertBeforeDispatch;
+          const run = () => this.runStep(request);
+          const done =
+            plan.flowRole && guard
+              ? await operationSendCheck.run(async () => {
+                  try {
+                    await guard(row.seq);
+                    this.checkExpiry(record);
+                  } catch (error) {
+                    const failure =
+                      error instanceof BztError
+                        ? error
+                        : new BztError(
+                            "PERMISSION_DENIED",
+                            "无法确认当前授权。",
+                          );
+                    throw new BztError(failure.code, failure.message, {
+                      ...failure.details,
+                      phase: "pre_send",
+                      authRevoked: true,
+                    });
+                  }
+                }, run)
+              : await run();
+          if (!done) break;
         }
       } catch (error) {
         // 若全部步骤尚未实际派发（发送前因过期或撤权阻断），恢复 executedAt=null，

@@ -545,7 +545,7 @@ describe.each(providerCases)("PC-02 写入契约 ($name)", ({ build }) => {
     expect(receipt.status).toBe("confirmed");
     expect(harness.upstreamWriteCount()).toBe(1);
     expect(harness.storyAssignedTo(31)).toBe("other");
-    expect(wb.getOperation({ opId: preview.opId })).toMatchObject({
+    expect(await wb.getOperation({ opId: preview.opId })).toMatchObject({
       opId: preview.opId,
       status: "confirmed",
     });

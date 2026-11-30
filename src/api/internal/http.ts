@@ -4,6 +4,7 @@ import { resolveZentaoTimeout } from "../../core/config.ts";
 import { BztError } from "../../core/errors.ts";
 import {
   readRetryDelaysMs,
+  operationSendCheck,
   withInstanceWriteLock,
   withReadSlot,
   type PartitionedReadPool,
@@ -651,6 +652,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       if (options.assertBeforeWrite) {
         await options.assertBeforeWrite(request.opId);
       }
+      await operationSendCheck.getStore()?.();
       // 所有异步守卫完成后、调用 send 前做最后一次同步撤销复核，消除异步读取窗口。
       if (isRevoked?.()) {
         auth.invalidate(session);

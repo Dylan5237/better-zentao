@@ -385,6 +385,7 @@ it("SRV-OP-03 Workbench 重放已确认操作时保持回执且不再通知", as
     configPath,
     JSON.stringify({
       products: { 29: { name: "离线测试产品", state: "runtime" } },
+      roles: { DS: [accountA] },
       notify: { events: ["assign_other"], quietHours: ["00:00", "00:00"] },
     }),
   );
@@ -410,6 +411,7 @@ it("SRV-OP-03 Workbench 重放已确认操作时保持回执且不再通知", as
   ];
   const responseStory = {
     ...story,
+    status: "active",
     lastEditedDate: "2026-11-24 09:00:00",
     title: "测试需求",
     module: 3,

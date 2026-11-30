@@ -232,7 +232,8 @@ export function authorizePortalMetaFields(
   if (
     data.scope ||
     (data.waiver &&
-      (role !== "PM" || data.waiver.rule.toUpperCase() !== "R13")) ||
+      (role !== "PM" ||
+        !["R13", "RELEASE_GATE"].includes(data.waiver.rule.toUpperCase()))) ||
     ((data.version || data.stageRequirements) && !manager && role !== "DS") ||
     (data.roles &&
       (!manager ||

@@ -11,6 +11,7 @@ type ScopeConfig = Pick<
 type ModuleScope = { product: number; module?: number | null | undefined };
 
 const confirmedRoles = z.strictObject({
+  authority: z.literal("scoped-or-created"),
   product: z.int().positive(),
   at: z.int(),
   maintainer: z.string().nullable(),
@@ -50,6 +51,7 @@ export function writeStoryRoleEvidence(
   cache?.setPermanent?.(
     `story-role-evidence-v1:${story.id}`,
     JSON.stringify({
+      authority: "scoped-or-created",
       product: story.product,
       at,
       maintainer: patch.maintainer ?? prior?.maintainer ?? null,

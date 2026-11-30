@@ -92,7 +92,7 @@ export async function dispatchPortalTool(
         rememberIntake,
       );
     case "handoff_story":
-      return w.handoffStory(raw);
+      return w.handoffStory(raw, w.portalActor(role));
     case "decompose_stories":
       return w.decomposeStories(raw);
     case "assign_story":
@@ -112,6 +112,7 @@ export async function dispatchPortalTool(
 
 const previewId = z.object({ opId: z.string().min(1), preview: z.object({}) });
 const scopedMaintenanceTools = new Set<string>([
+  "handoff_story",
   "assign_story",
   "close_stories",
   "set_story_meta",
