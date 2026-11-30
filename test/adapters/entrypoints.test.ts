@@ -68,6 +68,26 @@ it("WP-00 编译后的 bzt --help 可用", () => {
   expect(result.stdout).toContain("bzt probe capture");
   expect(result.stdout).toContain("bzt mcp");
   expect(result.stdout).toContain("bzt install-agent");
+  expect(result.stdout).toContain("bzt task effort");
+});
+
+it("日常工时入口经真实 argv 拒绝未验证能力与非法职责参数", () => {
+  const preflight = run(["task", "effort", "11"], undefined, credentialsEnv);
+  expect(preflight.status).toBe(1);
+  expect(preflight.stdout).toBe("");
+  expect(preflight.stderr).toContain("CAPABILITY_UNVERIFIED");
+  expect(preflight.stderr).toContain("v1/tasks/{id}/estimate");
+  expect(preflight.stderr).toContain("task-view-11.html");
+  expect(preflight.stderr).toContain("交互终端");
+
+  const invalid = run(
+    ["task", "effort", "11", "--role", "RM"],
+    undefined,
+    credentialsEnv,
+  );
+  expect(invalid.status).toBe(2);
+  expect(invalid.stdout).toBe("");
+  expect(invalid.stderr).toContain("参数不合法");
 });
 
 it.each([

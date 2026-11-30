@@ -13,6 +13,7 @@ import type { ManualProbeInput } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { runServeCommand } from "../server/command.ts";
 import { runWebCommand } from "../web/command.ts";
+import { runTaskEffortCommand } from "./task-effort.ts";
 
 interface CliRuntime {
   readonly stdout: (text: string) => void;
@@ -23,6 +24,7 @@ interface CliRuntime {
   readonly nodeVersion: string;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
   readonly probePrompt?: (question: string) => Promise<string>;
+  readonly prompt?: (question: string) => Promise<string>;
 }
 
 const help = `用法
@@ -35,6 +37,7 @@ const help = `用法
       专项单次台账。用户批准后可加 --requirement 4878；有权人亲自录入时加 --manual-facts
       同时使用 --complete-validation 可按需执行同一需求的实际测试和验收
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
+  bzt task effort [任务编号] [--config 路径]    本人交互登记实际工时（W3；未验证时给出禅道入口）
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
   bzt install-agent <codex|claude|gemini> [--config 路径] [--project 目录] [--dry-run]
       也接受 --agent <codex|claude|gemini>，--project 仅用于 Claude Code
@@ -134,6 +137,7 @@ export async function runCli(
   if (!rest.includes("--help") && !rest.includes("-h")) {
     if (first === "web") return runWebCommand(rest, runtime);
     if (first === "serve") return runServeCommand(rest, runtime);
+    if (first === "task") return runTaskEffortCommand(rest, runtime);
     if (first === "digest") return runDigestCommand(rest, runtime);
     if (first === "schedule-task") return runScheduleTaskCommand(rest, runtime);
     if (first === "snapshot") {
@@ -144,7 +148,7 @@ export async function runCli(
       return result.exitCode;
     }
   } else if (
-    ["digest", "schedule-task", "snapshot", "web", "serve"].includes(
+    ["digest", "schedule-task", "snapshot", "web", "serve", "task"].includes(
       first ?? "",
     )
   ) {

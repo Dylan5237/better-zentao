@@ -16,6 +16,17 @@ process.on("SIGINT", handleSignal);
 process.on("SIGTERM", handleSignal);
 
 let probeTerminal: ReturnType<typeof createInterface> | undefined;
+const terminalPrompt =
+  process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY
+    ? (question: string) => {
+        probeTerminal ??= createInterface({
+          input: process.stdin,
+          output: process.stderr,
+          terminal: true,
+        });
+        return probeTerminal.question(question);
+      }
+    : undefined;
 try {
   process.exitCode = await runCli(process.argv.slice(2), {
     stdout: (text) => process.stdout.write(text),
@@ -24,17 +35,8 @@ try {
     homeDir: homedir(),
     clock: () => Date.now(),
     nodeVersion: process.versions.node,
-    probePrompt:
-      process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY
-        ? (question) => {
-            probeTerminal ??= createInterface({
-              input: process.stdin,
-              output: process.stderr,
-              terminal: true,
-            });
-            return probeTerminal.question(question);
-          }
-        : undefined,
+    probePrompt: terminalPrompt,
+    prompt: terminalPrompt,
     onShutdown: (hook) => {
       shutdownHooks.push(hook);
     },

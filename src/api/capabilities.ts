@@ -198,7 +198,7 @@ const registrations = [
   {
     id: "task.recordEffort",
     state: "unverified",
-    note: "候选 POST v2/task/recordEstimate，仅人工 CLI，工时明细待 #29 回读",
+    note: "候选 POST/GET v1/tasks/{id}/estimate（原厂工时表单），仅人工 CLI，工时明细待 #29 回读",
   },
 ] as const satisfies readonly Registration[];
 
