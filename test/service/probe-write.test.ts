@@ -134,6 +134,7 @@ function fakeZentao(
     cleanupAncestorDrift?: "before-cancel" | "after-cancel";
     ambiguousTaskCreate?: boolean;
     storyCloseScope?: "twin" | "child" | "parent" | "missing";
+    storyScopeAfter?: "plan" | "finish";
     cleanupDescendants?: "foreign" | "grandchild" | "incomplete" | "reopened";
     doneClose?:
       | "ready"
@@ -896,7 +897,18 @@ function fakeZentao(
       ) {
         storyLinks.set(id, [...(storyLinks.get(id) ?? []), 950]);
       }
-      const closeScope = id === 101 ? options.storyCloseScope : undefined;
+      const closeScope =
+        id === 101 &&
+        (!options.storyScopeAfter ||
+          (options.storyScopeAfter === "plan" &&
+            stories.get(id)?.plan === 771) ||
+          (options.storyScopeAfter === "finish" &&
+            entries.some(
+              ({ method, path }) =>
+                method === "POST" && path === "/api.php/v1/tasks/71/finish",
+            )))
+          ? options.storyCloseScope
+          : undefined;
       return respond({
         story: {
           ...(id === requirementId ? requirement : stories.get(id)),
@@ -2366,8 +2378,40 @@ describe("Issue #12 单一 #29 台账", () => {
     }
   });
 
+  it("本轮挂接计划后关系变化，激活前重新核对原生详情", async () => {
+    const zen = fakeZentao({
+      issue12: true,
+      executionProducts: [29],
+      storyCloseScope: "twin",
+      storyScopeAfter: "plan",
+    });
+    const homeDir = await makeIssue12Home();
+    try {
+      const result = await runProbeWrite({
+        ...runtime,
+        homeDir,
+        cli: defaults,
+      });
+      expect(zen.stories.get(101)).toMatchObject({
+        status: "draft",
+        plan: 771,
+      });
+      expect(zen.sends("/stories/101/activate")).toEqual([]);
+      expect(result.attempts).toContainEqual(
+        expect.objectContaining({
+          capability: "story.activate",
+          storyId: 101,
+          status: "not_executed",
+          reason: expect.stringContaining("孪生"),
+        }),
+      );
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["twin", "child", "parent", "missing"] as const)(
-    "取消收尾不关闭原生关联范围不明的需求：%s",
+    "原生关系不明确时保留本轮草稿，跳过激活、修改及关闭：%s",
     async (storyCloseScope) => {
       const zen = fakeZentao({
         issue12: true,
@@ -2382,7 +2426,11 @@ describe("Issue #12 单一 #29 台账", () => {
           cli: defaults,
         });
         expect(zen.sends("/stories/101/close")).toEqual([]);
-        expect(zen.stories.get(101)?.status).not.toBe("closed");
+        expect(zen.sends("/stories/101/activate")).toEqual([]);
+        expect(
+          zen.sends("/stories/101").filter(({ method }) => method === "PUT"),
+        ).toEqual([]);
+        expect(zen.stories.get(101)?.status).toBe("draft");
         expect(result.cleanup).toContainEqual(
           expect.objectContaining({
             capability: "story.close",
@@ -2461,6 +2509,7 @@ describe("Issue #12 单一 #29 台账", () => {
       executionProducts: [29],
       doneClose,
       storyCloseScope,
+      storyScopeAfter: "finish",
     });
     const homeDir = await makeIssue12Home();
     try {

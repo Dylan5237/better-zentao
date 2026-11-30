@@ -25,7 +25,7 @@ import { getTaskExecutionTeam } from "../task-write.ts";
 import { getTaskEfforts, listExecutionTasks } from "../task.ts";
 import { assertNoBusinessError } from "./business-error.ts";
 import {
-  assertIsolatedProbeStoryClose,
+  assertIsolatedProbeStory,
   assertProbeStoryOwnership,
   assertProbeStatisticsEnumeration,
   assertProbeTaskEditFacts,
@@ -668,7 +668,7 @@ async function assertIdPreflight(
     const current = await assertRunStory(client, baseUrl, request.id, true);
     if ((await options.preflight?.isStoryDoneEligible?.(current)) !== true)
       throw probeDenied();
-    await assertIsolatedProbeStoryClose(client, current);
+    await assertIsolatedProbeStory(client, current);
     return;
   }
   if (request.action === "story.close" && options.issue12) {
@@ -680,7 +680,7 @@ async function assertIdPreflight(
       request.id,
       request.identity,
     );
-    await assertIsolatedProbeStoryClose(client, story);
+    await assertIsolatedProbeStory(client, story);
     return;
   }
   if (
@@ -791,7 +791,11 @@ async function assertIdPreflight(
     ) {
       throw probeDenied();
     }
-  } else if (request.action !== "story.close") {
+  }
+  if (
+    request.action !== "story.close" &&
+    (options.issue12 || request.action !== "story.assign")
+  ) {
     expected = client && currentProbeStories.get(client)?.get(request.id);
     if (!expected) throw probeDenied();
     if (
@@ -811,6 +815,10 @@ async function assertIdPreflight(
   );
   if (options.issue12 && story.module !== ISSUE_12_PROBE_SCOPE.module)
     throw probeDenied();
+  if (options.issue12 && request.action !== "story.comment") {
+    if (!client) throw probeDenied();
+    await assertIsolatedProbeStory(client, story);
+  }
 }
 
 async function assertRunStory(
@@ -1308,6 +1316,7 @@ async function assertLifecyclePreflight(
         ))
     )
       throw probeDenied();
+    if (options.issue12) await assertIsolatedProbeStory(client, story);
     return;
   }
   const task = await assertRunTask(client, baseUrl, id, options.issue12);
@@ -1598,12 +1607,13 @@ async function assertExecutionPreflight(
       throw probeDenied();
   }
   if (request.action === "story.linkExecution") {
-    await assertRunStory(
+    const story = await assertRunStory(
       client,
       baseUrl,
       request.body.stories[0],
       options.issue12,
     );
+    if (options.issue12) await assertIsolatedProbeStory(client, story);
   }
   if (
     request.action === "task.create" ||

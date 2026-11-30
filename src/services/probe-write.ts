@@ -626,7 +626,7 @@ function taskProbePreflightFailure(
       "taskSubtask",
       "taskEditFacts",
       "taskParentStatus",
-      "storyCloseScope",
+      "storyWriteScope",
     ].includes(String(error.details?.probeGuard))
   )
     return { status: "not_executed", reason: error.message, skipped: true };

@@ -231,15 +231,15 @@ const standaloneStory = z.object({
   }),
 });
 
-export async function assertIsolatedProbeStoryClose(
+export async function assertIsolatedProbeStory(
   client: ZentaoReadClient,
   current: StoryDetail,
 ): Promise<void> {
   const blocked = () =>
     new BztError(
       "PERMISSION_DENIED",
-      "无法证明关闭仅影响本轮需求，需核对原生孪生和父子关系。",
-      { probeGuard: "storyCloseScope" },
+      "无法证明操作仅影响本轮需求，请核对原生孪生和父子关系。",
+      { probeGuard: "storyWriteScope" },
     );
   const native = await getReadClient(client)
     .http.read(
