@@ -29,6 +29,9 @@ import {
 } from "./portal-story-scope.ts";
 
 type Story = StoryDetailV2["story"];
+type StoryScope = Pick<Story, "product" | "module" | "openedBy"> & {
+  id: number;
+};
 type Context = {
   readonly story: Story;
   readonly module: number | null;
@@ -71,9 +74,10 @@ const createFields = [
 const visibleStage = /\[bzt:stage=([a-z]+)\]/u;
 const createRequest = z.strictObject({ storyId: z.int().positive() });
 const candidateRequest = z.strictObject({
-  storyId: z.int().positive(),
-  kind: z.enum(["execution", "stage", "person"]),
+  storyId: z.int().positive().optional(),
+  kind: z.enum(["story", "execution", "stage", "person"]),
   execution: z.int().positive().optional(),
+  product: z.int().positive().optional(),
   ...lifecycleCandidateFilters,
 });
 
@@ -100,7 +104,7 @@ export class TaskCreateService extends LifecycleSession {
     return { role: this.role, account: this.account };
   }
 
-  private trustedRoles(story: Story) {
+  private trustedRoles(story: StoryScope) {
     return portalStoryRoles(
       this.config,
       story,
@@ -108,7 +112,7 @@ export class TaskCreateService extends LifecycleSession {
     );
   }
 
-  private allowedStages(story: Story): Stage[] {
+  private allowedStages(story: StoryScope): Stage[] {
     if (
       this.role === "RM" &&
       managesStoryModule(this.config, this.actor(), story)
@@ -379,13 +383,140 @@ export class TaskCreateService extends LifecycleSession {
     };
   }
 
+  private async storyCandidates({
+    product,
+    query,
+    limit,
+  }: {
+    product: number | undefined;
+    query: string;
+    limit: number;
+  }) {
+    if (!["DM", "DS", "RM"].includes(this.role))
+      throw new BztError("PERMISSION_DENIED", "当前职责无权创建常规任务。");
+    const products = Object.entries(this.config.products).filter(
+      ([id, entry]) =>
+        (product === undefined || Number(id) === product) &&
+        entry.enabled !== false &&
+        !entry.probeOnly,
+    );
+    if (product !== undefined && !products.length)
+      throw new BztError("PERMISSION_DENIED", "该产品未开放任务写入。");
+    const gaps: { source: string; reason: string }[] = [];
+    if (!products.length)
+      gaps.push({
+        source: "products",
+        reason: "缺少可信产品配置，无法确认可创建任务的需求范围。",
+      });
+    const needle = query
+      .normalize("NFKC")
+      .trim()
+      .toLowerCase()
+      .replace(/^#/u, "");
+    const matches = (id: number, title: string) =>
+      String(id) === needle ||
+      title.normalize("NFKC").toLowerCase().includes(needle);
+    const items = new Map<
+      number,
+      {
+        id: number;
+        title: string;
+        status: string;
+        category: Story["category"];
+        product: number;
+        module: number;
+        pri: number | null;
+        untrusted: true;
+      }
+    >();
+    let truncated = false;
+    for (const [key] of products) {
+      const productId = Number(key);
+      let modules: Set<number>;
+      try {
+        modules = new Set(
+          (await this.provider.listProductModules(productId))
+            .filter(({ id, productId: owner }) => id > 0 && owner === productId)
+            .map(({ id }) => id),
+        );
+      } catch (error) {
+        if (error instanceof BztError && error.code === "AUTH_FAILED")
+          throw error;
+        gaps.push({
+          source: `modules:${productId}`,
+          reason: "模块目录读取失败。",
+        });
+        continue;
+      }
+      try {
+        const page = await this.provider.listProductStories(productId);
+        truncated ||= page.truncated;
+        if (page.truncated)
+          gaps.push({
+            source: `stories:${productId}`,
+            reason: "需求目录已截断。",
+          });
+        for (const story of page.items) {
+          if (
+            story.type !== "story" ||
+            story.product !== productId ||
+            story.deleted ||
+            story.status !== "active" ||
+            story.module == null ||
+            !modules.has(story.module) ||
+            !this.productAllowed(productId) ||
+            !matches(story.id, story.title)
+          )
+            continue;
+          if (!this.allowedStages(story).length) continue;
+          items.set(story.id, {
+            id: story.id,
+            title: story.title,
+            status: story.status,
+            category: story.category ?? null,
+            product: productId,
+            module: story.module,
+            pri: story.pri ?? null,
+            untrusted: true,
+          });
+        }
+      } catch (error) {
+        if (error instanceof BztError && error.code === "AUTH_FAILED")
+          throw error;
+        gaps.push({
+          source: `stories:${productId}`,
+          reason: "需求目录读取失败。",
+        });
+      }
+    }
+    const rows = [...items.values()];
+    return lifecycleCandidates(
+      "story",
+      rows.slice(0, limit),
+      truncated || rows.length > limit,
+      gaps,
+    );
+  }
+
   async candidates(raw: unknown) {
-    const { storyId, kind, execution, query, limit } = parseLifecycle(
+    const { storyId, kind, execution, product, query, limit } = parseLifecycle(
       candidateRequest,
       raw,
     );
     this.assertWritable();
     await this.authorize();
+    if (kind === "story") {
+      if (storyId !== undefined)
+        throw new BztError(
+          "INVALID_INPUT",
+          "需求候选不需要再提供目标需求编号。",
+        );
+      return this.storyCandidates({ product, query, limit });
+    }
+    if (storyId === undefined)
+      throw new BztError("MISSING_REQUIRED", "请先提供需求编号。", {
+        missing: ["storyId"],
+      });
     const { story, stages } = await this.load(storyId);
     if (kind === "stage") {
       const items = stages.map((id) => ({

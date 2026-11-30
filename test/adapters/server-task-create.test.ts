@@ -156,3 +156,44 @@ it("普通任务创建前端资源由集中端静态入口提供", async () => {
   expect(asset.headers.get("content-type")).toContain("text/javascript");
   expect(String(asset.body)).toContain("renderTaskCreate");
 });
+
+it("需求候选按标题/编号返回授权故事，同名可区分且越权不可见", async () => {
+  const client = browser(await fixture.start({ readOnly: false }));
+  await login(client);
+
+  const all = await client.send(
+    candidates,
+    form({ kind: "story", query: "", limit: 40 }),
+  );
+  expect(all.status, JSON.stringify(all.body)).toBe(200);
+  const rows = (all.body as { items: { id: number; title: string }[] }).items;
+  expect(rows.map((row) => row.id)).toEqual(expect.arrayContaining([101, 104]));
+  expect(rows.map((row) => row.id)).not.toContain(103);
+  const sameName = rows.filter((row) => row.id === 101 || row.id === 104);
+  expect(sameName).toHaveLength(2);
+  expect(sameName[0]?.title).toBe(sameName[1]?.title);
+
+  const byId = await client.send(
+    candidates,
+    form({ kind: "story", query: "#104" }),
+  );
+  expect(
+    (byId.body as { items: { id: number }[] }).items.map((row) => row.id),
+  ).toEqual([104]);
+
+  const none = await client.send(
+    candidates,
+    form({ kind: "story", query: "不存在的需求" }),
+  );
+  expect(none.body).toMatchObject({ ok: true, kind: "story", items: [] });
+
+  const denied = await client.send(
+    candidates,
+    form({ kind: "story", query: "" }, "RD"),
+  );
+  expect(denied.status, JSON.stringify(denied.body)).toBe(403);
+  expect(denied.body).toMatchObject({
+    ok: false,
+    code: "PERMISSION_DENIED",
+  });
+});

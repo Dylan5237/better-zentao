@@ -7,6 +7,7 @@
  * - 预览、W2 人工确认与回执复用 write-views，不另造写链路；
  * - 需求标题等禅道文本按不可信文本渲染。
  */
+import { createDirectoryPicker } from "./story-batch-fields.js";
 import { renderWrite } from "./write-views.js";
 
 const roles = new Set(["DM", "DS", "RM"]);
@@ -106,12 +107,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
   const panel = node(container, "section", undefined, "lifecycle-panel");
   const head = node(panel, "div", undefined, "drawer-title-block");
   node(head, "h3", "新建常规任务");
-  node(
-    head,
-    "p",
-    "为已激活的需求选择执行、负责人和排期。",
-    "page-sub",
-  );
+  node(head, "p", "为已激活的需求选择执行、负责人和排期。", "page-sub");
   if (!allowed) {
     notice(
       panel,
@@ -120,91 +116,104 @@ export async function renderTaskCreate(container, ctx, storyId) {
     );
     return;
   }
-  const host = node(panel, "div");
+  const prefilled = Number.isSafeInteger(storyId) && storyId > 0;
+  const lookupHost = node(panel, "div");
+  const storyHost = node(panel, "div");
   const receiptHost = node(panel, "div");
-  let currentStoryId =
-    Number.isSafeInteger(storyId) && storyId > 0 ? storyId : undefined;
+  let currentStoryId = prefilled ? storyId : undefined;
   let request = 0;
 
   function current() {
     return ctx.current?.() !== false && container.isConnected;
   }
 
-  function renderLookup(message = "") {
-    request += 1;
-    receiptHost.replaceChildren();
-    host.replaceChildren();
-    const card = node(host, "section", undefined, "panel-card");
+  function renderStoryPicker() {
+    lookupHost.replaceChildren();
+    const card = node(lookupHost, "section", undefined, "panel-card");
     node(card, "h3", "选择需求");
     node(
       card,
       "p",
-      "输入已激活的研发需求编号。服务端会再次核对职责、产品、执行与团队范围。",
+      "从当前职责可创建任务的已激活需求中搜索选择；服务端会再次核对职责、产品、执行与团队。",
       "page-sub",
     );
-    const field = node(card, "label", undefined, "bzt-field");
-    node(field, "span", "需求编号");
-    const input = node(field, "input", undefined, "bzt-input");
-    input.type = "number";
-    input.min = "1";
-    input.step = "1";
-    input.name = "storyId";
-    input.placeholder = "例如 101";
-    if (currentStoryId) input.value = String(currentStoryId);
-    const actions = node(card, "div", undefined, "filter-actions");
-    const status = node(card, "p", message, "page-sub");
-    status.setAttribute("aria-live", "polite");
-    const fail = (error) => {
-      const code = errorCode(error);
-      status.textContent = code
-        ? `${describe(error)}（错误码 ${code}）`
-        : describe(error);
-      status.className = "page-sub lifecycle-reason";
-    };
-    const form = node(card, "form", undefined, "write-form");
-    form.noValidate = true;
-    const read = button(actions, "读取需求", undefined, "btn-primary");
-    let busy = false;
-    async function submitLookup(event) {
-      event?.preventDefault?.();
-      if (busy) return;
-      const id = Number(input.value);
-      if (!Number.isSafeInteger(id) || id <= 0) {
-        fail(new Error("请填写有效的需求编号。"));
-        input.focus?.();
-        return;
-      }
-      busy = true;
-      read.disabled = true;
-      status.className = "page-sub";
-      status.textContent = "正在读取需求与可创建范围…";
-      await resolve(id, fail);
-      busy = false;
-      read.disabled = false;
+    if (
+      typeof createDirectoryPicker !== "function" ||
+      typeof ctx.lifecycleCandidates !== "function"
+    ) {
+      notice(card, "当前入口无法读取授权需求目录。", "danger");
+      return;
     }
-    read.addEventListener("click", submitLookup);
-    form.addEventListener("submit", submitLookup);
-    form.append(field, actions, status);
-    input.focus?.();
+    const picker = createDirectoryPicker({
+      make: (tag, text, className) => {
+        const element = container.ownerDocument.createElement(tag);
+        if (text !== undefined) element.textContent = String(text);
+        if (className) element.className = className;
+        return element;
+      },
+      spec: { name: "storyId", label: "需求", required: true },
+      multiple: false,
+      labelOf: (item) => `#${text(item.id)}`,
+      shortLabel: (item) => `#${text(item.id)}`,
+      idOf: (item) => String(item.id),
+      describe: (item) =>
+        [
+          `#${text(item.id)} ${text(item.title, "需求")}`,
+          storyStatus[item.status] ?? item.status,
+          item.product !== undefined && `产品 #${item.product}`,
+          item.module !== undefined &&
+            item.module !== null &&
+            `模块 #${item.module}`,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      searchLabel: "搜索可创建任务的需求",
+      searchPlaceholder: "输入需求标题或编号搜索",
+      emptyHint: "没有找到当前职责可创建任务的已激活需求。",
+      requiredHint: "请从授权目录选择需求。",
+      load: ({ query }) =>
+        ctx.lifecycleCandidates("task", { kind: "story", query, limit: 40 }),
+    });
+    card.append(picker.wrapper);
+    void picker.load("");
+    picker.control.addEventListener("change", () => {
+      if (!picker.verified()) return;
+      const id = Number(picker.value());
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      void resolve(id);
+    });
   }
 
-  async function resolve(id, fail) {
+  async function resolve(id) {
     const pending = ++request;
     currentStoryId = id;
     receiptHost.replaceChildren();
-    host.replaceChildren();
-    const loading = node(host, "p", "正在读取需求与可创建范围…", "page-sub");
+    storyHost.replaceChildren();
+    const loading = node(
+      storyHost,
+      "p",
+      "正在读取需求与可创建范围…",
+      "page-sub",
+    );
     let options;
     try {
       options = await ctx.lifecycle("task", "create-options", { storyId: id });
     } catch (error) {
       if (!current() || pending !== request) return;
       loading.remove();
-      if (fail) {
-        fail(error);
-        return;
-      }
-      renderLookup(describe(error));
+      const card = node(storyHost, "section", undefined, "panel-card");
+      notice(card, describe(error), "danger");
+      const code = errorCode(error);
+      if (code) node(card, "p", `错误码 ${code}`, "page-sub mono");
+      button(
+        card,
+        "重试",
+        () => {
+          if (!current() || currentStoryId !== id) return;
+          void resolve(id);
+        },
+        "btn-primary",
+      );
       return;
     }
     if (!current() || pending !== request) return;
@@ -215,7 +224,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
   function renderOptions(options) {
     const action = options?.actions?.[0];
     if (action?.enabled !== true) {
-      const card = node(host, "section", undefined, "panel-card");
+      const card = node(storyHost, "section", undefined, "panel-card");
       renderStoryHead(card, options?.story);
       notice(card, action?.reason || "当前需求不能创建常规任务。", "warn");
       if (action?.code)
@@ -226,12 +235,11 @@ export async function renderTaskCreate(container, ctx, storyId) {
         "请在禅道执行页按原业务流程手工创建任务；工作台不会把未开放的动作当作已执行。",
         "page-sub",
       );
-      button(card, "更换需求", () => renderLookup());
       return;
     }
-    const summary = node(host, "section", undefined, "panel-card");
+    const summary = node(storyHost, "section", undefined, "panel-card");
     renderStoryHead(summary, options?.story);
-    const formHost = node(host, "div");
+    const formHost = node(storyHost, "div");
     const tool = `task_create_${currentStoryId}`;
     const call = (name, input) =>
       name === tool
@@ -297,7 +305,7 @@ export async function renderTaskCreate(container, ctx, storyId) {
   }
 
   if (currentStoryId) await resolve(currentStoryId);
-  else renderLookup();
+  else renderStoryPicker();
 }
 
 function createTaskForm({ make, ctx, storyId, options }) {

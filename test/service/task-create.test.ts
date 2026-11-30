@@ -348,6 +348,104 @@ describe("手工创建单条常规任务", () => {
     });
   });
 
+  it("需求候选只返回当前职责可创建的同名/编号检索结果，越权不可见", async () => {
+    const h = lifecycleHarness("memory", "lead", {
+      products: [
+        {
+          id: 42,
+          name: "示例",
+          modules: [
+            { id: 2, name: "查询" },
+            { id: 4, name: "其他" },
+          ],
+          projects: [8],
+        },
+      ],
+      stories: [
+        {
+          id: 32,
+          product: 42,
+          module: 2,
+          title: "同名需求",
+          status: "active",
+          category: "feature",
+          executions: [7],
+        },
+        {
+          id: 33,
+          product: 42,
+          module: 2,
+          title: "同名需求",
+          status: "active",
+          category: "feature",
+          executions: [7],
+        },
+        {
+          id: 34,
+          product: 42,
+          module: 4,
+          title: "同名需求",
+          status: "active",
+          category: "feature",
+          executions: [7],
+        },
+        {
+          id: 35,
+          product: 42,
+          module: 2,
+          title: "草稿需求",
+          status: "draft",
+          category: "feature",
+          executions: [7],
+        },
+        {
+          id: 36,
+          product: 42,
+          module: null,
+          title: "缺模块需求",
+          status: "active",
+          category: "feature",
+          executions: [7],
+        },
+      ],
+    });
+    const service = new TaskCreateService({ ...h, role: "RM", channel: "gui" });
+    const all = await service.candidates({ kind: "story", query: "" });
+    expect(all).toMatchObject({
+      ok: true,
+      kind: "story",
+      completeness: "complete",
+    });
+    expect(all.items).toHaveLength(2);
+    expect(all.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 32,
+          title: "同名需求",
+          product: 42,
+          module: 2,
+          status: "active",
+          untrusted: true,
+        }),
+        expect.objectContaining({ id: 33, title: "同名需求" }),
+      ]),
+    );
+    const byId = await service.candidates({ kind: "story", query: "#33" });
+    expect(byId.items).toMatchObject([{ id: 33 }]);
+    const byName = await service.candidates({
+      kind: "story",
+      query: "同名",
+    });
+    expect(byName.items).toEqual(all.items);
+    const rd = new TaskCreateService({ ...h, role: "RD", channel: "gui" });
+    await expect(
+      rd.candidates({ kind: "story", query: "" }),
+    ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+    await expect(
+      service.candidates({ kind: "story", storyId: 32, query: "" }),
+    ).rejects.toMatchObject(error("INVALID_INPUT"));
+  });
+
   it("需求在预检后变化时确认报 PLAN_STALE 且零写入", async () => {
     const h = lifecycleHarness("memory", "lead", seed());
     const service = new TaskCreateService({ ...h, role: "RM", channel: "gui" });

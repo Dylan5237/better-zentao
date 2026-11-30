@@ -304,6 +304,11 @@ describe("普通任务创建生产表单", () => {
     expect(root.textContent).toContain("<img src=x> 手工任务");
     expect(root.textContent).toContain("产品 #42");
     expect(root.textContent).toContain("研发需求");
+    expect(() => control(root, "storyId.search")).toThrow();
+    expect(ctx.lifecycleCandidates).not.toHaveBeenCalledWith(
+      "task",
+      expect.objectContaining({ kind: "story" }),
+    );
 
     const execution = control(root, "execution");
     execution.value = "7";
@@ -376,22 +381,219 @@ describe("普通任务创建生产表单", () => {
     expect(ctx.openStory).toHaveBeenCalledWith(32, "maint");
   });
 
-  it("未传需求编号时先查找需求，读取成功后进入同一表单", async () => {
+  const stories = {
+    ok: true,
+    kind: "story",
+    items: [
+      {
+        id: 32,
+        title: "同名需求",
+        status: "active",
+        category: "feature",
+        product: 42,
+        module: 2,
+        pri: 3,
+      },
+      {
+        id: 33,
+        title: "同名需求",
+        status: "active",
+        category: "feature",
+        product: 42,
+        module: 2,
+        pri: 2,
+      },
+      {
+        id: 34,
+        title: "另一需求",
+        status: "active",
+        category: "feature",
+        product: 42,
+        module: 2,
+        pri: 3,
+      },
+    ],
+    truncated: false,
+    completeness: "complete",
+    gaps: [],
+  };
+  const pickerContext = ({
+    candidate,
+    lifecycle,
+  }: {
+    candidate: (
+      kind: string,
+      input: Record<string, unknown>,
+    ) => Promise<unknown>;
+    lifecycle: (
+      kind: string,
+      action: string,
+      input: unknown,
+    ) => Promise<unknown>;
+  }) => {
+    const ctx = context({ lifecycle, candidates: candidate });
+    return ctx;
+  };
+
+  it("未传需求编号时从授权需求候选按标题/编号选择，同名以 id 区分", async () => {
+    const lifecycle = vi.fn(
+      async (kind: string, action: string, input: unknown) =>
+        action === "create-options"
+          ? {
+              ...options,
+              story: {
+                ...options.story,
+                id: Number((input as { storyId?: number }).storyId),
+              },
+            }
+          : plan,
+    );
+    const candidates = vi.fn(
+      async (...args: [string, Record<string, unknown>]) => {
+        const input = args[1];
+        return input.kind === "story" ? stories : people;
+      },
+    );
+    const ctx = pickerContext({ candidate: candidates, lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx);
+    await flush();
+    expect(ctx.lifecycleCandidates).toHaveBeenCalledWith("task", {
+      kind: "story",
+      query: "",
+      limit: 40,
+    });
+    const search = control(root, "storyId.search");
+    expect(search.placeholder).toContain("标题或编号");
+    expect(root.textContent).toContain("同名需求");
+    expect(root.textContent).toContain("#32");
+    expect(root.textContent).toContain("#33");
+    expect(root.textContent).toContain("产品 #42");
+    expect(root.textContent).toContain("模块 #2");
+
+    const second = root.find(
+      (element) =>
+        element.tagName === "button" && element.textContent.includes("#33"),
+    );
+    await second.emit("click");
+    await flush();
+    expect(ctx.lifecycle).toHaveBeenCalledWith("task", "create-options", {
+      storyId: 33,
+    });
+    expect(control(root, "storyId").value).toBe("33");
+    expect(control(root, "stage").value).toBe("");
+    expect(() => control(root, "stage")).not.toThrow();
+    expect(() => control(root, "storyId.search")).not.toThrow();
+  });
+
+  it("需求候选为空时只显示空态，不进入表单", async () => {
+    const lifecycle = vi.fn(async () => options);
+    const candidates = vi.fn(async () => ({
+      ok: true,
+      kind: "story",
+      items: [],
+      truncated: false,
+      completeness: "complete",
+      gaps: [],
+    }));
+    const ctx = pickerContext({ candidate: candidates, lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx);
+    await flush();
+    expect(root.textContent).toContain("没有找到当前职责可创建任务");
+    expect(() => control(root, "stage")).toThrow();
+    expect(lifecycle).not.toHaveBeenCalledWith(
+      "task",
+      "create-options",
+      expect.anything(),
+    );
+  });
+
+  it("需求候选读取失败可重试，重试成功后才能选择", async () => {
+    let attempts = 0;
+    const candidates = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("需求目录暂不可用");
+      return stories;
+    });
     const lifecycle = vi.fn(async (kind: string, action: string) =>
       action === "create-options" ? options : plan,
     );
-    const ctx = context({ lifecycle });
+    const ctx = pickerContext({ candidate: candidates, lifecycle });
     const root = new ElementStub("main");
     await renderTaskCreate(root, ctx);
-    expect(root.textContent).toContain("选择需求");
-    const storyId = control(root, "storyId");
-    storyId.value = "32";
-    await button(root, "读取需求").emit("click");
     await flush();
-    expect(lifecycle).toHaveBeenCalledWith("task", "create-options", {
+    expect(root.textContent).toContain("候选目录读取失败");
+    expect(root.textContent).toContain("需求目录暂不可用");
+    await button(root, "重试").emit("click");
+    await flush();
+    expect(root.textContent).toContain("#32");
+    expect(root.textContent).toContain("#33");
+    expect(attempts).toBe(2);
+  });
+
+  it("预置需求读取失败时在原目标上重试，成功后进入表单", async () => {
+    let attempts = 0;
+    const lifecycle = vi.fn(async (kind: string, action: string) => {
+      if (action !== "create-options") return plan;
+      attempts += 1;
+      if (attempts === 1)
+        throw Object.assign(new Error("上游暂不可用"), {
+          code: "ZENTAO_UNAVAILABLE",
+        });
+      return options;
+    });
+    const ctx = context({ lifecycle });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx, 32);
+    expect(root.textContent).toContain("上游暂不可用");
+    expect(root.textContent).toContain("ZENTAO_UNAVAILABLE");
+    await button(root, "重试").emit("click");
+    await flush();
+    expect(lifecycle).toHaveBeenCalledTimes(2);
+    expect(lifecycle).toHaveBeenLastCalledWith("task", "create-options", {
       storyId: 32,
     });
-    expect(root.textContent).toContain("服务端会再核对需求状态");
+    expect(() => control(root, "stage")).not.toThrow();
+  });
+
+  it("切换目标后旧加载失败不覆盖新表单", async () => {
+    let rejectFirst: (error: Error) => void = () => {};
+    const first = new Promise((_, reject) => {
+      rejectFirst = reject;
+    });
+    const lifecycle = vi.fn((kind: string, action: string, input: unknown) => {
+      if (action !== "create-options") return Promise.resolve(plan);
+      const storyId = (input as { storyId?: number }).storyId;
+      return storyId === 33
+        ? first
+        : Promise.resolve({
+            ...options,
+            story: { ...options.story, id: storyId },
+          });
+    });
+    const candidates = vi.fn(async () => stories);
+    const ctx = context({ lifecycle, candidates });
+    const root = new ElementStub("main");
+    await renderTaskCreate(root, ctx);
+    await flush();
+    const firstStory = root.find(
+      (element) =>
+        element.tagName === "button" && element.textContent.includes("#33"),
+    );
+    await firstStory.emit("click");
+    await flush();
+    const secondStory = root.find(
+      (element) =>
+        element.tagName === "button" && element.textContent.includes("#34"),
+    );
+    await secondStory.emit("click");
+    await flush();
+    expect(root.textContent).toContain("需求 #34");
+    rejectFirst(new Error("late failure"));
+    await flush();
+    expect(root.textContent).not.toContain("late failure");
+    expect(root.textContent).toContain("需求 #34");
     expect(() => control(root, "stage")).not.toThrow();
   });
 

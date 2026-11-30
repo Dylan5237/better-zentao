@@ -79,7 +79,27 @@ function fakeInstance(id: InstanceId, lifecycle: boolean, createTask: boolean) {
     number,
     typeof story & { plan?: string; verify?: string; keywords?: string }
   >();
-  return { baseUrl, initialTitle, people, story, createdStories };
+  const sameNameStory = createTask
+    ? { ...story, id: 104, title: initialTitle, openedBy: "alice" }
+    : undefined;
+  const foreignStory = createTask
+    ? {
+        ...story,
+        id: 103,
+        module: 4,
+        title: "越权需求",
+        openedBy: "bob",
+      }
+    : undefined;
+  return {
+    baseUrl,
+    initialTitle,
+    people,
+    story,
+    createdStories,
+    sameNameStory,
+    foreignStory,
+  };
 }
 
 function fakeZentao(lifecycle = false, createTask = false) {
@@ -443,7 +463,12 @@ function fakeZentao(lifecycle = false, createTask = false) {
         if (path === "/api.php/v1/products/29")
           return Response.json({
             id: 29,
-            moduleOptionMenu: [{ id: 3, name: "/模块" }],
+            moduleOptionMenu: createTask
+              ? [
+                  { id: 3, name: "/模块" },
+                  { id: 4, name: "/外部模块" },
+                ]
+              : [{ id: 3, name: "/模块" }],
           });
         if (path === "/api.php/v2/story/create")
           return Response.json({
@@ -513,14 +538,22 @@ function fakeZentao(lifecycle = false, createTask = false) {
           ],
           total: 1,
         });
-      case reportPath:
+      case reportPath: {
+        const extras = [instance.sameNameStory, instance.foreignStory].filter(
+          (story) => story !== undefined,
+        );
         return Response.json(
           {
-            stories: [instance.story, ...instance.createdStories.values()],
-            total: 1 + instance.createdStories.size,
+            stories: [
+              instance.story,
+              ...extras,
+              ...instance.createdStories.values(),
+            ],
+            total: 1 + extras.length + instance.createdStories.size,
           },
           { status: 201 },
         );
+      }
       case storyPath:
         return readWithPause(path, Response.json(instance.story));
       case "/api.php/v1/products/29/bugs":
