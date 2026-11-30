@@ -236,6 +236,29 @@ it("B-03 Memory 仅解除明确的双向关系并保留两端其他边", async (
   expect(h.writes()).toBe(2);
 });
 
+it("B-02 送审限受管设计主管，AI 不能发起解除", async () => {
+  for (const [account, role] of [
+    ["design", "DS"],
+    ["pm", "PM"],
+  ] as const) {
+    const h = lifecycleHarness("memory", account, {
+      capabilities: [{ id: "story.submitReview", state: "verified" }],
+    });
+    await expect(
+      new StoryLifecycleService({ ...h, role, channel: "gui" }).submitReview({
+        storyId: 31,
+      }),
+    ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+    expect(h.writes()).toBe(0);
+  }
+  const h = memory();
+  const ai = new StoryLifecycleService({ ...h, role: "DM", channel: "ai" });
+  await expect(
+    ai.unlink({ storyId: 31, kind: "story", targetId: 32 }),
+  ).rejects.toMatchObject(error("PERMISSION_DENIED"));
+  expect(h.writes()).toBe(0);
+});
+
 it("B-02 单边关系、跨产品和无法确认的同产品范围均拒绝解除", async () => {
   const h = memory({
     stories: [
@@ -315,17 +338,26 @@ function storedStep(h: ReturnType<typeof memory>, opId: string) {
 function readbackGateway() {
   const details = new Map<
     number,
-    { story: Record<string, unknown>; actions?: unknown[]; relations?: unknown[] }
+    {
+      story: Record<string, unknown>;
+      actions?: unknown[];
+      relations?: unknown[];
+    }
   >();
   const upstream = vi.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       const id = Number(url.searchParams.get("storyID"));
       const detail = details.get(id);
-      const expectedPath = detail?.story.type === "requirement"
-        ? "/api.php/v2/requirement/view"
-        : "/api.php/v2/story/view";
-      if (!detail || (init?.method ?? "GET") !== "GET" || url.pathname !== expectedPath)
+      const expectedPath =
+        detail?.story.type === "requirement"
+          ? "/api.php/v2/requirement/view"
+          : "/api.php/v2/story/view";
+      if (
+        !detail ||
+        (init?.method ?? "GET") !== "GET" ||
+        url.pathname !== expectedPath
+      )
         return Response.json({}, { status: 404 });
       return Response.json({ relations: [], ...detail });
     },
