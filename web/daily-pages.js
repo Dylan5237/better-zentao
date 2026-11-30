@@ -385,25 +385,26 @@ export async function renderIntake(container, ctx, initial = {}) {
   container.replaceChildren();
   const page = put(container, "div", undefined, "bzt-page daily-page");
   const fb = ctx.role.id === "FB";
-  const mayCreate = can(ctx, "create_story");
+  const mayCreate = !ctx.readOnly && can(ctx, "create_story");
   const design = ["DM", "DS"].includes(ctx.role.id) && mayCreate;
   const head = pageHeading(
     page,
-    fb ? "极简提诉求" : "提需求",
+    "提需求",
     fb
       ? "用自然语言说清业务诉求，提交前核对补充内容。"
-      : "系统按规范匹配本月 L3 计划并在预览中列出状态维护人。",
-    fb
-      ? "业务反馈入口"
-      : design
-        ? "可提需 + 带入用户需求"
-        : mayCreate
-          ? "可提需求"
-          : "只读查看",
+      : "按步骤确定提需方式、业务归属与需求内容，核对真实预检与查重后再提交。",
+    ctx.readOnly
+      ? "只读查看"
+      : fb
+        ? "业务反馈入口"
+        : design
+          ? "可提需 + 带入用户需求"
+          : mayCreate
+            ? "可提需求"
+            : "只读查看",
     mayCreate,
   );
-  const routeStrip =
-    fb || !mayCreate ? undefined : put(page, "div", undefined, "routing-strip");
+  const routeStrip = undefined;
   const columns = put(page, "div", undefined, "intake-split vp-fill");
   const editor = put(
     columns,
@@ -411,12 +412,6 @@ export async function renderIntake(container, ctx, initial = {}) {
     undefined,
     "panel-card vp-card daily-intake-editor",
   );
-  if (fb)
-    panelHeading(
-      editor,
-      "填写我的新诉求",
-      "预览核对并提交后，可查看系统返回的受理回执。",
-    );
   const side = put(columns, "aside", undefined, "panel-card intake-req-panel");
   const sideHeading = panelHeading(
     side,
@@ -440,8 +435,21 @@ export async function renderIntake(container, ctx, initial = {}) {
     modeBar: head,
     routeStrip,
     intakePage: true,
-    intakeMode: mode === "backfill" ? "backfilled" : mode,
-    intakeCatalog: ctx.intakeCatalog,
+    intakeMode:
+      mode === "backfill"
+        ? "backfilled"
+        : mode === "simple"
+          ? "standard"
+          : mode,
+    canQuery: can(ctx, "query_stories"),
+    canDecompose: can(ctx, "decompose_stories"),
+    aiEnabled: Boolean(ctx.aiEnabled),
+    onOpenStory: can(ctx, "get_story_progress")
+      ? (id) => ctx.openStory(id)
+      : undefined,
+    onDecompose: can(ctx, "decompose_stories")
+      ? (storyIds) => ctx.openTool("decompose_stories", { storyIds })
+      : undefined,
     onReceipt(receipt) {
       if (receipt.status === "confirmed") void load();
     },
@@ -461,7 +469,6 @@ export async function renderIntake(container, ctx, initial = {}) {
         {},
         {
           intakePage: true,
-          intakeCatalog: ctx.intakeCatalog,
           onReceipt: options.onReceipt,
         },
       );
@@ -469,25 +476,61 @@ export async function renderIntake(container, ctx, initial = {}) {
     editor.hidden = show;
     if (batch) batch.hidden = !show;
     if (routeStrip) routeStrip.hidden = show;
+    // P1-8：切入批量导入时解除单条提需表单绑定，避免原位 AI 误读隐藏表单；切回时恢复绑定。
+    if (show) ctx.unbindForm?.();
+    else if (writer?.draftBridge) ctx.bindForm?.(writer.draftBridge);
   }
-  // The editor itself owns the scroll area. The FB heading stays visible above it.
   const form = fb
     ? put(editor, "div", undefined, "daily-intake-form-host")
     : editor;
-  const writer =
-    mayCreate && ctx.renderWrite(form, "create_story", fields, options);
+  let writer;
+  if (mayCreate) {
+    let variant = fb && mode === "simple" ? "simple" : "standard";
+    const switchVariant =
+      fb &&
+      tabs(
+        head,
+        "提需表单",
+        [
+          ["standard", "常规提需求"],
+          ["simple", "极简提诉求"],
+        ],
+        variant,
+        (next) => {
+          if (next === variant) return;
+          if (writer?.canSwitchDraft?.() === false) {
+            ctx.toast?.("请先完成当前操作或核对回执。", "warning");
+            return;
+          }
+          const draft = writer?.readDraft?.() ?? fields;
+          variant = next;
+          ctx.unbindForm?.();
+          writer = ctx.renderWrite(form, "create_story", draft, {
+            ...options,
+            intakeVariant: variant,
+          });
+          switchVariant(variant);
+        },
+      );
+    writer = ctx.renderWrite(form, "create_story", fields, {
+      ...options,
+      intakeVariant: variant,
+    });
+  }
   if (!mayCreate) {
     const box = put(editor, "div", undefined, "empty-state-action");
     put(
       box,
       "p",
-      "当前职责没有提需求权限，可前往「需求流转」查看需求进度或联系设计侧登记。",
+      ctx.readOnly
+        ? "当前工作台为只读模式，可在此查看需求进度。"
+        : "当前职责没有提需求权限。",
       "empty-inline",
     );
     button(
       box,
-      "前往需求流转",
-      () => ctx.navigate("stories"),
+      fb ? "返回工作台" : "前往需求流转",
+      () => ctx.navigate(fb ? "workbench" : "stories"),
       "btn-secondary btn-sm",
       "ArrowRight",
     );
@@ -1099,6 +1142,10 @@ export async function renderStories(container, ctx, initial = {}) {
       : (initial.progress?.[0] ??
         (typeof saved.progress === "string" ? saved.progress : ""));
   let keyword = typeof initial.keyword === "string" ? initial.keyword : "";
+  let categoryFilter =
+    initial.category === "design" || initial.category === "feature"
+      ? initial.category
+      : "";
   let request = 0;
   const choose = tabs(head, "需求流转视图", entries, active, (value) => {
     if (value === active) return;
@@ -1219,13 +1266,14 @@ export async function renderStories(container, ctx, initial = {}) {
       ctx,
       filtered,
       ledgerResult.completeness !== "partial" && !ledgerResult.truncated,
-      keyword || filter
+      keyword || filter || categoryFilter
         ? () => {
             search.value = "";
             keyword = "";
             clear.hidden = true;
-            if (filter) {
+            if (filter || categoryFilter) {
               filter = "";
+              categoryFilter = "";
               select.value = "";
               saveState();
               void load();
@@ -1304,7 +1352,10 @@ export async function renderStories(container, ctx, initial = {}) {
           status: ["all"],
           ...(board
             ? { category: "design" }
-            : filter && { progress: [filter] }),
+            : {
+                ...(filter ? { progress: [filter] } : {}),
+                ...(categoryFilter ? { category: categoryFilter } : {}),
+              }),
           limit: 100,
         }),
       );

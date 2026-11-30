@@ -44,8 +44,22 @@ import {
   recommendStoryCategory,
   validateIntakeContent,
 } from "../domain/templates.ts";
-import type { DirectoryService } from "./directory.ts";
+import {
+  intakeMaintainer,
+  intakeMonthQuery,
+  intakePlanQuery,
+  type DirectoryService,
+} from "./directory.ts";
 import type { OperationExecutor } from "./operation.ts";
+
+export interface IntakeRouting {
+  product: number;
+  module: number;
+  plan: number | null;
+  maintainer: string;
+  receiver: string | null;
+  assignTo: string;
+}
 
 interface IntakeOptions {
   client: ZentaoReadClient;
@@ -55,6 +69,8 @@ interface IntakeOptions {
   clock: Clock;
   config: Pick<TeamConfig, "write" | "timezone">;
   instanceVersion?: string | undefined;
+  defaultMonth?: string;
+  onResolved?: (routing: IntakeRouting) => void;
 }
 
 interface PreparedIntake extends PreparedOperation {
@@ -288,7 +304,9 @@ export class IntakeService {
   }
 
   private async context(input: unknown): Promise<Context> {
-    const result = await this.options.directory.resolveContext(input);
+    const result = await this.options.directory.resolveContext(input, {
+      intake: true,
+    });
     if (result.completeness === "partial" || result.truncated)
       throw new BztError(
         "ZENTAO_UNAVAILABLE",
@@ -387,6 +405,7 @@ export class IntakeService {
         throw new BztError("NOT_FOUND", "无法确认配对产品和模块。");
       if (other.product.id === product.id)
         throw new BztError("INVALID_INPUT", "配对需求须属于不同产品。");
+      const pairPlan = this.resolvePairPlan(input.plan, input.pair.plan);
       drafts.push(
         await this.draft(
           {
@@ -394,7 +413,7 @@ export class IntakeService {
             product: input.pair.product,
             module: input.pair.module,
             title: input.pair.title ?? input.title,
-            plan: undefined,
+            plan: pairPlan,
           },
           { product: other.product, module: other.module },
           me,
@@ -478,22 +497,19 @@ export class IntakeService {
   ): Promise<Draft> {
     const { client, instanceVersion } = this.options;
     const plan = await this.resolvePlan(input, { product, module }, warnings);
-    const actorDesign =
-      me.roles.includes("DM") ||
-      me.roles.includes("po") ||
-      me.roles.includes("design");
-    const designLead = module.designLead;
-    if (input.backfilled && !designLead) missing(["maintainer"]);
-    const maintainerInput = input.backfilled
-      ? designLead
+    const mode = input.backfilled
+      ? "backfilled"
       : input.crossModule
+        ? "crossModule"
+        : "standard";
+    const maintainerInput =
+      (mode === "standard" ? input.maintainer : undefined) ??
+      intakeMaintainer(me, module, mode).account;
+    if (!maintainerInput) missing(["maintainer"]);
+    const maintainer =
+      maintainerInput === me.account
         ? me.account
-        : input.maintainer;
-    const maintainer = maintainerInput
-      ? await this.person(maintainerInput)
-      : actorDesign || !designLead
-        ? me.account
-        : await this.person(designLead);
+        : await this.person(maintainerInput);
     const receiver = module.devLead
       ? await this.person(module.devLead)
       : undefined;
@@ -581,7 +597,7 @@ export class IntakeService {
     else if (plan)
       warnings.push({
         code: "CAPABILITY_UNVERIFIED",
-        message: `已解析${input.plan ? "" : "本月默认"} L3 计划 #${plan.id}，请在创建后手工挂入该计划。`,
+        message: `已解析${input.plan ? "" : (this.options.defaultMonth ?? "本月") + "默认"} L3 计划 #${plan.id}，请在创建后手工挂入该计划。`,
       });
 
     const metadata = await getStoryCreateMetadata(client, product.id);
@@ -641,6 +657,14 @@ export class IntakeService {
           message: "评论能力当前不可用，请手动记录移交。",
         });
     }
+    this.options.onResolved?.({
+      product: product.id,
+      module: module.id,
+      plan: plan?.id ?? null,
+      maintainer,
+      receiver: receiver ?? null,
+      assignTo,
+    });
     return {
       step: {
         action,
@@ -669,12 +693,30 @@ export class IntakeService {
     return { value: recommendation.value, origin: recommendation.origin };
   }
 
+  private resolvePairPlan(
+    primaryPlan?: string,
+    pairPlan?: string,
+  ): string | undefined {
+    if (pairPlan) return pairPlan;
+    if (!primaryPlan) return undefined;
+    // 月份查询（如 2026-12 / L3 2026-12 / 本月 / 下月 / 上月）可跨产品可靠透传；
+    // 具体计划编号或单产品计划名不可跨产品复用，且严禁静默回落本月。
+    if (intakeMonthQuery.test(primaryPlan.trim())) {
+      return primaryPlan.trim();
+    }
+    throw new BztError(
+      "MISSING_REQUIRED",
+      "主需求已指定具体计划，请为配对产品指定对应计划，避免配对需求静默归入本月。",
+      { missing: ["pair.plan"] },
+    );
+  }
+
   private async resolvePlan(
     input: CreateStoryInput,
     { product, module }: Target,
     warnings: Warning[],
   ) {
-    const query = input.plan ?? "L3 本月";
+    const query = intakePlanQuery(input.plan, this.options.defaultMonth);
     try {
       const { plan } = await this.context({
         product: String(product.id),
@@ -688,6 +730,10 @@ export class IntakeService {
         plan.id,
       );
       if (
+        detail.id !== plan.id ||
+        detail.title !== plan.title ||
+        detail.begin !== plan.begin ||
+        detail.end !== plan.end ||
         detail.product !== product.id ||
         detail.parent === null ||
         detail.parent === -1 ||
@@ -698,15 +744,16 @@ export class IntakeService {
       return plan;
     } catch (error) {
       if (
-        input.plan ||
+        !intakeMonthQuery.test(query) ||
         !(error instanceof BztError) ||
         error.code !== "NOT_FOUND" ||
-        error.details?.field !== "plan"
+        error.details?.field !== "plan" ||
+        error.details?.completeness === "partial"
       )
         throw error;
       warnings.push({
         code: "R06",
-        message: "待挂计划：该模块本月缺少 L3 计划，请补建并挂入。",
+        message: `待挂计划：该模块${query.replace(/^L3\s+/u, "")}缺少 L3 计划，请补建并挂入。`,
       });
       return undefined;
     }

@@ -10,7 +10,7 @@ import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import type { TeamConfig } from "../core/config.ts";
 import type { CurrentUser, User } from "../core/dto/org.ts";
-import { walkProductPlans } from "../core/dto/plan.ts";
+import { walkProductPlans, type ProductPlan } from "../core/dto/plan.ts";
 import type { Product } from "../core/dto/product.ts";
 import type { Execution } from "../core/dto/execution.ts";
 import { BztError } from "../core/errors.ts";
@@ -75,6 +75,7 @@ async function readRows<T>(
   state: ReadState,
   source: string,
   read: () => Promise<Rows<T>>,
+  preservePermission = false,
 ): Promise<Rows<T>> {
   try {
     const rows = await read();
@@ -84,7 +85,12 @@ async function readRows<T>(
     }
     return rows;
   } catch (error) {
-    if (!(error instanceof BztError)) throw error;
+    if (
+      !(error instanceof BztError) ||
+      (preservePermission &&
+        (error.code === "PERMISSION_DENIED" || error.code === "AUTH_FAILED"))
+    )
+      throw error;
     state.gaps.push({ source, reason: `目录读取失败（${error.code}）。` });
     return { items: [], truncated: true };
   }
@@ -126,6 +132,17 @@ function relativeMonth(input: string, current: string): string {
     1 +
     offset[input];
   return `${String(Math.floor(index / 12)).padStart(4, "0")}-${String((index % 12) + 1).padStart(2, "0")}`;
+}
+
+export const intakeMonthQuery =
+  /^(?:L3\s+)?(?:\d{4}-(?:0[1-9]|1[0-2])|本月|下月|上月)$/u;
+
+/** 门户相对月份以所选工作月为准；MCP 未传工作月时沿用自然月。 */
+export function intakePlanQuery(input?: string, month?: string) {
+  const query = input?.trim() || (month ?? "本月");
+  if (!intakeMonthQuery.test(query)) return query;
+  const requested = query.replace(/^L3\s+/u, "");
+  return `L3 ${month ? relativeMonth(requested, month) : requested}`;
 }
 
 function planQuery(input: string, month: string, current: string) {
@@ -217,10 +234,32 @@ function executionMetadata(
   return { kind: "other", month: execution.begin?.slice(0, 7) };
 }
 
+export function intakeMaintainer(
+  me: Context["me"],
+  module: NonNullable<Context["module"]>,
+  mode?: string,
+) {
+  const own =
+    mode === "crossModule" ||
+    (mode !== "backfilled" &&
+      (me.roles.some((role) => ["DM", "DS", "po", "design"].includes(role)) ||
+        !module.designLead));
+  return own
+    ? { account: me.account, source: "self" as const }
+    : { account: module.designLead, source: "designLead" as const };
+}
+
 export class DirectoryService {
   private readonly provider: BusinessProvider;
+  private readonly l3PlanName: RegExp;
 
   constructor(private readonly options: DirectoryOptions) {
+    this.l3PlanName = namingPattern(this.options.config.naming.l3Plan.pattern, {
+      owner: ".+?",
+      module: ".+?",
+      yyyy: "\\d{4}",
+      mm: "1[0-2]|0?[1-9]",
+    });
     if (options.provider) this.provider = options.provider;
     else if (options.client)
       this.provider = createZentaoBusinessProvider({
@@ -279,7 +318,10 @@ export class DirectoryService {
     );
   }
 
-  async resolveContext(raw: unknown): Promise<ResolveContextOutput> {
+  async resolveContext(
+    raw: unknown,
+    { intake = false } = {},
+  ): Promise<ResolveContextOutput> {
     const parsed = resolveContextInputSchema.safeParse(raw);
     if (!parsed.success) {
       throw new BztError(
@@ -303,7 +345,7 @@ export class DirectoryService {
           : config.cache.directoryMinutes,
       ) * 60_000;
     const cacheKey = `resolve_context:${currentMonth}:${JSON.stringify(filters)}`;
-    if (cache && ttl > 0) {
+    if (!intake && cache && ttl > 0) {
       try {
         const hit = resolveContextOutputSchema.safeParse(
           await cache.get(cacheKey),
@@ -341,14 +383,15 @@ export class DirectoryService {
       let products: Rows<Product> = { items: [], truncated: false };
       let product: Product | undefined;
       if (input.product || input.module || input.plan) {
+        const listed = await readRows(state, "products", () =>
+          this.listProducts(),
+        );
         products = {
           items: uniqueBy(
-            (
-              await readRows(state, "products", () => this.listProducts())
-            ).items.filter(({ deleted }) => !deleted),
+            listed.items.filter(({ deleted }) => !deleted),
             ({ id }) => id,
           ),
-          truncated: products.truncated,
+          truncated: listed.truncated,
         };
       }
       const productInput =
@@ -390,6 +433,7 @@ export class DirectoryService {
           currentMonth,
           input.module ? (data.module?.path ?? null) : undefined,
           state,
+          intake,
         );
         if (!data.plan) delete data.plan;
       }
@@ -434,7 +478,7 @@ export class DirectoryService {
       throw new BztError("ZENTAO_SCHEMA_MISMATCH", "目录结果不符合工具契约。");
     }
     const result = output.data;
-    if (cache && ttl > 0 && result.completeness === "complete") {
+    if (!intake && cache && ttl > 0 && result.completeness === "complete") {
       try {
         await cache.set(cacheKey, result, ttl);
       } catch {
@@ -466,6 +510,270 @@ export class DirectoryService {
       ),
     );
     return { people, gaps: state.gaps };
+  }
+
+  /**
+   * 当前会话受信提需目录（只读候选）：产品、模块、计划、人员与版本标签全部来自
+   * 已认证的上游读取或团队规范配置，不把本地 intakeCatalog 当作授权来源。
+   */
+  async catalogProducts() {
+    const state: ReadState = { gaps: [] };
+    const rows = await readRows(
+      state,
+      "products",
+      () => this.listProducts(),
+      true,
+    );
+    return {
+      items: rows.items.filter(({ deleted }) => !deleted),
+      truncated: rows.truncated,
+      gaps: state.gaps,
+    };
+  }
+
+  async catalogModules(productId: number) {
+    const state: ReadState = { gaps: [] };
+    const rows = await readRows(
+      state,
+      `modules:${productId}`,
+      async () => ({
+        items: await this.getProductModules(productId),
+        truncated: false,
+      }),
+      true,
+    );
+    const { modules, moduleDefaults } = this.options.config;
+    return {
+      items: rows.items
+        .filter(({ id, productId: owner }) => id !== 0 && owner === productId)
+        .map(({ id, name, productId: owner }) => {
+          const config = modules[`${owner}:${id}`];
+          const defaults = moduleDefaults[owner];
+          const designLead = config?.designLead ?? defaults?.designLead;
+          const devLead = config?.devLead ?? defaults?.devLead;
+          return {
+            id,
+            productId: owner,
+            path: name,
+            ...(designLead ? { designLead } : {}),
+            ...(devLead ? { devLead } : {}),
+          };
+        }),
+      truncated: rows.truncated,
+      gaps: state.gaps,
+    };
+  }
+
+  private matchesPlanModule(title: string, path: string) {
+    const module = this.l3PlanName.exec(key(title))?.groups?.module;
+    return key(module ?? title) === modulePath(path).split("/").at(-1);
+  }
+
+  private usableModulePlan(plan: ProductPlan, productId: number, path: string) {
+    return (
+      plan.product === productId &&
+      !plan.deleted &&
+      plan.status !== "closed" &&
+      plan.parent !== null &&
+      plan.parent !== -1 &&
+      this.matchesPlanModule(plan.title, path)
+    );
+  }
+
+  async catalogPlans(productId: number, path: string, month: string) {
+    const state: ReadState = { gaps: [] };
+    const rows = await readRows(
+      state,
+      `plans:${productId}`,
+      () => this.listProductPlans(productId),
+      true,
+    );
+    return {
+      items: [...walkProductPlans(rows.items)].filter((plan) => {
+        if (!this.usableModulePlan(plan, productId, path)) return false;
+        if (!plan.begin || !plan.end) {
+          state.gaps.push({
+            source: `plan:${plan.id}`,
+            reason: "计划缺少起止日期，无法确认月份。",
+          });
+          return false;
+        }
+        return plan.begin.slice(0, 7) <= month && month <= plan.end.slice(0, 7);
+      }),
+      truncated: rows.truncated,
+      gaps: state.gaps,
+    };
+  }
+
+  async catalogPeople(
+    query: string,
+    limit: number,
+    allowed?: ReadonlySet<string>,
+  ) {
+    const state: ReadState = { gaps: [] };
+    const rows = await readRows(state, "users", () => this.listUsers(), true);
+    const missingAccounts = rows.items.some(
+      ({ account, deleted }) => !deleted && !account,
+    );
+    if (missingAccounts)
+      state.gaps.push({ source: "users", reason: "部分在用用户缺少账号。" });
+    const needle = key(query);
+    const active = uniqueBy(
+      rows.items.filter(
+        ({ account, deleted }) =>
+          account && !deleted && (!allowed || allowed.has(account)),
+      ),
+      ({ account }) => account ?? "",
+    );
+    const names = new Map<string, number>();
+    for (const person of active) {
+      const name = key(person.realname);
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    const matched = active
+      .flatMap((user) => {
+        if (!user.account) return [];
+        const account = key(user.account);
+        const realname = key(user.realname);
+        const pinyin = key(user.pinyin ?? "").replace(/\s+/gu, "");
+        const rank =
+          account === needle
+            ? 3
+            : realname === needle || pinyin === needle
+              ? 2
+              : [account, realname, pinyin].some((value) =>
+                    value.includes(needle),
+                  )
+                ? 1
+                : 0;
+        return rank
+          ? [
+              {
+                account: user.account,
+                realname: user.realname,
+                ambiguous: (names.get(realname) ?? 0) > 1,
+                rank,
+              },
+            ]
+          : [];
+      })
+      .sort((a, b) => b.rank - a.rank || a.account.localeCompare(b.account));
+    return {
+      items: matched
+        .slice(0, limit)
+        .map(({ account, realname, ambiguous }) => ({
+          account,
+          realname,
+          ambiguous,
+        })),
+      truncated: rows.truncated || matched.length > limit,
+      gaps: state.gaps,
+    };
+  }
+
+  async catalogVersions(productId: number) {
+    const state: ReadState = { gaps: [] };
+    const rows = await readRows(
+      state,
+      `stories:${productId}`,
+      () => this.provider.listProductStories(productId),
+      true,
+    );
+    const { keywordPrefix, pattern } = this.options.config.versionTag;
+    const matcher = new RegExp(pattern, "iu");
+    const versions = new Map<string, "story" | "releaseCalendar">();
+    for (const story of rows.items) {
+      if (story.deleted || story.product !== productId) continue;
+      const keywords = story.keywords ?? "";
+      for (const part of keywords.split(/[,，;；\s]+/u)) {
+        if (!part.startsWith(keywordPrefix)) continue;
+        const value = part.slice(keywordPrefix.length);
+        if (matcher.test(value)) versions.set(value, "story");
+      }
+    }
+    for (const entry of this.options.config.releaseCalendar) {
+      if (entry.product === productId && matcher.test(entry.version))
+        versions.set(entry.version, "releaseCalendar");
+    }
+    return {
+      items: [...versions].map(([value, source]) => ({ value, source })),
+      truncated: rows.truncated,
+      gaps: state.gaps,
+    };
+  }
+
+  /** 解析服务端实际推断的计划、维护人默认与研发接收人（异常计划缺失如实报告）。 */
+  async resolveCatalogContext(
+    input: string,
+    moduleInput: string | undefined,
+    mode: "standard" | "pair" | "crossModule" | "backfilled" | undefined,
+    month: string,
+    planInput?: string,
+  ) {
+    const result = await this.resolveContext(
+      { product: input, module: moduleInput },
+      { intake: true },
+    );
+    const { product, module, me } = result.data;
+    const state: ReadState = { gaps: [...result.gaps] };
+    let plan: NonNullable<Context["plan"]> | undefined;
+    if (module && product && !state.gaps.length) {
+      try {
+        const resolved = await this.resolveContext(
+          {
+            product: String(product.id),
+            module: String(module.id),
+            plan: intakePlanQuery(planInput, month),
+          },
+          { intake: true },
+        );
+        plan = resolved.data.plan;
+        state.gaps.push(...resolved.gaps);
+      } catch (error) {
+        if (
+          !(error instanceof BztError) ||
+          error.code !== "NOT_FOUND" ||
+          error.details?.field !== "plan" ||
+          error.details?.completeness === "partial"
+        )
+          throw error;
+      }
+    }
+    const defaults = module && intakeMaintainer(me, module, mode);
+    let maintainer = defaults?.account;
+    let receiver = module?.devLead;
+    const accounts = [
+      ...new Set(
+        [maintainer, receiver].filter(
+          (account): account is string => !!account && account !== me.account,
+        ),
+      ),
+    ];
+    if (accounts.length) {
+      const people = await this.people(accounts, state);
+      const actual = (account: string | undefined) =>
+        account === me.account
+          ? account
+          : people.find((person) => person.input === account)?.account;
+      maintainer = actual(maintainer);
+      receiver = actual(receiver);
+    }
+    return {
+      product,
+      module,
+      plan,
+      planState: plan ? ("resolved" as const) : ("missing" as const),
+      maintainerSource:
+        maintainer && defaults ? defaults.source : ("missing" as const),
+      maintainer,
+      receiver,
+      assignTo: maintainer,
+      completeness: state.gaps.length
+        ? ("partial" as const)
+        : ("complete" as const),
+      gaps: state.gaps,
+      truncated: state.truncated || result.truncated,
+    };
   }
 
   private async people(inputs: string[], state: ReadState): Promise<Person[]> {
@@ -565,7 +873,9 @@ export class DirectoryService {
     const perProduct = await Promise.all(
       parents.items.map(async ({ id }) =>
         readRows(state, `modules:${id}`, async () => ({
-          items: await this.getProductModules(id),
+          items: (await this.getProductModules(id)).filter(
+            (module) => module.productId === id,
+          ),
           truncated: false,
         })),
       ),
@@ -621,15 +931,22 @@ export class DirectoryService {
     current: string,
     path: string | null | undefined,
     state: ReadState,
+    intake: boolean,
   ) {
     const perProduct = await Promise.all(
       parents.items.map(async ({ id }) =>
-        readRows(state, `plans:${id}`, () => this.listProductPlans(id)),
+        readRows(state, `plans:${id}`, () => this.listProductPlans(id), intake),
       ),
     );
     const plans = uniqueBy(
-      perProduct.flatMap(({ items }) =>
-        [...walkProductPlans(items)].filter(({ deleted }) => !deleted),
+      perProduct.flatMap(({ items }, index) =>
+        [...walkProductPlans(items)].filter(
+          (plan) =>
+            plan.product === parents.items[index]?.id &&
+            !plan.deleted &&
+            (!intake ||
+              (!!path && this.usableModulePlan(plan, plan.product, path))),
+        ),
       ),
       ({ id }) => id,
     );
@@ -650,20 +967,8 @@ export class DirectoryService {
       (search?.level === "L3" && path
         ? modulePath(path).split("/").at(-1)
         : undefined);
-    const l3Name = label
-      ? namingPattern(this.options.config.naming.l3Plan.pattern, {
-          owner: ".+?",
-          module: ".+?",
-          yyyy: "\\d{4}",
-          mm: "1[0-2]|0?[1-9]",
-        })
-      : undefined;
-    const matchesModule = (title: string) => {
-      if (!label) return true;
-      const name = key(title);
-      const module = l3Name?.exec(name)?.groups?.module;
-      return key(module ?? name) === key(label);
-    };
+    const matchesModule = (title: string) =>
+      !label || this.matchesPlanModule(title, label);
     const level = (parent: number | null): "L2" | "L3" =>
       parent === -1 || parent === null ? "L2" : "L3";
     const dateMatch = (begin: string | null, end: string | null) =>

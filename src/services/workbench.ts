@@ -37,8 +37,18 @@ import { ManagementService } from "./management.ts";
 import { NotifyService } from "./notify.ts";
 import { DirectoryService } from "./directory.ts";
 import { FlowService } from "./flow.ts";
-import { IntakeService } from "./intake.ts";
+import { IntakeCatalogService } from "./intake-catalog.ts";
+import { IntakeService, type IntakeRouting } from "./intake.ts";
+import { createStoryInputSchema } from "../contracts/tools/create_story.ts";
 import { OperationExecutor } from "./operation.ts";
+import { intakeEntitySelection, type PortalRole } from "./portal-policy.ts";
+
+export interface PortalIntakeGrant {
+  fields: Record<string, string>;
+  month: string;
+  mode: "standard" | "crossModule" | "backfilled";
+  routing: IntakeRouting[];
+}
 import { RiskService } from "./risk.ts";
 import { ScheduleService } from "./schedule.ts";
 import { TrackingService } from "./tracking.ts";
@@ -123,7 +133,7 @@ export interface ServerWorkbenchOptions {
   readonly env: ConfigEnv;
   readonly logSink?: (line: string) => void;
   readonly writeCoordinator?: TargetWriteCoordinator;
-  readonly assertBeforeDispatch?: () => void;
+  readonly assertBeforeDispatch?: () => void | Promise<void>;
 }
 
 export function createServerWorkbench(options: ServerWorkbenchOptions) {
@@ -161,7 +171,10 @@ function assembleFromParts({
   const schedule = new ScheduleService(common);
   const management = new ManagementService({ ...common, directory });
   const notify = new NotifyService({ config, env, clock, store, logSink });
-  const createExecutor = (instanceVersion?: string) =>
+  const createExecutor = (
+    instanceVersion?: string,
+    guard = assertBeforeDispatch,
+  ) =>
     new OperationExecutor({
       ...common,
       gateway: createZentaoGateway({
@@ -174,17 +187,17 @@ function assembleFromParts({
       channel: "mcp",
       instanceVersion,
       writeCoordinator,
-      assertBeforeDispatch,
+      assertBeforeDispatch: guard,
     });
   const history = createExecutor();
 
-  async function forWrite() {
+  async function forWrite(guard = assertBeforeDispatch) {
     // 每次生成或确认计划都刷新版本，防止运行中的实例升级后沿用旧配方。
     const instance = await getInstanceConfig(client);
     const instanceVersion = checkZentaoVersion(instance).ok
       ? instance.version
       : "unverified";
-    const executor = createExecutor(instanceVersion);
+    const executor = createExecutor(instanceVersion, guard);
     return { ...common, directory, executor, instanceVersion };
   }
 
@@ -266,6 +279,30 @@ function assembleFromParts({
     result.notified = receipts;
   }
 
+  function intakeCatalog(role: PortalRole, month?: string) {
+    return new IntakeCatalogService({
+      directory,
+      tracking: freshTracking,
+      config,
+      role,
+      account: store.location.account,
+      month: month ?? formatLocalDate(clock(), config.timezone).slice(0, 7),
+    });
+  }
+
+  async function checkIntakeSelection(
+    selection: Readonly<Record<string, string>>,
+    role: PortalRole,
+    month?: string,
+  ) {
+    const catalog = intakeCatalog(role, month);
+    for (const [field, value] of Object.entries(selection)) {
+      const check = await catalog.checkField(field, value, selection);
+      if (!check.ok)
+        throw new BztError("INVALID_INPUT", check.reason, { field });
+    }
+  }
+
   return {
     viewer,
     portalReadSources: {
@@ -316,6 +353,9 @@ function assembleFromParts({
     get roles() {
       return config.roles;
     },
+    updateTeam(team: TeamConfig) {
+      Object.assign(config, team);
+    },
     updateRoles(roles: TeamConfig["roles"]) {
       config.roles = roles;
     },
@@ -356,6 +396,84 @@ function assembleFromParts({
     async createStory(input: unknown) {
       return new IntakeService(await forWrite()).createStory(input);
     },
+    async createPortalStory(
+      input: unknown,
+      role: PortalRole,
+      month?: string,
+      remember?: (opId: string, grant: PortalIntakeGrant) => void,
+    ) {
+      const data = createStoryInputSchema.parse(input);
+      const fields = intakeEntitySelection(data);
+      const workingMonth =
+        month ?? formatLocalDate(clock(), config.timezone).slice(0, 7);
+      await checkIntakeSelection(fields, role, workingMonth);
+      const routing: IntakeRouting[] = [];
+      const result = await new IntakeService({
+        ...(await forWrite()),
+        directory: new DirectoryService(common),
+        defaultMonth: workingMonth,
+        onResolved: (row) => routing.push(row),
+      }).createStory(data);
+      remember?.(result.opId, {
+        fields,
+        month: workingMonth,
+        routing,
+        mode: data.backfilled
+          ? "backfilled"
+          : data.crossModule
+            ? "crossModule"
+            : "standard",
+      });
+      return result;
+    },
+    async checkIntakeGrant(grant: PortalIntakeGrant, role: PortalRole) {
+      const { fields, mode, month } = grant;
+      await checkIntakeSelection(fields, role, month);
+      const fresh = new DirectoryService(common);
+      for (const [index, row] of grant.routing.entries()) {
+        const plan =
+          index === 0 ? fields.plan : (fields["pair.plan"] ?? fields.plan);
+        const now = await fresh.resolveCatalogContext(
+          String(row.product),
+          String(row.module),
+          mode,
+          month,
+          plan,
+        );
+        const maintainer =
+          mode === "standard" && fields.maintainer
+            ? fields.maintainer
+            : now.maintainer;
+        const assignTo =
+          mode !== "backfilled" && fields.assignTo
+            ? fields.assignTo
+            : maintainer;
+        if (
+          now.completeness !== "complete" ||
+          now.truncated ||
+          (now.plan?.id ?? null) !== row.plan ||
+          maintainer !== row.maintainer ||
+          assignTo !== row.assignTo ||
+          (now.receiver ?? null) !== row.receiver
+        )
+          throw new BztError(
+            "PLAN_STALE",
+            "归属计划或接收人员已变化，请重新生成预览。",
+          );
+      }
+    },
+    intakeCandidates(input: unknown, role: PortalRole, month?: string) {
+      return intakeCatalog(role, month).candidates(input);
+    },
+    intakeCandidateCheck(
+      field: string,
+      value: string,
+      context: Readonly<Record<string, string>>,
+      role: PortalRole,
+      month?: string,
+    ) {
+      return intakeCatalog(role, month).checkField(field, value, context);
+    },
     async importStories(input: unknown) {
       return new IntakeService(await forWrite()).importStories(input);
     },
@@ -374,8 +492,10 @@ function assembleFromParts({
     async setStoryMeta(input: unknown) {
       return (await flow()).setStoryMeta(input);
     },
-    async confirmOperation(input: ConfirmOperation) {
-      const options = await forWrite();
+    async confirmOperation(
+      input: ConfirmOperation,
+      guard = assertBeforeDispatch,
+    ) {
       let replay = false;
       try {
         const existing = store.operations.get(input.opId);
@@ -388,13 +508,24 @@ function assembleFromParts({
       } catch {
         // 未知 opId 交由执行器统一校验并报错。
       }
+      if (replay) {
+        // 终态重放零上游调用（不刷新实例版本、不重发企微），直接返回本地回执并幂等补写阶段要求缓存。
+        const result = await history.confirm(input);
+        new FlowService({
+          ...common,
+          directory,
+          executor: history,
+          storyRoles: store.storyRoles,
+        }).recordConfirmed(result.opId, result);
+        return result;
+      }
+      const options = await forWrite(guard);
       const result = await options.executor.confirm(input);
-      if (replay) return result;
       new IntakeService(options).recordConfirmed(result.opId, result);
-      new FlowService({
+      await new FlowService({
         ...options,
         storyRoles: store.storyRoles,
-      }).recordConfirmed(result.opId, result);
+      }).recordConfirmedWithStory(result.opId, result);
       await notifyConfirmed(result);
       return result;
     },

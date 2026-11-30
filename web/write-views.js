@@ -1,8 +1,12 @@
 import { icon } from "./meridian-icons.js";
 import { previewSkeleton, receiptSkeleton } from "./daily-skeleton.js";
+import { buildIntakeWizard } from "./intake-wizard.js";
 import { beginSkeleton } from "./skeleton.js";
 
 const reviewDelayMs = 3000;
+const contextBindingPattern = /^[0-9a-f]{32}$/u;
+let nextFormInstanceSeq = 0;
+const intakeDraftHints = new WeakMap();
 const monthPattern = /^\d{4}-(?:0[1-9]|1[0-2])$/u;
 const separator = /[\s,，、;；]+/u;
 const origins = { user: "用户填写", default: "默认值", derived: "规则推导" };
@@ -132,7 +136,7 @@ const forms = {
   create_story: [
     field("product", "产品名称或编号", "text", required),
     field("module", "模块路径或编号", "text", required),
-    field("category", "需要先走设计吗？（N02）", "segments", {
+    field("category", "需求推进路径", "segments", {
       choices: [
         ["", "按规范推荐"],
         ["design", "先走设计（设计类）"],
@@ -140,10 +144,10 @@ const forms = {
       ],
       full: true,
     }),
-    field("plan", "本月 L3 计划（N04）", "text", {
-      placeholder: "自动匹配本月计划",
+    field("plan", "计划月份 / L3 计划", "text", {
+      placeholder: "自动匹配本月计划，或填 2026-12 / 计划编号",
     }),
-    field("version", "目标版本标签（N04）", "text", {
+    field("version", "目标版本标签", "text", {
       placeholder: "暂不绑定版本",
     }),
     field("title", "需求标题", "text", {
@@ -151,8 +155,8 @@ const forms = {
       full: true,
       placeholder: "用清晰的结果描述诉求…",
     }),
-    field("feedbackBy", "谁提出的（来源必登记 · N01）"),
-    field("intake.channel", "来源渠道（N01）", "select", {
+    field("feedbackBy", "提出人 / 反馈者"),
+    field("intake.channel", "来源渠道", "select", {
       choices: [["", "选择渠道"], ...channels],
     }),
     field("requirementId", "关联用户需求编号（可选）", "id", {
@@ -167,8 +171,13 @@ const forms = {
       ...required,
       when: paired,
     }),
-    field("derivesFrom", "触发源需求（derivesFrom）", "id", {
+    field("pair.plan", "配对产品计划", "text", {
+      placeholder: "自动匹配本月计划，或填月份 / 计划编号",
+      when: paired,
+    }),
+    field("derivesFrom", "触发源需求编号", "id", {
       when: crossModule,
+      placeholder: "可选：填写触发本次跨模块依赖的原需求编号",
     }),
     field("backfilled.actualStartedAt", "研发实际开始日期", "date", {
       ...required,
@@ -178,6 +187,7 @@ const forms = {
     field("spec.background", "背景与目标", "textarea", {
       full: true,
       advanced: true,
+      placeholder: "说明业务背景与要解决的核心问题…",
     }),
     field("spec.scope", "本次实现范围", "textarea", {
       ...required,
@@ -188,14 +198,18 @@ const forms = {
       full: true,
       placeholder: "可选：明确本期排除边界，减少返工",
     }),
-    field("spec.designRef.doc", "设计文档（可选 · R05）", "text", {
+    field("spec.designRef.doc", "设计文档（可选）", "text", {
       placeholder: "如：《权限系统架构详设》",
     }),
-    field("spec.designRef.section", "设计文档章节（R05）", "text", {
+    field("spec.designRef.section", "设计文档章节", "text", {
       placeholder: "章节（如 §3.2）",
     }),
     field("spec.designRef.version", "设计文档版本", "text", { advanced: true }),
-    field("verify", "验收标准", "textarea", { ...required, full: true }),
+    field("verify", "验收标准", "textarea", {
+      ...required,
+      full: true,
+      placeholder: "写清可验证、可测量的完成标准…",
+    }),
     field("pri", "优先级", "priority", {
       choices: [
         ["", "按规范默认"],
@@ -208,9 +222,10 @@ const forms = {
     }),
     field("maintainer", "状态维护人", "text", { advanced: true }),
     field("assignTo", "指派给", "text", { advanced: true }),
-    field("pair.title", "配对需求标题", "text", {
-      advanced: true,
+    field("pair.title", "配对需求标题（可选，留空共享主标题）", "text", {
+      full: true,
       when: paired,
+      placeholder: "留空则与主需求使用相同标题",
     }),
     field("intake.rawText", "反馈原话", "textarea", { advanced: true }),
   ],
@@ -441,24 +456,38 @@ function catalogEntries(intakeCatalog) {
 
 function buildForm(make, tool, role, initial, options) {
   const isIntake = tool === "create_story";
-  const simple = isIntake && role === "FB" && options.intakePage;
+  const intakePolicy = options.intakePolicy;
+  const simple =
+    isIntake &&
+    role === "FB" &&
+    options.intakePage &&
+    options.intakeVariant !== "standard";
   const intakePage = isIntake && options.intakePage;
-  const choices = intakeModes.filter(
-    ([mode]) => role !== "RD" || mode !== "pair",
+  const wizardMode = Boolean(intakePage && !simple);
+  const choices = intakeModes.filter(([mode]) =>
+    intakePolicy?.modes
+      ? intakePolicy.modes.includes(mode)
+      : mode === "standard" ||
+        ["DM", "DS"].includes(role) ||
+        (role === "RD" && mode !== "pair"),
   );
-  const defaultIntakeMode = role === "RD" ? "backfilled" : "standard";
+  const defaultIntakeMode = "standard";
   const requestedMode =
     options.intakeMode ?? selectedIntakeMode(initial) ?? defaultIntakeMode;
   let intakeMode = choices.some(([mode]) => mode === requestedMode)
     ? requestedMode
     : defaultIntakeMode;
+  let draftOrigin = initial;
   let batch = false;
   let completing = false;
   let locked = false;
+  let wizard = null;
   const form = make(
     "form",
     "",
-    isIntake ? "write-form daily-intake-form" : "write-form",
+    isIntake
+      ? `write-form daily-intake-form${wizardMode ? " is-wizard" : ""}`
+      : "write-form",
   );
   form.noValidate = true;
   const fieldset = make("fieldset", "", "write-fieldset");
@@ -471,8 +500,742 @@ function buildForm(make, tool, role, initial, options) {
   const fields = [];
   const settings = [];
   const manualCatalog = new Set();
-  const manualOverrides = new Set();
-  const catalog = catalogEntries(options.intakeCatalog);
+  const catalog = intakePage ? [] : catalogEntries(options.intakeCatalog);
+
+  // ==================== 当前会话受信提需目录（CR-009 §12） ====================
+  // 产品/模块/计划/人员/需求全部经 /api/intake/candidates 从已认证会话读取；
+  // 本地 intakeCatalog 仅保留给非提需表单的历史路径，不参与实体选择或授权。
+  const useDirectory =
+    isIntake && (intakePage || typeof options.loadCandidates === "function");
+  const canManageAssignment =
+    intakePolicy?.canManageAssignment ?? ["DM", "DS"].includes(role);
+  const widgets = new Map();
+  const groups = new Map(
+    ["", "pair."].map((prefix) => [prefix, { month: "", resolveSeq: 0 }]),
+  );
+  const preparedCandidates = new Map();
+  const rawField = (name) => locate(name)?.control.value.trim() ?? "";
+  const fieldPrefix = (name) => (name.startsWith("pair.") ? "pair." : "");
+  const manualChanges = new Map();
+  const optionFor = (value, label) => {
+    const option = make("option", label);
+    option.value = value;
+    return option;
+  };
+
+  async function requestCandidates(input, month) {
+    if (!options.loadCandidates) throw new Error("当前入口无法读取授权目录。");
+    const result = await options.loadCandidates(input, {
+      signal: options.signal,
+      ...(month ? { month } : {}),
+    });
+    if (!result || result.ok !== true) throw new Error("未取得授权目录。");
+    if (result.completeness !== "complete") {
+      const reason = result.gaps
+        ?.map((gap) => gap.reason)
+        .filter(Boolean)
+        .join("、");
+      throw new Error(`读取不完整${reason ? "：" + reason : "，请重试。"}`);
+    }
+    return result;
+  }
+
+  function candidateSelection(prefix = "") {
+    const group = groups.get(prefix);
+    return {
+      product: widgets.get(prefix + "product")?.selected,
+      module: widgets.get(prefix + "module")?.selected,
+      plan: widgets.get(prefix + "plan")?.selected,
+      month: group.month,
+      resolve: group.resolve,
+      resolveError: group.resolveError,
+    };
+  }
+
+  function sharedAssignment(w) {
+    return ["maintainer", "assignTo"].includes(w.name);
+  }
+
+  function queryFor(widget, query, context) {
+    const { kind, prefix, name } = widget;
+    const product = context
+      ? context[prefix + "product"]
+      : rawField(prefix + "product");
+    const module = context
+      ? context[prefix + "module"]
+      : rawField(prefix + "module");
+    return {
+      kind,
+      ...(kind !== "product" && product ? { product } : {}),
+      ...(["plan", "person", "story", "requirement", "resolve"].includes(
+        kind,
+      ) && module
+        ? { module }
+        : {}),
+      ...(kind === "person" ? { purpose: name } : {}),
+      ...(intakeMode === "pair" && sharedAssignment(widget)
+        ? {
+            pairProduct: context
+              ? context["pair.product"]
+              : rawField("pair.product"),
+            pairModule: context
+              ? context["pair.module"]
+              : rawField("pair.module"),
+          }
+        : {}),
+      ...(query ? { query } : {}),
+    };
+  }
+
+  function idOf(item) {
+    return String(item.account ?? item.id);
+  }
+
+  function exactCandidate(items, value, truncated = false) {
+    const text = String(value).trim();
+    const byId = items.find((item) => idOf(item) === text);
+    if (byId) return byId;
+    if (truncated) return;
+    const byName = items.filter(
+      (item) =>
+        !item.ambiguous &&
+        [item.realname, item.name, item.path, item.title].includes(text),
+    );
+    return byName.length === 1 ? byName[0] : undefined;
+  }
+
+  function dependenciesReady(widget) {
+    if (widget.kind === "product" || widget.name === "feedbackBy") return true;
+    if (!rawField(widget.prefix + "product")) return false;
+    if (
+      intakeMode === "pair" &&
+      sharedAssignment(widget) &&
+      !rawField("pair.module")
+    )
+      return false;
+    if (["plan", "person"].includes(widget.kind))
+      return Boolean(rawField(widget.prefix + "module"));
+    return true;
+  }
+
+  function resultLabel(item) {
+    if (item.kind === "person") return `${item.realname}（${item.account}）`;
+    if (["story", "requirement"].includes(item.kind))
+      return `#${item.id} ${item.title}`;
+    return item.path ?? item.name ?? item.title;
+  }
+
+  function clearWidget(w, notice = "") {
+    if (!w) return;
+    w.seq++;
+    w.busy = false;
+    w.error = "";
+    w.message = notice;
+    w.items = [];
+    w.truncated = false;
+    w.selected = undefined;
+    w.pending = "";
+    w.query = "";
+    w.external = false;
+    if (w.kind !== "version") w.control.value = "";
+    if (w.search) w.search.value = "";
+    if (w.filter) w.filter.value = "";
+    w.refresh();
+  }
+
+  function choose(w, item, notice = "") {
+    w.selected = item;
+    w.pending = "";
+    w.external = false;
+    w.query = "";
+    w.control.value = item ? idOf(item) : "";
+    w.message = notice;
+    if (w.search) {
+      w.items = [];
+      w.search.value = item ? resultLabel(item) : "";
+    }
+    w.refresh();
+  }
+
+  async function loadWidget(w, wanted = "", query = "") {
+    if (!w || !dependenciesReady(w)) return;
+    const token = ++w.seq;
+    const originalValue = w.control.value;
+    w.error = "";
+    w.busy = true;
+    w.pending = wanted;
+    w.query = query;
+    w.refresh();
+    try {
+      const result = await requestCandidates(
+        queryFor(w, query),
+        groups.get(w.prefix).month,
+      );
+      if (token !== w.seq || options.signal?.aborted) return;
+      w.items = result.items ?? [];
+      w.truncated = Boolean(result.truncated) || w.items.length >= 30;
+      if (wanted) {
+        let item = exactCandidate(w.items, wanted, w.truncated);
+        if (!item && w.truncated && !query) {
+          const exact = await requestCandidates(
+            queryFor(w, String(wanted)),
+            groups.get(w.prefix).month,
+          );
+          if (token !== w.seq || options.signal?.aborted) return;
+          item = exactCandidate(exact.items, wanted, exact.truncated);
+          if (item) w.items.push(item);
+        }
+        if (item) choose(w, item);
+        else {
+          w.selected = undefined;
+          w.control.value = "";
+          if (w.search) w.search.value = "";
+          w.pending = "";
+          w.message = "原选择在当前归属下不可用，请重新选择。";
+        }
+      }
+      if (
+        !w.selected &&
+        !w.truncated &&
+        !query &&
+        w.items.length === 1 &&
+        ["product", "module"].includes(w.kind) &&
+        w.autoContext !== candidateContext(w)
+      ) {
+        choose(
+          w,
+          w.items[0],
+          wanted ? "原选择已失效，已选当前唯一候选。" : "已自动选择唯一候选。",
+        );
+      }
+    } catch (error) {
+      if (token !== w.seq) return;
+      w.items = [];
+      w.error = error.message || "候选目录暂不可用";
+    } finally {
+      if (token === w.seq) {
+        w.busy = false;
+        if (w.control.value !== originalValue) {
+          bumpDraftRevision(w.name);
+          updateForm();
+        } else sync();
+      }
+    }
+  }
+
+  async function resolveDefaults(prefix) {
+    const group = groups.get(prefix);
+    const token = ++group.resolveSeq;
+    group.resolve = undefined;
+    group.resolveError = "";
+    group.resolving = false;
+    const product = rawField(prefix + "product");
+    const module = rawField(prefix + "module");
+    if (!product || !module) return;
+    group.resolving = true;
+    sync();
+    try {
+      const plan = rawField(prefix + "plan");
+      const result = await requestCandidates(
+        {
+          kind: "resolve",
+          product,
+          module,
+          mode: intakeMode,
+          ...(plan ? { plan } : {}),
+        },
+        group.month,
+      );
+      if (token !== group.resolveSeq || options.signal?.aborted) return;
+      if (!result.resolve) throw new Error("未取得归属解析，请重试。");
+      group.resolve = result.resolve;
+    } catch (error) {
+      if (token === group.resolveSeq) group.resolveError = error.message;
+    } finally {
+      if (token === group.resolveSeq) {
+        group.resolving = false;
+        sync();
+      }
+    }
+  }
+
+  // 修改上游时立即撤下旧值。待新目录返回后，保留其中仍合法的人工选择。
+  async function refreshDependents(name, saved = {}) {
+    const prefix = fieldPrefix(name);
+    const group = groups.get(prefix);
+    const productChanged = name === prefix + "product";
+    const moduleChanged = name === prefix + "module";
+    if (!productChanged && !moduleChanged) {
+      if (name === prefix + "plan") await resolveDefaults(prefix);
+      return;
+    }
+    const revision = (group.dependencyRevision =
+      (group.dependencyRevision ?? 0) + 1);
+    group.resolveSeq++;
+    group.resolve = undefined;
+    group.resolveError = "";
+    group.resolving = false;
+    const reload = [];
+    const old = {};
+    for (const w of widgets.values()) {
+      const shared = prefix === "pair." && sharedAssignment(w);
+      if (
+        (!shared && w.prefix !== prefix) ||
+        w.name === name ||
+        w.kind === "product"
+      )
+        continue;
+      if (w.kind === "module" && !productChanged) continue;
+      if (w.kind === "version" && !productChanged && w.items.length) continue;
+      if (w.external && w.name === "feedbackBy") continue;
+      old[w.name] = saved[w.name] ?? (w.control.value || w.pending);
+      clearWidget(w);
+      w.pending = old[w.name];
+      reload.push(w);
+    }
+    const module = widgets.get(prefix + "module");
+    if (productChanged && rawField(name))
+      await loadWidget(module, old[module.name]);
+    if (revision !== group.dependencyRevision) return;
+    await Promise.all(
+      reload
+        .filter((w) => w.kind !== "module")
+        .map(async (w) => {
+          const previous = old[w.name];
+          if (!dependenciesReady(w)) {
+            if (previous) w.message = "归属已变化，请在选择模块后重新核对。";
+            return;
+          }
+          if (w.kind === "version") await loadWidget(w);
+          else if (w.kind === "plan") {
+            const monthValue = monthPattern.test(previous);
+            if (monthValue) {
+              group.month = previous;
+              w.control.value = previous;
+            }
+            await loadWidget(w, monthValue ? "" : previous);
+          } else if (previous) {
+            await loadWidget(w, previous, previous);
+          }
+        }),
+    );
+    if (revision === group.dependencyRevision) await resolveDefaults(prefix);
+    sync();
+  }
+
+  function editSelection(w, item) {
+    w.seq++;
+    w.busy = false;
+    choose(w, item);
+    w.autoContext = item ? undefined : candidateContext(w);
+    groups.get(w.prefix).restoreSeq =
+      (groups.get(w.prefix).restoreSeq ?? 0) + 1;
+    markManualEdit(w.name);
+    void refreshDependents(w.name);
+    updateForm();
+  }
+
+  function candidateField(spec, kind, target, prefix = "") {
+    const wrapper = make("div", "", "bzt-field intake-candidate-field");
+    const label = make("label", spec.label);
+    const control = make("input");
+    control.type = "hidden";
+    control.name = spec.name;
+    const status = make("span", "", "intake-candidate-status");
+    status.setAttribute("aria-live", "polite");
+    const retry = make("button", "重试", "btn-ghost btn-xs");
+    retry.type = "button";
+    retry.hidden = true;
+    const w = {
+      kind,
+      spec,
+      name: spec.name,
+      prefix,
+      wrapper,
+      label,
+      control,
+      status,
+      retry,
+      seq: 0,
+      items: [],
+      message: "",
+      error: "",
+      pending: "",
+      query: "",
+    };
+    widgets.set(w.name, w);
+    fields.push({ spec, wrapper, control });
+    wrapper.append(label, control, status, retry);
+    target.append(wrapper);
+    retry.addEventListener("click", async () => {
+      if (locked) return;
+      if (
+        groups.get(prefix).resolveError &&
+        ["module", "plan"].includes(kind) &&
+        !w.error
+      )
+        await resolveDefaults(prefix);
+      else {
+        const wanted = w.pending;
+        await loadWidget(w, wanted, w.query);
+        if (["product", "module", "plan"].includes(kind) && !w.error)
+          await refreshDependents(w.name);
+      }
+    });
+    return w;
+  }
+
+  function fieldStatus(w, message) {
+    const group = groups.get(w.prefix);
+    const resolveError =
+      (w.kind === "plan" || (simple && w.kind === "module")) &&
+      group.resolveError;
+    w.retry.hidden = !(w.error || resolveError);
+    w.retry.disabled = locked || w.busy;
+    w.status.textContent = w.error
+      ? `候选目录加载失败：${w.error}`
+      : resolveError
+        ? `归属解析失败：${resolveError}`
+        : w.busy
+          ? "正在读取候选…"
+          : w.message || message;
+  }
+
+  function appendCandidateSelect(spec, kind, target, prefix = "") {
+    const labels = { product: "产品", module: "模块", plan: "L3 计划" };
+    const w = candidateField(
+      { ...spec, label: (prefix ? "配对" : "") + labels[kind] },
+      kind,
+      target,
+      prefix,
+    );
+    const picker = make("select", "", "bzt-input intake-candidate-select");
+    picker.name = spec.name + ".picker";
+    picker.setAttribute("aria-label", w.spec.label);
+    const filter = make("input", "", "bzt-input intake-candidate-search");
+    filter.type = "search";
+    filter.name = w.name + ".filter";
+    filter.placeholder = "输入名称或编号查找更多候选";
+    filter.maxLength = 100;
+    filter.setAttribute("aria-label", "搜索" + w.spec.label);
+    w.filter = filter;
+    filter.addEventListener("input", () => {
+      if (!locked && dependenciesReady(w))
+        void loadWidget(w, "", filter.value.trim());
+    });
+    w.label.append(picker);
+    w.wrapper.append(filter);
+    locate(w.name).focusControl = picker;
+    const group = groups.get(prefix);
+    if (kind === "plan") {
+      const month = make("input", "", "bzt-input");
+      month.type = "month";
+      month.name = w.name + ".month";
+      month.setAttribute("aria-label", "计划月份");
+      const monthLabel = make("label", "计划月份（默认工作月）");
+      monthLabel.append(month);
+      w.wrapper.append(monthLabel);
+      w.month = month;
+      month.addEventListener("change", async () => {
+        if (locked || !dependenciesReady(w)) return;
+        const wanted = w.selected ? idOf(w.selected) : "";
+        group.month = month.value;
+        group.resolveSeq++;
+        group.resolve = undefined;
+        group.resolveError = "";
+        clearWidget(w);
+        w.control.value = group.month;
+        markManualEdit(w.name);
+        updateForm();
+        await loadWidget(w, wanted);
+        if (!w.selected) w.control.value = group.month;
+        await resolveDefaults(prefix);
+      });
+    }
+    w.refresh = () => {
+      const ready = dependenciesReady(w);
+      picker.disabled = locked || !ready || w.busy || Boolean(w.error);
+      const hint =
+        kind === "product"
+          ? "请选择归属产品"
+          : kind === "module"
+            ? ready
+              ? "请选择模块"
+              : "请先选择产品"
+            : ready
+              ? "按所选月份自动匹配 L3"
+              : "请先选择产品与模块";
+      filter.hidden = !w.truncated && !filter.value;
+      filter.disabled = locked || !ready;
+      const visible =
+        w.selected && !w.items.some((item) => idOf(item) === idOf(w.selected))
+          ? [w.selected, ...w.items]
+          : w.items;
+      picker.replaceChildren(
+        optionFor("", hint),
+        ...visible.map((item) => optionFor(idOf(item), resultLabel(item))),
+      );
+      picker.value = w.selected ? idOf(w.selected) : "";
+      if (w.month) {
+        w.month.value = group.month;
+        w.month.disabled = locked || !ready;
+      }
+      fieldStatus(
+        w,
+        ready && !w.items.length && !w.busy
+          ? kind === "plan"
+            ? "本月无可选 L3 计划"
+            : "无匹配候选"
+          : w.truncated
+            ? "可输入名称或编号查找更多候选。"
+            : "",
+      );
+    };
+    picker.addEventListener("change", () => {
+      if (locked || picker.disabled) return;
+      const item = w.items.find((item) => idOf(item) === picker.value);
+      editSelection(w, item);
+      if (kind === "plan" && !item && group.month) {
+        w.control.value = group.month;
+        void resolveDefaults(prefix);
+      }
+    });
+    return w;
+  }
+
+  function appendCandidateVersion(spec, target, prefix = "") {
+    const w = candidateField(spec, "version", target, prefix);
+    const input = w.control;
+    input.type = "text";
+    input.className = "bzt-input";
+    input.setAttribute("aria-label", spec.label);
+    input.placeholder = spec.placeholder;
+    const list = make("datalist");
+    list.id = "intake-versions-" + (nextFormInstanceSeq + 1);
+    input.setAttribute("list", list.id);
+    w.label.append(input, list);
+    w.refresh = () => {
+      list.replaceChildren(
+        ...w.items.map((item) => optionFor(item.value, item.value)),
+      );
+      fieldStatus(w, "自由版本标签，可参考当前产品的版本记录。");
+    };
+  }
+
+  function appendCandidateSearch(spec, kind, target, settings = {}) {
+    const w = candidateField(spec, kind, target);
+    const search = make("input", "", "bzt-input intake-candidate-search");
+    w.search = search;
+    search.type = "search";
+    search.name = spec.name + ".search";
+    search.maxLength = 100;
+    search.placeholder =
+      kind === "person" ? "输入中文姓名或账号搜索" : "输入需求标题或编号搜索";
+    search.setAttribute("aria-label", spec.label);
+    locate(w.name).focusControl = search;
+    const list = make("ul", "", "intake-candidate-results");
+    const clear = make("button", "清除", "btn-ghost btn-xs");
+    const external = make("button", "用作外部反馈者署名", "btn-ghost btn-xs");
+    clear.type = external.type = "button";
+    w.label.append(search);
+    w.wrapper.append(list, clear);
+    if (settings.external) w.wrapper.append(external);
+    function cancel() {
+      clearWidget(w);
+      markManualEdit(w.name);
+      updateForm();
+    }
+    clear.addEventListener("click", cancel);
+    search.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !locked) {
+        event.preventDefault();
+        cancel();
+      } else if (event.key === "Enter" && !locked) {
+        event.preventDefault();
+        list.querySelector?.("button")?.focus?.();
+      }
+    });
+    search.addEventListener("input", () => {
+      if (locked) return;
+      const query = search.value.trim();
+      clearWidget(w);
+      search.value = query;
+      markManualEdit(w.name);
+      if (query) void loadWidget(w, "", query);
+      updateForm();
+    });
+    external.addEventListener("click", () => {
+      if (locked || !settings.external || !search.value.trim()) return;
+      const text = search.value.trim();
+      clearWidget(w, "已使用外部反馈者署名。");
+      w.external = true;
+      search.value = text;
+      w.control.value = text;
+      markManualEdit(w.name);
+      updateForm();
+    });
+    w.refresh = () => {
+      const ready = dependenciesReady(w);
+      search.disabled = locked || !ready;
+      clear.hidden = !search.value;
+      clear.disabled = locked;
+      external.disabled = locked || !search.value.trim() || Boolean(w.selected);
+      list.replaceChildren(
+        ...w.items.map((item) => {
+          const row = make("li");
+          const btn = make(
+            "button",
+            resultLabel(item),
+            "intake-candidate-result-btn",
+          );
+          btn.type = "button";
+          btn.disabled = locked || w.busy;
+          if (kind === "person") btn.dataset.candidateAccount = item.account;
+          else btn.dataset.candidateId = String(item.id);
+          btn.addEventListener("click", () => {
+            if (!locked && w.items.includes(item)) editSelection(w, item);
+          });
+          row.append(btn);
+          return row;
+        }),
+      );
+      list.hidden = !w.items.length;
+      fieldStatus(
+        w,
+        !ready
+          ? "请先选择业务归属"
+          : w.selected
+            ? "已选目录候选"
+            : w.query
+              ? w.items.length
+                ? w.items.length > 1
+                  ? "多个匹配，请选择具体候选。"
+                  : "请选择匹配的候选。"
+                : "无匹配候选"
+              : "",
+      );
+    };
+    return w;
+  }
+
+  function directoryIssue() {
+    if (!useDirectory) return;
+    for (const w of widgets.values()) {
+      if (w.spec.when && !w.spec.when({ intakeMode })) continue;
+      const needsEntity =
+        w.spec.required || w.pending || w.search?.value.trim();
+      if (
+        needsEntity &&
+        (w.busy || w.error || (!w.selected && !w.external && w.kind !== "plan"))
+      )
+        return fieldError(
+          w.error ||
+            (w.busy
+              ? "正在核对候选，请稍候。"
+              : `请从候选中选择${w.spec.label}。`),
+          w.name,
+        );
+    }
+    for (const prefix of intakeMode === "pair" ? ["", "pair."] : [""]) {
+      const g = groups.get(prefix);
+      if (!g.resolve || g.resolving || g.resolveError)
+        return fieldError(
+          g.resolveError || "请等待业务归属解析。",
+          prefix + "module",
+        );
+    }
+  }
+
+  function candidateContext(w, values) {
+    return (
+      JSON.stringify(queryFor(w, undefined, values)) +
+      "/" +
+      groups.get(w.prefix).month
+    );
+  }
+  function preparedKey(w, value, values) {
+    return w.name + "/" + candidateContext(w, values) + "/" + String(value);
+  }
+  function findCandidate(w, value) {
+    const key = preparedKey(w, value);
+    return preparedCandidates.has(key)
+      ? preparedCandidates.get(key)
+      : exactCandidate(
+          [...(w.selected ? [w.selected] : []), ...w.items],
+          value,
+          w.truncated,
+        );
+  }
+  async function prepareAiProposal(proposal) {
+    if (
+      !useDirectory ||
+      !proposal ||
+      proposal.formId !== formInstanceId ||
+      proposal.baseRevision !== draftRevision
+    )
+      return;
+    const values = readRawFields();
+    const patches = orderedPatches(proposal.patches ?? []);
+    const resolved = new Map();
+    for (const patch of patches) {
+      const w = widgets.get(patch.field);
+      if (!w || w.kind === "version" || w.control.disabled || !patch.value)
+        continue;
+      const input = queryFor(w, String(patch.value), values);
+      if (
+        ["module", "plan", "story", "requirement"].includes(w.kind) &&
+        !input.product
+      )
+        continue;
+      if (w.kind === "plan" && !input.module) continue;
+      resolved.set(preparedKey(w, patch.value, values), undefined);
+      try {
+        const result = await requestCandidates(
+          input,
+          groups.get(w.prefix).month,
+        );
+        const item = exactCandidate(
+          result.items,
+          patch.value,
+          result.truncated,
+        );
+        if (item) {
+          resolved.set(preparedKey(w, patch.value, values), item);
+          if (
+            !values[w.name] &&
+            !userEditedFields.has(w.name) &&
+            patch.mode === "fill_empty"
+          )
+            values[w.name] = idOf(item);
+        }
+      } catch {
+        // 目录不可用时保留人工选择；任何未验证实体均不能写入草稿。
+      }
+      if (proposal.baseRevision !== draftRevision || options.signal?.aborted)
+        return;
+    }
+    preparedCandidates.clear();
+    for (const [key, item] of resolved) preparedCandidates.set(key, item);
+  }
+  function orderedPatches(patches) {
+    const rank = (field) =>
+      ({ product: 0, module: 1, plan: 2 })[field.replace(/^pair\./, "")] ?? 3;
+    return [...patches].sort((a, b) => rank(a.field) - rank(b.field));
+  }
+  function candidateValueAllowed(fieldName, value) {
+    if (fieldName === "backfilled.actualStartedAt") return false;
+    const entry = locate(fieldName);
+    if (
+      entry?.spec.choices &&
+      !entry.spec.choices.some(([choice]) => choice === String(value))
+    )
+      return false;
+    const w = widgets.get(fieldName);
+    if (!w) return true;
+    if (w.kind === "version")
+      return /^v?\d+\.\d+\.\d+$/iu.test(String(value).trim());
+    return dependenciesReady(w) && Boolean(findCandidate(w, value));
+  }
 
   function updateForm() {
     sync();
@@ -507,12 +1270,50 @@ function buildForm(make, tool, role, initial, options) {
 
   function switchIntakeMode(mode) {
     if (mode === "batchImport" && !options.showBatch) return;
+    const prevBatch = batch;
+    const prevMode = intakeMode;
     batch = mode === "batchImport";
     if (!batch && choices.some(([value]) => value === mode)) intakeMode = mode;
     options.showBatch?.(batch);
+    if (useDirectory && prevMode !== intakeMode) {
+      if (prevMode === "pair") {
+        for (const w of widgets.values()) if (w.prefix) clearWidget(w);
+        void resolveDefaults("pair.");
+      }
+      if (prevMode === "crossModule") clearWidget(widgets.get("derivesFrom"));
+      if (intakeMode === "pair") {
+        const pairProduct = widgets.get("pair.product");
+        void loadWidget(pairProduct).then(() => {
+          if (pairProduct?.selected) return refreshDependents("pair.product");
+        });
+      }
+      if (prevMode === "pair" || intakeMode === "pair")
+        void refreshDependents("module");
+      else void resolveDefaults("");
+    }
+    if (prevBatch !== batch || prevMode !== intakeMode) {
+      bumpDraftRevision?.();
+    }
   }
 
-  if (isIntake && !simple) {
+  if (wizardMode) {
+    if (options.showBatch) {
+      (options.modeBar ?? form).append(
+        segments(
+          "录入模式",
+          [
+            ["single", "单条提需向导"],
+            ["batchImport", "批量导入草稿"],
+          ],
+          () => (batch ? "batchImport" : "single"),
+          (value) =>
+            switchIntakeMode(
+              value === "batchImport" ? "batchImport" : intakeMode,
+            ),
+        ),
+      );
+    }
+  } else if (isIntake && !simple) {
     const entries = options.showBatch
       ? [...choices, ["batchImport", "批量导入草稿"]]
       : choices;
@@ -528,8 +1329,15 @@ function buildForm(make, tool, role, initial, options) {
 
   const locate = (name) => fields.find(({ spec }) => spec.name === name);
   function matchingModule(prefix = "") {
-    const productValue = locate(`${prefix}product`).control.value.trim();
-    const moduleValue = locate(`${prefix}module`).control.value.trim();
+    const selected = candidateSelection(prefix);
+    if (selected.product && selected.module)
+      return {
+        key: `${selected.product.id}:${selected.module.id}`,
+        product: selected.product,
+        module: selected.module,
+      };
+    const productValue = locate(`${prefix}product`)?.control.value.trim() ?? "";
+    const moduleValue = locate(`${prefix}module`)?.control.value.trim() ?? "";
     const matches = catalog.filter(
       ({ product, module }) =>
         [String(product.id), product.name].includes(productValue) &&
@@ -538,12 +1346,12 @@ function buildForm(make, tool, role, initial, options) {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
-  function appendCatalog(prefix, label, when) {
+  function appendCatalog(prefix, label, when, target = grid) {
     if (!catalog.length) return;
     const wrapper = make(
       "label",
       "",
-      prefix ? "bzt-field is-full" : "bzt-field",
+      prefix ? "bzt-field is-full" : "bzt-field is-full",
     );
     const picker = make("select", "", "bzt-input");
     picker.name = `${prefix}catalog`;
@@ -563,7 +1371,7 @@ function buildForm(make, tool, role, initial, options) {
       locate(`${prefix}module`),
     ];
     wrapper.append(make("span", label), picker);
-    grid.append(wrapper);
+    target.append(wrapper);
     picker.addEventListener("change", () => {
       if (locked) return;
       if (picker.value === "manual") manualCatalog.add(prefix);
@@ -573,6 +1381,8 @@ function buildForm(make, tool, role, initial, options) {
         const [product, module] = findFields();
         product.control.value = choice ? String(choice.product.id) : "";
         module.control.value = choice ? String(choice.module.id) : "";
+        markManualEdit?.(`${prefix}product`);
+        markManualEdit?.(`${prefix}module`);
       }
       updateForm();
     });
@@ -627,6 +1437,7 @@ function buildForm(make, tool, role, initial, options) {
           () => control.value,
           (value) => {
             control.value = value;
+            markManualEdit?.(spec.name);
           },
           true,
         ),
@@ -666,70 +1477,104 @@ function buildForm(make, tool, role, initial, options) {
     target.append(wrapper);
   }
 
-  function appendOverride(spec) {
-    const group = make("div", "", "daily-intake-override");
-    const label = make("label", "", "bzt-field");
-    const picker = make("select", "", "bzt-input");
-    const defaultChoice = make(
-      "option",
-      spec.name === "plan" ? "自动匹配本月计划" : "暂不绑定版本",
-    );
-    defaultChoice.value = "";
-    const manualChoice = make(
-      "option",
-      spec.name === "plan" ? "指定计划" : "填写版本标签",
-    );
-    manualChoice.value = "manual";
-    picker.append(defaultChoice, manualChoice);
-    label.append(make("span", spec.label), picker);
-    group.append(label);
-    grid.append(group);
-    appendField(
-      {
-        ...spec,
-        label: spec.name === "plan" ? "计划名称或编号" : "版本标签",
-        placeholder: "",
-      },
-      group,
-    );
-    const { wrapper, control } = locate(spec.name);
-    picker.addEventListener("change", () => {
-      if (picker.value === "manual") {
-        manualOverrides.add(spec.name);
-        wrapper.hidden = false;
-        control.focus?.();
-      } else {
-        manualOverrides.delete(spec.name);
-        control.value = "";
-      }
-    });
-    settings.push(() => {
-      const show =
-        manualOverrides.has(spec.name) || Boolean(control.value.trim());
-      picker.value = show ? "manual" : "";
-      wrapper.hidden = !show;
-    });
-  }
-
   const specs = simple ? businessFeedback : fieldsFor(tool, role);
-  const alongsideCatalog = isIntake && catalog.length > 0;
-  if (alongsideCatalog) {
-    appendCatalog("", simple ? "涉及平台与功能模块" : "产品与模块");
-    if (!simple)
-      appendField({
-        ...specs.find(({ name }) => name === "category"),
-        full: false,
-      });
-  }
-  for (const spec of specs) {
-    if (alongsideCatalog && spec.name === "category") continue;
-    if (intakePage && ["plan", "version"].includes(spec.name)) {
-      appendOverride(spec);
-      continue;
+  const specByName = (name) => specs.find((entry) => entry.name === name);
+  if (wizardMode) {
+    wizard = buildIntakeWizard({
+      make,
+      adorn,
+      choices,
+      getIntakeMode: () => intakeMode,
+      setIntakeMode: (mode) => switchIntakeMode(mode),
+      isLocked: () => locked,
+      locate,
+      matchingModule,
+      appendFieldInto: (spec, target) => appendField(spec, target),
+      appendCandidateSelectInto: appendCandidateSelect,
+      appendCandidateSearchInto: appendCandidateSearch,
+      appendCandidateVersionInto: appendCandidateVersion,
+      getCandidateSelection: candidateSelection,
+      directoryIssue,
+      canManageAssignment,
+      specByName,
+      markManualEdit: (fieldName) => markManualEdit?.(fieldName),
+      updateForm,
+      onResetForm: () => resetForm(),
+      onStepChange: () => {
+        for (const update of draftSubscribers.values()) update?.();
+      },
+      onTriggerPreview: () => options.onTriggerPreview?.(),
+      onClearPreview: () => options.onClearPreview?.(),
+      hasValidPreview: () => Boolean(options.hasValidPreview?.()),
+      hasActiveReceipt: () => Boolean(options.hasActiveReceipt?.()),
+      inlineHost: options.inlineHost,
+      call: options.call,
+      canQuery: Boolean(options.canQuery),
+      aiEnabled: Boolean(options.aiEnabled),
+      onOpenStory: options.onOpenStory,
+    });
+  } else {
+    const useCandidates = useDirectory;
+    const alongsideCatalog = isIntake && !useCandidates && catalog.length > 0;
+    if (alongsideCatalog) {
+      appendCatalog("", simple ? "涉及平台与功能模块" : "产品与模块");
+      if (!simple)
+        appendField({
+          ...specs.find(({ name }) => name === "category"),
+          full: false,
+        });
     }
-    if (spec.name === "pair.product")
-      appendCatalog("pair.", "配对产品与模块", paired);
-    appendField(spec);
+    for (const spec of specs) {
+      if (useCandidates) {
+        if (spec.name === "product") {
+          appendCandidateSelect(spec, "product", grid, "");
+          continue;
+        }
+        if (spec.name === "module") {
+          appendCandidateSelect(spec, "module", grid, "");
+          continue;
+        }
+        if (spec.name === "pair.product") {
+          appendCandidateSelect(spec, "product", grid, "pair.");
+          continue;
+        }
+        if (spec.name === "pair.module") {
+          appendCandidateSelect(spec, "module", grid, "pair.");
+          continue;
+        }
+        if (spec.name === "plan" || spec.name === "pair.plan") {
+          const prefix = spec.name === "pair.plan" ? "pair." : "";
+          appendCandidateSelect(spec, "plan", grid, prefix);
+          continue;
+        }
+        if (spec.name === "version") {
+          appendCandidateVersion(spec, grid, "");
+          continue;
+        }
+        if (spec.name === "maintainer" || spec.name === "assignTo") {
+          if (canManageAssignment) appendCandidateSearch(spec, "person", extra);
+          continue;
+        }
+        if (spec.name === "requirementId") {
+          appendCandidateSearch(spec, "requirement", extra);
+          continue;
+        }
+        if (spec.name === "derivesFrom") {
+          appendCandidateSearch(spec, "story", grid);
+          continue;
+        }
+        if (spec.name === "feedbackBy") {
+          appendCandidateSearch(spec, "person", grid, { external: true });
+          continue;
+        }
+        appendField(spec);
+        continue;
+      }
+      if (alongsideCatalog && spec.name === "category") continue;
+      if (spec.name === "pair.product")
+        appendCatalog("pair.", "配对产品与模块", paired);
+      appendField(spec);
+    }
   }
 
   const modeField = locate("mode")?.control;
@@ -751,12 +1596,16 @@ function buildForm(make, tool, role, initial, options) {
     "将为所选产品与配对产品生成草稿，关联方式以预览为准。",
     "bzt-alert tone-info",
   );
-  if (intakePage && !simple) {
+  if (intakePage && !simple && !wizardMode) {
     locate("spec.scope").wrapper.append(missingScope);
     grid.insertBefore?.(missingSection, locate("verify").wrapper);
   }
+  const routeStrip =
+    options.routeStrip ??
+    (simple ? make("div", "", "intake-resolved-strip") : undefined);
+  if (simple && !options.routeStrip) fieldset.append(routeStrip);
   const routeValues =
-    options.routeStrip &&
+    routeStrip &&
     [
       "归属产品",
       "L3 月度计划",
@@ -766,7 +1615,7 @@ function buildForm(make, tool, role, initial, options) {
       const cell = make("div", "", "routing-cell");
       const value = make("strong");
       cell.append(make("span", label), value);
-      options.routeStrip.append(cell);
+      routeStrip.append(cell);
       return value;
     });
 
@@ -782,13 +1631,18 @@ function buildForm(make, tool, role, initial, options) {
         !(simple && spec.advanced && !completing) &&
         (!spec.when || spec.when(selection));
       wrapper.hidden = !visible;
-      control.disabled = !visible;
+      control.disabled = locked || !visible;
       control.required = visible && spec.required === true;
     }
     for (const update of settings) update(selection);
+    for (const widget of widgets.values()) widget.refresh();
     details.hidden = !fields.some(
       ({ spec, wrapper }) => spec.advanced && !wrapper.hidden,
     );
+    if (wizardMode) {
+      wizard?.sync();
+      return;
+    }
     if (isIntake) {
       const entry = matchingModule();
       routing.textContent = simple
@@ -804,14 +1658,17 @@ function buildForm(make, tool, role, initial, options) {
           entry?.product.name ??
           (locate("product").control.value || "请选择模块");
         plan.textContent =
-          locate("plan").control.value.trim() || "按本月计划匹配 · 见预览";
+          candidateSelection().resolve?.plan?.title ??
+          (candidateSelection().resolve?.planState === "missing"
+            ? "所选月份无匹配计划"
+            : "待解析");
         maintainer.textContent =
-          intakeMode === "crossModule"
-            ? options.account
-            : intakeMode === "backfilled" && entry?.module.designLead
-              ? entry.module.designLead
-              : "按规范指派 · 见预览";
-        receiver.textContent = entry?.module.devLead ?? "按模块配置 · 见预览";
+          rawField("assignTo") ||
+          rawField("maintainer") ||
+          candidateSelection().resolve?.assignTo ||
+          "待解析";
+        receiver.textContent =
+          candidateSelection().resolve?.receiver || "待解析";
       }
       if (!simple) {
         missingScope.hidden = Boolean(
@@ -875,6 +1732,8 @@ function buildForm(make, tool, role, initial, options) {
       form.dispatchEvent(new Event("change"));
     });
     fieldset.append(grid, children, details);
+  } else if (wizardMode) {
+    // wizard.root 直接挂载到 form，避免 setLocked 时 fieldset.disabled 误禁用步骤 4 的回执操作按钮。
   } else {
     fieldset.append(grid, details);
   }
@@ -893,18 +1752,29 @@ function buildForm(make, tool, role, initial, options) {
   );
   if (isIntake) footer.append(routing);
   footer.append(submit);
-  if (intakePage && !simple) fieldset.append(pairedNote);
+  if (intakePage && !simple && !wizardMode) fieldset.append(pairedNote);
   if (simple)
     details.addEventListener("toggle", () => {
       if (completing) return;
       completing = details.open;
       if (completing) sync();
     });
-  form.append(fieldset, footer);
+  if (wizardMode) form.append(wizard.root);
+  else form.append(fieldset, footer);
   for (const name of [
+    "title",
+    "spec.background",
     "spec.scope",
     "spec.designRef.doc",
     "spec.designRef.section",
+    "product",
+    "module",
+    "plan",
+    "pair.product",
+    "pair.module",
+    "pair.plan",
+    "backfilled.actualStartedAt",
+    "verify",
   ])
     locate(name)?.control.addEventListener("input", sync);
   form.addEventListener("change", sync);
@@ -919,7 +1789,8 @@ function buildForm(make, tool, role, initial, options) {
       const value = spec.name
         .split(".")
         .reduce((part, name) => part?.[name], input);
-      if (value == null) continue;
+      if (value == null || (widgets.has(spec.name) && spec.name !== "version"))
+        continue;
       if (spec.kind === "checkbox") control.checked = value === true;
       else if (Array.isArray(value)) control.value = value.join(", ");
       else if (spec.kind === "triState" && typeof value === "boolean")
@@ -932,9 +1803,104 @@ function buildForm(make, tool, role, initial, options) {
     if (advanced) details.open = true;
   }
 
-  apply(initial);
+  async function restoreDirectory(input = {}) {
+    if (!useDirectory) return;
+    await Promise.all(
+      [...groups.keys()].map(async (prefix) => {
+        const group = groups.get(prefix);
+        const seq = (group.restoreSeq = (group.restoreSeq ?? 0) + 1);
+        const product = widgets.get(prefix + "product");
+        if (!product || (prefix && intakeMode !== "pair")) return;
+        const values = Object.fromEntries(
+          [...widgets.values()]
+            .filter((w) => w.prefix === prefix)
+            .map((w) => [
+              w.name,
+              w.name.split(".").reduce((v, k) => v?.[k], input),
+            ]),
+        );
+        const wanted = values[product.name];
+        for (const w of widgets.values())
+          if (
+            w.prefix === prefix &&
+            intakeDraftHints.get(input)?.cleared?.[w.name]
+          )
+            w.autoContext = intakeDraftHints.get(input).cleared[w.name];
+        if (
+          prefix === "" &&
+          intakeDraftHints.get(input)?.externalFeedback &&
+          widgets.has("feedbackBy")
+        ) {
+          const w = widgets.get("feedbackBy");
+          w.external = true;
+          w.control.value = String(values.feedbackBy ?? "");
+          w.search.value = w.control.value;
+        }
+        groups.get(prefix).month =
+          intakeDraftHints.get(input)?.months?.[prefix] ??
+          groups.get(prefix).month;
+        if (wanted == null && product.items.length) {
+          if (Object.values(values).every((v) => v == null)) return;
+        } else {
+          const selected = product.selected;
+          await loadWidget(
+            product,
+            wanted == null ? (selected ? idOf(selected) : "") : String(wanted),
+          );
+        }
+        if (seq !== group.restoreSeq || options.signal?.aborted) return;
+        if (
+          wanted &&
+          rawField(product.name) !== String(wanted) &&
+          !product.selected
+        )
+          return;
+        if (product.selected) await refreshDependents(product.name, values);
+        else if (
+          !prefix &&
+          values.requirementId &&
+          widgets.has("requirementId")
+        ) {
+          widgets.get("requirementId").pending = String(values.requirementId);
+          widgets.get("requirementId").message =
+            "请先选择归属产品，再核对关联需求。";
+        }
+      }),
+    );
+  }
+  function readDraft() {
+    const out = structuredClone(draftOrigin ?? {});
+    for (const { spec, control } of fields) {
+      if (spec.when && !spec.when({ intakeMode })) continue;
+      const w = widgets.get(spec.name);
+      setValue(
+        out,
+        spec.name,
+        w?.pending || readControlValue({ spec, control }),
+      );
+    }
+    intakeDraftHints.set(out, {
+      cleared: Object.fromEntries(
+        [...widgets.values()]
+          .filter((w) => w.autoContext)
+          .map((w) => [w.name, w.autoContext]),
+      ),
+      externalFeedback:
+        widgets.get("feedbackBy")?.external ??
+        intakeDraftHints.get(draftOrigin)?.externalFeedback,
+      months: Object.fromEntries(
+        [...groups].map(([key, g]) => [
+          key,
+          g.month || intakeDraftHints.get(draftOrigin)?.months?.[key] || "",
+        ]),
+      ),
+    });
+    return out;
+  }
 
   function payload() {
+    const issue = directoryIssue();
+    if (issue) throw issue;
     const input = {};
     for (const { spec, control } of fields) {
       if (control.disabled) continue;
@@ -948,7 +1914,29 @@ function buildForm(make, tool, role, initial, options) {
       input.intake.rawText = [input.title, input.spec?.background]
         .filter(Boolean)
         .join("\n");
-    if (simple) input.feedbackBy = options.account;
+    if (isIntake && role === "FB") input.feedbackBy ??= options.account;
+    if (useDirectory) {
+      for (const prefix of intakeMode === "pair" ? ["", "pair."] : [""]) {
+        // 双建时两个自动匹配独立解析；主侧的默认 ID 不能被误当作配对侧的人工指定。
+        if (
+          !prefix &&
+          intakeMode === "pair" &&
+          !rawField("plan") &&
+          !rawField("pair.plan") &&
+          !candidateSelection("pair.").resolve?.plan
+        )
+          continue;
+        if (
+          !rawField(prefix + "plan") ||
+          monthPattern.test(rawField(prefix + "plan"))
+        ) {
+          const plan = candidateSelection(prefix).resolve?.plan;
+          if (plan) setValue(input, prefix + "plan", String(plan.id));
+          else if (rawField(prefix + "plan"))
+            setValue(input, prefix + "plan", rawField(prefix + "plan"));
+        }
+      }
+    }
     if (input.mode === "cleanup") {
       input.cleanup ??= {};
       input.cleanup.scope ??= {};
@@ -963,6 +1951,11 @@ function buildForm(make, tool, role, initial, options) {
   }
 
   function setLocked(value) {
+    // 原生选择器先发 input，再发 change。撤销旧预览时保留控件中尚待 change 接收的新值。
+    if (locked === value) {
+      wizard?.sync();
+      return;
+    }
     locked = value;
     fieldset.disabled = value;
     submit.disabled = value;
@@ -978,21 +1971,45 @@ function buildForm(make, tool, role, initial, options) {
       options.showBatch?.(false);
     }
     apply(input);
+    void restoreDirectory(input);
+    wizard?.onExternalPrefill?.();
     updateForm();
+    bumpDraftRevision?.();
     return true;
   }
 
   function resetForm() {
     form.reset?.();
+    draftOrigin = {};
+    for (const group of groups.values()) {
+      group.month = "";
+      group.resolve = undefined;
+      group.resolveError = "";
+      group.resolveSeq++;
+      group.dependencyRevision = (group.dependencyRevision ?? 0) + 1;
+    }
+    for (const w of widgets.values()) {
+      w.autoContext = undefined;
+      clearWidget(w);
+    }
+    preparedCandidates.clear();
+    manualChanges.clear();
+    void restoreDirectory();
     manualCatalog.clear();
-    manualOverrides.clear();
+    userEditedFields?.clear?.();
+    aiFilledFields?.clear?.();
+    if (aiUndoStack) aiUndoStack.length = 0;
+    for (const entry of fields) setAiMarker?.(entry, false);
+    draftRevision += 1;
     intakeMode = defaultIntakeMode;
     if (isIntake && !simple) locate("category").control.value = "";
     if (simple) {
       completing = false;
       details.open = false;
     }
+    wizard?.onDraftReset?.();
     updateForm();
+    emitDraftChange();
   }
 
   function prepareForm() {
@@ -1005,7 +2022,8 @@ function buildForm(make, tool, role, initial, options) {
   }
 
   function clearInvalid() {
-    for (const { wrapper, control } of fields) {
+    for (const { wrapper, control, focusControl } of fields) {
+      focusControl?.removeAttribute?.("aria-invalid");
       wrapper.classList?.remove?.("is-invalid");
       control.removeAttribute?.("aria-invalid");
     }
@@ -1013,24 +2031,376 @@ function buildForm(make, tool, role, initial, options) {
   function markInvalid(fieldName) {
     clearInvalid();
     if (!fieldName) return;
+    if (wizardMode) wizard?.jumpToField?.(fieldName);
     const entry = locate(fieldName);
     if (!entry) return;
     if (entry.spec.advanced) details.open = true;
     entry.wrapper.classList?.add?.("is-invalid");
-    entry.control.setAttribute?.("aria-invalid", "true");
+    (entry.focusControl ?? entry.control).setAttribute?.(
+      "aria-invalid",
+      "true",
+    );
     entry.wrapper.scrollIntoView?.({ block: "nearest" });
-    entry.control.focus?.();
+    (entry.focusControl ?? entry.control).focus?.();
   }
+
+  // CR-009 ADR-28：人工与 AI 共享的受控表单草稿状态（唯一实例 ID、目标对象绑定、版本号、手工编辑集合与精细化撤销栈）。
+  const formInstanceId = `${tool}:${++nextFormInstanceSeq}`;
+  let draftRevision = 1;
+  const userEditedFields = new Set();
+  const aiFilledFields = new Set();
+  const aiUndoStack = [];
+  const draftSubscribers = new Map();
+
+  function emitDraftChange(changedField = null) {
+    const snap = getDraftSnapshot();
+    options.onDraftChange?.(snap, changedField);
+    for (const listener of draftSubscribers.keys()) {
+      listener(snap, changedField);
+    }
+  }
+
+  function bumpDraftRevision(changedField = null) {
+    draftRevision += 1;
+    emitDraftChange(changedField);
+  }
+
+  function readTargetObjectId() {
+    if (
+      typeof options.targetObjectId === "number" &&
+      Number.isInteger(options.targetObjectId) &&
+      options.targetObjectId > 0
+    ) {
+      return options.targetObjectId;
+    }
+    const storyIdCtrl = locate("storyId")?.control;
+    if (storyIdCtrl && !storyIdCtrl.disabled) {
+      const n = Number.parseInt(String(storyIdCtrl.value ?? "").trim(), 10);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+    const storyIdsCtrl = locate("storyIds")?.control;
+    if (storyIdsCtrl && !storyIdsCtrl.disabled) {
+      const parts = String(storyIdsCtrl.value ?? "")
+        .split(/[\s,，]+/u)
+        .filter(Boolean);
+      if (parts.length === 1) {
+        const n = Number.parseInt(parts[0], 10);
+        if (Number.isInteger(n) && n > 0) return n;
+      }
+    }
+    return undefined;
+  }
+
+  function readRawFields() {
+    const out = {};
+    for (const { spec, control } of fields) {
+      if (control.disabled) continue;
+      out[spec.name] =
+        spec.kind === "checkbox"
+          ? Boolean(control.checked)
+          : String(control.value ?? "");
+    }
+    return out;
+  }
+
+  function readControlValue(entry) {
+    return entry.spec.kind === "checkbox"
+      ? Boolean(entry.control.checked)
+      : String(entry.control.value ?? "");
+  }
+
+  function setAiMarker(entry, active) {
+    entry.wrapper.classList?.toggle?.("is-ai-filled", active);
+    const existing = entry.wrapper.querySelector?.(".ai-field-badge");
+    if (active && !existing) {
+      const label = entry.wrapper.querySelector?.("span");
+      if (label) label.append(make("span", "AI 辅助填充", "ai-field-badge"));
+    } else if (!active && existing) {
+      existing.remove();
+    }
+  }
+
+  function applyFieldRawValue(entry, rawValue, previousFields, verifiedItem) {
+    const w = widgets.get(entry.spec.name);
+    if (w && w.kind !== "version") {
+      const item =
+        verifiedItem ?? (rawValue ? findCandidate(w, rawValue) : undefined);
+      w.seq++;
+      w.busy = false;
+      choose(w, item);
+      if (
+        item &&
+        !w.search &&
+        !w.items.some((option) => idOf(option) === idOf(item))
+      ) {
+        w.items.push(item);
+        if (w.kind === "module") void loadWidget(w, idOf(item));
+      }
+      void refreshDependents(w.name, previousFields);
+    } else if (entry.spec.kind === "checkbox") {
+      entry.control.checked = rawValue === true;
+    } else {
+      entry.control.value = rawValue == null ? "" : String(rawValue);
+    }
+    if (entry.spec.advanced && rawValue) details.open = true;
+  }
+
+  function getDraftSnapshot() {
+    const targetObjectId = readTargetObjectId();
+    return {
+      formId: formInstanceId,
+      tool,
+      ...(isIntake ? { intakeMode: simple ? "minimal" : intakeMode } : {}),
+      ...(targetObjectId === undefined ? {} : { targetObjectId }),
+      revision: draftRevision,
+      fields: readRawFields(),
+      userEditedFields: [...userEditedFields],
+    };
+  }
+
+  function markManualEdit(fieldName) {
+    const entry = locate(fieldName);
+    if (!entry) return;
+    // P1-7：用户主动编辑或主动清空字段均保留手工编辑标记，防止 AI 再次静默填回。
+    userEditedFields.add(fieldName);
+    manualChanges.set(fieldName, draftRevision + 1);
+    aiFilledFields.delete(fieldName);
+    setAiMarker(entry, false);
+    bumpDraftRevision(fieldName);
+  }
+
+  for (const { spec, control } of fields) {
+    const onUserEdit = () => markManualEdit(spec.name);
+    control.addEventListener("input", onUserEdit);
+    control.addEventListener("change", onUserEdit);
+  }
+
+  function applyAiPatch(proposal) {
+    const currentTargetId = readTargetObjectId();
+    const targetBound = [
+      "assign_story",
+      "reschedule_story",
+      "handoff_story",
+    ].includes(tool);
+    const validBinding =
+      typeof proposal?.contextBinding === "string" &&
+      contextBindingPattern.test(proposal.contextBinding);
+    if (
+      locked ||
+      !proposal ||
+      proposal.formId !== formInstanceId ||
+      proposal.tool !== tool ||
+      proposal.baseRevision !== draftRevision ||
+      (proposal.contextBinding !== undefined && !validBinding) ||
+      (targetBound &&
+        (!validBinding ||
+          proposal.targetObjectId === undefined ||
+          proposal.targetObjectId !== currentTargetId)) ||
+      (proposal.targetObjectId !== undefined &&
+        proposal.targetObjectId !== currentTargetId)
+    ) {
+      return {
+        stale: true,
+        applied: 0,
+        conflicts: [],
+        revision: draftRevision,
+      };
+    }
+    const mutatedEntries = [];
+    let applied = 0;
+    const conflicts = [];
+    for (const patch of orderedPatches(proposal.patches ?? [])) {
+      const entry = locate(patch.field);
+      if (!entry || entry.control.disabled) continue;
+      if (!candidateValueAllowed(patch.field, patch.value)) {
+        conflicts.push({
+          field: patch.field,
+          label: entry.spec.label,
+          currentValue: String(readControlValue(entry)),
+          proposedValue: String(patch.value),
+          rawProposedValue: patch.value,
+          blocked: true,
+          rationale: "未能唯一匹配当前授权候选，请在表单中选择。",
+        });
+        continue;
+      }
+      const beforeValue = readControlValue(entry);
+      const isCheckbox = entry.spec.kind === "checkbox";
+      const currentVal = isCheckbox
+        ? Boolean(beforeValue)
+        : String(beforeValue).trim();
+      const isEmpty = isCheckbox ? !currentVal : currentVal === "";
+      const sameValue = isCheckbox
+        ? currentVal === Boolean(patch.value)
+        : String(currentVal) === String(patch.value);
+      if (
+        patch.mode === "fill_empty" &&
+        isEmpty &&
+        !userEditedFields.has(patch.field)
+      ) {
+        const beforeWasAi = aiFilledFields.has(patch.field);
+        if (patch.field === "product" || patch.field === "module")
+          manualCatalog.delete("");
+        const dependencies = widgets.has(patch.field)
+          ? readRawFields()
+          : undefined;
+        applyFieldRawValue(entry, patch.value);
+        const aiValue = readControlValue(entry);
+        aiFilledFields.add(patch.field);
+        setAiMarker(entry, true);
+        mutatedEntries.push({
+          field: patch.field,
+          dependencies,
+          beforeValue,
+          beforeWasAi,
+          aiValue,
+        });
+        applied += 1;
+      } else if (!sameValue) {
+        conflicts.push({
+          field: patch.field,
+          label: entry.spec.label,
+          currentValue: isCheckbox
+            ? currentVal
+              ? "是"
+              : "否"
+            : String(currentVal),
+          proposedValue: isCheckbox
+            ? patch.value === true
+              ? "是"
+              : "否"
+            : String(patch.value),
+          rawProposedValue: isCheckbox ? patch.value === true : patch.value,
+          rationale: patch.rationale || "AI 建议优化该字段",
+        });
+      }
+    }
+    if (applied > 0) {
+      // P1-7：撤销栈仅记录本次 AI 实际修改的字段快照，绝不回滚后续人工编辑字段。
+      aiUndoStack.push({ revision: draftRevision, entries: mutatedEntries });
+      draftRevision += 1;
+      sync();
+      form.dispatchEvent?.(new Event("change"));
+      emitDraftChange();
+    }
+    return { stale: false, applied, conflicts, revision: draftRevision };
+  }
+
+  function acceptAiSuggestion(fieldName, value) {
+    if (locked) return false;
+    const entry = locate(fieldName);
+    if (!entry || entry.control.disabled) return false;
+    if (!candidateValueAllowed(fieldName, value)) return false;
+    const beforeValue = readControlValue(entry);
+    const beforeWasAi = aiFilledFields.has(fieldName);
+    if (fieldName === "product" || fieldName === "module")
+      manualCatalog.delete("");
+    const w = widgets.get(fieldName);
+    const dependencies = w ? readRawFields() : undefined;
+    const beforeItem = w?.selected;
+    const beforeContext = w ? candidateContext(w) : undefined;
+    applyFieldRawValue(entry, value);
+    const aiValue = readControlValue(entry);
+    aiFilledFields.add(fieldName);
+    setAiMarker(entry, true);
+    aiUndoStack.push({
+      revision: draftRevision,
+      entries: [
+        {
+          field: fieldName,
+          beforeValue,
+          beforeWasAi,
+          beforeItem,
+          beforeContext,
+          aiValue,
+          dependencies,
+        },
+      ],
+    });
+    draftRevision += 1;
+    sync();
+    form.dispatchEvent?.(new Event("change"));
+    // P1-7：传入具体 fieldName，只失效被采纳的该条冲突，保留其余待采纳建议。
+    emitDraftChange(fieldName);
+    return true;
+  }
+
+  function undoLastAiPatch() {
+    if (locked || aiUndoStack.length === 0) return false;
+    const frame = aiUndoStack.pop();
+    let restored = 0;
+    for (const item of [...frame.entries].reverse()) {
+      const entry = locate(item.field);
+      if (!entry || entry.control.disabled) continue;
+      // P1-7：若该字段后续已被人工再编辑（不再持有 AI 写入值或已失去 AI 标记），跳过恢复以保护人工输入。
+      if (
+        !aiFilledFields.has(item.field) ||
+        readControlValue(entry) !== item.aiValue
+      ) {
+        continue;
+      }
+      const w = widgets.get(item.field);
+      const beforeItem =
+        w && item.beforeContext === candidateContext(w)
+          ? item.beforeItem
+          : undefined;
+      if (
+        item.beforeValue &&
+        !beforeItem &&
+        !candidateValueAllowed(item.field, item.beforeValue)
+      )
+        continue;
+      const restore = { ...item.dependencies };
+      for (const [name, rev] of manualChanges)
+        if (rev > frame.revision) delete restore[name];
+      applyFieldRawValue(entry, item.beforeValue, restore, beforeItem);
+      if (item.beforeWasAi) {
+        aiFilledFields.add(item.field);
+        setAiMarker(entry, true);
+      } else {
+        aiFilledFields.delete(item.field);
+        setAiMarker(entry, false);
+      }
+      restored += 1;
+    }
+    draftRevision += 1;
+    sync();
+    form.dispatchEvent?.(new Event("change"));
+    emitDraftChange();
+    return restored > 0;
+  }
+
+  const draftBridge = {
+    getDraftSnapshot,
+    prepareAiProposal,
+    applyAiPatch,
+    acceptAiSuggestion,
+    undoLastAiPatch,
+    hasAiUndo: () => aiUndoStack.length > 0,
+    getWizardMeta: () => wizard?.getMeta?.() ?? null,
+    onExternalPrefill: () => wizard?.onExternalPrefill?.(),
+    subscribe(listener, onStepChange) {
+      draftSubscribers.set(listener, onStepChange);
+      return () => draftSubscribers.delete(listener);
+    },
+  };
+
+  apply(initial);
+  void restoreDirectory(initial);
   form.addEventListener("input", clearInvalid);
   return {
     form,
     payload,
+    readDraft,
     prefill,
     resetForm,
     setLocked,
     prepareForm,
     clearInvalid,
     markInvalid,
+    draftBridge,
+    wizard,
+    wizardMode,
     selectIntakeMode(mode) {
       if (locked || simple) return;
       switchIntakeMode(mode);
@@ -1040,7 +2410,6 @@ function buildForm(make, tool, role, initial, options) {
 }
 
 function buildBatchForm(make, options) {
-  const catalog = catalogEntries(options.intakeCatalog);
   const form = make("form", "", "write-form daily-intake-form");
   form.noValidate = true;
   const fieldset = make("fieldset", "", "write-fieldset intake-form-body");
@@ -1089,6 +2458,79 @@ function buildBatchForm(make, options) {
     [["", "批量导入"], ...channels],
   );
 
+  function directoryField(parent, name, label, kind, parentProduct) {
+    const hint = "请选择" + label;
+    const group = make("div", "", "bzt-field");
+    parent.append(group);
+    const { input } = control(group, name, label, "", [["", hint]]);
+    const search = make("input", "", "bzt-input");
+    search.type = "search";
+    search.placeholder = "搜索" + label;
+    search.setAttribute("aria-label", search.placeholder);
+    search.hidden = true;
+    const status = make("span", "", "readonly-muted-note");
+    status.setAttribute("role", "status");
+    const retry = make("button", "重试", "btn-secondary btn-xs");
+    retry.type = "button";
+    retry.hidden = true;
+    group.append(search, status, retry);
+    let generation = 0;
+    async function load() {
+      const current = ++generation;
+      const product = parentProduct?.value;
+      input.value = "";
+      const placeholder = make("option", hint);
+      placeholder.value = "";
+      input.replaceChildren(placeholder);
+      input.disabled = true;
+      retry.hidden = true;
+      status.textContent = "";
+      if (parentProduct && !product) return;
+      status.textContent = "正在读取…";
+      try {
+        if (!options.loadCandidates)
+          throw new Error("当前入口无法读取授权目录。");
+        const result = await options.loadCandidates({
+          kind,
+          ...(product && { product }),
+          ...(search.value.trim() && { query: search.value.trim() }),
+          limit: 50,
+        });
+        if (current !== generation || options.signal?.aborted) return;
+        if (result.completeness !== "complete")
+          throw new Error(result.gaps?.[0]?.reason || "候选读取不完整");
+        for (const item of result.items) {
+          const option = make("option", item.name ?? item.path);
+          option.value = String(item.id);
+          input.append(option);
+        }
+        search.hidden = !result.truncated && !search.value;
+        input.disabled = !result.items.length;
+        status.textContent = result.truncated
+          ? "请搜索以缩小范围。"
+          : result.items.length
+            ? ""
+            : "没有匹配的候选。";
+      } catch (error) {
+        if (current !== generation || options.signal?.aborted) return;
+        status.textContent = error.message || "读取失败，请重试。";
+        retry.hidden = false;
+      }
+    }
+    search.addEventListener("input", () => {
+      void load();
+      input.dispatchEvent?.(new Event("change", { bubbles: true }));
+    });
+    retry.addEventListener("click", load);
+    parentProduct?.addEventListener("change", () => {
+      search.value = "";
+      search.hidden = true;
+      return load();
+    });
+    void load();
+    return input;
+  }
+
   function sync() {
     count.textContent = `共 ${entries.length} 行，缺项由服务在预览中逐行说明。`;
     add.disabled = locked || entries.length >= 50;
@@ -1113,31 +2555,19 @@ function buildBatchForm(make, options) {
     adorn(remove, "X", 12);
     head.append(label, badge, remove);
     moduleCol.append(head);
-    let picker;
-    if (catalog.length)
-      picker = control(moduleCol, `${name}.catalog`, "产品与模块", "", [
-        ["", "请选择模块"],
-        ...catalog.map(({ key, product, module }) => [
-          key,
-          `${product.name} / ${module.path}`,
-        ]),
-        ["manual", "手动填写"],
-      ]).input;
-    const product = control(moduleCol, `${name}.product`, "产品名称或编号");
-    const module = control(moduleCol, `${name}.module`, "模块路径或编号");
-    if (picker) {
-      product.wrap.hidden = true;
-      module.wrap.hidden = true;
-      picker.addEventListener("change", () => {
-        const manual = picker.value === "manual";
-        product.wrap.hidden = !manual;
-        module.wrap.hidden = !manual;
-        if (manual) return;
-        const match = catalog.find(({ key }) => key === picker.value);
-        product.input.value = match ? String(match.product.id) : "";
-        module.input.value = match ? String(match.module.id) : "";
-      });
-    }
+    const product = directoryField(
+      moduleCol,
+      `${name}.product`,
+      "产品",
+      "product",
+    );
+    const module = directoryField(
+      moduleCol,
+      `${name}.module`,
+      "模块",
+      "module",
+      product,
+    );
     const source = make("div", "", "batch-row-column");
     const { input: title } = control(
       source,
@@ -1166,8 +2596,8 @@ function buildBatchForm(make, options) {
       label,
       badge,
       remove,
-      product: product.input,
-      module: module.input,
+      product,
+      module,
       title,
       feedbackBy,
       scope,
@@ -1254,7 +2684,38 @@ function list(make, tag, entries) {
   return node;
 }
 
-function previewBody(make, output, plan, showHeading) {
+const previewFieldLabels = {
+  product: "产品",
+  module: "模块",
+  title: "需求标题",
+  category: "需求类别",
+  status: "初始状态",
+  assignedTo: "指派给",
+  pri: "优先级",
+  plan: "L3 计划",
+  verify: "验收标准",
+  feedbackBy: "提出人",
+  source: "来源",
+  sourceNote: "来源说明",
+  keywords: "版本标签",
+  derivesFrom: "触发源需求",
+  requirementId: "关联用户需求",
+  pairFromStep: "配对关联步骤",
+};
+
+function friendlyValue(name, value) {
+  if (name === "category") {
+    if (value === "design") return "设计类（先走设计）";
+    if (value === "feature") return "研发类（直接研发）";
+  }
+  if (name === "status") {
+    if (value === "draft") return "草稿";
+    if (value === "active") return "激活";
+  }
+  return display(value);
+}
+
+function previewBody(make, output, plan, showHeading, friendly = false) {
   if (showHeading) output.append(make("h2", "操作预览"));
   const summary = make("div", "", "bzt-alert tone-info");
   const summaryBody = make("div");
@@ -1281,10 +2742,23 @@ function previewBody(make, output, plan, showHeading) {
     item.append(target);
     const fields = make("div", "", "preview-fields-wrap");
     for (const [name, { value, origin }] of Object.entries(step.fields)) {
+      if (
+        friendly &&
+        (name === "spec" ||
+          name === "modules" ||
+          (name === "reviewer" && Array.isArray(value) && value.length === 0) ||
+          (name === "estimate" && value === 0))
+      ) {
+        continue;
+      }
       const pill = make("div", "", "preview-field-pill");
       pill.append(
-        make("span", name, "preview-field-k"),
-        make("strong", display(value)),
+        make(
+          "span",
+          friendly ? (previewFieldLabels[name] ?? name) : name,
+          "preview-field-k",
+        ),
+        make("strong", friendly ? friendlyValue(name, value) : display(value)),
         make(
           "span",
           origins[origin],
@@ -1305,7 +2779,9 @@ function previewBody(make, output, plan, showHeading) {
       list(
         make,
         "ul",
-        plan.warnings.map(({ code, message }) => `${code} ${message}`),
+        plan.warnings.map(({ code, message }) =>
+          friendly ? message : `${code} ${message}`,
+        ),
       ),
     );
     warnings.append(body);
@@ -1411,24 +2887,43 @@ export function renderWrite(
   }
   const page = options.intakePage || tool === "import_stories";
   const view = make("div", "", page ? "daily-write-view" : "view-results");
+  const inline = make("section", "", "daily-write-inline");
+  inline.hidden = true;
+  let attempt;
+  let busy = false;
+  let timer;
+  let finishPreview;
   const {
     form,
     payload,
+    readDraft,
     prefill,
     resetForm,
     setLocked,
     prepareForm,
     clearInvalid,
     markInvalid,
+    draftBridge,
+    wizard,
+    wizardMode,
     selectIntakeMode,
   } =
     tool === "import_stories"
       ? buildBatchForm(make, options)
-      : buildForm(make, tool, role, initial, { ...options, account });
-  const inline = make("section", "", "daily-write-inline");
-  inline.hidden = true;
+      : buildForm(make, tool, role, initial, {
+          ...options,
+          account,
+          inlineHost: inline,
+          call,
+          onTriggerPreview: () => preview(),
+          onClearPreview: () => reset(),
+          hasValidPreview: () => Boolean(attempt && !attempt.acted),
+          hasActiveReceipt: () => Boolean(attempt?.acted),
+        });
+  if (draftBridge) options.onDraftBridge?.(draftBridge);
   const dialog = make("dialog", "", "write-modal daily-write-dialog");
-  const usesDialog = !options.inModal && typeof dialog.showModal === "function";
+  const usesDialog =
+    !options.inModal && !wizardMode && typeof dialog.showModal === "function";
   const title = make("h3");
   const opIdChip = make("span", "", "bzt-badge mono");
   opIdChip.hidden = true;
@@ -1451,14 +2946,11 @@ export function renderWrite(
     if (current() && attempt?.acted && !dialog.open) openDialog("操作回执");
   });
   dialog.append(head, detail, foot);
-  view.append(form, inline);
+  if (wizardMode) view.append(form);
+  else view.append(form, inline);
   if (usesDialog) view.append(reopen, dialog);
   let output = inline;
   container.replaceChildren(view);
-  let attempt;
-  let busy = false;
-  let timer;
-  let finishPreview;
   const current = () =>
     !options.signal?.aborted && view.isConnected && container.contains(view);
   const loading = { signal: options.signal, current };
@@ -1466,7 +2958,10 @@ export function renderWrite(
     ? `bzt.portal.operation.${JSON.stringify([options.instanceId, account, role, tool])}`
     : `bzt.portal.operation.${JSON.stringify([account, role, tool])}`;
   const fieldLabels = new Map(
-    (tool === "create_story" && role === "FB" && options.intakePage
+    (tool === "create_story" &&
+    role === "FB" &&
+    options.intakePage &&
+    options.intakeVariant !== "standard"
       ? businessFeedback
       : fieldsFor(tool, role)
     ).map(({ name, label }) => [name, label]),
@@ -1528,8 +3023,23 @@ export function renderWrite(
       const labels = details[name]
         .filter((entry) => typeof entry === "string")
         .map((entry) => fieldLabels.get(entry) ?? entry);
-      if (labels.length)
-        output.append(make("p", `${label} ${labels.join("、")}`));
+      if (labels.length) {
+        const line = make("p", `${label} ${labels.join("、")}`);
+        if (wizardMode) {
+          const firstField = details[name].find((e) => typeof e === "string");
+          if (firstField) {
+            const jump = make(
+              "button",
+              "定位到字段修改",
+              "btn-secondary btn-xs",
+            );
+            jump.type = "button";
+            jump.addEventListener("click", () => markInvalid(firstField));
+            line.append(" ", jump);
+          }
+        }
+        output.append(line);
+      }
     }
     if (Array.isArray(details.candidates) && details.candidates.length) {
       const values = details.candidates
@@ -1603,9 +3113,14 @@ export function renderWrite(
     }
   }
 
-  function invalidateOnEdit() {
+  function invalidateOnEdit(event) {
+    const target = event?.target;
+    if (target && (target.name === "previewAck" || inline.contains?.(target)))
+      return;
     if (attempt && !attempt.acted && !busy) reset();
   }
+  inline.addEventListener("input", (event) => event.stopPropagation?.());
+  inline.addEventListener("change", (event) => event.stopPropagation?.());
   form.addEventListener("input", invalidateOnEdit);
   form.addEventListener("change", invalidateOnEdit);
   form.addEventListener("submit", (event) => {
@@ -1654,7 +3169,7 @@ export function renderWrite(
       openDialog("操作前预览确认", plan);
       show();
       output.hidden = false;
-      previewBody(make, output, plan, output === inline);
+      previewBody(make, output, plan, output === inline, wizardMode);
       if (
         !plan.opId ||
         plan.preview.steps.length === 0 ||
@@ -1819,7 +3334,7 @@ export function renderWrite(
         if (output === detail && !dialog.open) reset(undefined, error);
         else {
           showError(error, "请重新核对预览并等待确认。");
-          previewBody(make, output, entry.plan, output === inline);
+          previewBody(make, output, entry.plan, output === inline, wizardMode);
           showConfirmation(entry);
         }
       } else {
@@ -1941,7 +3456,40 @@ export function renderWrite(
       receipt?.status === "confirmed" ||
       (receipt?.status === "not_executed" && entry.expires === 0)
     ) {
-      const start = make("button", "开始新操作", "btn-secondary btn-sm");
+      if (receipt?.status === "confirmed" && tool === "create_story") {
+        const createdIds = (receipt.created ?? [])
+          .filter(
+            (item) => item?.type === "story" && typeof item.id === "number",
+          )
+          .map((item) => item.id);
+        if (options.onOpenStory && createdIds[0]) {
+          const openBtn = make(
+            "button",
+            createdIds.length > 1
+              ? `查看需求 #${createdIds[0]}`
+              : "查看已创建需求",
+            "btn-primary btn-sm",
+          );
+          openBtn.type = "button";
+          openBtn.addEventListener("click", () => {
+            options.onOpenStory(createdIds[0]);
+          });
+          buttons.append(openBtn);
+        }
+        if (options.onDecompose && options.canDecompose && createdIds.length) {
+          const decompBtn = make("button", "拆解任务", "btn-secondary btn-sm");
+          decompBtn.type = "button";
+          decompBtn.addEventListener("click", () => {
+            options.onDecompose(createdIds);
+          });
+          buttons.append(decompBtn);
+        }
+      }
+      const start = make(
+        "button",
+        wizardMode ? "继续提需求" : "开始新操作",
+        "btn-secondary btn-sm",
+      );
       start.type = "button";
       start.addEventListener("click", () => {
         if (start.isConnected) startNewOperation(entry);
@@ -1978,11 +3526,19 @@ export function renderWrite(
     if (opId) {
       attempt = { opId, expires: Infinity, acted: true };
       setLocked(true);
-      openDialog("操作回执");
+      if (wizardMode) wizard?.goToStep(4, { skipAutoPreview: true });
+      else openDialog("操作回执");
       void lookupReceipt(attempt);
     } else if (options.preview) void preview();
   } catch (error) {
     showError(error, "无法读取当前标签页的操作编号。");
   }
-  return { prefill, selectIntakeMode };
+  return {
+    prefill,
+    readDraft,
+    canSwitchDraft: () => !busy && !attempt?.acted,
+    selectIntakeMode,
+    draftBridge,
+    wizard,
+  };
 }

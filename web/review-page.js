@@ -39,7 +39,7 @@ export function sectionsFor(role) {
             : id === "intake" && !role.actions.includes("create_story");
       return {
         id,
-        label: external && id === "intake" ? "极简提诉求" : label,
+        label,
         enabled: true,
         readOnly,
         access: readOnly ? "readonly" : "edit",
@@ -479,6 +479,7 @@ const shortcuts = {
       "我要反馈一个新的诉求",
       "在提需表单记录诉求，提交前可核对预览。",
       "intake",
+      { mode: "simple" },
     ],
   ],
   DM: [
@@ -651,7 +652,15 @@ async function respondTo(text, ctx, read) {
   }
   if (business) {
     if (
-      /提需|反馈|诉求|建议/u.test(text) &&
+      /提需|提个需求|常规需求|正式需求|新需求/u.test(text) &&
+      !/极简|进展|进度|到哪/u.test(text) &&
+      may(ctx, "create_story")
+    )
+      return route("已将输入带入常规提需草稿。", "打开提需表单", "intake", {
+        rawText: text,
+      });
+    if (
+      /极简|反馈|诉求|建议/u.test(text) &&
       !/进展|进度|到哪/u.test(text) &&
       may(ctx, "create_story")
     )
@@ -659,7 +668,7 @@ async function respondTo(text, ctx, read) {
         "已记录输入内容，可带入提需表单核对。",
         "前往极简提诉求",
         "intake",
-        { title: text },
+        { mode: "simple", title: text },
       );
     return route(
       "输入需求编号可查询进度，或在工作台查看本人反馈的事项。",
@@ -699,12 +708,13 @@ async function respondTo(text, ctx, read) {
       { tab: "plans" },
     );
   if (may(ctx, "create_story")) {
+    const modes = ctx.role.intake?.modes ?? [];
     const mode =
-      /双建|配对/u.test(text) && ["DM", "DS"].includes(ctx.role.id)
+      /双建|配对/u.test(text) && modes.includes("pair")
         ? "pair"
-        : /补录|先做|急事/u.test(text)
+        : /补录|先做|急事/u.test(text) && modes.includes("backfilled")
           ? "backfilled"
-          : /跨模块|依赖/u.test(text)
+          : /跨模块|依赖/u.test(text) && modes.includes("crossModule")
             ? "crossModule"
             : undefined;
     if (mode || /提需|提个需求|新需求/u.test(text))

@@ -4,10 +4,22 @@ import { runWebCommand } from "../../src/adapters/web/command.ts";
 import { projectToolError } from "../../src/services/workbench.ts";
 
 describe("CR-002 WEB-02/05 本地 HTTP 门户", () => {
-  it("慢查询期间可以退出，只在旧操作结束后关闭其账号库", async () => {
+  it.each([
+    ["/api/call", { role: "RD", tool: "get_my_work", input: {} }],
+    [
+      "/api/intake/candidates",
+      { role: "RD", month: "2026-12", input: { kind: "product" } },
+    ],
+  ] as const)("%s 慢查询期间可以退出，旧账号结果不可见", async (path, body) => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const close = vi.fn();
+    const read = async () => {
+      started.resolve();
+      await release.promise;
+      return { privateData: true };
+    };
+    const candidates = vi.fn(read);
     const portal = await startPortal({
       port: 0,
       clock: () => 1000,
@@ -16,11 +28,8 @@ describe("CR-002 WEB-02/05 本地 HTTP 门户", () => {
         readRoles: async () => [],
         projectError: projectToolError,
         close,
-        call: async () => {
-          started.resolve();
-          await release.promise;
-          return { privateData: true };
-        },
+        call: read,
+        intakeCandidates: candidates,
       }),
     });
     const send = (path: string, data: unknown, cookie = "") =>
@@ -40,12 +49,14 @@ describe("CR-002 WEB-02/05 本地 HTTP 门户", () => {
         password: "demo",
       });
       const cookie = account.headers.get("set-cookie")!.split(";")[0]!;
-      const pending = send(
-        "/api/call",
-        { role: "RD", tool: "get_my_work", input: {} },
-        cookie,
-      );
+      const pending = send(path, body, cookie);
       await started.promise;
+      if (path === "/api/intake/candidates")
+        expect(candidates).toHaveBeenCalledWith(
+          "RD",
+          { kind: "product" },
+          "2026-12",
+        );
       const logout = await send("/api/logout", {}, cookie);
       expect(logout.status).toBe(200);
       expect(close).not.toHaveBeenCalled();

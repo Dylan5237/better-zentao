@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { allTools } from "../contracts/tools/index.ts";
+import type { CreateStoryInput } from "../contracts/tools/create_story.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
 
@@ -32,10 +33,13 @@ const management = [
 
 export const rolePages = {
   FB: { label: "业务反馈者", actions: [...personal, "create_story"] },
-  PM: { label: "产品管理", actions: [...management, "set_story_meta"] },
+  PM: {
+    label: "产品管理",
+    actions: [...management, "create_story", "set_story_meta"],
+  },
   PJ: {
     label: "项目管理",
-    actions: [...management, "get_team_work"],
+    actions: [...management, "create_story", "get_team_work"],
   },
   DM: {
     label: "设计主管",
@@ -51,6 +55,7 @@ export const rolePages = {
     label: "研发主管",
     actions: [
       ...personal,
+      "create_story",
       "get_monthly_dev_queue",
       "get_team_work",
       "get_member_schedule",
@@ -78,6 +83,7 @@ export const rolePages = {
     label: "测试人员",
     actions: [
       ...personal,
+      "create_story",
       "scan_workflow_risks",
       "get_plan_progress",
       "get_monthly_dev_queue",
@@ -89,6 +95,115 @@ export const rolePages = {
 export type PortalRole = keyof typeof rolePages;
 export type PageTool = (typeof rolePages)[PortalRole]["actions"][number];
 export type PortalTool = PageTool | "confirm_operation" | "get_operation";
+
+/** 提需场景（CR-009 §12）：常规路径对所有职责开放；特殊路径按原授权保留。 */
+export const createStoryModes = [
+  "standard",
+  "pair",
+  "crossModule",
+  "backfilled",
+] as const;
+
+export type CreateStoryMode = (typeof createStoryModes)[number];
+
+export interface CreateStoryPolicy {
+  /** 当前职责可用的提需场景；standard 为统一常规四步向导。 */
+  readonly modes: readonly CreateStoryMode[];
+  /** 是否可显式指定状态维护人与指派对象（设计侧原有权限）。 */
+  readonly canManageAssignment: boolean;
+  /** FB 保留极简提诉求路径，并可显式进入常规四步向导。 */
+  readonly minimalPath: boolean;
+  /** 禅道 22.6 版本以关键词自由标签保存，不存在可枚举 Release 实体。 */
+  readonly versionMode: "label";
+}
+
+export function createStoryPolicy(role: PortalRole): CreateStoryPolicy {
+  const design = role === "DM" || role === "DS";
+  const modes: CreateStoryMode[] = ["standard"];
+  if (design) modes.push("pair");
+  if (design || role === "RD") modes.push("crossModule", "backfilled");
+  return {
+    modes,
+    canManageAssignment: design,
+    minimalPath: role === "FB",
+    versionMode: "label",
+  };
+}
+
+/** 仅保留预检与确认时需重新验证的目录引用，不在会话授权中保存正文。 */
+export function intakeEntitySelection(
+  data: CreateStoryInput,
+): Record<string, string> {
+  const selected: Record<string, string> = {
+    product: data.product,
+    module: data.module,
+  };
+  for (const key of [
+    "plan",
+    "maintainer",
+    "assignTo",
+    "requirementId",
+    "derivesFrom",
+    "version",
+  ] as const) {
+    if (data[key] !== undefined) selected[key] = String(data[key]);
+  }
+  if (data.pair) {
+    selected["pair.product"] = data.pair.product;
+    selected["pair.module"] = data.pair.module;
+    if (data.pair.plan !== undefined) selected["pair.plan"] = data.pair.plan;
+  }
+  return selected;
+}
+
+function deniedCreateStory(fields: string[]): never {
+  throw new BztError(
+    "PERMISSION_DENIED",
+    "当前职责无权使用该提需方式或字段。",
+    {
+      fields,
+    },
+  );
+}
+
+/**
+ * CR-009 §12 / 能力审计：创建始终为草稿，服务端按职责收窄特殊场景与字段，
+ * 不依赖前端隐藏；未授权的组合直接拒绝而不是静默忽略。
+ */
+export function authorizeCreateStoryInput(
+  page: RolePage,
+  data: Record<string, unknown>,
+): Record<string, unknown> {
+  const policy = createStoryPolicy(page.id);
+  const denied: string[] = [];
+  if (data.pair !== undefined && !policy.modes.includes("pair"))
+    denied.push("pair");
+  if (data.crossModule === true && !policy.modes.includes("crossModule"))
+    denied.push("crossModule");
+  if (data.backfilled !== undefined && !policy.modes.includes("backfilled"))
+    denied.push("backfilled");
+  if (data.derivesFrom !== undefined && !policy.modes.includes("crossModule"))
+    denied.push("derivesFrom");
+  if (!policy.canManageAssignment) {
+    if (data.maintainer !== undefined) denied.push("maintainer");
+    if (data.assignTo !== undefined) denied.push("assignTo");
+  }
+  if (denied.length) deniedCreateStory(denied);
+  const modes = [
+    data.pair !== undefined,
+    data.crossModule === true,
+    data.backfilled !== undefined,
+  ];
+  if (modes.filter(Boolean).length > 1)
+    throw new BztError("INVALID_INPUT", "每次请选择一种提需场景。");
+  if (data.derivesFrom !== undefined && data.crossModule !== true)
+    throw new BztError("INVALID_INPUT", "触发源需求仅用于跨模块场景。", {
+      field: "derivesFrom",
+    });
+  // 创建入口只接受草稿：没人能在 create_story 里间接打开激活/移交/拆解/关闭。
+  if ("states" in data) deniedCreateStory(["states"]);
+  return data;
+}
 
 export const snapshotTools = new Set<string>([
   ...personal,
@@ -103,6 +218,7 @@ export interface RolePage {
   id: PortalRole;
   label: string;
   actions: readonly PageTool[];
+  intake?: CreateStoryPolicy;
 }
 
 const formFields = z.record(z.string(), z.unknown());
@@ -118,7 +234,7 @@ export const roleChoices = roleIds.map((id) => ({
 }));
 
 export function portalRolePage(role: PortalRole): RolePage {
-  return { id: role, ...rolePages[role] };
+  return { id: role, ...rolePages[role], intake: createStoryPolicy(role) };
 }
 
 export function portalRoles(
@@ -131,7 +247,7 @@ export function portalRoles(
       table[id]?.includes(account) ||
       (id === "QA" && table.QA_LEAD?.includes(account))
     )
-      result.push({ id, ...rolePages[id] });
+      result.push(portalRolePage(id));
   }
   return result;
 }
@@ -170,7 +286,8 @@ export function authorizePortalToolInput(
     portalDenied();
   if (!fields.success || !allTools[name].input.safeParse(fields.data).success)
     throw new BztError("INVALID_INPUT", "请核对表单字段。");
-  const data = { ...fields.data };
+  let data = { ...fields.data };
+  if (name === "create_story") data = authorizeCreateStoryInput(page, data);
   if (name === "get_my_work") {
     data.markSeen = false;
     if (role === "FB") data.groups = ["raised"];

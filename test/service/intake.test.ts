@@ -53,6 +53,10 @@ function setup(
     required?: string;
     disableActivate?: boolean;
     disableCapabilities?: string[];
+    otherPlanModule?: boolean;
+    closedPlan?: boolean;
+    changedPlan?: boolean;
+    defaultMonth?: string;
   } = {},
 ) {
   let now = Date.UTC(2026, 10, 24);
@@ -80,11 +84,13 @@ function setup(
   const planFor = (product: number) => ({
     id: product + 100,
     product,
-    title: "【设计甲】权限-2026年11月",
+    title: options.otherPlanModule
+      ? "【设计甲】审计-2026年11月"
+      : "【设计甲】权限-2026年11月",
     begin: "2026-11-01",
     end: "2026-11-30",
     parent: 1,
-    status: "wait",
+    status: options.closedPlan ? "closed" : "wait",
     deleted: false,
   });
   const { client, fetch } = mockReadClient((url) => {
@@ -123,7 +129,12 @@ function setup(
     }
     if (path.endsWith("/v2/productplan/view"))
       return Response.json({
-        plan: planFor(Number(url.searchParams.get("planID")) - 100),
+        plan: {
+          ...planFor(Number(url.searchParams.get("planID")) - 100),
+          ...(options.changedPlan
+            ? { title: "【设计甲】已改模块-2026年11月" }
+            : {}),
+        },
         planStories: [],
         modulePairs: {},
       });
@@ -185,12 +196,14 @@ function setup(
       clock,
       config,
       instanceVersion: "22.6",
+      ...(options.defaultMonth ? { defaultMonth: options.defaultMonth } : {}),
     });
   const confirm = (opId: string) => {
     now += 3000;
     return executor.confirm({ opId, previewAck: true });
   };
   return {
+    directory,
     service: makeService(),
     makeService,
     executor,
@@ -200,6 +213,60 @@ function setup(
     confirm,
   };
 }
+
+it("提需目录与提交一致，仅接收所选模块内有效的 L3；月份切换不沿用当月默认值", async () => {
+  const selectedMonth = setup({ defaultMonth: "2026-12" });
+  const preview = await selectedMonth.service.createStory(input);
+  expect(preview.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        code: "R06",
+        message: expect.stringContaining("2026-12"),
+      }),
+    ]),
+  );
+  const { directory } = setup();
+  const resolved = await directory.resolveCatalogContext(
+    "29",
+    "3",
+    "standard",
+    "2026-12",
+  );
+  expect(resolved.plan).toBeUndefined();
+  const future = await selectedMonth.service.createStory({
+    ...input,
+    plan: "2027-01",
+    pair: { product: "产品乙", module: "权限" },
+  });
+  expect(future.warnings.filter((w) => w.code === "R06")).toHaveLength(2);
+  expect(
+    future.warnings
+      .filter((w) => w.code === "R06")
+      .every((w) => w.message.includes("2027-01")),
+  ).toBe(true);
+  const changed = setup({ changedPlan: true });
+  await expect(
+    changed.service.createStory({ ...input, plan: "129" }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  const other = setup({ otherPlanModule: true });
+  expect(
+    (await other.directory.catalogPlans(29, "权限", "2026-11")).items,
+  ).toEqual([]);
+  await expect(
+    other.service.createStory({ ...input, plan: "129" }),
+  ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  const closed = setup({ closedPlan: true });
+  expect(
+    (
+      await closed.directory.resolveCatalogContext(
+        "29",
+        "3",
+        "standard",
+        "2026-11",
+      )
+    ).plan,
+  ).toBeUndefined();
+});
 
 it("AC-01/04/05 精确列出规范缺项，校验严格输入及服务端必填", async () => {
   const { service, fetch } = setup({ required: "keywords" });
@@ -434,6 +501,21 @@ it.each([true, false])(
     });
   },
 );
+
+it("常规与补录创建的步骤只包含 story.create，不隐式激活、指派或移交", async () => {
+  const { service } = setup({ account: "bob" });
+  for (const payload of [
+    input,
+    { ...input, backfilled: { actualStartedAt: "2026-11-21" } },
+  ]) {
+    const prepared = await service.createStory(payload);
+    expect(prepared.preview.steps.map(({ action }) => action)).toEqual([
+      "story.create",
+    ]);
+    expect(prepared.preview.steps[0]?.fields.status?.value).toBe("draft");
+    expect(prepared.preview.affects).toEqual(["alice"]);
+  }
+});
 
 it("AC-11 同一批跳过坏行、确认有效行；dryRun 不落库", async () => {
   const { service, store, executor, confirm, write } = setup();
@@ -878,4 +960,30 @@ it("N7/N14/N4 XLSX 忽略空行、全跳过时不报告 dryRun、recordConfirmed
       opId: "op_broken_json",
     }),
   ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+});
+
+it("CR-009 §12 双建配对计划透传与具体计划缺失阻断", async () => {
+  const { service } = setup();
+  // 1. 显式指定主计划与配对计划，各自解析并透传（story.create.plan 未验证时输出对应计划编号提示）
+  const explicit = await service.createStory({
+    ...input,
+    plan: "129",
+    pair: { product: "产品乙", module: "权限", plan: "130" },
+  });
+  expect(explicit.preview.steps).toHaveLength(3);
+  const planMessages = explicit.warnings.map((w) => w.message).join("\n");
+  expect(planMessages).toContain("#129");
+  expect(planMessages).toContain("#130");
+
+  // 2. 主需求指定具体计划编号但未填 pair.plan 时明确阻断，绝不静默回落本月
+  await expect(
+    service.createStory({
+      ...input,
+      plan: "129",
+      pair: { product: "产品乙", module: "权限" },
+    }),
+  ).rejects.toMatchObject({
+    code: "MISSING_REQUIRED",
+    details: { missing: ["pair.plan"] },
+  });
 });

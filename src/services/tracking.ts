@@ -67,6 +67,7 @@ import {
   cachedWaiverEntries,
   foldRuleWaivers,
   foldStageRequirements,
+  stageRequirementApprovers,
 } from "./structured-notes.ts";
 
 /** CR-009 §4.2：跟踪服务所需的最小读模型；LocalStore 与内存端口实现都满足。 */
@@ -1290,6 +1291,7 @@ async function evidenceConfig(
       defaults,
       cachedRequirements,
       story.actions,
+      stageRequirementApprovers(config.roles, maintainer),
     ),
     waivers: foldRuleWaivers(
       "story",
@@ -2266,6 +2268,7 @@ export class TrackingService {
   async queryStories(
     raw: unknown,
     portalMonth?: string,
+    { exactId, subject }: { exactId?: number; subject?: string } = {},
   ): Promise<QueryStoriesOutput> {
     const input = parseInput(queryStoriesInputSchema, raw);
     const { store } = this.options;
@@ -2325,7 +2328,12 @@ export class TrackingService {
       (role && !who && !me?.account)
     )
       return finish([]);
-    const account = who ? state.account(who) : me?.account;
+    if (subject !== undefined && scope.me?.account !== subject)
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "关联对象查询主体与当前禅道账号不一致。",
+      );
+    const account = subject ?? (who ? state.account(who) : me?.account);
     const feedbackAccount = feedbackBy ? state.account(feedbackBy) : undefined;
     if (account) filters.who = bounded(account);
     if (scope.product) filters.product = scope.product.id;
@@ -2334,6 +2342,7 @@ export class TrackingService {
     const rows = await state.stories(scope.product?.id, type);
     const candidates = rows.filter(
       (row) =>
+        (exactId === undefined || row.id === exactId) &&
         (!portalMonth ||
           type !== "requirement" ||
           row.openedDate == null ||

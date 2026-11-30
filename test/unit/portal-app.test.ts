@@ -150,6 +150,32 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     });
   });
 
+  it("候选仅随当前职责和业务月份读取，切换身份后丢弃迟到结果", async () => {
+    const delayed = Promise.withResolvers<Response>();
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        json({ account: "demo", roles: [fb, qa], csrfToken: "fixture" }),
+      )
+      .mockReturnValueOnce(delayed.promise);
+    const portal = createPortalSession(request);
+    await portal.restore();
+    const pending = portal
+      .scope()
+      .intakeCandidates({ kind: "product" }, "2026-12");
+    const [path, options] = request.mock.calls[1]!;
+    expect(path).toBe("/api/intake/candidates");
+    expect(JSON.parse(String(options?.body))).toEqual({
+      role: "FB",
+      month: "2026-12",
+      input: { kind: "product" },
+    });
+    expect(options?.headers).toMatchObject({ "X-Bzt-Account": "demo" });
+    portal.selectRole("QA");
+    delayed.resolve(json({ items: [] }));
+    await expect(pending).rejects.toMatchObject({ name: "StalePortalRequest" });
+  });
+
   it("切换、导航和退出会拒绝旧页面请求，并保留退出账号校验", async () => {
     let respond: (response: Response) => void = () => {};
     const delayed = new Promise<Response>((resolve) => {

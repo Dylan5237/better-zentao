@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { z } from "zod";
 export { calendarMonth as portalMonthSchema } from "../core/calendar.ts";
@@ -18,6 +19,7 @@ import { createPortalRoleSettings } from "./portal-role-settings.ts";
 import {
   openAuthenticatedWorkbench,
   projectToolError,
+  type PortalIntakeGrant,
   type Workbench,
   type WorkbenchRuntime,
 } from "./workbench.ts";
@@ -52,6 +54,7 @@ export async function dispatchPortalTool(
   role: PortalRole,
   fresh = false,
   month?: string,
+  rememberIntake?: (opId: string, grant: PortalIntakeGrant) => void,
 ) {
   const tracking = fresh ? w.portalReadSources.freshTracking : w.tracking;
   switch (tool) {
@@ -72,7 +75,7 @@ export async function dispatchPortalTool(
     case "scan_workflow_risks":
       return w.risk.scanWorkflowRisks(raw);
     case "create_story":
-      return w.createStory(raw);
+      return w.createPortalStory(raw, role, month, rememberIntake);
     case "import_stories":
       return w.importStories(raw);
     case "handoff_story":
@@ -162,8 +165,8 @@ export function runPortalAction(
     );
     const read = async () =>
       allTools[tool].output.parse(
-        await (reportMonth
-          ? execute(tool, data, page.id, mode === "sync", reportMonth)
+        await (reportMonth || (month && tool === "create_story")
+          ? execute(tool, data, page.id, mode === "sync", reportMonth ?? month)
           : mode === "sync"
             ? execute(tool, data, page.id, true)
             : execute(tool, data, page.id)),
@@ -243,6 +246,8 @@ export async function loginPortal(
       return (await linkProjector)(value);
     }
     let configRevision = "";
+    let intakeConfigRevision = "";
+    let revoked = false;
     // 工作台已经将表单账号与禅道回读的登录身份核对一致。
     const mayEdit = configuredOwner
       ? configuredOwner === loginAccount
@@ -280,7 +285,7 @@ export async function loginPortal(
       },
       get intakeCatalog(): ReturnType<typeof w.intakeCatalog> | undefined {
         return mayEdit &&
-          this.roles.some((page) => page.actions.includes("create_story"))
+          this.roles.some((page) => page.intake?.canManageAssignment)
           ? w.intakeCatalog()
           : undefined;
       },
@@ -288,6 +293,10 @@ export async function loginPortal(
     };
     let granted = new Set(identity.roles.map(({ id }) => id));
     const previews = new Map<string, PortalRole>();
+    const intakePreviews = new Map<
+      string,
+      { grant: PortalIntakeGrant; revision: string }
+    >();
 
     function updateRoles(table: TeamConfig["roles"], fromSave = false) {
       const current = portalRoles(table, loginAccount);
@@ -297,7 +306,10 @@ export async function loginPortal(
         : current.filter(({ id }) => granted.has(id));
       granted = new Set(allowed.map(({ id }) => id));
       for (const [opId, role] of previews) {
-        if (!granted.has(role)) previews.delete(opId);
+        if (!granted.has(role)) {
+          previews.delete(opId);
+          intakePreviews.delete(opId);
+        }
       }
       w.updateRoles(table);
       identity.roles = allowed;
@@ -307,6 +319,11 @@ export async function loginPortal(
     async function readRoles() {
       const { config } = await loadFileConfig(options);
       configRevision = JSON.stringify(config);
+      // 其他职责的增删不影响当前仍获授权的草稿，业务配置变更则须重新核对默认值。
+      intakeConfigRevision = createHash("sha256")
+        .update(JSON.stringify({ ...config, roles: undefined }))
+        .digest("hex");
+      w.updateTeam(config);
       return updateRoles(config.roles);
     }
 
@@ -320,8 +337,57 @@ export async function loginPortal(
     }
 
     const call = runPortalAction(
-      (tool, input, role, fresh, month) =>
-        dispatchPortalTool(w, tool, input, role, fresh, month),
+      async (tool, input, role, fresh, month) => {
+        const revision = intakeConfigRevision;
+        async function verifyIntakeAccess() {
+          const roles = await readRoles();
+          const details = { phase: "pre_send", authRevoked: true };
+          if (revoked)
+            throw new BztError("AUTH_FAILED", "本次会话已结束。", details);
+          if (!roles.some(({ id }) => id === role))
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "当前职责已撤销。",
+              details,
+            );
+          if (revision !== intakeConfigRevision)
+            throw new BztError(
+              "PLAN_STALE",
+              "提需配置已变更，请重新核对归属与指派。",
+              details,
+            );
+        }
+        if (tool === "confirm_operation") {
+          const args = allTools.confirm_operation.input.parse(input);
+          const { opId } = args;
+          const selection = intakePreviews.get(opId);
+          if (selection) {
+            if (selection.revision !== revision)
+              throw new BztError(
+                "PLAN_STALE",
+                "提需配置已变更，请重新生成预览。",
+              );
+            await w.checkIntakeGrant(selection.grant, role);
+            await verifyIntakeAccess();
+            const result = await w.confirmOperation(args, verifyIntakeAccess);
+            if (result.status === "confirmed") intakePreviews.delete(opId);
+            return result;
+          }
+        }
+        const result = await dispatchPortalTool(
+          w,
+          tool,
+          input,
+          role,
+          fresh,
+          month,
+          (opId, grant) => intakePreviews.set(opId, { grant, revision }),
+        );
+        if (tool === "create_story") {
+          await verifyIntakeAccess();
+        }
+        return result;
+      },
       loginAccount,
       readRoles,
       previews,
@@ -333,6 +399,9 @@ export async function loginPortal(
     );
     return {
       identity,
+      revoke() {
+        revoked = true;
+      },
       close: w.close,
       readRoles,
       readIdentity,
@@ -369,6 +438,15 @@ export async function loginPortal(
       async checkUpdates(role: string, acknowledge?: string, section?: string) {
         if (!(await readRoles()).some(({ id }) => id === role)) return denied();
         return snapshots.check(role, acknowledge, section);
+      },
+      async intakeCandidates(role: string, input: unknown, month?: string) {
+        const page = (await readRoles()).find(({ id }) => id === role);
+        if (!page?.actions.includes("create_story")) return denied();
+        const revision = configRevision;
+        const value = await w.intakeCandidates(input, page.id, month);
+        if (!(await readRoles()).some(({ id }) => id === role)) return denied();
+        if (configRevision !== revision) return denied();
+        return value;
       },
     };
   } catch (error) {

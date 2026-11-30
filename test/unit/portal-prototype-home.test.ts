@@ -342,6 +342,7 @@ describe("WEB-03 原型角色工作台", () => {
     find(root, "input").value = "角色列表加部门筛选";
     find(root, "form").submit();
     expect(ctx.navigate).toHaveBeenCalledWith("intake", {
+      mode: "simple",
       title: "角色列表加部门筛选",
       spec: { background: "角色列表加部门筛选" },
     });

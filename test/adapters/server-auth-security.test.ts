@@ -21,6 +21,7 @@ const work = {
   input: { groups: ["raised"] },
 };
 const credentials = { instanceId: "instanceA", account: "alice", password };
+const products = { role: "RD", month: "2026-12", input: { kind: "product" } };
 
 function denied(
   response: Awaited<ReturnType<ReturnType<typeof browser>["send"]>>,
@@ -103,6 +104,19 @@ it("SRV-AUTH-01 两个浏览器并行登录，各自以本人 Token 执行工具
       ),
     ),
   );
+});
+
+it("集中工作台从当前账号所在实例读取提需候选", async () => {
+  const client = browser(await fixture.start({ readOnly: false }));
+  await login(client, "instanceA", "alice");
+  const candidates = await client.send("/api/intake/candidates", products);
+  expect(candidates.status).toBe(200);
+  expect(candidates.body).toMatchObject({
+    kind: "product",
+    items: [{ id: 29, name: "fixture-product-instanceA" }],
+    completeness: "complete",
+  });
+  securityHeaders(candidates.headers);
 });
 
 it.each(["密码错误", "上游身份不一致"])(
@@ -256,6 +270,7 @@ it("SRV-SEC-01 可信 HTTPS 反代下发安全 Cookie，并在业务前拒绝错
     for (const [path, body] of [
       ["/api/call", work],
       ["/api/updates", { role: "RD" }],
+      ["/api/intake/candidates", products],
       ["/api/logout", {}],
     ] as const) {
       const response = await client.send(path, body, { "X-Bzt-Csrf": csrf });

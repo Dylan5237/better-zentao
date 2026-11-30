@@ -134,7 +134,20 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       logSink: () => undefined,
     };
     const fake = fakeZentao();
+    let moduleVisible = true;
+    let monthlyPlanVisible = true;
     const fixtureFetch: typeof fetch = async (url, init) => {
+      if (
+        !monthlyPlanVisible &&
+        new URL(String(url)).pathname === "/api.php/v1/products/29/plans"
+      )
+        return Response.json({ plans: [] });
+      if (
+        !moduleVisible &&
+        new URL(String(url)).pathname === "/api.php/v1/products/29"
+      ) {
+        return Response.json({ id: 29, name: "产品甲", moduleOptionMenu: [] });
+      }
       if (String(url).endsWith("/api.php/v1/stories/40")) {
         const page = await fake.fake(
           "https://eval.fixture.test/api.php/v1/products/30/stories",
@@ -196,11 +209,43 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       ).rejects.toMatchObject({ code: "PREVIEW_TOO_FAST" });
       expect(fake.writes()).toBe(0);
       now += 3100;
+      moduleVisible = false;
+      await expect(
+        session.call("DM", "confirm_operation", ack),
+      ).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+        details: { field: "module" },
+      });
+      expect(fake.writes()).toBe(0);
+      moduleVisible = true;
+      monthlyPlanVisible = false;
+      await expect(
+        session.call("DM", "confirm_operation", ack),
+      ).rejects.toMatchObject({ code: "PLAN_STALE" });
+      expect(fake.writes()).toBe(0);
+      monthlyPlanVisible = true;
       const result = await session.call("DM", "confirm_operation", ack);
       expect(result).toMatchObject({ opId, status: "confirmed" });
       expect(await session.call("DM", "get_operation", { opId })).toMatchObject(
         { data: { opId, status: "confirmed" } },
       );
+      expect(fake.writes()).toBe(1);
+      const pending = z
+        .object({ opId: z.string() })
+        .parse(await session.call("DM", "create_story", draft));
+      await writeFile(
+        file,
+        JSON.stringify({
+          ...config,
+          moduleDefaults: { 29: { designLead: "bob", devLead: "alice" } },
+        }),
+      );
+      await expect(
+        session.call("DM", "confirm_operation", {
+          opId: pending.opId,
+          previewAck: true,
+        }),
+      ).rejects.toMatchObject({ code: "PLAN_STALE" });
       expect(fake.writes()).toBe(1);
       await writeFile(file, JSON.stringify({ ...config, roles: {} }));
       expect(await session.readRoles()).toEqual([]);
