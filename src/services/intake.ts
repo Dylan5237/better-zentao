@@ -691,7 +691,14 @@ export class IntakeService {
         cacheKeys: [`stories:${product.id}`],
       },
       ...(attachPlan && {
-        plan: { value: attachPlan.id, origin: input.plan ? "user" : "default" },
+        plan: {
+          value: attachPlan.id,
+          origin: !input.plan
+            ? "default"
+            : intakeMonthQuery.test(input.plan.trim())
+              ? "derived"
+              : "user",
+        },
       }),
       follows,
       affects,

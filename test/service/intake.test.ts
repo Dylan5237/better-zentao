@@ -214,6 +214,22 @@ function setup(
   };
 }
 
+it.each([
+  [undefined, "default"],
+  ["2026-11", "derived"],
+  ["129", "user"],
+] as const)(
+  "挂接计划区分默认月份、指定月份与选定计划 %s",
+  async (plan, origin) => {
+    const { service } = setup();
+    const prepared = await service.createStory({ ...input, plan });
+    const attachment = prepared.preview.steps.find(
+      (step) => step.action === "story.edit",
+    );
+    expect(attachment?.fields.plan).toEqual({ value: 129, origin });
+  },
+);
+
 it("提需目录与提交一致，仅接收所选模块内有效的 L3；月份切换不沿用当月默认值", async () => {
   const selectedMonth = setup({ defaultMonth: "2026-12" });
   const preview = await selectedMonth.service.createStory(input);
