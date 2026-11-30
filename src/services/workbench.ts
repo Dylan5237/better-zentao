@@ -44,7 +44,6 @@ import { FlowService, isScopedFlowKind } from "./flow.ts";
 import { IntakeCatalogService } from "./intake-catalog.ts";
 import { IntakeService, type IntakeRouting } from "./intake.ts";
 import { createStoryInputSchema } from "../contracts/tools/create_story.ts";
-import { handoffStoryInputSchema } from "../contracts/tools/handoff_story.ts";
 import { OperationExecutor } from "./operation.ts";
 import {
   authorizeCreateStoryInput,
@@ -602,10 +601,7 @@ function assembleFromParts({
       return (await flow(actor)).assignStory(input, actor);
     },
     async handoffStory(input: unknown, actor?: PortalActorScope) {
-      if (
-        !actor &&
-        handoffStoryInputSchema.safeParse(input).data?.mode === "activate"
-      )
+      if (!actor)
         return (await externalFlow()).prepareExternal("handoff_story", input);
       return (await flow(actor)).handoffStory(input, actor);
     },

@@ -105,7 +105,11 @@ function setup(
           RD: ["alice", "bob"],
           QA_LEAD: ["alice"],
         }
-      : { RM: options.rm ?? ["bob"], PM: options.pm ? ["alice"] : [] },
+      : {
+          ...(options.design && { DM: ["alice"] }),
+          RM: options.rm ?? ["bob"],
+          PM: options.pm ? ["alice"] : [],
+        },
     products: { 29: { name: "产品", state: "runtime" } },
     ...(options.acl && {
       teams: {
@@ -157,6 +161,7 @@ function setup(
         task(15, 0, "【研发】子任务", "done", { parent: 14 }),
       ];
   const plan = { product: 29, status: "wait", deleted: false };
+  let createdStory: Record<string, unknown> | undefined;
   const { client } = mockReadClient((url) => {
     switch (url.pathname.split("api.php")[1]) {
       case "/v1/user":
@@ -234,6 +239,10 @@ function setup(
           ),
           total: tasks.length + Number(options.taskListTruncated ?? false),
         });
+      case "/v1/stories/99":
+        return createdStory
+          ? Response.json(createdStory)
+          : new Response(null, { status: 404 });
       case "/v1/stories/9":
         return Response.json({
           id: 9,
@@ -258,9 +267,20 @@ function setup(
         return new Response(null, { status: 404 });
     }
   });
-  const write = vi.fn<OperationGateway["write"]>(async ({ id }) => ({
-    id: id ?? 99,
-  }));
+  const write = vi.fn<OperationGateway["write"]>(async ({ id, step }) => {
+    if (step.action === "story.create")
+      createdStory = {
+        id: 99,
+        type: "story",
+        product: step.product,
+        module: step.fields.module?.value,
+        title: step.fields.title?.value,
+        status: "draft",
+        category: "feature",
+        openedBy: "alice",
+      };
+    return { id: id ?? 99 };
+  });
   const readback = vi.fn<OperationGateway["readback"]>(async () => ({
     verified: true,
   }));
@@ -302,7 +322,15 @@ function setup(
   });
   const confirm = async (opId: string) => {
     now += 3000;
-    const result = await executor.confirm({ opId, previewAck: true });
+    const runner =
+      store.operations.get(opId).kind === "handoff_story" && options.design
+        ? new OperationExecutor({
+            ...liveOptions,
+            assertBeforeDispatch: (seq) =>
+              service.checkPortalWrite(opId, undefined, seq),
+          })
+        : executor;
+    const result = await runner.confirm({ opId, previewAck: true });
     service.recordConfirmed(opId, result);
     service.recordConfirmed(opId, result);
     return result;
@@ -325,7 +353,9 @@ function setup(
 }
 
 it("AC-47 从设计需求移交，先激活再互链以保留双向关系并提醒人工完成传递", async () => {
-  const { service, confirm, store, write, readback } = setup({ design: true });
+  const { service, confirm, store, write, readback, executor } = setup({
+    design: true,
+  });
   const preview = await service.handoffStory({
     storyId: 9,
     mode: "from_design",
@@ -352,6 +382,10 @@ it("AC-47 从设计需求移交，先激活再互链以保留双向关系并提�
   const stored: { plan: { steps: Array<{ fromStep?: number }> } } = JSON.parse(
     store.operations.get(preview.opId).planJson,
   );
+  expect(stored.plan).toMatchObject({
+    flowRole: "DM",
+    flowHandoffSource: { id: 9, product: 29, module: 3 },
+  });
   expect(stored.plan.steps.map(({ fromStep }) => fromStep)).toEqual([
     undefined,
     1,
@@ -359,6 +393,9 @@ it("AC-47 从设计需求移交，先激活再互链以保留双向关系并提�
     1,
     1,
   ]);
+  await expect(
+    executor.confirm({ opId: preview.opId, previewAck: true }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
   expect(write).not.toHaveBeenCalled();
   expect((await confirm(preview.opId)).status).toBe("confirmed");
   expect(write.mock.calls.map(([request]) => request.step.action)).toEqual([
@@ -495,6 +532,41 @@ it("移交候选只返回真实授权人员，并附带唯一默认及来源", a
       source: "team",
     },
   });
+});
+
+it("设计人员的候选与准备共用原设计需求的维护范围", async () => {
+  const { service, executor, write } = setup({
+    design: true,
+    acl: true,
+    noMaintainer: true,
+    openedBy: "designer",
+  });
+  const actor = { account: "alice", role: "DS" as const };
+  await expect(
+    service.portalCandidates(
+      {
+        operation: "handoff_story",
+        mode: "from_design",
+        kind: "person",
+        storyId: 9,
+        query: "",
+        limit: 40,
+      },
+      actor,
+    ),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    service.handoffStory(
+      {
+        storyId: 9,
+        mode: "from_design",
+        feature: { scope: "同一产品的实现说明" },
+      },
+      actor,
+    ),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(executor.getOperation({ recent: 10 })).toEqual([]);
+  expect(write).not.toHaveBeenCalled();
 });
 
 it("移交候选目录为空时返回空列表且不生成默认", async () => {

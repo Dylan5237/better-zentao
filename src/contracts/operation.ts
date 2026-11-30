@@ -45,6 +45,9 @@ export const operationPlanSchema = z.strictObject({
   lifecycleRole: nonempty.optional(),
   flowRole: nonempty.optional(),
   flowCleanup: cleanupSchema.optional(),
+  flowHandoffSource: z
+    .strictObject({ id: seq, product: seq, module: seq.nullable() })
+    .optional(),
   lifecycleTargets: z
     .array(
       z.strictObject({

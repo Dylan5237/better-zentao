@@ -683,6 +683,20 @@ export class OperationExecutor {
         rows.every(({ state }) => state === "done" || state === "skipped"))
     )
       return this.result(record, plan);
+    if (
+      plan.kind === "handoff_story" &&
+      plan.steps.some(({ action }) => action === "story.create")
+    ) {
+      if (!plan.flowRole || !plan.flowHandoffSource)
+        throw new BztError("PLAN_STALE", "请按当前职责重新生成设计移交预览。");
+      if (!this.options.assertBeforeDispatch)
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "请通过原职责入口确认设计移交。",
+        );
+      if (query.excludeSteps?.length)
+        throw new BztError("INVALID_INPUT", "设计移交的配套步骤不可单独排除。");
+    }
     this.checkExpiry(record);
     this.checkCapabilities(plan);
     this.checkAuthorization(record, query);

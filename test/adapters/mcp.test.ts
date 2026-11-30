@@ -681,6 +681,152 @@ it("B1 既有需求的移交只有经授权确认才能登记接收凭证，历�
   expect(writes).toHaveLength(count);
 });
 
+it("B1 从设计移交在确认时复核原设计需求和最新接收人范围", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (
+      await call("handoff_story", {
+        storyId: 51,
+        mode: "from_design",
+        notify: false,
+      })
+    ).value,
+  );
+  const source = stories.get(51);
+  const confirm = () => call("confirm_operation", { opId, previewAck: true });
+  now += 3001;
+  stories.set(51, { ...source, status: "closed" });
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes).toEqual([]);
+  stories.set(51, { ...source, status: "active" });
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles.RM = ["alice"];
+  config.moduleDefaults[29].devLead = "alice";
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(writes).toEqual([]);
+});
+
+it("B1 设计源变化后停止后续移交，源恢复时按已创建的研发需求继续", async () => {
+  const { stories, writes, fetcher } = fakeZentao({ p2: true });
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (request, init) => {
+    const response = await original(request, init);
+    if (
+      init?.method === "POST" &&
+      new URL(String(request)).pathname === "/api.php/v2/stories"
+    )
+      stories.set(51, { ...stories.get(51), status: "closed" });
+    return response;
+  });
+  const { call } = await connect(configuredEnv());
+  const opId = opIdOf(
+    (
+      await call("handoff_story", {
+        storyId: 51,
+        mode: "from_design",
+        notify: false,
+      })
+    ).value,
+  );
+  const confirm = (resume = false) =>
+    call("confirm_operation", { opId, previewAck: true, resume });
+  now += 3001;
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes.map(({ route }) => route)).toEqual([
+    "/api.php/v2/stories?productID=29",
+  ]);
+  expect(await confirm(true)).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes).toHaveLength(1);
+  stories.set(51, { ...stories.get(51), status: "active" });
+  expect(await confirm(true)).toMatchObject({
+    isError: false,
+    value: {
+      status: "confirmed",
+      steps: [
+        { action: "story.create", zentaoId: 33 },
+        { action: "story.activate", zentaoId: 33 },
+        { action: "story.linkStory", zentaoId: 33 },
+        { action: "story.assign", zentaoId: 33 },
+        { action: "story.comment", zentaoId: 33 },
+      ],
+    },
+  });
+  expect(
+    writes.filter(({ route }) => route.startsWith("/api.php/v2/stories?")),
+  ).toHaveLength(1);
+});
+
+it("B1 旧设计移交预览需重新确认范围，历史回执按原账号回放", async () => {
+  const { writes } = fakeZentao({ p2: true });
+  const { call } = await connect(configuredEnv());
+  const preview = async () =>
+    opIdOf(
+      (
+        await call("handoff_story", {
+          storyId: 51,
+          mode: "from_design",
+          notify: false,
+        })
+      ).value,
+    );
+  const old = await preview();
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  const removeOldBinding = db.prepare(
+    "UPDATE operations SET plan_json = json_remove(plan_json, '$.plan.flowRole', '$.plan.flowHandoffSource') WHERE op_id = ?",
+  );
+  now += 3001;
+  expect(
+    await call("confirm_operation", {
+      opId: old,
+      previewAck: true,
+      excludeSteps: [2],
+    }),
+  ).toMatchObject({ isError: true, value: { code: "INVALID_INPUT" } });
+  removeOldBinding.run(old);
+  expect(
+    await call("confirm_operation", { opId: old, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PLAN_STALE" } });
+  expect(writes).toEqual([]);
+
+  const completed = await preview();
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId: completed, previewAck: true }),
+  ).toMatchObject({
+    isError: false,
+    value: { status: "confirmed" },
+  });
+  const evidence = "story-role-evidence-v1:33";
+  const readEvidence = db.prepare("SELECT value FROM cache_kv WHERE key = ?");
+  expect(readEvidence.get(evidence)).toBeDefined();
+  removeOldBinding.run(completed);
+  db.prepare("DELETE FROM cache_kv WHERE key = ?").run(evidence);
+  const writeCount = writes.length;
+  expect(await call("confirm_operation", { opId: completed })).toMatchObject({
+    isError: false,
+    value: { status: "confirmed", created: [{ id: 33 }] },
+  });
+  expect(readEvidence.get(evidence)).toBeUndefined();
+  expect(writes).toHaveLength(writeCount);
+});
+
 it("B1 清理 B 类按 R14 重新核对原需求，取消及关闭沿用同一授权", async () => {
   const { stories, tasks, writes } = fakeZentao({ p2: true });
   const env = configuredEnv([], true);

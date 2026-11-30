@@ -5,6 +5,7 @@ import { createZentaoBusinessProvider } from "./providers/zentao-business-provid
 import type { BusinessProvider } from "./ports/business-provider.ts";
 import {
   operationPlanSchema,
+  type OperationPlan,
   type OperationResult,
   type OperationStep,
   type PreparedOperation,
@@ -738,6 +739,51 @@ export class FlowService {
     };
   }
 
+  private async completeHandoffPeople(product: number, module: number) {
+    const { people, truncated, gaps } = await this.handoffAuthorizedPeople(
+      product,
+      module,
+    );
+    if (truncated || gaps.length)
+      throw new BztError(
+        "ZENTAO_UNAVAILABLE",
+        "人员目录读取不完整，无法确定合法接收人。",
+        { completeness: "partial", gaps },
+      );
+    return people;
+  }
+
+  private async handoffModules(product: number) {
+    const configured = this.options.config.products?.[product];
+    if (!configured || configured.enabled === false || configured.probeOnly)
+      portalDenied();
+    return (await this.provider.listProductModules(product)).filter(
+      ({ id, productId }) => id > 0 && productId === product,
+    );
+  }
+
+  private async reviewedDesignTasks(story: StoryDetail) {
+    const tasks = selectLeafTasks(await this.storyTasks(story));
+    const stage = (task: FlowTask, expected: "review" | "handoff") => {
+      const result = detectStage(task, {
+        prefixes: this.options.config.naming?.taskPrefix,
+      });
+      return result.stage === expected && result.confidence === "confirmed";
+    };
+    const reviews = tasks.filter(
+      (task) => stage(task, "review") && !isCancelledTask(task),
+    );
+    if (
+      !reviews.length ||
+      reviews.some(({ status }) => status !== "done" && status !== "closed")
+    )
+      throw new BztError(
+        "RULE_VIOLATION",
+        "设计需求的【评审】任务尚未完成，无法移交。",
+      );
+    return tasks.filter((task) => stage(task, "handoff"));
+  }
+
   private handoffDefaultRecipient(
     product: number,
     module: number,
@@ -810,12 +856,7 @@ export class FlowService {
     )
       portalDenied();
     const product = input.product ?? story.product;
-    const configured = config.products?.[product];
-    if (!configured || configured.enabled === false || configured.probeOnly)
-      portalDenied();
-    const modules = (await this.provider.listProductModules(product)).filter(
-      ({ id, productId }) => id > 0 && productId === product,
-    );
+    const modules = await this.handoffModules(product);
     if (kind === "module") {
       const items = modules
         .filter(({ id, name }) => this.candidateMatch(query, id, name))
@@ -1042,6 +1083,9 @@ export class FlowService {
       } catch (error) {
         if (!(error instanceof BztError && error.code === "PERMISSION_DENIED"))
           throw error;
+        // 接收人归属与操作者职责无关，换用兼任职责也不能解决。
+        if (kind === "handoff_story" && error.details?.field === "receiver")
+          throw error;
       }
     }
     return portalDenied();
@@ -1181,19 +1225,15 @@ export class FlowService {
     );
     const { config, executor, instanceVersion } = this.options;
     const fromDesign = input.mode === "from_design";
+    if (fromDesign && !actor)
+      return this.prepareExternal("handoff_story", input);
     if (input.comment !== undefined) this.assertPlainComment(input.comment);
-    const scoped = actor && !fromDesign ? actor : undefined;
-    if (scoped) await this.checkPortalActor(scoped);
-    const story = scoped
+    if (actor) await this.checkPortalActor(actor);
+    const story = actor
       ? await this.readPortalStory(input.storyId)
       : await this.readStory(input.storyId);
-    if (scoped) this.assertHandoffScope(story, "activate", scoped);
-    if (
-      fromDesign
-        ? story.category !== "design" || story.status !== "active"
-        : story.category !== "feature" ||
-          !["draft", "active"].includes(story.status)
-    )
+    if (actor) this.assertHandoffScope(story, input.mode, actor);
+    else if (!this.handoffMatches(story, input.mode))
       throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。");
     const sections = specSections(story.spec ?? "");
     const feature = fromDesign ? input.feature : undefined;
@@ -1210,25 +1250,7 @@ export class FlowService {
     const summary = `移交需求 #${story.id} 给研发主管。`;
     const storyUrl = this.link("story-view", story.id);
     if (fromDesign) {
-      const tasks = selectLeafTasks(await this.storyTasks(story));
-      const stage = (task: FlowTask, expected: "review" | "handoff") => {
-        const result = detectStage(task, {
-          prefixes: config.naming?.taskPrefix,
-        });
-        return result.stage === expected && result.confidence === "confirmed";
-      };
-      const reviews = tasks.filter(
-        (task) => stage(task, "review") && !isCancelledTask(task),
-      );
-      if (
-        !reviews.length ||
-        reviews.some(({ status }) => status !== "done" && status !== "closed")
-      )
-        throw new BztError(
-          "RULE_VIOLATION",
-          "设计需求的【评审】任务尚未完成，无法移交。",
-        );
-      const handoff = tasks.filter((task) => stage(task, "handoff"));
+      const handoff = await this.reviewedDesignTasks(story);
       warnings.push({
         code: "MANUAL_DESIGN_CLOSE",
         message: `【移交后请人工收尾】请核对并完成【传递】任务${handoff.length ? ` ${handoff.map(({ id }) => this.link("task-view", id)).join("、")}` : "（未找到任务，请打开原需求核对）"}，再关闭原设计需求 ${storyUrl}。`,
@@ -1260,13 +1282,12 @@ export class FlowService {
         "MISSING_REQUIRED",
         "请指定新研发需求所属的有效产品和模块。",
       );
-    const authorized = await this.handoffAuthorizedPeople(product, module ?? 0);
-    if (authorized.truncated || authorized.gaps.length)
-      throw new BztError(
-        "ZENTAO_UNAVAILABLE",
-        "人员目录读取不完整，无法确定合法接收人。",
-        { completeness: "partial", gaps: authorized.gaps },
-      );
+    if (
+      fromDesign &&
+      !(await this.handoffModules(product)).some(({ id }) => id === module)
+    )
+      portalDenied();
+    const authorized = await this.completeHandoffPeople(product, module ?? 0);
     const explicit = input.receiver
       ? await this.readPerson(input.receiver)
       : undefined;
@@ -1277,10 +1298,10 @@ export class FlowService {
       const resolved = this.handoffDefaultRecipient(
         product,
         module ?? 0,
-        authorized.people,
+        authorized,
       );
       if (!resolved) {
-        if (!authorized.people.length)
+        if (!authorized.length)
           throw new BztError(
             "CONFIG_MISSING",
             "目标模块没有合法的研发接收人：请检查模块绑定的团队负责人是否为研发主管，或模块研发负责人配置；团队/模块映射矛盾时请先修正业务配置。",
@@ -1293,13 +1314,14 @@ export class FlowService {
       person = await this.readPerson(resolved.account);
       if (!person) throw new BztError("NOT_FOUND", "未找到移交接收人。");
     }
-    if (!authorized.people.some(({ account }) => account === person.account))
+    if (!authorized.some(({ account }) => account === person.account))
       throw new BztError(
         "PERMISSION_DENIED",
         "接收人不在目标模块授权的研发范围内，请检查团队或模块配置。",
+        { field: "receiver" },
       );
-    if (fromDesign && module) {
-      const { account: maintainer } = await this.currentUser();
+    if (fromDesign && module && actor) {
+      const maintainer = actor.account;
       const ref = feature?.designRef;
       const design = ref
         ? [
@@ -1431,7 +1453,14 @@ export class FlowService {
     );
     return executor.prepare({
       kind: "handoff_story",
-      ...(scoped && { flowRole: scoped.role }),
+      ...(actor && { flowRole: actor.role }),
+      ...(fromDesign && {
+        flowHandoffSource: {
+          id: story.id,
+          product: story.product,
+          module: story.module ?? null,
+        },
+      }),
       summary,
       steps,
       warnings,
@@ -2058,15 +2087,19 @@ export class FlowService {
         }
       }
       if (record.kind === "handoff_story" && step.action === "story.create") {
-        const spec = step.fields.spec?.value;
-        const tag =
-          typeof spec === "string" ? parseStoryRoleTag(spec) : undefined;
-        if (tag)
+        const maintainer = step.fields.assignedTo?.value;
+        const receiver = steps.find(
+          ({ action, fromStep }) =>
+            action === "story.assign" && fromStep === row.seq,
+        )?.fields.assignedTo?.value;
+        if (typeof maintainer === "string" && typeof receiver === "string")
           this.saveRoles(
             store,
             { id: storyId, product: step.product },
-            tag,
+            { maintainer, receiver },
             at,
+            stored.plan.flowHandoffSource !== undefined &&
+              (stored.plan.flowRole === "DM" || stored.plan.flowRole === "DS"),
           );
         const index = steps.findIndex(
           ({ action, fromStep }) =>
@@ -2147,6 +2180,93 @@ export class FlowService {
     });
   }
 
+  private async checkDesignHandoff(
+    plan: OperationPlan,
+    source: NonNullable<OperationPlan["flowHandoffSource"]>,
+    actor: PortalActorScope,
+    rows: ReturnType<FlowStore["operationSteps"]["list"]>,
+  ) {
+    const [create] = plan.steps;
+    if (!create) return portalDenied();
+    const actions = [
+      "story.create",
+      ...(plan.steps[1]?.action === "story.activate" ? ["story.activate"] : []),
+      "story.linkStory",
+      "story.assign",
+      "story.comment",
+    ];
+    const product = create.product;
+    const module = objectId.safeParse(create.fields.module?.value).data;
+    const modules = z
+      .tuple([objectId])
+      .safeParse(create.fields.modules?.value).data;
+    const link = z
+      .tuple([objectId])
+      .safeParse(plan.steps.at(-3)?.fields.stories?.value).data;
+    const recipient = plan.steps.at(-2)?.fields.assignedTo?.value;
+    const creation = rows.find(({ seq }) => seq === 1);
+    if (
+      module === undefined ||
+      modules?.[0] !== module ||
+      create.fields.product?.value !== product ||
+      create.fields.category?.value !== "feature" ||
+      create.fields.status?.value !== "draft" ||
+      create.fields.assignedTo?.value !== actor.account ||
+      link?.[0] !== source.id ||
+      typeof recipient !== "string" ||
+      plan.steps.length !== actions.length ||
+      plan.steps.some(
+        (step, index) =>
+          step.action !== actions[index] ||
+          step.product !== product ||
+          step.type !== "story" ||
+          step.id !== undefined ||
+          step.fromStep !== (index === 0 ? undefined : 1),
+      ) ||
+      !creation ||
+      creation.zentaoId === source.id ||
+      rows.length !== actions.length ||
+      rows.some(
+        ({ seq, action, zentaoId }) =>
+          action !== actions[seq - 1] ||
+          (seq > 1 && zentaoId !== null && zentaoId !== creation.zentaoId),
+      )
+    )
+      return portalDenied();
+
+    const story = await this.readPortalStory(source.id);
+    if (
+      story.product !== source.product ||
+      (story.module ?? null) !== source.module
+    )
+      throw new BztError(
+        "PLAN_STALE",
+        "原设计需求归属已变化，请重新生成预览。",
+      );
+    this.assertHandoffScope(story, "from_design", actor);
+    await this.reviewedDesignTasks(story);
+    const availableModules = await this.handoffModules(product);
+    if (!availableModules.some(({ id }) => id === module)) portalDenied();
+    const people = await this.completeHandoffPeople(product, module);
+    if (
+      !people.some(({ account }) => account === recipient) ||
+      (!this.options.directory.catalogPeople &&
+        (await this.readPerson(recipient))?.account !== recipient)
+    )
+      portalDenied();
+    if (creation.state === "done") {
+      if (creation.zentaoId === null) return portalDenied();
+      const created = await this.readPortalStory(creation.zentaoId);
+      if (
+        created.product !== product ||
+        created.module !== module ||
+        created.category !== "feature" ||
+        created.openedBy !== actor.account
+      )
+        portalDenied();
+    }
+  }
+
   /** 只接收已落盘的准备计划；不重新准备或信任确认请求中的对象或字段。 */
   async checkPortalWrite(opId: string, actor?: PortalActorScope, seq?: number) {
     const { store, config } = this.options;
@@ -2162,11 +2282,9 @@ export class FlowService {
       plan.kind !== record.kind
     )
       portalDenied();
-    if (
+    const fromDesign =
       record.kind === "handoff_story" &&
-      plan.steps.some(({ action }) => action === "story.create")
-    )
-      return;
+      plan.steps.some(({ action }) => action === "story.create");
     if (!plan.flowRole)
       throw new BztError("PLAN_STALE", "请按当前职责重新生成操作预览。");
     if (!actor) {
@@ -2180,6 +2298,13 @@ export class FlowService {
       assertPortalActor(config, actor, store.location.account);
       if (plan.flowRole !== actor.role) portalDenied();
     }
+    const rows = store.operationSteps.list(opId);
+    if (fromDesign) {
+      if (!plan.flowHandoffSource)
+        throw new BztError("PLAN_STALE", "请按当前职责重新生成设计移交预览。");
+      await this.checkDesignHandoff(plan, plan.flowHandoffSource, actor, rows);
+      return;
+    }
     const checked = new Map<number, StoryDetail>();
     const storyAt = async (id: number, product: number) => {
       const story = checked.get(id) ?? (await this.readPortalStory(id));
@@ -2187,7 +2312,6 @@ export class FlowService {
       checked.set(id, story);
       return story;
     };
-    const rows = store.operationSteps.list(opId);
     if (plan.flowCleanup && actor.role !== "RM") portalDenied();
     const cleanup = plan.flowCleanup
       ? await this.cleanupSteps(plan.flowCleanup, actor)
