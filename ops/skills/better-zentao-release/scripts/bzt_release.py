@@ -96,6 +96,9 @@ def load_target(target_path: str | None) -> dict:
     data.setdefault("plinkPath", r"C:\Program Files (x86)\PuTTY\plink.exe")
     data.setdefault("pscpPath", r"C:\Program Files (x86)\PuTTY\pscp.exe")
     data.setdefault("sshKeyPath", "")
+    data.setdefault("allowPasswordArg", False)
+    if not isinstance(data["allowPasswordArg"], bool):
+        die("allowPasswordArg must be a JSON boolean")
     data["httpsUrl"] = str(data["httpsUrl"]).rstrip("/")
     if not data["httpsUrl"].startswith("https://"):
         die(f"httpsUrl must start with https://: {data['httpsUrl']}")
@@ -123,6 +126,7 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
         "plinkPath": target["plinkPath"],
         "pscpPath": target["pscpPath"],
         "sshKeyPath": target.get("sshKeyPath", ""),
+        "allowPasswordArg": target.get("allowPasswordArg", False),
         "requiredKey": target["requiredKey"],
         "file": str(file_path),
         "remoteDir": remote_dir or incoming,
@@ -136,12 +140,19 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
         "-ScriptPath", str(SHIM),
         "-ArgumentList", pj,
         "-AllowedKey", target["allowedKeys"],
+        "-InjectKey", target["requiredKey"],
         "-RequiredKey", target["requiredKey"],
     ]
     try:
         if capture:
             r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            return r.returncode, (r.stdout or "") + (r.stderr or "")
+            output = [r.stdout]
+            for line in r.stderr.splitlines(keepends=True):
+                if line.rstrip("\r\n") in ("BZT_REMOTE_AUTH=key", "BZT_REMOTE_AUTH=pwfile", "BZT_REMOTE_AUTH=pw-arg"):
+                    sys.stderr.write(line)
+                else:
+                    output.append(line)
+            return r.returncode, "".join(output)
         r = subprocess.run(cmd)
         return r.returncode, ""
     finally:
@@ -149,8 +160,19 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
             os.unlink(pj)
 
 
+def normalize_shell_script(source: Path, destination: Path) -> None:
+    destination.write_text(source.read_text(encoding="utf-8-sig"), encoding="utf-8", newline="\n")
+
+
 def upload(target: dict, local_path: str | Path, remote_dir: str | None = None) -> None:
-    rc, out = remote(target, "upload", local_path, remote_dir=remote_dir, capture=True)
+    source = Path(local_path)
+    if source.suffix.lower() == ".sh":
+        with tempfile.TemporaryDirectory(prefix="bzt-upload-") as tmp:
+            normalized = Path(tmp) / source.name
+            normalize_shell_script(source, normalized)
+            rc, out = remote(target, "upload", normalized, remote_dir=remote_dir, capture=True)
+    else:
+        rc, out = remote(target, "upload", source, remote_dir=remote_dir, capture=True)
     if rc != 0:
         die(f"upload failed ({local_path}): {out}")
 

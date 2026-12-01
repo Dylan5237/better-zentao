@@ -1,10 +1,10 @@
 # Thin transport shim for better-zentao-release. Child of linux-server-ops invoke-with-local-credentials.ps1.
-# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, requiredKey, file, remoteDir};
+# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, allowPasswordArg, requiredKey, file, remoteDir};
 # runs plink (action=run, LF-normalized) or pscp (action=upload). Zero hardcoded hosts or secrets.
 # Auth precedence:
 #   1. Dedicated PuTTY private key (-i sshKeyPath) if configured and present (recommended, avoids password args).
 #   2. -pwfile <ephemeral-file> if installed PuTTY >= 0.77 supports it (avoids password in process cmdline).
-#   3. -pw <env-value> fallback ONLY for legacy PuTTY < 0.77 where key auth is unavailable on the host.
+#   3. -pw <env-value> ONLY with explicit boolean allowPasswordArg=true.
 param([Parameter(Mandatory)][string]$ParamsJson)
 $ErrorActionPreference = 'Stop'
 
@@ -25,27 +25,50 @@ $pwFile = $null
 $authArgs = @()
 
 function Test-PuttySupportsPwfile([string]$exe) {
+  $ErrorActionPreference = 'Continue'
   try {
-    $help = (& $exe -help 2>&1 | Out-String)
-    return ($help -match '-pwfile')
+    # PuTTY does not support -help consistently. Probe the option parser without a host or password.
+    $probe = (& $exe -pwfile 2>&1 | Out-String)
+    return ($probe -match 'option "-pwfile" requires an argument')
   } catch { return $false }
 }
 
+function Write-PrivatePasswordFile([string]$Path, [string]$Password) {
+  $security = [Security.AccessControl.FileSecurity]::new()
+  $security.SetAccessRuleProtection($true, $false)
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+  $stream = [IO.FileStream]::new($Path, 'CreateNew', 'Write', 'None', 4096, 'None', $security)
+  try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Password)
+    $stream.Write($bytes, 0, $bytes.Length)
+  } finally {
+    $stream.Dispose()
+  }
+}
+
 try {
-  if (-not [string]::IsNullOrWhiteSpace($sshKeyPath) -and (Test-Path -LiteralPath $sshKeyPath)) {
+  if (-not [string]::IsNullOrWhiteSpace($sshKeyPath) -and (Test-Path -LiteralPath $sshKeyPath -PathType Leaf)) {
     $authArgs = @('-i', $sshKeyPath)
+    $authMethod = 'key'
   } else {
+    $exeForCheck = if ($p.action -eq 'upload') { $pscp } else { $plink }
+    $supportsPwfile = Test-PuttySupportsPwfile $exeForCheck
+    if (-not $supportsPwfile -and -not ($p.allowPasswordArg -is [bool] -and $p.allowPasswordArg)) {
+      throw 'SSH_NO_SAFE_AUTH: use PuTTY 0.77 or newer for -pwfile, or set sshKeyPath in local target.json'
+    }
     $pw = [Environment]::GetEnvironmentVariable($requiredKey, 'Process')
     if ([string]::IsNullOrWhiteSpace($pw)) {
       throw "SSH_PASSWORD_MISSING ($requiredKey): run through invoke-with-local-credentials.ps1"
     }
-    $exeForCheck = if ($p.action -eq 'upload') { $pscp } else { $plink }
-    if (Test-PuttySupportsPwfile $exeForCheck) {
+    if ($supportsPwfile) {
       $pwFile = Join-Path ([IO.Path]::GetTempPath()) ("bzt-pw-" + [Guid]::NewGuid().ToString('N') + '.tmp')
-      [IO.File]::WriteAllText($pwFile, $pw, (New-Object Text.UTF8Encoding($false)))
+      Write-PrivatePasswordFile $pwFile $pw
       $authArgs = @('-pwfile', $pwFile)
+      $authMethod = 'pwfile'
     } else {
       $authArgs = @('-pw', $pw)
+      $authMethod = 'pw-arg'
     }
   }
 
@@ -57,6 +80,7 @@ try {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("bzt-remote-" + [Guid]::NewGuid().ToString('N') + '.sh')
     [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
     try {
+      [Console]::Error.WriteLine("BZT_REMOTE_AUTH=$authMethod")
       & $plink -batch -ssh @authArgs -hostkey $hostKeyMd5 $target -m $tmp
       exit $LASTEXITCODE
     } finally {
@@ -67,6 +91,7 @@ try {
     if (-not (Test-Path -LiteralPath $p.file)) { throw "FILE_NOT_FOUND: $($p.file)" }
     $rd = [string]$p.remoteDir
     if ([string]::IsNullOrWhiteSpace($rd)) { throw 'REMOTE_DIR_MISSING' }
+    [Console]::Error.WriteLine("BZT_REMOTE_AUTH=$authMethod")
     & $pscp -batch @authArgs -hostkey $hostKeyMd5 $p.file "${target}:$rd"
     exit $LASTEXITCODE
   } else {
