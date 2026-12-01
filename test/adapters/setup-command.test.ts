@@ -318,3 +318,78 @@ it("SETUP-03 rejects an invalid compressed asset without publishing any files", 
   });
   expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
 });
+
+it("SETUP-01 installs from the distribution launcher and registers the extracted entry", () => {
+  const bundle = join(homeDir, "agent bundle");
+  const build = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(
+        new URL("../../scripts/build-agent-bundle.ts", import.meta.url),
+      ),
+      "--out",
+      bundle,
+      "--team-config",
+      config,
+      "--instance-url",
+      baseUrl,
+    ],
+    { encoding: "utf8", timeout: 25_000, windowsHide: true },
+  );
+  expect(build.error).toBeUndefined();
+  expect(build.status, build.stderr).toBe(0);
+
+  const preload =
+    'globalThis.fetch = () => { process.stderr.write("UNEXPECTED_FETCH\\n"); throw new Error("offline only"); };';
+  const entry = join(bundle, "bzt.mjs");
+  expect(existsSync(entry)).toBe(false);
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "data:text/javascript," + encodeURIComponent(preload),
+      join(bundle, "start.mjs"),
+      "setup",
+      "--agent",
+      "workbuddy",
+      "--skip-credentials",
+      "--json",
+    ],
+    {
+      cwd: homeDir,
+      encoding: "utf8",
+      timeout: 25_000,
+      windowsHide: true,
+      env: {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        TEMP: homeDir,
+        TMP: homeDir,
+        SystemRoot: process.env.SystemRoot,
+      },
+    },
+  );
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stderr).not.toContain("UNEXPECTED_FETCH");
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    status: "installed",
+    plan: { configSource: "bundle" },
+    verification: { assets: "passed", offline: "passed", live: "skipped" },
+  });
+  expect(existsSync(entry)).toBe(true);
+  expect(
+    JSON.parse(readFileSync(join(homeDir, ".workbuddy", "mcp.json"), "utf8")),
+  ).toMatchObject({
+    mcpServers: {
+      "better-zentao": {
+        command: process.execPath,
+        args: [entry, "mcp"],
+        env: {
+          BZT_CONFIG: join(bundle, "config", "team.json"),
+          BZT_SETUP_TARGET: baseUrl + "/",
+        },
+      },
+    },
+  });
+}, 60_000);
