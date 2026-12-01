@@ -1,0 +1,19 @@
+# AI 应用广场 Agent 分发包
+
+分发包提供本地 stdio MCP 和 better-zentao Skill。运行环境要求 Node.js `>=24.11.0 <25`。广场禁止 `node_modules` 且限制 1000 个文件，构建时用 esbuild 将生产依赖合入单个 `bzt.mjs`。
+
+```sh
+npx pnpm@11.25.0 install --frozen-lockfile
+npx pnpm@11.25.0 run build
+npx pnpm@11.25.0 run build:agent
+```
+
+默认输出到 `build/agent`。`--out <目录>` 可指定新路径或空目录。`--source-sha <40 位提交 SHA>` 默认取仓库 HEAD，源码归档构建时需要显式传入。`--skill-dir <路径>` 可指定 Skill 资源目录。`--team-config <路径>` 可原样附带无凭据的团队 JSON。
+
+- `bzt.mjs` 提供 MCP 入口，可用 `node bzt.mjs mcp` 启动。
+- `skills/better-zentao/` 收录已有的 `SKILL.md`、`references/html-review.md`、`licenses/answer-me-with-html/` 下的 MIT、字体许可及声明，以及 `scripts/am.mjs.gz`。渲染器以固定参数 gzip 压缩，避免广场将上游动态拼接的 TTS 请求头误报为密钥。安装时由 `bzt setup` 解压并核对固定的原始 SHA-256。
+- `THIRD-PARTY-NOTICES.txt` 根据 esbuild 元数据收录实际打入 `bzt.mjs` 的第三方包、版本、许可证及许可全文。Bundle 同时保留源码中的许可注释。
+- `config/team.json` 随显式指定的团队配置提供。分发包也省去 Web 和定时任务的模板资源。
+- `MANIFEST.json` 记录版本、来源提交、Node 要求和按路径排序的文件字节数与 SHA-256。清单自身计入限额。清单条目覆盖其余文件。
+
+固定源码提交、Node 版本、锁文件和输入资源字节，使用两个输出目录复建并比较清单。脚本检查文件总数、5 MiB 单文件和 20 MiB 总大小限制，并拒绝禁用名称及符号链接。

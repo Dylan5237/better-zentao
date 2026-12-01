@@ -1,0 +1,214 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import packageJson from "../../package.json" with { type: "json" };
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+const script = join(repo, "scripts/build-agent-bundle.ts");
+const sourceSha = "9d1c9b624207a415aa5f6eb9871ade0a1ebb24e2";
+const rendererSha =
+  "18b4e7d794bc0d890608ba4bd88421c01d3783415559ac31d5181565d556b0c6";
+const renderer = "scripts/am.mjs";
+const skillPath = "skills/better-zentao";
+const skillFiles = [
+  "SKILL.md",
+  "references/html-review.md",
+  "licenses/answer-me-with-html/LICENSE",
+  "licenses/answer-me-with-html/OFL-Bangers.txt",
+  "licenses/answer-me-with-html/NOTICE.md",
+];
+const teamConfig = '{ "version": 1 }\r\n';
+const blockNetwork =
+  "data:text/javascript," +
+  encodeURIComponent(String.raw`globalThis.fetch = () => {
+    process.stderr.write("UNEXPECTED_FETCH\n");
+    throw new Error("离线测试禁止发送请求。");
+  };`);
+let fixture: string;
+let skillDir: string;
+let out: string;
+
+beforeEach(() => {
+  fixture = mkdtempSync(join(realpathSync(tmpdir()), "bzt-agent-test-"));
+  skillDir = join(fixture, "skill");
+  out = join(fixture, "agent");
+  for (const path of skillFiles) {
+    mkdirSync(dirname(join(skillDir, path)), { recursive: true });
+    writeFileSync(join(skillDir, path), "测试资源 " + path + "\n");
+  }
+});
+
+afterEach(() => {
+  rmSync(fixture, { recursive: true, force: true });
+});
+
+function sha256(content: Buffer) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function runBundle(...args: string[]) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: fixture,
+    encoding: "utf8",
+    timeout: 10_000,
+    windowsHide: true,
+  });
+  expect(result.error).toBeUndefined();
+  return result;
+}
+
+function expectSuccess(result: ReturnType<typeof runBundle>) {
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toBe("");
+}
+
+it("打包已知资源并生成与实物逐项一致的清单及第三方许可", () => {
+  const original = join(repo, skillPath, renderer);
+  const hasOriginal = existsSync(original);
+  const rendererContent = hasOriginal
+    ? readFileSync(original)
+    : Buffer.from('export const title = "测试渲染器";\n');
+  const team = join(fixture, "team.json");
+  mkdirSync(join(skillDir, "scripts"));
+  writeFileSync(join(skillDir, renderer), rendererContent);
+  writeFileSync(join(skillDir, "scripts/dev-only.txt"), "仅开发使用");
+  writeFileSync(team, teamConfig);
+  expectSuccess(
+    runBundle(
+      "--out",
+      out,
+      "--skill-dir",
+      skillDir,
+      "--source-sha",
+      sourceSha,
+      "--team-config",
+      team,
+    ),
+  );
+  const paths = readdirSync(out, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) =>
+      relative(out, join(entry.parentPath, entry.name)).replaceAll("\\", "/"),
+    )
+    .sort();
+  expect(paths).toEqual(
+    [
+      "MANIFEST.json",
+      "THIRD-PARTY-NOTICES.txt",
+      "bzt.mjs",
+      "config/team.json",
+      ...skillFiles.map((path) => skillPath + "/" + path),
+      skillPath + "/" + renderer + ".gz",
+    ].sort(),
+  );
+  expect(readFileSync(join(out, "config/team.json"), "utf8")).toBe(teamConfig);
+  const rendererBytes = gunzipSync(
+    readFileSync(join(out, skillPath, renderer + ".gz")),
+  );
+  expect(sha256(rendererBytes)).toBe(
+    hasOriginal ? rendererSha : sha256(rendererContent),
+  );
+  const manifest: unknown = JSON.parse(
+    readFileSync(join(out, "MANIFEST.json"), "utf8"),
+  );
+  expect(manifest).toEqual({
+    version: packageJson.version,
+    sourceSha,
+    node: packageJson.engines.node,
+    files: paths
+      .filter((path) => path !== "MANIFEST.json")
+      .map((path) => {
+        const content = readFileSync(join(out, path));
+        return { path, bytes: content.length, sha256: sha256(content) };
+      }),
+  });
+  const notices = readFileSync(join(out, "THIRD-PARTY-NOTICES.txt"), "utf8");
+  expect(notices).toMatch(/@modelcontextprotocol\/sdk@\d.*MIT/u);
+  expect(notices).toMatch(/zod@\d.*MIT/u);
+  expect(notices).toContain("Permission is hereby granted");
+  expect(notices).not.toContain("esbuild@");
+});
+
+it("重复打包得到相同清单和 bundle 哈希，默认来源为仓库 HEAD", () => {
+  const other = join(fixture, "other");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: repo,
+    encoding: "utf8",
+  }).trim();
+  expectSuccess(runBundle("--out", out));
+  expectSuccess(runBundle("--out", other, "--source-sha", head));
+  const manifest = readFileSync(join(out, "MANIFEST.json"));
+  expect(manifest.toString()).toContain(head);
+  expect(manifest).toEqual(readFileSync(join(other, "MANIFEST.json")));
+  expect(sha256(readFileSync(join(out, "bzt.mjs")))).toBe(
+    sha256(readFileSync(join(other, "bzt.mjs"))),
+  );
+  expect(existsSync(join(out, "config"))).toBe(false);
+});
+
+it("单文件通过 stdio initialize 和 tools/list 握手，全程禁用网络", async () => {
+  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["--import", blockNetwork, join(out, "bzt.mjs"), "mcp"],
+    cwd: out,
+    env: {
+      HOME: fixture,
+      USERPROFILE: fixture,
+      BZT_HOME: join(fixture, "state"),
+      ZENTAO_BASE_URL: "http://127.0.0.1:9",
+      ZENTAO_ACCOUNT: "placeholder",
+      ZENTAO_PASSWORD: "placeholder",
+    },
+    stderr: "pipe",
+  });
+  let stderr = "";
+  transport.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  const client = new Client({ name: "bzt-agent-test", version: "1.0.0" });
+  try {
+    await client.connect(transport, { timeout: 5000 });
+    expect(client.getServerVersion()?.name).toBe("better-zentao");
+    const { tools } = await client.listTools({}, { timeout: 5000 });
+    expect(tools).toHaveLength(19);
+  } finally {
+    await client.close();
+  }
+  expect(stderr).not.toContain("UNEXPECTED_FETCH");
+});
+
+it("单文件超出 5 MiB 时失败且不会留下分发目录", () => {
+  writeFileSync(join(skillDir, "SKILL.md"), Buffer.alloc(5 * 1024 ** 2 + 1));
+  const result = runBundle("--out", out, "--skill-dir", skillDir);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("5 MiB");
+  expect(existsSync(out)).toBe(false);
+});
+
+it("拒绝经由符号链接读取可选 Skill 资源", () => {
+  const linked = join(fixture, "linked");
+  mkdirSync(linked);
+  symlinkSync(linked, join(skillDir, "scripts"), "junction");
+  const result = runBundle("--out", out, "--skill-dir", skillDir);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("符号链接");
+  expect(existsSync(out)).toBe(false);
+});

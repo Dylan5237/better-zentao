@@ -123,6 +123,8 @@ corepack pnpm typecheck
 corepack pnpm test
 ```
 
+构建 AI 应用广场的单文件 Agent 分发包，见 [Agent 分发指南](docs/agent-distribution.md)。
+
 默认测试使用脱敏夹具和 fake-zentao，不执行真实禅道写入。真实环境只读冒烟及受控能力探查遵循 [测试与验收](docs/09-测试与验收.md) 和 [编码守则](AGENTS.md)，不能以真实环境替代离线测试。
 
 ## 文档索引

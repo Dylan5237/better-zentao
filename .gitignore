@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 dist/
+/build/agent/
 coverage/
 
 # Secrets & local overrides (NEVER commit)
