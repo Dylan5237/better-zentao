@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { protectFixture } from "../helpers/setup-private-file.ts";
+import { checkInstallTargetPaths } from "../../src/services/credential-file-access.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -81,6 +82,46 @@ it("SETUP-04 拒绝共享凭据和经联接目录到达的凭据", async () => {
     readEnvFile(join(link, "credentials.env")),
   ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
+
+it("CI-REG 主目录本身是联接时仍可读取凭据并安装", async () => {
+  // A relocated profile or a redirected temp directory puts a link at or above the home directory.
+  const realHome = join(homeDir, "real-home");
+  const linkedHome = join(homeDir, "home-link");
+  const outside = join(homeDir, "outside");
+  await mkdir(join(realHome, ".better-zentao"), { recursive: true });
+  await mkdir(join(realHome, ".codex"), { recursive: true });
+  await mkdir(outside);
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  await symlink(realHome, linkedHome, kind);
+  const file = join(linkedHome, ".better-zentao", "credentials.env");
+  await writeFile(file, "ZENTAO_ACCOUNT=tester");
+  protectFixture(file);
+  const previous = {
+    USERPROFILE: process.env.USERPROFILE,
+    HOME: process.env.HOME,
+  };
+  process.env.USERPROFILE = linkedHome;
+  process.env.HOME = linkedHome;
+  try {
+    expect(await readEnvFile(file)).toEqual({ ZENTAO_ACCOUNT: "tester" });
+    await expect(
+      checkInstallTargetPaths([
+        join(linkedHome, ".workbuddy", "skills", "better-zentao", "SKILL.md"),
+      ]),
+    ).resolves.toBeUndefined();
+    await symlink(outside, join(realHome, ".codex", "skills"), kind);
+    await expect(
+      checkInstallTargetPaths([
+        join(linkedHome, ".codex", "skills", "better-zentao", "SKILL.md"),
+      ]),
+    ).rejects.toMatchObject({ code: "TARGET_PATH_LINKED" });
+  } finally {
+    for (const key of ["USERPROFILE", "HOME"] as const) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+}, 60_000);
 
 it.skipIf(process.platform !== "win32").each(["W", "DE"])(
   "FX1-F5 rejects a protected Windows credential file granting Everyone (%s)",
