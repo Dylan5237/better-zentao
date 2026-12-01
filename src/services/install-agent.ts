@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   copyFile,
+  cp,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
   rename,
@@ -9,7 +11,14 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { assertNoConfigCredentials } from "../core/config.ts";
@@ -284,9 +293,10 @@ interface SkillUpdate {
 
 class InstallInterruptedError extends Error {
   readonly code = "INSTALL_INTERRUPTED";
-  constructor() {
+  constructor(message?: string) {
     super(
-      "安装正在运行或无法自动恢复。请确认没有其他安装进程，再检查宿主 skills 目录下 .bzt-install-lock 的恢复记录和暂存备份。",
+      message ??
+        "安装正在运行或无法自动恢复。请确认没有其他安装进程，再检查宿主 skills 目录下 .bzt-install-lock 的恢复记录和暂存备份。",
     );
   }
 }
@@ -332,17 +342,19 @@ function installTargets(
 
 type InstallTargets = ReturnType<typeof installTargets>;
 const ownerPattern = /^owner-([1-9]\d*)-[a-f0-9-]{36}$/u;
+const digest = z.string().regex(/^[a-f0-9]{64}$/u);
+const journalTarget = z.strictObject({
+  path: z.string(),
+  existed: z.boolean(),
+  beforeDigest: digest.nullable().optional(),
+  afterDigest: digest.optional(),
+});
 const journalSchema = z.strictObject({
   id: z.uuid(),
-  targets: z
-    .array(z.strictObject({ path: z.string(), existed: z.boolean() }))
-    .min(1)
-    .max(3),
+  targets: z.array(journalTarget).min(1).max(3),
 });
 
-type StagedTarget = {
-  path: string;
-  existed: boolean;
+type StagedTarget = z.infer<typeof journalTarget> & {
   stage: string;
   pending: string;
   previous: string;
@@ -365,13 +377,15 @@ function stagedTargets(journal: z.infer<typeof journalSchema>): StagedTarget[] {
 type InterruptedInstall = {
   owner: string;
   staged: StagedTarget[];
-  needsRollback: boolean;
+  skill: string;
+  rollback?: RollbackTarget[];
 };
 
 async function inspectTargets(
   targets: InstallTargets,
   env: ConfigEnv,
   ownerProcess?: InstallProcess,
+  archiveConflicts = false,
 ): Promise<InterruptedInstall | undefined> {
   const { skill, config, guide, lock } = targets;
   const allowed = [skill, config, ...(guide ? [guide] : [])];
@@ -412,39 +426,42 @@ async function inspectTargets(
       staged.flatMap(({ pending, previous }) => [pending, previous]),
       windowsRoot,
     );
-    return {
-      owner,
-      staged,
-      needsRollback:
-        !(await statIfPresent(complete, false)) &&
-        !!(await statIfPresent(ready, false)),
-    };
+    const interrupted: InterruptedInstall = { owner, staged, skill };
+    if (
+      !(await statIfPresent(complete, false)) &&
+      (await statIfPresent(ready, false))
+    ) {
+      interrupted.rollback = await planRollback(staged, skill);
+      if (!interrupted.rollback)
+        throw await preserveConflict(lock, staged, archiveConflicts);
+    }
+    return interrupted;
   } catch (error) {
-    if (error instanceof InstallTargetPathError) throw error;
+    if (
+      error instanceof InstallTargetPathError ||
+      error instanceof InstallInterruptedError
+    )
+      throw error;
     throw new InstallInterruptedError();
   }
 }
 
-async function originalPath(path: string, interrupted?: InterruptedInstall) {
-  const target =
-    interrupted?.needsRollback &&
-    interrupted.staged.find((item) => item.path === path);
-  if (!target) return path;
-  if (!target.existed) return undefined;
-  if (await statIfPresent(target.previous, false)) return target.previous;
-  if (
-    (await statIfPresent(target.pending, false)) &&
-    (await statIfPresent(path, false))
-  )
-    return path;
-  throw new InstallInterruptedError();
+function originalPath(path: string, interrupted?: InterruptedInstall) {
+  const rollback = interrupted?.rollback?.find(
+    (item) => item.target.path === path,
+  );
+  return rollback
+    ? rollback.target.existed
+      ? rollback.target.previous
+      : undefined
+    : path;
 }
 
 async function readOriginalFile(
   path: string,
   interrupted?: InterruptedInstall,
 ) {
-  const original = await originalPath(path, interrupted);
+  const original = originalPath(path, interrupted);
   return original === undefined ? undefined : readExisting(original);
 }
 
@@ -454,30 +471,170 @@ export async function readInstalledSetupRegistration(
   env: ConfigEnv,
   ownerProcess?: InstallProcess,
   cwd?: string,
+  project?: string,
+  archiveConflicts = false,
 ) {
-  const targets = installTargets(home, agent);
-  const interrupted = await inspectTargets(targets, env, ownerProcess);
+  const targets = installTargets(home, agent, project);
+  const interrupted = await inspectTargets(
+    targets,
+    env,
+    ownerProcess,
+    archiveConflicts,
+  );
   const content = await readOriginalFile(targets.config, interrupted);
-  return parseSetupRegistration(content, targets.config, agent, home, cwd);
+  return parseSetupRegistration(
+    content,
+    targets.config,
+    agent,
+    home,
+    project ?? (agent === "codex" ? cwd : undefined),
+  );
 }
 
-async function restoreTargets(staged: StagedTarget[]) {
-  for (const { path, pending, previous, existed } of [...staged].reverse()) {
-    const hasPending = !!(await statIfPresent(pending, false));
-    const hasPrevious = !!(await statIfPresent(previous, false));
-    const hasCurrent = !!(await statIfPresent(path, false));
-    if (existed) {
-      if (!hasPending && (!hasCurrent || !hasPrevious))
-        throw new InstallInterruptedError();
-      if (!hasCurrent && !hasPrevious) throw new InstallInterruptedError();
-      if (!hasPending) await rename(path, pending);
-      if (hasPrevious && (!hasPending || !hasCurrent))
-        await rename(previous, path);
-    } else {
-      if (hasPrevious || hasCurrent === hasPending)
-        throw new InstallInterruptedError();
-      if (hasCurrent) await rename(path, pending);
+export async function hasClaudeProjectRegistration(
+  home: string,
+  cwd: string,
+  env: ConfigEnv,
+) {
+  const { config } = installTargets(home, "claude", cwd);
+  try {
+    await checkInstallTargetPaths([config], env.SystemRoot ?? env.SYSTEMROOT);
+    return (
+      parseSetupRegistration(
+        await readExisting(config),
+        config,
+        "claude",
+        home,
+        cwd,
+      ).registered === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hash(bytes: Buffer | string) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hashSkill(tree: SkillTree | undefined) {
+  if (!tree) return null;
+  return hash(
+    JSON.stringify(
+      [...tree.keys()].sort().map((name) => {
+        const bytes = tree.get(name);
+        return [name, bytes ? hash(bytes) : null];
+      }),
+    ),
+  );
+}
+
+async function targetDigest(path: string, directory: boolean) {
+  const info = await statIfPresent(path, false);
+  if (!info) return null;
+  if (directory && info.isDirectory()) return hashSkill(await readSkill(path));
+  if (!directory && info.isFile()) return hash(await readFile(path));
+  return undefined;
+}
+
+type RollbackTarget = {
+  target: StagedTarget;
+  directory: boolean;
+  hasCurrent: boolean;
+};
+
+async function planRollback(staged: StagedTarget[], skill: string) {
+  const rollback: RollbackTarget[] = [];
+  // Check every live destination before restoring any of them.
+  try {
+    for (const target of staged) {
+      const { path, pending, previous, existed, beforeDigest, afterDigest } =
+        target;
+      if (
+        beforeDigest === undefined ||
+        !afterDigest ||
+        existed !== (beforeDigest !== null)
+      )
+        return undefined;
+      const directory = path === skill;
+      const current = await targetDigest(path, directory);
+      if (current === beforeDigest) continue;
+      if (current !== afterDigest) {
+        // A directory rename can be interrupted between moving the original aside and publishing.
+        if (!(
+          directory &&
+          current === null &&
+          (await targetDigest(pending, true)) === afterDigest
+        ))
+          return undefined;
+      }
+      if (existed && (await targetDigest(previous, directory)) !== beforeDigest)
+        return undefined;
+      rollback.push({ target, directory, hasCurrent: current !== null });
     }
+    return rollback;
+  } catch {
+    return undefined;
+  }
+}
+
+async function preserveConflict(
+  lock: string,
+  staged: StagedTarget[],
+  archive: boolean,
+) {
+  const message =
+    "安装恢复发现目标已变更或无法核对，已停止。请根据恢复记录比对当前文件与暂存内容，保留手工修改，移出已核对的锁和暂存目录后再重跑。";
+  if (!archive) return new InstallInterruptedError(message);
+  let backup: string | undefined;
+  try {
+    const transactionTime = Math.trunc((await stat(lock)).mtimeMs);
+    backup = await mkdtemp(
+      join(dirname(lock), ".bzt-install-backup-" + transactionTime + "-"),
+    );
+    const locations = [];
+    await cp(lock, join(backup, basename(lock)), {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
+    for (const [index, { path, stage }] of staged.entries()) {
+      const directory = "target-" + index;
+      await mkdir(join(backup, directory));
+      const sources = [];
+      for (const source of [path, stage]) {
+        const present = !!(await statIfPresent(source, false));
+        if (present)
+          await cp(source, join(backup, directory, basename(source)), {
+            recursive: true,
+            verbatimSymlinks: true,
+          });
+        sources.push({ path: source, present });
+      }
+      locations.push({ directory, sources });
+    }
+    await writeFile(
+      join(backup, "locations.json"),
+      JSON.stringify(locations, null, 2),
+      { flag: "wx", mode: 0o600 },
+    );
+  } catch {
+    return new InstallInterruptedError(
+      message +
+        " 自动备份未完成，请先手工保全现场。" +
+        (backup ? " 部分备份位于 " + backup : ""),
+    );
+  }
+  return new InstallInterruptedError(message + " 现场备份位于 " + backup);
+}
+
+async function restoreTargets(rollback: RollbackTarget[]) {
+  for (const {
+    target: { path, pending, previous, existed },
+    directory,
+    hasCurrent,
+  } of [...rollback].reverse()) {
+    if (hasCurrent && (directory || !existed)) await rename(path, pending);
+    if (existed) await rename(previous, path);
   }
 }
 
@@ -503,12 +660,19 @@ async function recover(
       join(lock, interrupted.owner),
       join(lock, ownerName(ownerProcess)),
     );
-    if (interrupted.needsRollback) {
-      await restoreTargets(interrupted.staged);
+    if (interrupted.rollback) {
+      const rollback = await planRollback(
+        interrupted.staged,
+        interrupted.skill,
+      );
+      if (!rollback)
+        throw await preserveConflict(lock, interrupted.staged, true);
+      await restoreTargets(rollback);
       await writeFile(join(lock, "complete"), "", { flag: "wx", mode: 0o600 });
     }
     await finishTransaction(lock, interrupted.staged);
-  } catch {
+  } catch (error) {
+    if (error instanceof InstallInterruptedError) throw error;
     throw new InstallInterruptedError();
   }
 }
@@ -534,9 +698,24 @@ async function publish(
 
   const journal = {
     id: randomUUID(),
-    targets: [...(skill.changed ? [skill] : []), ...changedFiles].map(
-      ({ path, before }) => ({ path, existed: before !== undefined }),
-    ),
+    targets: [
+      ...(skill.changed
+        ? [
+            {
+              path: skill.path,
+              existed: skill.before !== undefined,
+              beforeDigest: hashSkill(skill.before),
+              afterDigest: hashSkill(skill.after) ?? undefined,
+            },
+          ]
+        : []),
+      ...changedFiles.map(({ path, before, after }) => ({
+        path,
+        existed: before !== undefined,
+        beforeDigest: before === undefined ? null : hash(before),
+        afterDigest: hash(after),
+      })),
+    ],
   };
   const staged = stagedTargets(journal);
   let ready = false;
@@ -590,14 +769,17 @@ async function publish(
   } catch (error) {
     try {
       if (ready) {
-        await restoreTargets(staged);
+        const rollback = await planRollback(staged, skill.path);
+        if (!rollback) throw await preserveConflict(lock, staged, true);
+        await restoreTargets(rollback);
         await writeFile(join(lock, "complete"), "", {
           flag: "wx",
           mode: 0o600,
         });
       }
       await finishTransaction(lock, staged);
-    } catch {
+    } catch (rollbackError) {
+      if (rollbackError instanceof InstallInterruptedError) throw rollbackError;
       throw new InstallInterruptedError();
     }
     throw error;
@@ -611,9 +793,29 @@ async function publish(
   }
 }
 
-const skillSource = fileURLToPath(
-  new URL("../../skills/better-zentao/", import.meta.url),
-);
+export async function resolveSkillSource(
+  entry = fileURLToPath(import.meta.url),
+  explicit?: string,
+): Promise<string | undefined> {
+  const entryDir = dirname(entry);
+  const paths =
+    explicit !== undefined
+      ? explicit.trim()
+        ? [resolve(explicit)]
+        : []
+      : [
+          ...(entrySuffix.test(entry)
+            ? [resolve(entryDir, "../../../skills/better-zentao")]
+            : /[/\\]services[/\\]install-agent\.[jt]s$/iu.test(entry)
+              ? [resolve(entryDir, "../../skills/better-zentao")]
+              : []),
+          join(entryDir, "skills", "better-zentao"),
+        ];
+  for (const path of paths) {
+    if ((await statIfPresent(join(path, "SKILL.md")))?.isFile()) return path;
+  }
+  return undefined;
+}
 
 type InstallStatus = "installed" | "upgraded" | "unchanged";
 type FileAction = { path: string; action: "create" | "update" | "unchanged" };
@@ -751,12 +953,19 @@ export async function installAgent(
       guide: guideFile,
       lock,
     } = targets;
-    const interrupted = await inspectTargets(targets, env, ownerProcess);
-    const priorSkillPath = await originalPath(skillDir, interrupted);
+    const interrupted = await inspectTargets(
+      targets,
+      env,
+      ownerProcess,
+      !dryRun,
+    );
+    const source = await resolveSkillSource(undefined, inputSkillDir);
+    if (source === undefined) throw new Error("安装包缺少 Skill。");
+    const priorSkillPath = originalPath(skillDir, interrupted);
     const [before, oldSkill, skill, guide] = await Promise.all([
       readOriginalFile(configFile, interrupted),
       priorSkillPath === undefined ? undefined : readSkill(priorSkillPath),
-      readSkill(inputSkillDir ?? skillSource),
+      readSkill(source),
       guideFile && readOriginalFile(guideFile, interrupted),
     ]);
     if (setupTarget !== undefined) {

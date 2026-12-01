@@ -1,4 +1,6 @@
 export const supportedNode = /^24\.(?:1[1-9]|[2-9]\d|[1-9]\d{2,})\.\d+$/u;
+export const setupFailureHelp =
+  "如仍无法完成，请把这段输出发给 better-zentao 维护者或公司 IT";
 
 export const nodeUnsupported = {
   ok: false,

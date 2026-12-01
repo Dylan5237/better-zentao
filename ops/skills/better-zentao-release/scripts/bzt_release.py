@@ -96,9 +96,6 @@ def load_target(target_path: str | None) -> dict:
     data.setdefault("plinkPath", r"C:\Program Files (x86)\PuTTY\plink.exe")
     data.setdefault("pscpPath", r"C:\Program Files (x86)\PuTTY\pscp.exe")
     data.setdefault("sshKeyPath", "")
-    data.setdefault("allowPasswordArg", False)
-    if not isinstance(data["allowPasswordArg"], bool):
-        die("allowPasswordArg must be a JSON boolean")
     data["httpsUrl"] = str(data["httpsUrl"]).rstrip("/")
     if not data["httpsUrl"].startswith("https://"):
         die(f"httpsUrl must start with https://: {data['httpsUrl']}")
@@ -126,7 +123,6 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
         "plinkPath": target["plinkPath"],
         "pscpPath": target["pscpPath"],
         "sshKeyPath": target.get("sshKeyPath", ""),
-        "allowPasswordArg": target.get("allowPasswordArg", False),
         "requiredKey": target["requiredKey"],
         "file": str(file_path),
         "remoteDir": remote_dir or incoming,
@@ -148,7 +144,7 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
             r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
             output = [r.stdout]
             for line in r.stderr.splitlines(keepends=True):
-                if line.rstrip("\r\n") in ("BZT_REMOTE_AUTH=key", "BZT_REMOTE_AUTH=pwfile", "BZT_REMOTE_AUTH=pw-arg"):
+                if line.rstrip("\r\n") in ("BZT_REMOTE_AUTH=key", "BZT_REMOTE_AUTH=pwfile"):
                     sys.stderr.write(line)
                 else:
                     output.append(line)

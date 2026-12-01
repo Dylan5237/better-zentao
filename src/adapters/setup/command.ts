@@ -10,9 +10,16 @@ import {
   type SetupPlan,
 } from "../../services/setup.ts";
 import { runSetupCredentialInit } from "./credential-init.ts";
+import { setupFailureHelp } from "./node-version.ts";
 
 const exec = promisify(execFile);
 type ConfigEnv = SetupOptions["env"];
+const statusLabel = {
+  installed: "已安装",
+  upgraded: "已升级",
+  unchanged: "无变化",
+  planned: "计划中",
+};
 
 interface SetupRuntime {
   readonly stdout: (text: string) => void;
@@ -108,6 +115,7 @@ export async function runSetupCommand(
       options: {
         agent: { type: "string" },
         config: { type: "string" },
+        project: { type: "string" },
         entry: { type: "string" },
         "skill-dir": { type: "string" },
         home: { type: "string" },
@@ -133,7 +141,7 @@ export async function runSetupCommand(
       runtime.stdout(
         JSON.stringify({ ok: false, code: "INVALID_INPUT", message }) + "\n",
       );
-    else runtime.stderr(message + "\n");
+    else runtime.stderr(message + "\n" + setupFailureHelp + "\n");
     return 2;
   }
   const env =
@@ -144,6 +152,7 @@ export async function runSetupCommand(
     {
       agent: values.agent,
       config: values.config,
+      project: values.project,
       entry: values.entry ?? runtime.entryPath,
       skillDir: values["skill-dir"],
       homeDir:
@@ -188,20 +197,37 @@ export async function runSetupCommand(
   );
   if (values.json) {
     runtime.stdout(JSON.stringify(result) + "\n");
-  } else if (!result.ok) {
-    if (result.status) runtime.stderr("本机安装状态 " + result.status + "。\n");
-    runtime.stderr(result.code + " " + result.message + "\n");
-  } else {
-    if (result.dryRun) runtime.stdout(describe(result.plan));
-    else
-      runtime.stdout(
-        "本机安装状态 " +
-          result.status +
-          "。资源与离线自检通过。禅道只读检查" +
-          (result.verification.live === "passed" ? "通过" : "已跳过") +
-          "。\n",
-      );
-    runtime.stdout(result.next + "\n");
+    return result.ok ? 0 : result.exitCode;
   }
-  return result.ok ? 0 : result.exitCode;
+  for (const { code, message, path } of result.warnings ?? [])
+    runtime.stderr(
+      "警告 " + code + (path ? " " + path : "") + "\n" + message + "\n",
+    );
+  if (!result.ok) {
+    if (result.status)
+      runtime.stderr("本机安装状态 " + statusLabel[result.status] + "。\n");
+    runtime.stderr(
+      result.code + " " + result.message + "\n" + setupFailureHelp + "\n",
+    );
+    return result.exitCode;
+  }
+  if (result.dryRun) {
+    runtime.stdout(
+      "本机安装状态 " +
+        statusLabel[result.status] +
+        "。\n" +
+        describe(result.plan),
+    );
+    return 0;
+  }
+  runtime.stdout(
+    "本机安装状态 " +
+      statusLabel[result.status] +
+      "。资源与离线自检通过。禅道只读检查" +
+      (result.verification.live === "passed" ? "通过" : "已跳过") +
+      "。\n" +
+      result.next +
+      "\n",
+  );
+  return 0;
 }

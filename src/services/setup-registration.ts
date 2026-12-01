@@ -4,6 +4,7 @@ import { readCodexSetupRegistration } from "./install-agent-toml.ts";
 
 export type SetupAgentName = "codex" | "claude" | "gemini" | "workbuddy";
 export interface SetupRegistration {
+  registered?: boolean;
   args?: string[];
   config?: string;
   cwd?: string;
@@ -99,10 +100,15 @@ export function parseSetupRegistration(
   const entry = jsonRegistration.parse(JSON.parse(text)).mcpServers?.[
     "better-zentao"
   ];
+  const cwd =
+    agent === "claude" && runtimeCwd
+      ? resolve(runtimeCwd, entry?.cwd ?? ".")
+      : entry?.cwd;
   return {
+    registered: entry !== undefined,
     args: entry?.args,
-    cwd: entry?.cwd,
-    cwdIsStable: isAbsolute(entry?.cwd ?? ""),
+    cwd,
+    cwdIsStable: isAbsolute(cwd ?? ""),
     config: entry?.env?.BZT_CONFIG,
     setupTarget: entry?.env?.BZT_SETUP_TARGET,
     registeredBaseUrl: entry?.env?.ZENTAO_BASE_URL,

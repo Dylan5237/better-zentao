@@ -77,17 +77,17 @@ function page(baseUrl: string, accountHint = ""): string {
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>初始化禅道凭据</title>
+<title>登录 better-zentao</title>
 <style>
   body { font: 16px system-ui, sans-serif; max-width: 32rem; margin: 8vh auto; padding: 0 1rem; }
   label, input { display: block; width: 100%; box-sizing: border-box; }
   label { margin: 1rem 0; } input, button { font: inherit; padding: .5rem; }
 </style>
-<h1>初始化禅道凭据</h1>
-<p>仅保存在本机你的用户目录，供 WorkBuddy 等 Agent 的 MCP 使用。</p>
+<h1>登录 better-zentao</h1>
+<p>better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里</p>
 <form autocomplete="off">
   <label>禅道实例<input value="${escapeAttribute(baseUrl)}" readonly></label>
-  <label>账号<input id="account" value="${escapeAttribute(accountHint)}" autocomplete="off" required maxlength="256"></label>
+  <label>禅道登录名（不是姓名）<input id="account" value="${escapeAttribute(accountHint)}" autocomplete="off" required maxlength="256"></label>
   <label>密码<input id="password" type="password" autocomplete="off" required maxlength="4096"></label>
   <button id="save" type="submit">验证并保存</button>
 </form>
@@ -117,7 +117,7 @@ function page(baseUrl: string, accountHint = ""): string {
         body,
       });
       if (response.ok) {
-        status.textContent = "凭据已保存，可以关闭此页面。";
+        status.textContent = "已保存，可以关闭此页，回到 WorkBuddy 继续";
         return;
       }
       status.textContent = "无法验证或保存凭据，请检查后重试。";

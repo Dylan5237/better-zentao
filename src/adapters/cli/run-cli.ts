@@ -43,9 +43,9 @@ const help = `用法
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
   bzt install-agent <codex|claude|gemini|workbuddy> [--config 路径] [--project 目录] [--dry-run] [--json]
       也接受 --agent <宿主>，--project 仅用于 Claude Code
-      [--entry 绝对路径 [--node 绝对路径] [--credentials 绝对路径]]
+      [--entry 绝对路径 [--node 绝对路径] [--credentials 绝对路径]] [--skill-dir 绝对路径]
   bzt setup [--agent workbuddy|codex|claude|gemini] [--config 路径] [--entry 绝对路径]
-      [--skill-dir 目录] [--home 目录] [--credentials 绝对路径] [--skip-credentials] [--dry-run] [--json]
+      [--project 目录] [--skill-dir 目录] [--home 目录] [--credentials 绝对路径] [--skip-credentials] [--dry-run] [--json]
   bzt config-ui [--config 路径] [--out HTML路径]    生成配置编辑页
   bzt web [--config 团队配置路径] [--port 端口]    启动单人本地门户
   bzt serve --server-config 路径    启动集中部署多用户服务
@@ -105,6 +105,7 @@ export async function runCli(
         project: { type: "string" },
         entry: { type: "string" },
         node: { type: "string" },
+        "skill-dir": { type: "string" },
         credentials: { type: "string" },
         json: { type: "boolean" },
         "dry-run": { type: "boolean" },
@@ -143,6 +144,7 @@ export async function runCli(
         values.project !== undefined ||
         values.entry !== undefined ||
         values.node !== undefined ||
+        values["skill-dir"] !== undefined ||
         values.credentials !== undefined ||
         values.json !== undefined ||
         values["dry-run"] !== undefined)) ||
@@ -208,6 +210,7 @@ export async function runCli(
       node: values.node,
       defaultNode: runtime.nodePath,
       envFilePath: values.credentials,
+      skillDir: values["skill-dir"],
       dryRun: values["dry-run"],
       homeDir: runtime.homeDir,
       ownerProcess: runtime.ownerProcess,

@@ -301,6 +301,53 @@ it("FX1-F9 plain bundle runs offline doctor", () => {
   expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, missingEnv: [] });
 });
 
+it("FX2-G4 single-file preflight precedes newer Node built-ins", () => {
+  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
+  const forbiddenSqlite =
+    "data:text/javascript," +
+    encodeURIComponent(`
+    import { registerHooks } from "node:module";
+    registerHooks({ resolve(specifier, context, next) {
+      if (["node:sqlite", "node:util", "node:zlib"].includes(specifier))
+        throw new Error("BUILTIN_LOADED_BEFORE_PREFLIGHT");
+      return next(specifier, context);
+    } });
+    Object.defineProperty(process.versions, "node", { value: "18.19.0" });
+  `);
+  for (const args of [[], ["--json"]]) {
+    const result = spawnSync(
+      process.execPath,
+      ["--import", forbiddenSqlite, join(out, "bzt.mjs"), "setup", ...args],
+      { cwd: fixture, encoding: "utf8", timeout: 40_000, windowsHide: true },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stdout + result.stderr).not.toContain(
+      "BUILTIN_LOADED_BEFORE_PREFLIGHT",
+    );
+    if (args.length)
+      expect(JSON.parse(result.stdout).code).toBe("NODE_UNSUPPORTED");
+    else expect(result.stderr).toContain("NODE_UNSUPPORTED");
+  }
+}, 60_000);
+
+it("FX2-G6 single-file install-agent previews the bundled Skill", () => {
+  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
+  const result = runPlainBundle(
+    "install-agent",
+    "workbuddy",
+    "--dry-run",
+    "--json",
+  );
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    ok: true,
+    dryRun: true,
+    skill: { files: expect.arrayContaining(["SKILL.md", renderer]) },
+  });
+  expect(existsSync(join(fixture, ".workbuddy"))).toBe(false);
+}, 60_000);
+
 it("FX1-F9 plain bundle completes stdio initialize and tools/list offline", async () => {
   expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
   const transport = new StdioClientTransport({

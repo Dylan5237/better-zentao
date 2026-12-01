@@ -74,6 +74,12 @@ export async function readEnvFile(
     );
   } catch (error) {
     if (error instanceof BztError) throw error;
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "EACCES" || error.code === "EPERM")
+    )
+      throw new BztError("PERMISSION_DENIED", "无法访问本机禅道凭据文件。");
     throw new BztError("INVALID_INPUT", "无法读取本机禅道凭据文件。");
   }
 }

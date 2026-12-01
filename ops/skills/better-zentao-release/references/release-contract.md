@@ -38,7 +38,7 @@
 3. **Default read-only**: `server.json` defaults to `"readOnly": true` and `"notify": { "enabled": false }`.
 4. **Least privilege**: `better-zentao.service` runs as unprivileged system user `better-zentao` with `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths=<appRoot>/data`.
 5. **No secrets in repo or logs**: `probe.sh` prints only an explicit non-secret allowlist of `server.json` keys. `credentials.env` is accessed solely via `linux-server-ops`'s `invoke-with-local-credentials.ps1`.
-6. **SSH authentication**: The shim uses `sshKeyPath` when a key file is present, or PuTTY 0.77 or newer with `-pwfile`. The local `allowPasswordArg` boolean defaults to `false`, which yields `SSH_NO_SAFE_AUTH` if neither method is available. Explicit `true` permits legacy PuTTY to use `-pw`, which exposes the password to local process inspection. The shim reports the method as `BZT_REMOTE_AUTH=key|pwfile|pw-arg` on stderr.
+6. **SSH authentication**. The shim uses `sshKeyPath` when a key file is present, or PuTTY 0.77 or newer with `-pwfile`. If neither method is usable, it returns `SSH_NO_SAFE_AUTH`. It reports the active method as `BZT_REMOTE_AUTH=key|pwfile` on stderr.
 7. **Upload format**: Shell scripts are staged locally as UTF-8 without BOM with LF line endings, retaining their original basenames. Release archives are transferred byte for byte.
 
 ## 4. Backup & Rollback Contract

@@ -11,7 +11,7 @@ Operate the maintainer release workflow for `better-zentao` Server 1.0 (multi-us
 
 ## Shared Linux/SSH base
 
-`linux-server-ops` is the shared generic base for SSH/SCP/plink/pscp transport, host-key pinning, local credential injection (`invoke-with-local-credentials.ps1`), and error classification. Python delegates credential handling to the wrapper and its PowerShell transport shim. Use a PuTTY private key via `sshKeyPath` or PuTTY 0.77 or newer for password authentication via `-pwfile`. The shim reports the selected method on stderr as `BZT_REMOTE_AUTH=key`, `BZT_REMOTE_AUTH=pwfile`, or `BZT_REMOTE_AUTH=pw-arg`.
+`linux-server-ops` is the shared generic base for SSH/SCP/plink/pscp transport, host-key pinning, local credential injection (`invoke-with-local-credentials.ps1`), and error classification. Python delegates credential handling to the wrapper and its PowerShell transport shim. Use a PuTTY private key via `sshKeyPath` or PuTTY 0.77 or newer for password authentication via `-pwfile`. The shim reports the selected method on stderr as `BZT_REMOTE_AUTH=key` or `BZT_REMOTE_AUTH=pwfile`.
 
 Read [references/release-contract.md](references/release-contract.md) before any bootstrap, switch, or rollback. Read [references/topology.example.md](references/topology.example.md) to prepare the local target config (`%USERPROFILE%\.config\better-zentao-release\target.json`).
 
@@ -35,7 +35,7 @@ Store real host parameters in `%USERPROFILE%\.config\better-zentao-release\targe
 
 Set `plinkPath` and `pscpPath` to your installed PuTTY executables. Both need version 0.77 or newer for `-pwfile`.
 
-`allowPasswordArg` defaults to `false`. Set it to JSON `true` only for an explicitly authorized legacy exception. With that setting, PuTTY versions without `-pwfile` can pass the password on the process command line, where it is visible to process inspection. Keep this disabled for normal operations. With no usable key and no `-pwfile` support, the default configuration stops with `SSH_NO_SAFE_AUTH`.
+The transport requires a dedicated PuTTY key via `sshKeyPath` or PuTTY 0.77 or newer with `-pwfile`. If neither method is usable, it stops with `SSH_NO_SAFE_AUTH`.
 
 ## Workflow
 

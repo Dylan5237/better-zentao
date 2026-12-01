@@ -48,24 +48,13 @@ class TestBztReleaseOffline(unittest.TestCase):
             self.assertEqual(cfg["host"], "192.0.2.10")
             self.assertEqual(cfg["backendPort"], 17330)
             self.assertEqual(cfg["httpsUrl"], "https://192.0.2.10:17443")
-            self.assertIs(cfg["allowPasswordArg"], False)
+            self.assertNotIn("allowPasswordArg", cfg)
 
-    def test_load_target_requires_explicit_boolean_password_arg_opt_in(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = self._write_target(Path(td), {"allowPasswordArg": True})
-            self.assertIs(bzt_release.load_target(str(p))["allowPasswordArg"], True)
-
-            for value in ("true", 1, None):
-                with self.subTest(value=value):
-                    p = self._write_target(Path(td), {"allowPasswordArg": value})
-                    with self.assertRaises(SystemExit):
-                        bzt_release.load_target(str(p))
-
-    def test_remote_passes_auth_opt_in_only_when_enabled_and_audits_to_stderr(self):
+    def test_remote_discards_legacy_opt_in_and_audits_to_stderr(self):
         def fake_run(cmd, **kwargs):
             params_path = Path(cmd[cmd.index("-ArgumentList") + 1])
             params = json.loads(params_path.read_text(encoding="utf-8"))
-            self.assertIs(params.get("allowPasswordArg", False), expected)
+            self.assertNotIn("allowPasswordArg", params)
             self.assertEqual(cmd[cmd.index("-InjectKey") + 1], target["requiredKey"])
             return mock.Mock(returncode=0, stdout="probe output\n", stderr="BZT_REMOTE_AUTH=pwfile\n")
 
@@ -73,7 +62,6 @@ class TestBztReleaseOffline(unittest.TestCase):
             for overrides in (None, {"allowPasswordArg": True}):
                 with self.subTest(overrides=overrides):
                     target = bzt_release.load_target(str(self._write_target(Path(td), overrides)))
-                    expected = overrides is not None
                     stderr = io.StringIO()
                     with mock.patch.object(bzt_release.subprocess, "run", side_effect=fake_run), mock.patch.object(sys, "stderr", stderr):
                         result = bzt_release.remote(target, "run", "probe.sh", capture=True)
@@ -91,10 +79,10 @@ class TestBztReleaseOffline(unittest.TestCase):
             target = bzt_release.load_target(str(self._write_target(root)))
             env = dict(os.environ, BZT_TEST_PASSWORD="synthetic", TEMP=td, TMP=td)
 
-            for reply, opt_in, expected in (
+            for reply, use_key, expected in (
                 ('unknown option "-pwfile"', False, "SSH_NO_SAFE_AUTH"),
-                ('unknown option "-pwfile"', True, "BZT_REMOTE_AUTH=pw-arg"),
-                ('option "-pwfile" requires an argument', True, "BZT_REMOTE_AUTH=pwfile"),
+                ('option "-pwfile" requires an argument', False, "BZT_REMOTE_AUTH=pwfile"),
+                ('unknown option "-pwfile"', True, "BZT_REMOTE_AUTH=key"),
             ):
                 with self.subTest(expected=expected):
                     fake_plink.write_text(
@@ -103,10 +91,13 @@ class TestBztReleaseOffline(unittest.TestCase):
                         f'  >&2 echo plink: {reply}\n'
                         '  exit /b 1\n'
                         ')\n'
+                        'if "%~3"=="-pw" exit /b 3\n'
                         'if "%~3"=="-pwfile" if not exist "%~4" exit /b 2\n'
                         'echo remote-called\n',
                         encoding="ascii",
                     )
+                    key = root / "dedicated.ppk"
+                    key.write_text("synthetic key", encoding="ascii")
                     params_path.write_text(json.dumps({
                         "action": "run",
                         "file": str(probe_script),
@@ -114,14 +105,15 @@ class TestBztReleaseOffline(unittest.TestCase):
                         "hostKeyMd5": target["hostKeyMd5"],
                         "plinkPath": str(fake_plink),
                         "requiredKey": "BZT_TEST_PASSWORD",
-                        "allowPasswordArg": opt_in,
+                        "sshKeyPath": str(key) if use_key else "",
+                        "allowPasswordArg": True,
                     }), encoding="utf-8")
                     result = subprocess.run([
                         bzt_release.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
                         "-File", str(bzt_release.SHIM), str(params_path),
                     ], env=env, capture_output=True, text=True, timeout=15)
                     self.assertIn(expected, result.stderr)
-                    if opt_in:
+                    if expected != "SSH_NO_SAFE_AUTH":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("remote-called", result.stdout)
                     else:

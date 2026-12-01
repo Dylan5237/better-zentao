@@ -1,10 +1,9 @@
 # Thin transport shim for better-zentao-release. Child of linux-server-ops invoke-with-local-credentials.ps1.
-# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, allowPasswordArg, requiredKey, file, remoteDir};
+# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, requiredKey, file, remoteDir};
 # runs plink (action=run, LF-normalized) or pscp (action=upload). Zero hardcoded hosts or secrets.
 # Auth precedence:
 #   1. Dedicated PuTTY private key (-i sshKeyPath) if configured and present (recommended, avoids password args).
 #   2. -pwfile <ephemeral-file> if installed PuTTY >= 0.77 supports it (avoids password in process cmdline).
-#   3. -pw <env-value> ONLY with explicit boolean allowPasswordArg=true.
 param([Parameter(Mandatory)][string]$ParamsJson)
 $ErrorActionPreference = 'Stop'
 
@@ -53,23 +52,18 @@ try {
     $authMethod = 'key'
   } else {
     $exeForCheck = if ($p.action -eq 'upload') { $pscp } else { $plink }
-    $supportsPwfile = Test-PuttySupportsPwfile $exeForCheck
-    if (-not $supportsPwfile -and -not ($p.allowPasswordArg -is [bool] -and $p.allowPasswordArg)) {
+    if (-not (Test-PuttySupportsPwfile $exeForCheck)) {
       throw 'SSH_NO_SAFE_AUTH: use PuTTY 0.77 or newer for -pwfile, or set sshKeyPath in local target.json'
     }
     $pw = [Environment]::GetEnvironmentVariable($requiredKey, 'Process')
     if ([string]::IsNullOrWhiteSpace($pw)) {
-      throw "SSH_PASSWORD_MISSING ($requiredKey): run through invoke-with-local-credentials.ps1"
+      throw "SSH_NO_SAFE_AUTH: supply $requiredKey through invoke-with-local-credentials.ps1 to use -pwfile, or set sshKeyPath"
     }
-    if ($supportsPwfile) {
-      $pwFile = Join-Path ([IO.Path]::GetTempPath()) ("bzt-pw-" + [Guid]::NewGuid().ToString('N') + '.tmp')
-      Write-PrivatePasswordFile $pwFile $pw
-      $authArgs = @('-pwfile', $pwFile)
-      $authMethod = 'pwfile'
-    } else {
-      $authArgs = @('-pw', $pw)
-      $authMethod = 'pw-arg'
-    }
+    $pwFile = Join-Path ([IO.Path]::GetTempPath()) ("bzt-pw-" + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try { Write-PrivatePasswordFile $pwFile $pw }
+    catch { throw 'SSH_NO_SAFE_AUTH: cannot create the private PuTTY password file, or set sshKeyPath' }
+    $authArgs = @('-pwfile', $pwFile)
+    $authMethod = 'pwfile'
   }
 
   if ($p.action -eq 'run') {

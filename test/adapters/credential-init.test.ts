@@ -93,7 +93,7 @@ it("SETUP-04 浏览器启动失败返回脱敏 BztError", async () => {
   expect(await readdir(homeDir)).toEqual([]);
 });
 
-it("CR-009 防止 Host、Origin、令牌和内容类型绕过，成功仅保存一次", async () => {
+it("CR-009 / FX2-G8 本机登录文案、请求校验和一次保存", async () => {
   const session = await start({ accountHint: '"><img src=x>' });
   const page = await fetch(session.url);
   const html = await page.text();
@@ -107,6 +107,13 @@ it("CR-009 防止 Host、Origin、令牌和内容类型绕过，成功仅保存�
   );
   expect(html).toContain('type="password"');
   expect(html).toContain('autocomplete="off"');
+  expect(html).toContain("<title>登录 better-zentao</title>");
+  expect(html).toContain("<h1>登录 better-zentao</h1>");
+  expect(html).toContain(
+    "better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里",
+  );
+  expect(html).toContain("禅道登录名（不是姓名）");
+  expect(html).toContain("已保存，可以关闭此页，回到 WorkBuddy 继续");
   expect(html).toContain(baseUrl);
   expect(html).not.toContain("<img src=x>");
   expect(html).not.toContain(session.token);

@@ -2,14 +2,20 @@
 import { writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { nodeUnsupported, supportedNode } from "../setup/node-version.ts";
+import {
+  nodeUnsupported,
+  setupFailureHelp,
+  supportedNode,
+} from "../setup/node-version.ts";
 
 const args = process.argv.slice(2);
 if (!supportedNode.test(process.versions.node)) {
   if (args.includes("--json"))
     writeSync(1, JSON.stringify(nodeUnsupported) + "\n");
-  else
+  else {
     writeSync(2, nodeUnsupported.code + " " + nodeUnsupported.message + "\n");
+    if (args[0] === "setup") writeSync(2, setupFailureHelp + "\n");
+  }
   process.exit(2);
 }
 
@@ -28,6 +34,9 @@ process.on("SIGTERM", handleSignal);
 try {
   // The literal target is fixed. Defer its SQLite import until the runtime check succeeds.
   const { runCli } = await import("./run-cli.ts");
+  // Let Node emit startup warnings before setup prints its result and help footer.
+  if (args[0] === "setup")
+    await new Promise<void>((done) => setImmediate(done));
   process.exitCode = await runCli(args, {
     stdout: (text) => process.stdout.write(text),
     stderr: (text) => process.stderr.write(text),
@@ -60,5 +69,7 @@ try {
   });
 } catch {
   process.stderr.write("bzt 启动失败。\n");
+  if (args[0] === "setup" && !args.includes("--json"))
+    process.stderr.write(setupFailureHelp + "\n");
   process.exitCode = 1;
 }

@@ -1,5 +1,6 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -47,7 +48,12 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(homeDir, { recursive: true, force: true }));
 
-function run(args: string[], unsupported = false, extraPreload = "") {
+function run(
+  args: string[],
+  unsupported = false,
+  extraPreload = "",
+  { cwd, json = true }: { cwd?: string; json?: boolean } = {},
+) {
   const blockNetwork =
     `globalThis.fetch = () => {
     process.stderr.write("UNEXPECTED_FETCH\\n");
@@ -66,11 +72,12 @@ function run(args: string[], unsupported = false, extraPreload = "") {
       "setup",
       "--home",
       homeDir,
-      "--json",
+      ...(json ? ["--json"] : []),
       ...args,
     ],
     {
       encoding: "utf8",
+      cwd,
       timeout: 40_000,
       windowsHide: true,
       env: {
@@ -231,18 +238,20 @@ it("FX1-F7 rejects explicit credentials together with the skip flag", () => {
   expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
 }, 60_000);
 
-it("FX1-F6 force-stopped after publishing config, then restores and retries", async () => {
-  const host = join(homeDir, ".codex");
-  const skill = join(host, "skills", "better-zentao");
-  const registration = join(host, "config.toml");
-  const guide = join(host, "AGENTS.md");
-  mkdirSync(skill, { recursive: true });
-  const original =
-    '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\n';
-  writeFileSync(registration, original);
-  writeFileSync(guide, "original guide");
-  writeFileSync(join(skill, "SKILL.md"), "original skill");
-  const preload = `
+it.each(["unchanged", "edited", "restored"])(
+  "FX2-G1 recovers a force-stopped installation with %s targets",
+  async (state) => {
+    const host = join(homeDir, ".codex");
+    const skill = join(host, "skills", "better-zentao");
+    const registration = join(host, "config.toml");
+    const guide = join(host, "AGENTS.md");
+    mkdirSync(skill, { recursive: true });
+    const original =
+      '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\n';
+    writeFileSync(registration, original);
+    writeFileSync(guide, "original guide");
+    writeFileSync(join(skill, "SKILL.md"), "original skill");
+    const preload = `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const rename = fs.promises.rename;
@@ -255,55 +264,105 @@ it("FX1-F6 force-stopped after publishing config, then restores and retries", as
     };
     syncBuiltinESMExports();
   `;
-  const args = ["--agent", "codex", "--config", config, "--skip-credentials"];
-  const child = spawn(
-    process.execPath,
-    [
-      "--import",
-      "data:text/javascript," + encodeURIComponent(preload),
-      command,
-      "setup",
-      "--json",
-      ...args,
-    ],
-    {
-      env: {
-        HOME: homeDir,
-        USERPROFILE: homeDir,
-        ZENTAO_BASE_URL: baseUrl,
-        SystemRoot: process.env.SystemRoot,
+    const args = ["--agent", "codex", "--config", config, "--skip-credentials"];
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "data:text/javascript," + encodeURIComponent(preload),
+        command,
+        "setup",
+        "--json",
+        ...args,
+      ],
+      {
+        env: {
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          ZENTAO_BASE_URL: baseUrl,
+          SystemRoot: process.env.SystemRoot,
+        },
       },
-    },
-  );
-  const interrupted = await new Promise<boolean>((done, reject) => {
-    let published = false;
-    const timer = setTimeout(() => child.kill("SIGKILL"), 40_000);
-    child.once("error", reject);
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (!chunk.toString().includes("config-published")) return;
-      published = child.kill("SIGKILL");
+    );
+    const interrupted = await new Promise<boolean>((done, reject) => {
+      let published = false;
+      const timer = setTimeout(() => child.kill("SIGKILL"), 40_000);
+      child.once("error", reject);
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (!chunk.toString().includes("config-published")) return;
+        published = child.kill("SIGKILL");
+      });
+      child.once("close", () => {
+        clearTimeout(timer);
+        done(published);
+      });
     });
-    child.once("close", () => {
-      clearTimeout(timer);
-      done(published);
+    expect(interrupted).toBe(true);
+    expect(readFileSync(registration, "utf8")).not.toBe(original);
+    expect(readFileSync(guide, "utf8")).toBe("original guide");
+    expect(readFileSync(join(skill, "SKILL.md"), "utf8")).not.toBe(
+      "original skill",
+    );
+    if (state === "edited") {
+      const manualConfig =
+        readFileSync(registration, "utf8") +
+        '\n[mcp_servers.manual]\ncommand = "manual"\n';
+      writeFileSync(registration, manualConfig);
+      writeFileSync(join(skill, "manual.md"), "manual skill");
+      const lock = join(host, "skills", ".bzt-install-lock");
+      const stages = readdirSync(host).filter((name) =>
+        name.startsWith(".bzt-install-"),
+      );
+      const owner = readdirSync(lock).find((name) =>
+        name.startsWith("owner-"),
+      )!;
+      const preview = run([...args, "--dry-run"]);
+      expect(preview.status).toBe(1);
+      expect(
+        readdirSync(join(host, "skills")).some((name) =>
+          name.startsWith(".bzt-install-backup-"),
+        ),
+      ).toBe(false);
+      const retry = run(args);
+      expect(retry.status, retry.stdout + retry.stderr).toBe(1);
+      const result = JSON.parse(retry.stdout);
+      expect(result.code).toBe("INSTALL_INTERRUPTED");
+      const backups = readdirSync(join(host, "skills")).filter((name) =>
+        name.startsWith(".bzt-install-backup-"),
+      );
+      expect(backups).toHaveLength(1);
+      const backup = join(host, "skills", backups[0]!);
+      expect(result.message).toContain(backup);
+      expect(readFileSync(registration, "utf8")).toBe(manualConfig);
+      expect(readFileSync(join(skill, "manual.md"), "utf8")).toBe(
+        "manual skill",
+      );
+      expect(readFileSync(guide, "utf8")).toBe("original guide");
+      expect(existsSync(join(lock, owner))).toBe(true);
+      expect(existsSync(join(backup, ".bzt-install-lock", owner))).toBe(true);
+      expect(
+        existsSync(join(backup, ".bzt-install-lock", "transaction.json")),
+      ).toBe(true);
+      const archived = readdirSync(backup, { recursive: true }).map(String);
+      expect(archived.some((path) => path.endsWith("manual.md"))).toBe(true);
+      expect(archived.some((path) => path.endsWith("config.toml"))).toBe(true);
+      expect(archived.some((path) => path.endsWith("AGENTS.md"))).toBe(true);
+      for (const stage of stages)
+        expect(archived.some((path) => path.endsWith(stage))).toBe(true);
+      return;
+    }
+    if (state === "restored") writeFileSync(registration, original);
+    const preview = run([...args, "--dry-run"]);
+    expect(JSON.parse(preview.stdout).plan).toMatchObject({
+      skillChanged: true,
+      mcpStatus: "upgraded",
     });
-  });
-  expect(interrupted).toBe(true);
-  expect(readFileSync(registration, "utf8")).not.toBe(original);
-  expect(readFileSync(guide, "utf8")).toBe("original guide");
-  expect(readFileSync(join(skill, "SKILL.md"), "utf8")).not.toBe(
-    "original skill",
-  );
-  const preview = run([...args, "--dry-run"]);
-  expect(JSON.parse(preview.stdout).plan).toMatchObject({
-    skillChanged: true,
-    mcpStatus: "upgraded",
-  });
-  expect(readFileSync(registration, "utf8")).not.toBe(original);
-  const retry = run(
-    args,
-    false,
-    `
+    if (state === "unchanged")
+      expect(readFileSync(registration, "utf8")).not.toBe(original);
+    const retry = run(
+      args,
+      false,
+      `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const rename = fs.promises.rename;
@@ -314,17 +373,120 @@ it("FX1-F6 force-stopped after publishing config, then restores and retries", as
     };
     syncBuiltinESMExports();
   `,
+    );
+    expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+    if (state === "unchanged")
+      expect(retry.stderr).toContain("original-restored");
+    else expect(retry.stderr).not.toContain("original-restored");
+    expect(readFileSync(guide, "utf8")).toContain("better-zentao:start");
+    expect(readdirSync(host).sort()).toEqual([
+      "AGENTS.md",
+      "config.toml",
+      "skills",
+    ]);
+    expect(readdirSync(join(host, "skills"))).toEqual(["better-zentao"]);
+  },
+  130_000,
+);
+
+it("FX2-G2 retains an insecure WorkBuddy reference despite a different default account", () => {
+  const state = join(homeDir, ".better-zentao");
+  const host = join(homeDir, ".workbuddy");
+  mkdirSync(state);
+  mkdirSync(host);
+  const unsafe = join(host, "old.env");
+  const defaults = join(state, "credentials.env");
+  for (const [path, account] of [
+    [unsafe, "original"],
+    [defaults, "other"],
+  ] as const) {
+    writeFileSync(
+      path,
+      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=${account}\nZENTAO_PASSWORD=${secret}\n`,
+    );
+    protectFixture(path);
+  }
+  if (process.platform === "win32")
+    execFileSync(
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"),
+      [unsafe, "/grant", "*S-1-1-0:(R)"],
+      { windowsHide: true, timeout: 40_000 },
+    );
+  else chmodSync(unsafe, 0o644);
+  const registration = join(host, "mcp.json");
+  const flag = "--env-file=" + unsafe;
+  writeFileSync(
+    registration,
+    JSON.stringify({
+      mcpServers: {
+        "better-zentao": { command: "node", args: [flag, oldEntry, "mcp"] },
+      },
+    }),
   );
-  expect(retry.status, retry.stdout + retry.stderr).toBe(0);
-  expect(retry.stderr).toContain("original-restored");
-  expect(readFileSync(guide, "utf8")).toContain("better-zentao:start");
-  expect(readdirSync(host).sort()).toEqual([
-    "AGENTS.md",
-    "config.toml",
-    "skills",
+  const args = ["--agent", "workbuddy", "--config", config];
+  const result = run(args);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    warnings: [{ code: "CREDENTIAL_FILE_INSECURE", path: unsafe }],
+    verification: { live: "skipped" },
+  });
+  expect(
+    JSON.parse(readFileSync(registration, "utf8")).mcpServers["better-zentao"]
+      .args,
+  ).toEqual([flag, command, "mcp"]);
+  const human = run(args, false, "", { json: false });
+  expect(human.status).toBe(0);
+  expect(human.stderr).toContain("CREDENTIAL_FILE_INSECURE");
+  expect(human.stderr).toContain(unsafe);
+  expect(human.stderr).toContain("--credentials");
+}, 100_000);
+
+it("FX2-G5 Claude upgrades only the selected project registration and otherwise reports the project", () => {
+  const project = join(homeDir, "project");
+  mkdirSync(project);
+  const credential = join(project, "existing.env");
+  writeFileSync(
+    credential,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=claude\nZENTAO_PASSWORD=${secret}\n`,
+  );
+  protectFixture(credential);
+  const path = join(project, ".mcp.json");
+  const other = { command: "other", args: [] };
+  const original = JSON.stringify({
+    mcpServers: {
+      "better-zentao": {
+        command: "node",
+        args: ["--env-file", "existing.env", oldEntry, "mcp"],
+        env: { BZT_CONFIG: config },
+      },
+      other,
+    },
+  });
+  writeFileSync(path, original);
+  const args = ["--agent", "claude", "--skip-credentials"];
+  const preview = run([...args, "--config", config, "--dry-run"], false, "", {
+    cwd: project,
+  });
+  expect(preview.status, preview.stdout + preview.stderr).toBe(0);
+  expect(JSON.parse(preview.stdout).plan.warnings).toEqual([
+    expect.objectContaining({ code: "CLAUDE_PROJECT_AVAILABLE" }),
   ]);
-  expect(readdirSync(join(host, "skills"))).toEqual(["better-zentao"]);
-}, 130_000);
+  expect(readFileSync(path, "utf8")).toBe(original);
+  const result = run([...args, "--project", project], false, "", {
+    cwd: homeDir,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).plan).toMatchObject({
+    configSource: "existing-registration",
+    credentialSource: "mcp-env-file",
+    mcpStatus: "upgraded",
+  });
+  expect(JSON.parse(readFileSync(path, "utf8")).mcpServers).toMatchObject({
+    "better-zentao": { args: ["--env-file", "existing.env", command, "mcp"] },
+    other,
+  });
+  expect(existsSync(join(homeDir, ".claude.json"))).toBe(false);
+}, 100_000);
 
 it("SETUP-01 installs via the compiled CLI into an isolated WorkBuddy directory", () => {
   const result = run([
@@ -593,6 +755,43 @@ it("SETUP-03 dry-run returns only the plan and writes nothing", () => {
   });
   expect(readdirSync(homeDir)).toEqual(["team.json"]);
 });
+
+it("FX2-G7 localizes setup status, omits the preview next step and appends help on failure", () => {
+  const options = { json: false };
+  const args = [
+    "--agent",
+    "workbuddy",
+    "--config",
+    config,
+    "--skip-credentials",
+  ];
+  const preview = run([...args, "--dry-run"], false, "", options);
+  expect(preview.status).toBe(0);
+  expect(preview.stdout).toContain("计划中");
+  expect(preview.stdout).not.toContain("新开一个会话");
+  expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
+  const installed = run(args, false, "", options);
+  expect(installed.status).toBe(0);
+  expect(installed.stdout).toContain("已安装");
+  expect(installed.stdout).toContain("新开一个会话");
+  const same = run(args, false, "", options);
+  expect(same.status).toBe(0);
+  expect(same.stdout).toContain("无变化");
+  const help = "如仍无法完成，请把这段输出发给 better-zentao 维护者或公司 IT";
+  for (const failure of [
+    run([], true, "", options),
+    run(["--unknown"], false, "", options),
+    run(
+      ["--agent", "workbuddy", "--config", join(homeDir, "missing.json")],
+      false,
+      "",
+      options,
+    ),
+  ]) {
+    expect(failure.status).not.toBe(0);
+    expect(failure.stderr.trim().endsWith(help)).toBe(true);
+  }
+}, 100_000);
 
 it.each(["tampered", "gzip-only"])(
   "FX1-F9 rejects a %s renderer before publishing files",

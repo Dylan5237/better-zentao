@@ -42,6 +42,11 @@ const manifestName = "MANIFEST.json";
 const maxFileBytes = 5 * 1024 ** 2;
 const maxTotalBytes = 20 * 1024 ** 2;
 const maxFiles = 1000;
+const deferredBuiltins = new Map([
+  ["node:sqlite", "DatabaseSync"],
+  ["node:util", "parseArgs, parseEnv, promisify"],
+  ["node:zlib", "crc32, inflateRawSync"],
+]);
 const packageIdentity = z.object({
   name: z.string().min(1),
   version: z.string().min(1),
@@ -269,6 +274,33 @@ async function main() {
       format: "esm",
       target: "node24",
       external: ["node:*"],
+      plugins: [
+        {
+          name: "defer-new-node-apis",
+          setup(builder) {
+            // Bundling flattens static imports in run-cli's deferred module graph.
+            // Keep built-ins with newer exports behind bzt's Node preflight.
+            builder.onResolve({ filter: /^node:/ }, ({ kind, path }) =>
+              kind === "import-statement" && deferredBuiltins.has(path)
+                ? { path, namespace: "bzt-deferred" }
+                : undefined,
+            );
+            builder.onLoad(
+              { filter: /^node:/, namespace: "bzt-deferred" },
+              ({ path }) => {
+                const names = deferredBuiltins.get(path);
+                if (!names) return;
+                return {
+                  contents: `
+                    import { createRequire } from "node:module";
+                    export const { ${names} } = createRequire(import.meta.url)(${JSON.stringify(path)});
+                  `,
+                };
+              },
+            );
+          },
+        },
+      ],
       minify: false,
       legalComments: "eof",
       metafile: true,

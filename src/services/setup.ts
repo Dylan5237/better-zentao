@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { loadFileConfig, type ConfigEnv } from "../core/config.ts";
+import { BztError } from "../core/errors.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -11,14 +12,17 @@ import {
 } from "./credentials.ts";
 import {
   agentName,
+  hasClaudeProjectRegistration,
   installAgent,
   readInstalledSetupRegistration,
+  resolveSkillSource,
   type InstallAgentOptions,
   type InstallAgentResult,
   type InstallProcess,
 } from "./install-agent.ts";
 import {
   credentialReferences,
+  type CredentialReference,
   type SetupAgentName,
   type SetupRegistration,
 } from "./setup-registration.ts";
@@ -60,6 +64,19 @@ type ConfigSource = "explicit" | "bundle" | "existing-registration";
 type CredentialSource =
   CredentialCandidate["kind"] | "explicit" | "initialize" | "skipped";
 type Check = "passed" | "skipped";
+type SetupWarning = {
+  code: "CREDENTIAL_FILE_INSECURE" | "CLAUDE_PROJECT_AVAILABLE";
+  message: string;
+  path?: string;
+};
+type CredentialSelection = {
+  reference?: CredentialReference;
+  warning?: SetupWarning;
+  candidate?: CredentialCandidate;
+} & (
+  | { source: "initialize"; defaultPath: string; target: string }
+  | { source: Exclude<CredentialSource, "initialize"> }
+);
 export interface SetupPlan {
   agent: SetupAgentName;
   configSource: ConfigSource;
@@ -67,11 +84,13 @@ export interface SetupPlan {
   installStatus: Install["status"];
   mcpStatus: Install["status"];
   skillChanged: boolean;
+  warnings?: SetupWarning[];
 }
 
 export interface SetupOptions {
   agent?: string;
   config?: string;
+  project?: string;
   entry?: string;
   skillDir?: string;
   homeDir?: string;
@@ -109,15 +128,24 @@ type SetupResult =
       exitCode: number;
       code: string;
       message: string;
+      warnings?: SetupWarning[];
       plan?: SetupPlan;
       status?: Install["status"];
     }
-  | { ok: true; dryRun: true; status: "planned"; plan: SetupPlan; next: string }
+  | {
+      ok: true;
+      dryRun: true;
+      status: "planned";
+      plan: SetupPlan;
+      next: string;
+      warnings?: SetupWarning[];
+    }
   | {
       ok: true;
       dryRun: false;
       status: Install["status"];
       plan: SetupPlan;
+      warnings?: SetupWarning[];
       credentialStatus: "initialized" | "reused" | "skipped";
       verification: { assets: "passed"; offline: "passed"; live: Check };
       next: string;
@@ -170,28 +198,6 @@ async function selectAgent(
     ? "检测到多个宿主（" + agents.join("、") + "），请用 --agent 指定。"
     : "未检测到受支持的宿主，请用 --agent 指定。";
   throw invalidInput(message);
-}
-
-async function selectSkill(entry: string, explicit?: string): Promise<string> {
-  const entryDir = dirname(entry);
-  const paths =
-    explicit !== undefined
-      ? explicit.trim()
-        ? [resolve(explicit)]
-        : []
-      : [
-          ...(/[/\\]dist[/\\]adapters[/\\]cli[/\\]bzt\.js$/iu.test(entry)
-            ? [resolve(entryDir, "../../../skills/better-zentao")]
-            : []),
-          join(entryDir, "skills/better-zentao"),
-        ];
-  for (const path of paths) {
-    if (await fileExists(join(path, "SKILL.md"))) return path;
-  }
-  throw new SetupError(
-    "SKILL_DIR_MISSING",
-    "找不到 better-zentao Skill，请检查分发包或指定 --skill-dir。",
-  );
 }
 
 async function selectConfig(
@@ -281,7 +287,7 @@ async function prepareCredentials(
   env: ConfigEnv,
   target: string | undefined,
   registration: SetupRegistration,
-) {
+): Promise<CredentialSelection> {
   const refs = credentialReferences(registration.args ?? [], registration.cwd);
   if (
     target &&
@@ -295,7 +301,8 @@ async function prepareCredentials(
     if (refs.length > 1)
       throw invalidInput("旧注册含多个凭据文件，请明确目标实例后再升级。");
     const reference = refs[0];
-    if (reference) await requireProtectedReference(reference.path, env);
+    if (reference && !(await requireProtectedReference(reference.path, env)))
+      return retainInsecureReference(reference);
     return { source: "skipped" as const, reference };
   }
   const defaultPath = resolve(
@@ -325,6 +332,19 @@ async function prepareCredentials(
     env,
     targetBaseUrl: target,
   });
+  const inaccessible = refs.find(({ path }) =>
+    candidates.some(
+      (file) =>
+        file.kind === "mcp-env-file" && file.path === path && file.accessDenied,
+    ),
+  );
+  if (inaccessible) {
+    if (refs.length > 1)
+      throw invalidInput(
+        "旧注册含多个凭据文件，请用 --credentials 指定受保护的凭据文件。",
+      );
+    return retainInsecureReference(inaccessible);
+  }
   const candidate = candidates.find(
     ({ hasAll, matchesTarget }) => hasAll && matchesTarget,
   );
@@ -352,7 +372,8 @@ async function prepareCredentials(
     if (refs.length > 1)
       throw invalidInput("旧注册含多个凭据文件，请指定正确的凭据文件。");
     const reference = refs[0];
-    if (reference) await requireProtectedReference(reference.path, env);
+    if (reference && !(await requireProtectedReference(reference.path, env)))
+      return retainInsecureReference(reference);
     return { source: "skipped" as const, reference };
   }
   // An unreadable existing file may belong to an instance we cannot identify.
@@ -372,12 +393,25 @@ async function prepareCredentials(
 async function requireProtectedReference(path: string, env: ConfigEnv) {
   try {
     await readEnvFile(path, env.SystemRoot ?? env.SYSTEMROOT);
-  } catch {
+    return true;
+  } catch (error) {
+    if (error instanceof BztError && error.code === "PERMISSION_DENIED")
+      return false;
     throw new SetupError(
       "INSTALL_FAILED",
       "旧注册引用的本机凭据不可用，请设置安全权限或指定正确的凭据。",
     );
   }
+}
+
+function retainInsecureReference(reference: CredentialReference) {
+  const warning: SetupWarning = {
+    code: "CREDENTIAL_FILE_INSECURE",
+    path: reference.path,
+    message:
+      "已保留宿主凭据引用并跳过只读联机自检。请修正文件属主和权限后重跑，或完成一次本机凭据初始化后用 --credentials 显式指定受保护文件。",
+  };
+  return { source: "skipped" as const, reference, warning };
 }
 
 export async function setupAgent(
@@ -386,6 +420,7 @@ export async function setupAgent(
 ): Promise<SetupResult> {
   let plan: SetupPlan | undefined;
   let status: Install["status"] | undefined;
+  let warnings: SetupWarning[] | undefined;
   try {
     const minor = /^24\.(\d+)\.\d+$/u.exec(options.nodeVersion)?.[1];
     if (minor === undefined || Number(minor) < 11) {
@@ -410,7 +445,33 @@ export async function setupAgent(
       throw invalidInput("请提供有效的用户目录、Node 与 bzt 绝对入口路径。");
 
     const agent = await selectAgent(homeDir, options.agent);
-    const skillDir = await selectSkill(entry, options.skillDir);
+    if (
+      options.project !== undefined &&
+      (agent !== "claude" || !options.project.trim())
+    )
+      throw invalidInput("--project 仅用于 Claude Code，请指定项目目录。");
+    const project =
+      options.project === undefined ? undefined : resolve(options.project);
+    if (
+      agent === "claude" &&
+      !project &&
+      options.cwd &&
+      (await hasClaudeProjectRegistration(homeDir, options.cwd, inputEnv))
+    ) {
+      warnings = [
+        {
+          code: "CLAUDE_PROJECT_AVAILABLE",
+          message:
+            "当前目录已有 Claude 项目接入。可用 --project . 升级项目中的 .mcp.json。",
+        },
+      ];
+    }
+    const skillDir = await resolveSkillSource(entry, options.skillDir);
+    if (!skillDir)
+      throw new SetupError(
+        "SKILL_DIR_MISSING",
+        "找不到 better-zentao Skill，请检查分发包或指定 --skill-dir。",
+      );
     const expected = await readSkill(skillDir).catch(() => {
       throw new SkillAssetError();
     });
@@ -423,6 +484,8 @@ export async function setupAgent(
       inputEnv,
       options.ownerProcess,
       options.cwd,
+      project,
+      !options.dryRun,
     ).catch((error: unknown) => {
       if (
         error instanceof Error &&
@@ -471,6 +534,7 @@ export async function setupAgent(
     const install = deps.install ?? installAgent;
     const installOptions: InstallAgentOptions = {
       agent,
+      project,
       config,
       entry,
       node,
@@ -481,7 +545,8 @@ export async function setupAgent(
       setupTarget: target,
       envFilePath: reference?.path ?? candidate?.path,
       ...(reference &&
-        (registration.cwdIsStable ||
+        (credentials.warning ||
+          registration.cwdIsStable ||
           credentialReferences(reference.args).length > 0) && {
           existingEnvFile: { args: reference.args, cwd: registration.cwd },
         }),
@@ -504,6 +569,8 @@ export async function setupAgent(
       return result;
     }
     const preview = await checkedInstall({ ...installOptions, dryRun: true });
+    if (credentials.warning)
+      warnings = [...(warnings ?? []), credentials.warning];
     plan = {
       agent,
       configSource: source,
@@ -511,6 +578,7 @@ export async function setupAgent(
       installStatus: preview.status,
       mcpStatus: preview.mcp.status,
       skillChanged: preview.skill.changed,
+      ...(warnings && { warnings }),
     };
     if (options.dryRun)
       return {
@@ -518,6 +586,7 @@ export async function setupAgent(
         dryRun: true,
         status: "planned",
         plan,
+        ...(warnings && { warnings }),
         next: setupNext,
       };
     options.onPlan?.(plan);
@@ -563,7 +632,11 @@ export async function setupAgent(
 
     const launcherFiles = [installation.mcp.path, node, entry, config];
     const credentialPath = installation.envFilePath;
-    if (credentialPath && (candidate || !options.skipCredentials))
+    if (
+      credentialPath &&
+      !credentials.warning &&
+      (candidate || !options.skipCredentials)
+    )
       launcherFiles.push(credentialPath);
     if (!(await Promise.all(launcherFiles.map(fileExists))).every(Boolean))
       throw new SetupError(
@@ -596,6 +669,7 @@ export async function setupAgent(
       dryRun: false,
       status,
       plan,
+      ...(warnings && { warnings }),
       credentialStatus:
         credentials.source === "initialize"
           ? "initialized"
@@ -620,6 +694,7 @@ export async function setupAgent(
       message: failure.message,
       ...(plan && { plan }),
       ...(status && { status }),
+      ...(warnings && { warnings }),
     };
   }
 }

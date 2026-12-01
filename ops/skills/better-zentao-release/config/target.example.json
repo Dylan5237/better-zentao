@@ -13,6 +13,5 @@
   "requiredKey": "FUXI_SSH_PASSWORD",
   "plinkPath": "C:\\Program Files (x86)\\PuTTY\\plink.exe",
   "pscpPath": "C:\\Program Files (x86)\\PuTTY\\pscp.exe",
-  "sshKeyPath": "",
-  "allowPasswordArg": false
+  "sshKeyPath": ""
 }
