@@ -535,6 +535,7 @@ export function buildIntakeWizard({
 
   const validationBox = make("div", "", "intake-validation-box");
   validationBox.hidden = true;
+  let visibleIssues = [];
 
   const staleNotice = make(
     "div",
@@ -660,11 +661,16 @@ export function buildIntakeWizard({
     const mode = getIntakeMode();
     const issues = [];
     const val = (name) => String(locate(name)?.control.value ?? "").trim();
+    // 目录候选错误按字段自身所在步骤归类，避免第三步的反馈者候选把用户送回第二步。
+    const directory = directoryIssue?.();
+    if (directory && stepForField(directory.fieldName) === step)
+      issues.push({
+        step,
+        field: directory.fieldName,
+        message: directory.message,
+      });
 
     if (step === 2) {
-      const issue = directoryIssue?.();
-      if (issue)
-        issues.push({ step, field: issue.fieldName, message: issue.message });
       if (!val("product"))
         issues.push({
           step: 2,
@@ -754,11 +760,6 @@ export function buildIntakeWizard({
       if (targetStep === 2) step2Advanced.open = true;
       if (targetStep === 3) step3Advanced.open = true;
     }
-    entry.wrapper.classList?.add?.("is-invalid");
-    (entry.focusControl ?? entry.control).setAttribute?.(
-      "aria-invalid",
-      "true",
-    );
     entry.wrapper.scrollIntoView?.({ block: "nearest" });
     (entry.focusControl ?? entry.control).focus?.();
   }
@@ -774,6 +775,22 @@ export function buildIntakeWizard({
   }
 
   function renderValidationBox(issues) {
+    // 输入时保留仍有效的“去填写”按钮及焦点，只在错误列表变化时更新。
+    if (
+      visibleIssues.length === issues.length &&
+      visibleIssues.every(
+        (item, i) =>
+          item.field === issues[i].field && item.message === issues[i].message,
+      )
+    )
+      return;
+    for (const { field } of visibleIssues) {
+      const entry = locate(field);
+      if (!entry) continue;
+      entry.wrapper.classList?.remove?.("is-invalid");
+      (entry.focusControl ?? entry.control).removeAttribute?.("aria-invalid");
+    }
+    visibleIssues = issues;
     validationBox.replaceChildren();
     if (!issues.length) {
       validationBox.hidden = true;
@@ -785,21 +802,21 @@ export function buildIntakeWizard({
     body.append(make("strong", "尚有必填项待完善，补齐后即可生成核对预览："));
     const list = make("ul", "", "intake-validation-list");
     for (const item of issues) {
+      const entry = locate(item.field);
+      if (entry) {
+        entry.wrapper.classList?.add?.("is-invalid");
+        (entry.focusControl ?? entry.control).setAttribute?.(
+          "aria-invalid",
+          "true",
+        );
+      }
       const li = make("li");
       li.append(make("span", `第 ${item.step} 步 · ${item.message}`));
       const jump = make("button", "去填写", "btn-ghost btn-xs");
       jump.type = "button";
       jump.addEventListener("click", () => {
         goToStep(item.step, { skipAutoPreview: true });
-        const entry = locate(item.field);
-        if (entry) {
-          if (entry.spec.advanced) {
-            if (item.step === 2) step2Advanced.open = true;
-            if (item.step === 3) step3Advanced.open = true;
-          }
-          entry.wrapper.classList?.add?.("is-invalid");
-          (entry.focusControl ?? entry.control).focus?.();
-        }
+        focusVisibleField(item.field, item.step);
       });
       li.append(jump);
       list.append(li);
@@ -942,6 +959,15 @@ export function buildIntakeWizard({
     currentStep = clamped;
     sync();
     if (changed) onStepChange?.();
+    if (changed && opts.focus !== false) {
+      // 键盘步进后把焦点移到新步骤标题，避免停留在页面底部的“下一步”按钮。
+      const panel = stepPanels.get(currentStep);
+      const heading = panel?.querySelector?.("h3");
+      if (heading) {
+        heading.setAttribute("tabindex", "-1");
+        heading.focus?.();
+      }
+    }
     if (currentStep === 4 && !opts.skipAutoPreview) {
       void enterReviewStep(false);
     }
@@ -961,8 +987,10 @@ export function buildIntakeWizard({
     const mode = getIntakeMode();
     const cat = locate("category")?.control.value ?? "";
     const locked = isLocked();
-    const step2Done = validateStep(2).length === 0;
-    const step3Done = validateStep(3).length === 0;
+    const step2Issues = validateStep(2);
+    const step3Issues = validateStep(3);
+    const step2Done = step2Issues.length === 0;
+    const step3Done = step3Issues.length === 0;
 
     // 1. 顶部四步进度条
     const entry1 = matchingModule("");
@@ -1172,25 +1200,26 @@ export function buildIntakeWizard({
     step4Head.hidden = reviewingReceipt;
     dupBox.hidden = reviewingReceipt;
     if (reviewingReceipt) {
-      validationBox.hidden = true;
+      renderValidationBox([]);
       staleNotice.hidden = true;
     } else if (currentStep === 4) {
-      const allIssues = [...validateStep(2), ...validateStep(3)];
-      if (allIssues.length) {
-        renderValidationBox(allIssues);
-        staleNotice.hidden = true;
-      } else {
-        validationBox.hidden = true;
-        staleNotice.hidden = hasValidPreview() || hasActiveReceipt() || locked;
-      }
+      renderValidationBox([...step2Issues, ...step3Issues]);
+      staleNotice.hidden =
+        !step2Done ||
+        !step3Done ||
+        hasValidPreview() ||
+        hasActiveReceipt() ||
+        locked;
     } else {
       staleNotice.hidden = true;
-      if (
-        !validationBox.hidden &&
-        (currentStep === 1 || validateStep(currentStep).length === 0)
-      ) {
-        validationBox.hidden = true;
-      }
+      if (!validationBox.hidden)
+        renderValidationBox(
+          currentStep === 2
+            ? step2Issues
+            : currentStep === 3
+              ? step3Issues
+              : [],
+        );
     }
 
     // 6. 底部导航条

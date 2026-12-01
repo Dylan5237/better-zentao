@@ -51,6 +51,7 @@ import {
   type DirectoryService,
 } from "./directory.ts";
 import type { OperationExecutor } from "./operation.ts";
+import { writeStoryRoleEvidence } from "./portal-story-scope.ts";
 
 export interface IntakeRouting {
   product: number;
@@ -71,6 +72,8 @@ interface IntakeOptions {
   instanceVersion?: string | undefined;
   defaultMonth?: string;
   onResolved?: (routing: IntakeRouting) => void;
+  authorizeImportRow?: (input: CreateStoryInput) => Promise<void>;
+  onImportedRow?: (input: CreateStoryInput) => void;
 }
 
 interface PreparedIntake extends PreparedOperation {
@@ -94,6 +97,8 @@ type Group = {
 };
 type Draft = {
   step: OperationStep;
+  plan?: Field;
+  activate: boolean;
   follows: Array<Pick<OperationStep, "action" | "fields">>;
   affects: string[];
 };
@@ -190,6 +195,8 @@ export class IntakeService {
         "导入参数不合法，每次最多导入 50 行。",
       );
     const { source, defaults, dryRun } = parsed.data;
+    if (this.options.authorizeImportRow && source.kind !== "table")
+      throw new BztError("PERMISSION_DENIED", "门户批量提需只接受表格行。");
     const rows =
       source.kind === "table" ? source.rows : await readImport(source);
     const groups: Group[] = [];
@@ -198,10 +205,10 @@ export class IntakeService {
     for (const [index, row] of rows.entries()) {
       const label = `第 ${index + 1} 行`;
       try {
-        const group = await this.buildGroup(
-          storyInput(mergeRow(row, defaults)),
-          offset,
-        );
+        const data = storyInput(mergeRow(row, defaults));
+        await this.options.authorizeImportRow?.(data);
+        const group = await this.buildGroup(data, offset);
+        this.options.onImportedRow?.(data);
         groups.push(group);
         offset += group.steps.length;
         for (const warning of group.warnings)
@@ -453,6 +460,29 @@ export class IntakeService {
         code: "CAPABILITY_UNVERIFIED",
         message: `与用户需求 #${input.requirementId} 的关联将在创建回读确认后记录到本地。`,
       });
+    // 先保留连续的创建步骤编号，配对及批量行的后续动作只指向对应的新需求。
+    for (const [index, draft] of drafts.entries()) {
+      if (draft.plan)
+        steps.push({
+          action: "story.edit",
+          fromStep: offset + index + 1,
+          product: draft.step.product,
+          type: "story",
+          fields: { plan: draft.plan },
+          cacheKeys: draft.step.cacheKeys,
+        });
+    }
+    // docs/06 §6.4 原生激活走普通编辑，先完成双方激活再建立互链。
+    for (const [index, draft] of drafts.entries()) {
+      if (draft.activate)
+        steps.push({
+          action: "story.activate",
+          fields: { status: { value: "active", origin: "user" } },
+          fromStep: offset + index + 1,
+          product: draft.step.product,
+          type: "story",
+        });
+    }
     for (const [index, draft] of drafts.entries()) {
       const fromStep = offset + index + 1;
       const follow = (action: string, fields: OperationStep["fields"]) => {
@@ -592,9 +622,8 @@ export class IntakeService {
         value: formatVersionTag(input.version),
         origin: "derived",
       };
-    if (plan && this.verified("story.create.plan"))
-      fields.plan = { value: plan.id, origin: input.plan ? "user" : "default" };
-    else if (plan)
+    const attachPlan = plan && this.verified("story.edit") ? plan : undefined;
+    if (plan && !attachPlan)
       warnings.push({
         code: "CAPABILITY_UNVERIFIED",
         message: `已解析${input.plan ? "" : (this.options.defaultMonth ?? "本月") + "默认"} L3 计划 #${plan.id}，请在创建后手工挂入该计划。`,
@@ -619,13 +648,10 @@ export class IntakeService {
       );
     const follows: Draft["follows"] = [];
     const affects = [assignTo];
+    const activate =
+      input.states?.activate === true && this.verified("story.activate");
     if (input.states?.activate && receiver) {
-      if (this.verified("story.activate"))
-        follows.push({
-          action: "story.activate",
-          fields: { status: { value: "active", origin: "user" } },
-        });
-      else
+      if (!activate)
         warnings.push({
           code: "CAPABILITY_UNVERIFIED",
           message: "激活能力当前不可用，请手动激活。",
@@ -673,6 +699,17 @@ export class IntakeService {
         fields,
         cacheKeys: [`stories:${product.id}`],
       },
+      ...(attachPlan && {
+        plan: {
+          value: attachPlan.id,
+          origin: !input.plan
+            ? "default"
+            : intakeMonthQuery.test(input.plan.trim())
+              ? "derived"
+              : "user",
+        },
+      }),
+      activate,
       follows,
       affects,
     };
@@ -802,10 +839,17 @@ export class IntakeService {
       });
     for (const { seq, action, zentaoId } of done) {
       if (zentaoId === null || !createActions.has(action)) continue;
-      const html = plan.steps[seq - 1]?.fields.spec?.value;
+      const step = plan.steps[seq - 1];
+      const html = step?.fields.spec?.value;
       const tag =
         typeof html === "string" ? parseStoryRoleTag(html) : undefined;
-      if (!tag?.intake) continue;
+      if (!step || !tag?.intake) continue;
+      writeStoryRoleEvidence(
+        store.cache,
+        { id: zentaoId, product: step.product },
+        tag,
+        at,
+      );
       const toId = String(zentaoId);
       saveLink({
         fromType: "intake",

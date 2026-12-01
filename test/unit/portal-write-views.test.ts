@@ -17,6 +17,7 @@ class ElementStub {
   parent: ElementStub | undefined;
   value = "";
   name = "";
+  type = "";
   checked = false;
   disabled = false;
   hidden = false;
@@ -196,6 +197,84 @@ const intakeFields = {
   verify: "验证部门筛选结果",
 };
 
+const batchStories = [
+  {
+    kind: "story",
+    id: 72,
+    title: "按部门筛选",
+    product: 4,
+    module: 81,
+    status: "active",
+    untrusted: true,
+  },
+  {
+    kind: "story",
+    id: 73,
+    title: "批量导出",
+    product: 4,
+    module: 81,
+    status: "draft",
+    untrusted: true,
+  },
+];
+const batchPeople = [
+  {
+    kind: "person",
+    account: "dev",
+    realname: "研发甲",
+    ambiguous: false,
+    untrusted: true,
+  },
+  {
+    kind: "person",
+    account: "design",
+    realname: "设计乙",
+    ambiguous: false,
+    untrusted: true,
+  },
+];
+
+function directory() {
+  return vi.fn(async (_kind: string, input: Record<string, unknown>) => {
+    const query = String(input.query ?? "");
+    const pick = (
+      items: readonly Record<string, unknown>[],
+      labels: readonly string[],
+    ) =>
+      query
+        ? items.filter((item) =>
+            labels.some((label) => String(item[label] ?? "").includes(query)),
+          )
+        : items;
+    if (input.kind === "story")
+      return {
+        ok: true,
+        kind: "story",
+        items: pick(batchStories, ["id", "title"]),
+        completeness: "complete",
+        gaps: [],
+        truncated: false,
+      };
+    if (input.kind === "person")
+      return {
+        ok: true,
+        kind: "person",
+        items: pick(batchPeople, ["account", "realname"]),
+        completeness: "complete",
+        gaps: [],
+        truncated: false,
+      };
+    return {
+      ok: true,
+      kind: input.kind as string,
+      items: [],
+      completeness: "complete",
+      gaps: [],
+      truncated: false,
+    };
+  });
+}
+
 async function acknowledge(root: ElementStub): Promise<void> {
   const field = control(root, "previewAck");
   field.checked = true;
@@ -226,8 +305,15 @@ describe("CR-002 WEB-04 门户写入", () => {
       .fn<Call>()
       .mockReturnValueOnce(plan.promise)
       .mockReturnValueOnce(receipt.promise);
-    const root = view("assign_story", call, "DM");
-    await fill(root, { storyIds: "72", to: "dev" });
+    const root = view(
+      "assign_story",
+      call,
+      "DM",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: directory() },
+    );
+    await vi.advanceTimersByTimeAsync(0);
 
     const previewing = submit(root);
     await vi.advanceTimersByTimeAsync(3000);
@@ -426,7 +512,7 @@ describe("CR-002 WEB-04 门户写入", () => {
       expect(allTools.create_story.input.safeParse(input).success).toBe(true);
   });
 
-  it("快捷入口按工具契约预填并生成真实预览，仍需明确确认", async () => {
+  it("快捷入口按工具契约预填，候选核验后仍生成真实预览并需确认", async () => {
     const call = vi
       .fn<Call>()
       .mockResolvedValue(prepared("decompose_stories", "W2"));
@@ -436,9 +522,10 @@ describe("CR-002 WEB-04 门户写入", () => {
       "RM",
       "user_demo",
       { storyIds: [72, 73], template: "design", notify: false },
-      { preview: true },
+      { lifecycleCandidates: directory() },
     );
     await vi.advanceTimersByTimeAsync(0);
+    await submit(root);
     expect(call).toHaveBeenCalledExactlyOnceWith("decompose_stories", {
       storyIds: [72, 73],
       template: "design",
@@ -482,92 +569,129 @@ describe("CR-002 WEB-04 门户写入", () => {
   });
 
   it("将中文表单转换成原工具输入，保留八类操作的服务契约", async () => {
-    const cases = [
-      [
-        "create_story",
-        "FB",
-        intakeFields,
-        { product: "4", title: "按部门筛选" },
-      ],
-      [
-        "create_story",
-        "RD",
-        { ...intakeFields, "backfilled.actualStartedAt": "2026-11-24" },
-        { backfilled: { actualStartedAt: "2026-11-24" } },
-      ],
-      [
-        "assign_story",
-        "DM",
-        { storyIds: "72、73, 72", to: "dev" },
-        { storyIds: [72, 73], to: "dev" },
-      ],
-      [
-        "handoff_story",
-        "DS",
-        { storyId: "72", mode: "from_design", "feature.scope": "筛选模块" },
-        { storyId: 72, mode: "from_design", feature: { scope: "筛选模块" } },
-      ],
-      [
-        "decompose_stories",
-        "DM",
-        { storyIds: "72" },
-        { storyIds: [72], template: "design" },
-      ],
-      [
-        "decompose_stories",
-        "RM",
-        {
-          template: "subtasks",
-          taskId: "21",
-          "subtasks.0.name": "修正筛选",
-          "subtasks.0.assignTo": "dev",
+    type Case = {
+      tool: keyof typeof allTools;
+      role: string;
+      initial?: Record<string, unknown>;
+      options?: Record<string, unknown>;
+      values?: Record<string, string>;
+      expected: Record<string, unknown>;
+    };
+    const cases: Case[] = [
+      {
+        tool: "create_story",
+        role: "FB",
+        values: intakeFields,
+        expected: { product: "4", title: "按部门筛选" },
+      },
+      {
+        tool: "create_story",
+        role: "RD",
+        values: { ...intakeFields, "backfilled.actualStartedAt": "2026-11-24" },
+        expected: { backfilled: { actualStartedAt: "2026-11-24" } },
+      },
+      {
+        tool: "assign_story",
+        role: "DM",
+        initial: { storyIds: [72, 73], to: "dev" },
+        expected: { storyIds: [72, 73], to: "dev" },
+        options: { lifecycleCandidates: directory() },
+      },
+      {
+        tool: "handoff_story",
+        role: "DS",
+        initial: { storyId: 72, mode: "from_design", receiver: "dev" },
+        values: { "feature.scope": "筛选模块" },
+        expected: {
+          storyId: 72,
+          mode: "from_design",
+          feature: { scope: "筛选模块" },
         },
-        {
-          template: "subtasks",
-          taskId: 21,
-          subtasks: [{ name: "修正筛选", assignTo: "dev" }],
+        options: { lifecycleCandidates: directory() },
+      },
+      {
+        tool: "decompose_stories",
+        role: "DM",
+        initial: { storyIds: [72], template: "design" },
+        expected: { storyIds: [72], template: "design" },
+        options: { lifecycleCandidates: directory() },
+      },
+      {
+        tool: "reschedule_story",
+        role: "RM",
+        values: { storyIds: "72 73", toMonth: "下月", reason: "等设计评审" },
+        expected: { storyIds: [72, 73], toMonth: "下月", reason: "等设计评审" },
+      },
+      {
+        tool: "close_stories",
+        role: "RM",
+        initial: { mode: "story", storyIds: [72], closedReason: "cancel" },
+        values: { comment: "业务方撤回申请" },
+        expected: {
+          mode: "story",
+          storyIds: [72],
+          closedReason: "cancel",
+          comment: "业务方撤回申请",
         },
-      ],
-      [
-        "reschedule_story",
-        "RM",
-        { storyIds: "72 73", toMonth: "下月", reason: "等设计评审" },
-        { storyIds: [72, 73], toMonth: "下月", reason: "等设计评审" },
-      ],
-      [
-        "close_stories",
-        "RM",
-        { storyIds: "72", closedReason: "cancel" },
-        { mode: "story", storyIds: [72], closedReason: "cancel" },
-      ],
-      [
-        "set_story_meta",
-        "PM",
-        { storyId: "72", "waiver.reason": "例外发布已评审" },
-        { storyId: 72, waiver: { rule: "R13", reason: "例外发布已评审" } },
-      ],
-    ] as const;
+        options: { lifecycleCandidates: directory() },
+      },
+      {
+        tool: "set_story_meta",
+        role: "PM",
+        values: { storyId: "72", "waiver.reason": "例外发布已评审" },
+        expected: {
+          storyId: 72,
+          waiver: { rule: "R13", reason: "例外发布已评审" },
+        },
+      },
+    ];
 
-    for (const [tool, role, values, expected] of cases) {
-      const call = vi.fn<Call>().mockResolvedValue(prepared(tool));
-      const root = view(tool, call, role);
-      if (tool === "create_story" && role === "RD")
+    for (const entry of cases) {
+      const call = vi.fn<Call>().mockResolvedValue(prepared(entry.tool));
+      const root = view(
+        entry.tool,
+        call,
+        entry.role,
+        "user_demo",
+        entry.initial,
+        entry.options,
+      );
+      if (entry.tool === "create_story" && entry.role === "RD")
         await button(root, "急事先做后补录").emit("click");
-      await fill(root, values);
+      if (entry.values) await fill(root, entry.values);
+      await vi.advanceTimersByTimeAsync(0);
       await submit(root);
       expect(call).toHaveBeenCalledExactlyOnceWith(
-        tool,
-        expect.objectContaining(expected),
+        entry.tool,
+        expect.objectContaining(entry.expected),
       );
       const input = call.mock.calls[0]?.[1];
-      expect(allTools[tool].input.safeParse(input).success).toBe(true);
-      if (tool === "set_story_meta") expect(input).toEqual(expected);
-      if (tool === "decompose_stories" && role === "DM") {
+      expect(allTools[entry.tool].input.safeParse(input).success).toBe(true);
+      if (entry.tool === "set_story_meta")
+        expect(input).toEqual(entry.expected);
+      if (entry.tool === "decompose_stories" && entry.role === "DM") {
         expect(
           control(root, "template").children.map((option) => option.value),
         ).toEqual(["design"]);
       }
     }
+  });
+
+  it("L4 子任务在父任务详情处理，不在批量表单生成任意编号文本", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(prepared("decompose_stories"));
+    const root = view(
+      "decompose_stories",
+      call,
+      "RM",
+      "user_demo",
+      { template: "subtasks", taskId: 117 },
+      { lifecycleCandidates: directory(), openWorkflowParent: vi.fn() },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "taskId").type).toBe("hidden");
+    expect(root.textContent).toContain("父任务详情");
+    await submit(root);
+    expect(call).not.toHaveBeenCalled();
   });
 
   it("显示预览与字段来源，W2 等待并勾选后只确认一次", async () => {
@@ -579,8 +703,15 @@ describe("CR-002 WEB-04 门户写入", () => {
       .fn<Call>()
       .mockResolvedValueOnce(prepared("assign_story", "W2"))
       .mockReturnValueOnce(result);
-    const root = view("assign_story", call, "DM");
-    await fill(root, { storyIds: "72", to: "dev" });
+    const root = view(
+      "assign_story",
+      call,
+      "DM",
+      "user_demo",
+      { storyIds: [72], to: "dev" },
+      { lifecycleCandidates: directory() },
+    );
+    await vi.advanceTimersByTimeAsync(0);
     await submit(root);
 
     for (const label of [
@@ -707,7 +838,16 @@ describe("CR-002 WEB-04 门户写入", () => {
     const unrelated = vi.fn<Call>();
     view("create_story", unrelated, "FB", "someone_else");
     view("create_story", unrelated, "DM");
-    view("assign_story", unrelated, "FB");
+    view(
+      "assign_story",
+      unrelated,
+      "FB",
+      "user_demo",
+      {},
+      {
+        lifecycleCandidates: directory(),
+      },
+    );
     expect(unrelated).not.toHaveBeenCalled();
 
     const pendingStep = { seq: 1, action: "story.create", state: "pending" };
@@ -812,5 +952,119 @@ describe("CR-002 WEB-04 门户写入", () => {
         .findAll((element) => element.tagName === "a")
         .map((element) => element.attributes.get("href")),
     ).toEqual(["https://zentao.example/story/72"]);
+  });
+
+  it("未验证能力返回 W0 空预览时不生成确认，并给出可点的禅道手工回退", async () => {
+    const call = vi.fn<Call>().mockResolvedValue({
+      level: "W0",
+      requiresPreviewAck: false,
+      preview: {
+        summary: "关闭需求 #72（原因未验证）",
+        affects: ["设计主管"],
+        steps: [],
+      },
+      warnings: [
+        {
+          code: "CAPABILITY_UNVERIFIED",
+          message:
+            "关闭原因 done 尚未验证，请在 https://zentao.example/story-view-72.html 手工处理后回读。",
+        },
+      ],
+    });
+    const root = view(
+      "assign_story",
+      call,
+      "DM",
+      "user_demo",
+      { storyIds: [72], to: "design" },
+      { lifecycleCandidates: directory() },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await submit(root);
+    expect(root.textContent).toContain("CAPABILITY_UNVERIFIED");
+    expect(root.textContent).toContain("未生成操作编号");
+    expect(root.textContent).toContain("禅道网页手工处理");
+    expect(
+      root
+        .findAll((element) => element.tagName === "a")
+        .map((element) => element.attributes.get("href")),
+    ).toEqual(["https://zentao.example/story-view-72.html"]);
+    expect(() => control(root, "previewAck")).toThrow();
+    expect(() => button(root, "确认执行")).toThrow();
+  });
+
+  it("L3 挂接区分预检解析与执行回执，不把预览当作已挂接", async () => {
+    const plan = {
+      opId: "op-l3",
+      level: "W2",
+      expiresAt: "2026-11-25T08:15:00Z",
+      requiresPreviewAck: true,
+      preview: {
+        summary: "创建需求并挂接 L3 计划",
+        affects: ["设计主管"],
+        steps: [
+          {
+            seq: 1,
+            action: "story.create",
+            target: "product#4",
+            fields: { title: { value: "按部门筛选", origin: "user" } },
+          },
+          {
+            seq: 2,
+            action: "story.edit",
+            target: "story#72",
+            fields: { plan: { value: 771, origin: "derived" } },
+          },
+        ],
+      },
+      warnings: [],
+    };
+    const done = {
+      ok: true,
+      opId: "op-l3",
+      status: "confirmed",
+      steps: [
+        { seq: 1, action: "story.create", state: "done", zentaoId: 72 },
+        { seq: 2, action: "story.edit", state: "done" },
+      ],
+      created: [{ type: "story", id: 72 }],
+    };
+    const call = vi
+      .fn<Call>()
+      .mockResolvedValueOnce(plan)
+      .mockResolvedValueOnce(done);
+    const openStory = vi.fn();
+    const root = view("create_story", call, "DM", "user_demo", undefined, {
+      onOpenStory: openStory,
+    });
+    await fill(root, intakeFields);
+    await submit(root);
+    expect(root.textContent).toContain("L3 挂接预检");
+    expect(root.textContent).toContain("按所选月份匹配");
+    expect(root.textContent).toContain("计划 #771");
+    expect(button(root, "确认执行").isConnected).toBe(true);
+    expect(
+      root
+        .findAll(
+          (node) => node.tagName === "h2" && node.textContent === "操作预览",
+        )
+        .every((node) => node.attributes.get("tabindex") === "-1"),
+    ).toBe(true);
+    expect(root.textContent).toContain("执行后以操作回执和需求详情回读为准");
+
+    await acknowledge(root);
+    await vi.advanceTimersByTimeAsync(3000);
+    await button(root, "确认执行").emit("click");
+    expect(root.textContent).toContain("执行回执显示需求计划已更新");
+    expect(root.textContent).toContain("需求详情的计划字段回读为准");
+    expect(
+      root
+        .findAll(
+          (node) => node.tagName === "h2" && node.textContent === "操作回执",
+        )
+        .every((node) => node.attributes.get("tabindex") === "-1"),
+    ).toBe(true);
+    await button(root, "查看已创建需求").emit("click");
+    expect(openStory).toHaveBeenCalledWith(72, "maint");
   });
 });

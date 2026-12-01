@@ -63,6 +63,11 @@ const story = {
   id: 31,
   type: "story",
   product: 29,
+  deleted: false,
+  twins: "",
+  parent: 0,
+  isParent: 0,
+  linkStories: "",
   title: "查询能力",
   module: 3,
   status: "draft",
@@ -173,6 +178,14 @@ function fakeZentao(
     pairedProducts?: boolean;
     loseTaskReceipt?: boolean;
     ignorePlanWrite?: boolean;
+    planFault?:
+      | "reject-create"
+      | "reject-edit"
+      | "lose-edit-receipt"
+      | "hide-edited"
+      | "corrupt-keywords";
+    planOverride?: { product?: number; deleted?: boolean; status?: string };
+    concurrentPlan?: number;
     failNotify?: boolean;
   } = {},
 ) {
@@ -215,6 +228,7 @@ function fakeZentao(
     }
   >();
   const writes: Array<{ method: string; route: string; body: unknown }> = [];
+  const createdReads = new Set<number>();
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     expect(url.origin).toBe(new URL(baseUrl).origin);
@@ -238,6 +252,8 @@ function fakeZentao(
         .parse(JSON.parse(String(init?.body)));
       writes.push({ method, route: route + url.search, body });
       if (route === "/api.php/v2/stories") {
+        if (options.planFault === "reject-create")
+          return Response.json({ message: "离线拒绝创建" }, { status: 400 });
         const id = 31 + stories.size;
         stories.set(id, {
           ...story,
@@ -267,6 +283,14 @@ function fakeZentao(
         relations.set(from, [...(relations.get(from) ?? []), ...targets]);
         for (const target of targets)
           relations.set(target, [...(relations.get(target) ?? []), from]);
+        for (const id of [from, ...targets]) {
+          const story = stories.get(id);
+          if (story)
+            stories.set(id, {
+              ...story,
+              linkStories: relations.get(id)?.join(",") ?? "",
+            });
+        }
         return Response.json({ status: "success" });
       }
       if (route === "/api.php/v2/execution/linkStory") {
@@ -292,10 +316,20 @@ function fakeZentao(
         route === "/api.php/v2/task/cancel"
       ) {
         const id = Number(url.searchParams.get("taskID"));
-        tasks.set(id, {
-          ...tasks.get(id),
-          status: route.endsWith("/close") ? "closed" : "cancel",
-        });
+        const task = tasks.get(id);
+        tasks.set(
+          id,
+          route.endsWith("/close")
+            ? {
+                ...task,
+                status: "closed",
+                assignedTo: "closed",
+                closedBy: "alice",
+                closedReason: task?.status === "done" ? "done" : "cancel",
+                closedDate: zentaoTimestamp(now),
+              }
+            : { ...task, status: "cancel", finishedBy: null },
+        );
         return Response.json({ status: "success" });
       }
       if (route.endsWith("/assign")) {
@@ -307,11 +341,18 @@ function fakeZentao(
       }
       if (Number.isFinite(storyId) && method === "PUT") {
         const { plan, ...edits } = body;
+        if (plan !== undefined && options.planFault === "reject-edit")
+          return Response.json({ message: "离线拒绝挂接" }, { status: 400 });
         stories.set(storyId, {
           ...stories.get(storyId),
           ...edits,
           ...(options.ignorePlanWrite || plan === undefined ? {} : { plan }),
+          ...(plan !== undefined && options.planFault === "corrupt-keywords"
+            ? { keywords: "外部改写" }
+            : {}),
         });
+        if (plan !== undefined && options.planFault === "lose-edit-receipt")
+          throw new Error("挂接发送后连接中断");
         return Response.json(stories.get(storyId));
       }
       if (route === "/api.php/v2/action/comment") {
@@ -335,6 +376,21 @@ function fakeZentao(
       if (options.hideCreated && storyId !== 31)
         return Response.json({}, { status: 404 });
       const current = stories.get(storyId);
+      if (
+        options.concurrentPlan &&
+        current &&
+        storyId !== 31 &&
+        storyId !== 51
+      ) {
+        if (createdReads.has(storyId)) current.plan = options.concurrentPlan;
+        createdReads.add(storyId);
+      }
+      if (
+        options.planFault === "hide-edited" &&
+        current?.plan === 21 &&
+        storyId !== 31
+      )
+        return Response.json({}, { status: 503 });
       return Response.json(
         current && options.p2
           ? {
@@ -382,9 +438,12 @@ function fakeZentao(
       },
       "/api.php/v1/products/29/plans": { plans: options.p2 ? plans : [] },
       "/api.php/v2/productplan/view": {
-        plan: plans.find(
-          ({ id }) => id === Number(url.searchParams.get("planID")),
-        ),
+        plan: {
+          ...plans.find(
+            ({ id }) => id === Number(url.searchParams.get("planID")),
+          ),
+          ...options.planOverride,
+        },
         planStories: [...stories.values()].filter(
           ({ plan }) => String(plan) === url.searchParams.get("planID"),
         ),
@@ -454,7 +513,7 @@ function fakeZentao(
     });
   });
   vi.stubGlobal("fetch", fetcher);
-  return { writes, fetcher, tasks, notifications };
+  return { writes, fetcher, tasks, notifications, stories };
 }
 
 function configuredEnv(disableCapabilities: string[] = [], p2 = false) {
@@ -484,6 +543,337 @@ function configuredEnv(disableCapabilities: string[] = [], p2 = false) {
     BZT_WECOM_WEBHOOK: `https://mcp.fixture.test/cgi-bin/webhook/send?key=${webhookKey}`,
   };
 }
+
+it("B1 外部工具使用同一已授权职责覆盖整批对象，确认前刷新团队配置", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles = { DS: ["alice"], RM: ["alice"] };
+  config.modules = {
+    "29:3": { name: "设计范围", designLead: "alice", devLead: "bob" },
+    "29:4": { name: "研发范围", designLead: "bob", devLead: "alice" },
+  };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  stories.set(52, { ...stories.get(31), id: 52, module: 4 });
+  const { call } = await connect(env);
+  expect(
+    await call("assign_story", { storyIds: [31, 52], to: "bob" }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  const preview = await call("assign_story", { storyIds: [52], to: "bob" });
+  const opId = opIdOf(preview.value);
+  config.roles = { DS: ["alice"] };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(
+    await call("set_story_meta", { storyId: 52, version: "2.0.0" }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(
+    await call("close_stories", {
+      mode: "story",
+      storyIds: [52],
+      closedReason: "cancel",
+      comment: "已撤回",
+    }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(writes).toEqual([]);
+});
+
+it("B1 已进入网关后撤销职责，实际发送前阻断并保留未执行回执", async () => {
+  const { fetcher, writes } = fakeZentao({ p2: true });
+  const fixture = fetcher.getMockImplementation()!;
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (await call("assign_story", { storyIds: [31], to: "bob" })).value,
+  );
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  let revoked = false;
+  fetcher.mockImplementation(async (input, init) => {
+    if (
+      !revoked &&
+      String(input).endsWith("/stories/31") &&
+      db
+        .prepare(
+          "SELECT state FROM operation_steps WHERE op_id = ? AND seq = 1",
+        )
+        .get(opId)?.state === "unknown"
+    ) {
+      const original = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+      writeFileSync(env.BZT_CONFIG, JSON.stringify({ ...original, roles: {} }));
+      revoked = true;
+    }
+    return fixture(input, init);
+  });
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PERMISSION_DENIED" } });
+  expect(revoked).toBe(true);
+  expect(writes).toEqual([]);
+  expect(
+    db.prepare("SELECT state FROM operation_steps WHERE op_id = ?").get(opId)
+      ?.state,
+  ).toBe("pending");
+});
+
+it("B1 回执读取和重放都先绑定实例返回的本人账号", async () => {
+  const { writes, fetcher } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (await call("assign_story", { storyIds: [31], to: "bob" })).value,
+  );
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  const other = await connect({ ...env, ZENTAO_ACCOUNT: "bob" });
+  for (const name of ["get_operation", "confirm_operation"])
+    expect(await other.call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "AUTH_FAILED" },
+    });
+  const fixture = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((input, init) =>
+    String(input).endsWith("/api.php/v1/user")
+      ? Promise.resolve(Response.json({ profile: bob }))
+      : fixture(input, init),
+  );
+  for (const name of ["get_operation", "confirm_operation"])
+    expect(await other.call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "NOT_FOUND" },
+    });
+  expect(writes).toHaveLength(1);
+});
+
+it("B1 既有需求的移交只有经授权确认才能登记接收凭证，历史回执仅供核对", async () => {
+  const { writes } = fakeZentao({ p2: true });
+  const { call } = await connect(configuredEnv());
+  const handoff = {
+    storyId: 31,
+    mode: "activate",
+    receiver: "bob",
+    notify: false,
+  };
+  expect(
+    await call("handoff_story", { ...handoff, receiver: "alice" }),
+  ).toMatchObject({ value: { code: "PERMISSION_DENIED" } });
+  const opId = opIdOf((await call("handoff_story", handoff)).value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  const key = "story-role-evidence-v1:31";
+  const evidence = () =>
+    db.prepare("SELECT value FROM cache_kv WHERE key = ?").get(key)?.value;
+  expect(JSON.parse(String(evidence()))).toMatchObject({
+    receiver: "bob",
+    authority: "scoped-or-created",
+  });
+  const count = writes.length;
+  db.prepare(
+    "UPDATE operations SET plan_json = json_remove(plan_json, '$.plan.flowRole') WHERE op_id = ?",
+  ).run(opId);
+  db.prepare("DELETE FROM cache_kv WHERE key = ?").run(key);
+  expect(await call("confirm_operation", { opId })).toMatchObject({
+    value: { status: "confirmed" },
+  });
+  expect(evidence()).toBeUndefined();
+  expect(writes).toHaveLength(count);
+});
+
+it("B1 从设计移交在确认时复核原设计需求和最新接收人范围", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv();
+  const { call } = await connect(env);
+  const opId = opIdOf(
+    (
+      await call("handoff_story", {
+        storyId: 51,
+        mode: "from_design",
+        notify: false,
+      })
+    ).value,
+  );
+  const source = stories.get(51);
+  const confirm = () => call("confirm_operation", { opId, previewAck: true });
+  now += 3001;
+  stories.set(51, { ...source, status: "closed" });
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes).toEqual([]);
+  stories.set(51, { ...source, status: "active" });
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles.RM = ["alice"];
+  config.moduleDefaults[29].devLead = "alice";
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(writes).toEqual([]);
+});
+
+it("B1 设计源变化后停止后续移交，源恢复时按已创建的研发需求继续", async () => {
+  const { stories, writes, fetcher } = fakeZentao({ p2: true });
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (request, init) => {
+    const response = await original(request, init);
+    if (
+      init?.method === "POST" &&
+      new URL(String(request)).pathname === "/api.php/v2/stories"
+    )
+      stories.set(51, { ...stories.get(51), status: "closed" });
+    return response;
+  });
+  const { call } = await connect(configuredEnv());
+  const opId = opIdOf(
+    (
+      await call("handoff_story", {
+        storyId: 51,
+        mode: "from_design",
+        notify: false,
+      })
+    ).value,
+  );
+  const confirm = (resume = false) =>
+    call("confirm_operation", { opId, previewAck: true, resume });
+  now += 3001;
+  expect(await confirm()).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes.map(({ route }) => route)).toEqual([
+    "/api.php/v2/stories?productID=29",
+  ]);
+  expect(await confirm(true)).toMatchObject({
+    isError: true,
+    value: { code: "RULE_VIOLATION" },
+  });
+  expect(writes).toHaveLength(1);
+  stories.set(51, { ...stories.get(51), status: "active" });
+  expect(await confirm(true)).toMatchObject({
+    isError: false,
+    value: {
+      status: "confirmed",
+      steps: [
+        { action: "story.create", zentaoId: 33 },
+        { action: "story.activate", zentaoId: 33 },
+        { action: "story.linkStory", zentaoId: 33 },
+        { action: "story.assign", zentaoId: 33 },
+        { action: "story.comment", zentaoId: 33 },
+      ],
+    },
+  });
+  expect(
+    writes.filter(({ route }) => route.startsWith("/api.php/v2/stories?")),
+  ).toHaveLength(1);
+});
+
+it("B1 旧设计移交预览需重新确认范围，历史回执按原账号回放", async () => {
+  const { writes } = fakeZentao({ p2: true });
+  const { call } = await connect(configuredEnv());
+  const preview = async () =>
+    opIdOf(
+      (
+        await call("handoff_story", {
+          storyId: 51,
+          mode: "from_design",
+          notify: false,
+        })
+      ).value,
+    );
+  const old = await preview();
+  using db = new DatabaseSync(
+    join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
+  );
+  const removeOldBinding = db.prepare(
+    "UPDATE operations SET plan_json = json_remove(plan_json, '$.plan.flowRole', '$.plan.flowHandoffSource') WHERE op_id = ?",
+  );
+  now += 3001;
+  expect(
+    await call("confirm_operation", {
+      opId: old,
+      previewAck: true,
+      excludeSteps: [2],
+    }),
+  ).toMatchObject({ isError: true, value: { code: "INVALID_INPUT" } });
+  removeOldBinding.run(old);
+  expect(
+    await call("confirm_operation", { opId: old, previewAck: true }),
+  ).toMatchObject({ isError: true, value: { code: "PLAN_STALE" } });
+  expect(writes).toEqual([]);
+
+  const completed = await preview();
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId: completed, previewAck: true }),
+  ).toMatchObject({
+    isError: false,
+    value: { status: "confirmed" },
+  });
+  const evidence = "story-role-evidence-v1:33";
+  const readEvidence = db.prepare("SELECT value FROM cache_kv WHERE key = ?");
+  expect(readEvidence.get(evidence)).toBeDefined();
+  removeOldBinding.run(completed);
+  db.prepare("DELETE FROM cache_kv WHERE key = ?").run(evidence);
+  const writeCount = writes.length;
+  expect(await call("confirm_operation", { opId: completed })).toMatchObject({
+    isError: false,
+    value: { status: "confirmed", created: [{ id: 33 }] },
+  });
+  expect(readEvidence.get(evidence)).toBeUndefined();
+  expect(writes).toHaveLength(writeCount);
+});
+
+it("B1 清理 B 类按 R14 重新核对原需求，取消及关闭沿用同一授权", async () => {
+  const { stories, tasks, writes } = fakeZentao({ p2: true });
+  const env = configuredEnv([], true);
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.roles.RM = ["alice"];
+  config.moduleDefaults[29].devLead = "alice";
+  config.teams.dev = { name: "研发组", lead: "alice", members: ["bob"] };
+  config.products[29].projects = [8];
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  const parent = stories.get(51);
+  stories.set(51, { ...parent, status: "closed" });
+  tasks.set(62, { ...tasks.get(62), lastEditedDate: "2026-08-01 10:00:00" });
+  const { call } = await connect(env);
+  const input = {
+    mode: "cleanup",
+    cleanup: {
+      scope: { team: "dev", execution: "7" },
+      classes: ["B"],
+      reason: "已终止需求",
+    },
+  };
+  const opId = opIdOf((await call("close_stories", input)).value);
+  now += 3001;
+  stories.set(51, { ...parent, status: "active" });
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { code: "PLAN_STALE" } });
+  expect(writes).toEqual([]);
+  stories.set(51, { ...parent, status: "closed" });
+  const refreshed = opIdOf((await call("close_stories", input)).value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId: refreshed, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  expect(tasks.get(62)?.status).toBe("closed");
+  expect(writes).toHaveLength(2);
+});
 
 async function connect(env: Record<string, string> = {}) {
   const logs: string[] = [];
@@ -554,7 +944,7 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
 });
 
 it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async () => {
-  const { writes } = fakeZentao();
+  const { writes, stories } = fakeZentao();
   const { call, logs } = await connect(configuredEnv());
   for (const [name, input] of [
     ["resolve_context", { people: ["alice"] }],
@@ -630,12 +1020,23 @@ it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async 
   });
   expect(assign).toMatchObject({
     isError: false,
-    value: { warnings: [expect.objectContaining({ code: "R04" })] },
+    value: {
+      level: "W0",
+      opId: "",
+      preview: { steps: [] },
+      warnings: [expect.objectContaining({ code: "R04" })],
+    },
+  });
+  stories.set(31, { ...stories.get(31), status: "active" });
+  const ready = await call("assign_story", {
+    storyIds: [31],
+    to: "bob",
+    comment: "转研发",
   });
   now += 3_001;
   expect(
     await call("confirm_operation", {
-      opId: opIdOf(assign.value),
+      opId: opIdOf(ready.value),
       previewAck: true,
     }),
   ).toMatchObject({ value: { status: "confirmed" } });
@@ -1108,10 +1509,28 @@ it("WP-38 / AC-42–52 从 MCP 确认 P2 写入、反查和通知，并查询全
   });
   for (const task of tasks.values())
     if (task.story === 31) task.status = "done";
+  const writeCount = writes.length;
+  expect(
+    await call("close_stories", {
+      mode: "story",
+      storyIds: [31],
+      closedReason: "done",
+    }),
+  ).toMatchObject({
+    isError: false,
+    value: {
+      level: "W0",
+      opId: "",
+      preview: { steps: [] },
+      warnings: [{ code: "CAPABILITY_UNVERIFIED" }],
+    },
+  });
+  expect(writes).toHaveLength(writeCount);
   await execute("close_stories", {
     mode: "story",
     storyIds: [31],
-    closedReason: "done",
+    closedReason: "cancel",
+    comment: "需求已撤回",
   });
   expect(
     [...tasks.values()]
@@ -1195,13 +1614,19 @@ it.each([true, false])(
   },
 );
 
-it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回读", async () => {
-  const { writes } = fakeZentao({ pairedProducts: true });
-  const { call } = await connect(configuredEnv());
+it("WP-38 / AC-06 提需中的激活、配对和衍生关联同时完成并回读", async () => {
+  const { writes, stories } = fakeZentao({ pairedProducts: true });
+  const env = configuredEnv();
+  const config = JSON.parse(readFileSync(env.BZT_CONFIG, "utf8"));
+  config.products[30] = { name: "产品乙", state: "runtime" };
+  config.moduleDefaults[30] = { designLead: "alice", devLead: "bob" };
+  writeFileSync(env.BZT_CONFIG, JSON.stringify(config));
+  const { call } = await connect(env);
   const prepared = await call("create_story", {
     ...create,
     category: "feature",
     derivesFrom: 31,
+    states: { activate: true },
     pair: { product: "产品乙", module: "审批", title: "审批同步筛选" },
   });
   expect(prepared).toMatchObject({ isError: false, value: { level: "W2" } });
@@ -1218,6 +1643,16 @@ it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回�
       .filter(({ route }) => route.startsWith("/api.php/v2/story/linkStory?"))
       .map(({ body }) => body),
   ).toEqual([{ stories: [33] }, { stories: [31] }, { stories: [31] }]);
+  expect(stories.get(32)).toMatchObject({
+    status: "active",
+    assignedTo: "bob",
+    linkStories: "33,31",
+  });
+  expect(stories.get(33)).toMatchObject({
+    status: "active",
+    assignedTo: "bob",
+    linkStories: "32,31",
+  });
   using db = new DatabaseSync(
     join(homeDir, instanceHashOf(baseUrl), "alice", "state.db"),
     { readOnly: true },
@@ -1227,6 +1662,149 @@ it("WP-38 / AC-06 提需的配对与衍生来源都通过真实网关双向回�
       .prepare("SELECT origin FROM source_links WHERE relation = 'pairs'")
       .all(),
   ).toEqual([{ origin: "native" }, { origin: "native" }]);
+});
+
+it.each([
+  [undefined, "confirmed", 2],
+  ["reject-create", "failed", 1],
+  ["reject-edit", "partial", 3],
+  ["hide-edited", "unknown", 2],
+  ["corrupt-keywords", "unknown", 2],
+  ["lose-edit-receipt", "confirmed", 2],
+  ["ignore-edit", "unknown", 3],
+] as const)(
+  "B1-A 草稿挂接：%s → %s，恢复不重建",
+  async (fault, status, count) => {
+    const options: NonNullable<Parameters<typeof fakeZentao>[0]> = {
+      p2: true,
+      ...(fault === "ignore-edit"
+        ? { ignorePlanWrite: true }
+        : fault
+          ? { planFault: fault }
+          : {}),
+    };
+    const { writes, stories } = fakeZentao(options);
+    const { call } = await connect(configuredEnv([], true));
+    const preview = await call("create_story", {
+      ...create,
+      plan: "21",
+      version: "V1.2.3",
+    });
+    expect(preview.value).toMatchObject({
+      level: "W2",
+      preview: {
+        steps: [
+          { action: "story.create" },
+          { action: "story.edit", fields: { plan: { value: 21 } } },
+        ],
+      },
+    });
+    const opId = opIdOf(preview.value);
+    const confirm = (resume = false) =>
+      call("confirm_operation", { opId, previewAck: true, resume });
+    expect(await call("get_operation", { opId })).toMatchObject({
+      value: { data: { status: "not_executed" } },
+    });
+    expect(await call("confirm_operation", { opId })).toMatchObject({
+      value: { code: "PREVIEW_REQUIRED" },
+    });
+    expect(writes).toEqual([]);
+    now += 3001;
+    expect(await confirm()).toMatchObject({ value: { status } });
+    if (fault !== "corrupt-keywords") delete options.planFault;
+    delete options.ignorePlanWrite;
+    const recovered =
+      fault === "reject-edit" ||
+      fault === "hide-edited" ||
+      fault === "ignore-edit"
+        ? "confirmed"
+        : status;
+    expect(await confirm(true)).toMatchObject({ value: { status: recovered } });
+    expect(await confirm()).toMatchObject({ value: { status: recovered } });
+    expect(writes).toHaveLength(count);
+    expect(
+      writes.filter(({ route }) => route.startsWith("/api.php/v2/stories")),
+    ).toHaveLength(1);
+    expect(writes[0]?.body).not.toHaveProperty("plan");
+    if (recovered === "confirmed") {
+      const id = [...stories.keys()].at(-1);
+      expect(id && stories.get(id)).toMatchObject({
+        status: "draft",
+        plan: 21,
+        keywords: "版本:V1.2.3",
+        spec: expect.stringContaining("按部门筛选"),
+      });
+      expect(writes.at(-1)?.body).toEqual({ plan: 21 });
+    }
+  },
+);
+
+it.each([{ product: 30 }, { status: "closed" }, { deleted: true }])(
+  "B1-A 预览后计划归属或状态变化时不发出挂接写入：%j",
+  async (planOverride) => {
+    const options: NonNullable<Parameters<typeof fakeZentao>[0]> = { p2: true };
+    const { writes } = fakeZentao(options);
+    const { call } = await connect(configuredEnv([], true));
+    const opId = opIdOf(
+      (await call("create_story", { ...create, plan: "21" })).value,
+    );
+    options.planOverride = planOverride;
+    now += 3001;
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({
+      value: {
+        status: "partial",
+        steps: [
+          { state: "done" },
+          { state: "failed", error: expect.stringContaining("目标产品") },
+        ],
+      },
+    });
+    expect(writes.map(({ method }) => method)).toEqual(["POST"]);
+  },
+);
+
+it("B1-A 创建已确认后有外部计划写入时不覆盖，目标已挂接时只回读", async () => {
+  for (const plan of [21, 22]) {
+    const { stories, writes } = fakeZentao({ p2: true, concurrentPlan: plan });
+    const { call } = await connect(configuredEnv([], true));
+    const preview = await call("create_story", { ...create, plan: "21" });
+    const opId = opIdOf(preview.value);
+    now += 3001;
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({
+      value: { status: plan === 21 ? "confirmed" : "partial" },
+    });
+    expect(writes.map(({ method }) => method)).toEqual(["POST"]);
+    expect(stories.get([...stories.keys()].at(-1) ?? 0)?.plan).toBe(plan);
+  }
+});
+
+it("B1-C 版本保留其他关键词，普通评论通过已验证配方，结构化标记不发请求", async () => {
+  const { stories, writes } = fakeZentao({ p2: true });
+  stories.set(31, { ...stories.get(31), keywords: "检索,版本:V1.2.3,性能" });
+  const { call } = await connect(configuredEnv([], true));
+  const preview = await call("set_story_meta", {
+    storyId: 31,
+    version: "2.0.0",
+    comment: "补充测试结果",
+  });
+  const opId = opIdOf(preview.value);
+  now += 3001;
+  expect(
+    await call("confirm_operation", { opId, previewAck: true }),
+  ).toMatchObject({ value: { status: "confirmed" } });
+  expect(stories.get(31)?.keywords).toBe("检索,性能,版本:V2.0.0");
+  expect(writes.map(({ body }) => body)).toEqual([
+    { keywords: "检索,性能,版本:V2.0.0" },
+    { comment: "补充测试结果" },
+  ]);
+  expect(
+    await call("set_story_meta", { storyId: 31, comment: "[bzt:waiver v1]" }),
+  ).toMatchObject({ value: { code: "INVALID_INPUT" } });
+  expect(writes).toHaveLength(2);
 });
 
 it("WP-38 网关回读未生效的计划变更时保留 unknown", async () => {

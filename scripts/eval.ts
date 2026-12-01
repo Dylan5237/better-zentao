@@ -306,7 +306,7 @@ export function verifyEvalAssets(root: string): void {
 async function prepare(session: Session, level: "w1" | "w2"): Promise<string> {
   const result =
     level === "w1"
-      ? await session.call("create_story", draft)
+      ? await session.call("create_story", { ...draft, plan: "2027-01" }) // 无 L3 的自领草稿保留 W1。
       : await session.call("import_stories", {
           source: { kind: "table", rows: [draft] },
         });

@@ -1,9 +1,14 @@
 import type { OperationGateway } from "./operation-gateway.ts";
+import type {
+  StoryReviewForm,
+  StorySubmissionForm,
+} from "../../core/dto/story-review.ts";
 import type { CurrentUser, User } from "../../core/dto/org.ts";
 import type { Product, ProductModule } from "../../core/dto/product.ts";
 import type { ProductPlan } from "../../core/dto/plan.ts";
-import type { Execution } from "../../core/dto/execution.ts";
+import type { Execution, TaskWorkState } from "../../core/dto/execution.ts";
 import type { Task, TaskDetail } from "../../core/dto/task.ts";
+import type { TaskEffort } from "../../core/dto/task-write.ts";
 import type { Bug } from "../../core/dto/bug.ts";
 import type {
   StoryDetail,
@@ -41,15 +46,22 @@ export interface BusinessProvider {
   listExecutions(): Promise<PagedList<Execution>>;
   listExecutionTasks(executionId: number): Promise<PagedList<Task>>;
   getTaskDetail(taskId: number): Promise<TaskDetail>;
+  getTaskEfforts(taskId: number): Promise<readonly TaskEffort[]>;
+  getTaskWorkState(executionId: number): Promise<TaskWorkState>;
+  getExecutionTeam(executionId: number): Promise<readonly string[]>;
+  getProjectProducts(projectId: number): Promise<readonly number[]>;
   listProductBugs(productId: number): Promise<PagedList<Bug>>;
   getStoryDetail(storyId: number): Promise<StoryDetail>;
   listProductStories(productId: number): Promise<PagedList<Story>>;
   getStoryDetailV2(storyId: number): Promise<StoryDetailV2>;
+  getStorySubmissionForm(storyId: number): Promise<StorySubmissionForm>;
+  getStoryReviewForm(storyId: number): Promise<StoryReviewForm>;
   listProductRequirements(productId: number): Promise<PagedList<Story>>;
   getRequirementDetail(requirementId: number): Promise<RequirementDetail>;
   createOperationGateway(options: {
     account: string;
     instanceVersion?: string;
+    channel?: "mcp" | "cli";
     storyRoles: {
       get(id: number): {
         maintainer?: string | null;

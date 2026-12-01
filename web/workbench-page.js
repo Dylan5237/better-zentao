@@ -18,6 +18,7 @@ import {
   storyAction,
   storyChoices,
   storySearch,
+  taskAction,
   taskSearch,
   toolAction,
   unique,
@@ -42,7 +43,13 @@ const unlinked = [
   "unlinked",
   "待关联用户需求",
   "query_stories",
-  { type: "requirement", unlinked: true, limit: 100 },
+  { type: "requirement", unlinked: true, limit: 20 },
+];
+const unlinkedAssigned = [
+  "unlinked",
+  "指派给我的待关联用户需求",
+  "query_stories",
+  { type: "requirement", unlinked: true, role: "assigned", limit: 20 },
 ];
 const profiles = {
   FB: {
@@ -60,7 +67,7 @@ const profiles = {
   DS: {
     group: "design",
     headline: "范围写清楚，移交验收不遗漏",
-    reads: [unlinked, work("maintained")],
+    reads: [unlinkedAssigned, work("maintained")],
     render: renderDesign,
   },
   RM: {
@@ -1152,6 +1159,8 @@ function renderDeveloper(parent, ctx, { work, personalTasks }) {
         storyAction(ctx, task.story?.id, "dev"),
         "btn-secondary btn-sm",
       );
+      const detail = taskAction(ctx, task.id);
+      if (detail) button(actions, "任务详情", detail, "btn-secondary btn-sm");
       externalLink(actions, "在禅道查看或拆子任务", task.url);
     },
   });
@@ -1282,7 +1291,10 @@ function renderTesting(parent, ctx, { work, gate }) {
           click: detail,
         });
         if (!imminent) badge(row, "可开始", "success");
-        if (!detail) externalLink(row, "查看任务", task.url);
+        const taskDetail = taskAction(ctx, task.id);
+        if (taskDetail)
+          button(row, "任务详情", taskDetail, "btn-secondary btn-sm");
+        if (!detail && !taskDetail) externalLink(row, "查看任务", task.url);
       },
     });
   }
@@ -1571,20 +1583,26 @@ function homeQueries(ctx, profile, selectedTeam) {
       ]);
     }
     if (native) {
+      const dsOnly = id === "DS" ? { role: "assigned" } : {};
       reads.push([
         "requirements",
-        "用户需求池",
+        id === "DS" ? "指派给我的用户需求" : "用户需求池",
         "query_stories",
         {
           type: "requirement",
           status: ["all"],
-          limit: 100,
+          limit: 20,
+          ...dsOnly,
         },
       ]);
-      reads[reads.indexOf(unlinked)] = [
-        ...unlinked.slice(0, 3),
-        { ...unlinked[3], status: ["all"] },
-      ];
+      const baseUnlinked = id === "DS" ? unlinkedAssigned : unlinked;
+      const unlinkedIndex = reads.indexOf(baseUnlinked);
+      if (unlinkedIndex >= 0) {
+        reads[unlinkedIndex] = [
+          ...baseUnlinked.slice(0, 3),
+          { ...baseUnlinked[3], status: ["all"] },
+        ];
+      }
     } else if (allowed(ctx, "scan_workflow_risks")) {
       reads.push([
         "risks",

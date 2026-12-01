@@ -122,6 +122,55 @@ function setup(
   };
 }
 
+it("B1-C DM 巡检包含本人模块和设计组，不显示外组风险；无配置保持本人范围", async () => {
+  const managed = {
+    ...story,
+    status: "draft",
+    assignedTo: "acct_qa",
+    openedBy: "acct_qa",
+  };
+  const outside = { ...managed, id: 32, module: 9, openedBy: "unknown" };
+  const own = { ...outside, id: 33, assignedTo: "acct_dev" };
+  const dmConfig = teamConfigSchema.parse({
+    ...config,
+    roles: { ...config.roles, DM: ["acct_dev"] },
+    teams: {
+      ...config.teams,
+      design: { name: "设计", lead: "acct_dev", members: ["acct_qa"] },
+    },
+    modules: {
+      "29:2": { name: "查询", designLead: "acct_dev" },
+      "29:9": { name: "外组", designLead: "other" },
+    },
+  });
+  const overrides = {
+    "/api.php/v1/products/29/stories": { stories: [managed, outside, own] },
+    "/api.php/v1/stories/31": managed,
+    "/api.php/v1/stories/32": outside,
+    "/api.php/v1/stories/33": own,
+    "/api.php/v1/executions/7/tasks": {
+      tasks: [
+        { ...overdue, story: 31 },
+        { ...overdue, id: 13, story: 32, module: 9 },
+        { ...overdue, id: 14, story: 33, module: 9, assignedTo: "acct_dev" },
+        { ...overdue, id: 15, story: 31, assignedTo: "out_of_design" },
+      ],
+    },
+  };
+  const input = { scope: { mine: true }, rules: ["R01"] };
+  const actor = { role: "DM", account: "acct_dev" } as const;
+  const scan = (team: typeof dmConfig) =>
+    setup(overrides, { config: team }).service.scanWorkflowRisks(input, actor);
+  const result = await scan(dmConfig);
+  expect(result.gaps).toEqual([]);
+  expect(result.data.hits.map(({ object }) => object.id)).toEqual([12]);
+  expect(
+    (await scan({ ...dmConfig, modules: {}, teams: {} })).data.hits.map(
+      ({ object }) => object.id,
+    ),
+  ).toEqual([14]);
+});
+
 it("严格校验巡检参数和嵌套范围，接受未注册规则及相对月份", async () => {
   expect(scanWorkflowRisksInputSchema.safeParse({ scope: {} }).success).toBe(
     true,

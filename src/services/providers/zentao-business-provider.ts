@@ -3,6 +3,10 @@ import type { ZentaoReadClient } from "../../api/client.ts";
 import { listProductBugs } from "../../api/bug.ts";
 import { listExecutionsIncludingClosed } from "../../api/execution.ts";
 import { getCurrentUser, getInstanceConfig, listUsers } from "../../api/org.ts";
+import {
+  readStoryReviewForm,
+  readStorySubmissionForm,
+} from "../../api/story-review.ts";
 import { listProductPlans } from "../../api/plan.ts";
 import { getProductModules, listProducts } from "../../api/product.ts";
 import {
@@ -14,7 +18,16 @@ import {
   getStoryDetailV2,
   listProductStories,
 } from "../../api/story.ts";
-import { getTaskDetail, listExecutionTasks } from "../../api/task.ts";
+import {
+  getTaskDetail,
+  getTaskEfforts,
+  getTaskWorkState,
+  listExecutionTasks,
+} from "../../api/task.ts";
+import {
+  getTaskExecutionTeam,
+  getTaskProjectProducts,
+} from "../../api/task-write.ts";
 import { checkZentaoVersion } from "../../core/config.ts";
 import { normalizeZentaoBaseUrl } from "../../core/base-url.ts";
 import { BztError } from "../../core/errors.ts";
@@ -64,10 +77,18 @@ export function createZentaoBusinessProvider(
     listExecutionTasks: (executionId) =>
       listExecutionTasks(client, executionId),
     getTaskDetail: (taskId) => getTaskDetail(client, taskId),
+    getTaskEfforts: (taskId) => getTaskEfforts(client, taskId),
+    getTaskWorkState: (executionId) => getTaskWorkState(client, executionId),
+    getExecutionTeam: (id) => getTaskExecutionTeam(client, id),
+    getProjectProducts: (id) =>
+      getTaskProjectProducts(client, id, { includeClosed: true }),
     listProductBugs: (productId) => listProductBugs(client, productId),
     getStoryDetail: (storyId) => getStoryDetail(client, storyId),
     listProductStories: (productId) => listProductStories(client, productId),
     getStoryDetailV2: (storyId) => getStoryDetailV2(client, storyId),
+    getStorySubmissionForm: (storyId) =>
+      readStorySubmissionForm(client, storyId),
+    getStoryReviewForm: (storyId) => readStoryReviewForm(client, storyId),
     listProductRequirements: (productId) =>
       listProductRequirements(client, productId),
     getRequirementDetail: (requirementId) =>
@@ -77,6 +98,7 @@ export function createZentaoBusinessProvider(
         client,
         account: gatewayOptions.account,
         instanceVersion: gatewayOptions.instanceVersion,
+        channel: gatewayOptions.channel,
         storyRoles: gatewayOptions.storyRoles,
         ...(gatewayOptions.readStepId === undefined
           ? {}

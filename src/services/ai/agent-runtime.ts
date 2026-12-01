@@ -11,7 +11,15 @@ import type {
 } from "./contracts.ts";
 import type { ModelGateway } from "./model-gateway.ts";
 import type { ModelPrincipal } from "./personal-model-store.ts";
-import type { IntentRouter } from "./intent-router.ts";
+import {
+  extractStoryRef,
+  extractTaskRef,
+  isWorkflowIntent,
+  workflowHandoff,
+  type IntentRouter,
+} from "./intent-router.ts";
+import { roleChoices } from "../portal-policy.ts";
+import type { AuthorizeLifecycleForm } from "./copilot-contracts.ts";
 import type { CapabilityRuntime } from "../capability-runtime.ts";
 
 /**
@@ -26,6 +34,7 @@ export interface AgentRuntimeOptions {
     readonly sessionId: string;
     readonly roles: readonly string[];
   };
+  readonly authorizeLifecycleForm?: AuthorizeLifecycleForm;
   readonly router: IntentRouter;
   readonly gateway: ModelGateway;
   readonly runtime: CapabilityRuntime;
@@ -49,13 +58,6 @@ const maxTurns = 64;
 const turnIdPattern = /^turn_[0-9a-f]{16}$/u;
 
 const planTextSchema = z.string().min(1);
-
-const storyRefExtractor = /[##]?\b(\d{2,6})\b/u;
-
-function extractStoryRef(text: string): number | undefined {
-  const match = storyRefExtractor.exec(text);
-  return match === null ? undefined : Number(match[1]);
-}
 
 export function createAgentRuntime(options: AgentRuntimeOptions) {
   const { principal, router, gateway, runtime, context, clock } = options;
@@ -192,6 +194,30 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
         turn.state = "planning";
         turn.updatedAt = clock();
         if (intent.kind !== "routed") {
+          turn.state = "awaiting_human";
+          return { turnId, state: turn.state, intent };
+        }
+        if (isWorkflowIntent(intent.intent)) {
+          const roles = roleChoices.filter(
+            ({ id }) =>
+              principal.roles.includes(id) && context.roles.includes(id),
+          );
+          const role = roles.length === 1 ? roles[0]?.id : undefined;
+          turn.result = role
+            ? await workflowHandoff(
+                intent.intent,
+                role,
+                text,
+                intent.intent === "manage_task"
+                  ? extractTaskRef(text)
+                  : storyId,
+                options.authorizeLifecycleForm,
+              )
+            : {
+                kind: "clarification",
+                summary: "请先选择当前有权使用的业务职责。",
+              };
+          turn.plan = { intent: intent.intent, steps: [] };
           turn.state = "awaiting_human";
           return { turnId, state: turn.state, intent };
         }

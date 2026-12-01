@@ -283,7 +283,14 @@ describe("docs/04 §4.4–4.5 业务进展", () => {
       },
       "已关闭·证据缺失",
     ],
-    [{ status: "active", stages: {} }, "待接收"],
+    [{ status: "active", stages: {} }, "未就绪"],
+    [{ status: "active", stages: {}, handedOff: true }, "待接收"],
+    [{ status: "active", stages: {}, handedOff: null }, "无法判断"],
+    [{ status: "changing", stages: {}, handedOff: true }, "未就绪"],
+    [
+      { status: "active", stages: {}, handedOff: true, tasksComplete: false },
+      "无法判断",
+    ],
     [{ status: "active", stages: {}, hasUnknownTasks: true }, "无法判断"],
     [
       { status: "active", stages: { dev: cancelled }, hasUnknownTasks: true },

@@ -581,6 +581,8 @@ function drawQueue(toolbar, output, ctx, report, query, mount) {
   );
   let updateSelection;
   let batch;
+  let assignBatch;
+  let closeBatch;
   let active = "toReceive";
   function closeConfig() {
     config.replaceChildren();
@@ -596,6 +598,14 @@ function drawQueue(toolbar, output, ctx, report, query, mount) {
   function changed() {
     batch.textContent = `一键建齐阶段任务 (${selection.size})`;
     batch.disabled = !selection.size;
+    if (assignBatch) {
+      assignBatch.textContent = `批量指派 (${selection.size})`;
+      assignBatch.hidden = !selection.size;
+    }
+    if (closeBatch) {
+      closeBatch.textContent = `批量收尾 (${selection.size})`;
+      closeBatch.hidden = !selection.size;
+    }
     if (selection.size) updateSelection?.();
     else closeConfig();
   }
@@ -668,7 +678,34 @@ function drawQueue(toolbar, output, ctx, report, query, mount) {
     const selectable = id === "toReceive" && mayDecompose;
     if (selectable) {
       batch = button(actions, "", openConfig, "btn-primary btn-sm");
+      // 台账多选直接进入需求批量指派 / 收尾；服务端仍按职责与对象范围复检。
+      if (allowed(ctx, "assign_story"))
+        assignBatch = button(
+          actions,
+          "",
+          () => {
+            if (selection.size)
+              ctx.openTool("assign_story", { storyIds: [...selection] });
+          },
+          "btn-secondary btn-sm",
+        );
+      if (allowed(ctx, "close_stories"))
+        closeBatch = button(
+          actions,
+          "",
+          () => {
+            if (selection.size)
+              ctx.openTool("close_stories", {
+                mode: "story",
+                storyIds: [...selection],
+              });
+          },
+          "btn-secondary btn-sm",
+        );
       changed();
+    } else {
+      assignBatch = undefined;
+      closeBatch = undefined;
     }
     const rows = buckets?.[id];
     if (mount)

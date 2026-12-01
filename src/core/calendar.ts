@@ -260,23 +260,43 @@ function localParts(formatter: Intl.DateTimeFormat, timestampMs: number) {
   };
 }
 
-export function formatLocalDate(
-  timestampMs: number,
-  timezone = defaultTimezone,
-): string {
+function checkedLocalParts(timestampMs: number, timezone: string) {
   if (
     !Number.isSafeInteger(timestampMs) ||
     Math.abs(timestampMs) > 8_640_000_000_000_000
   ) {
     throw new BztError("INVALID_INPUT", "毫秒时间戳不合法。");
   }
-  const { year, month, day } = localParts(
-    localFormatter(timezone),
-    timestampMs,
-  );
-  if (year < 1 || year > 9999)
+  const parts = localParts(localFormatter(timezone), timestampMs);
+  if (parts.year < 1 || parts.year > 9999)
     throw new BztError("INVALID_INPUT", "日期超出四位年份范围。");
+  return parts;
+}
+
+export function formatLocalDate(
+  timestampMs: number,
+  timezone = defaultTimezone,
+): string {
+  const { year, month, day } = checkedLocalParts(timestampMs, timezone);
   return formatDay(year, month, day);
+}
+
+export function formatLocalDateTime(
+  timestampMs: number,
+  timezone = defaultTimezone,
+): string {
+  const { year, month, day, seconds } = checkedLocalParts(
+    timestampMs,
+    timezone,
+  );
+  const time = [
+    Math.floor(seconds / 3600),
+    Math.floor(seconds / 60) % 60,
+    seconds % 60,
+  ]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+  return `${formatDay(year, month, day)} ${time}`;
 }
 
 function interpretLocalTime(

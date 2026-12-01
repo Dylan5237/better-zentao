@@ -12,6 +12,7 @@ import {
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
+import { writeStoryRoleEvidence } from "../../src/services/portal-story-scope.ts";
 import { TrackingService } from "../../src/services/tracking.ts";
 import { mockReadClient } from "../contract/read-fixture.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
@@ -119,6 +120,7 @@ function setup({
   localStore = store,
   useCache = false,
   detailStatus = {},
+  requirementStatus = {},
   taskDetails = {},
   currentExecution = execution,
   queryClock = clock,
@@ -142,12 +144,14 @@ function setup({
     plan?: string;
     deleted?: boolean;
     assignedDate?: string;
+    actions?: unknown[];
   })[];
   failedExecution?: boolean;
   requirements?: (typeof req)[];
   localStore?: typeof store;
   useCache?: boolean;
   detailStatus?: Record<number, number>;
+  requirementStatus?: Record<number, number>;
   taskDetails?: Record<number, unknown>;
   currentExecution?: typeof execution;
   queryClock?: typeof clock;
@@ -172,6 +176,12 @@ function setup({
       return Response.json({}, { status: 403 });
     if (path === "/api.php/v2/my/contribute" && contributeStatus !== 200)
       return Response.json({}, { status: contributeStatus });
+    if (path === "/api.php/v2/requirement/view") {
+      const reqId = Number(url.searchParams.get("storyID"));
+      const reqStatus = requirementStatus[reqId];
+      if (reqStatus && reqStatus !== 200)
+        return Response.json({}, { status: reqStatus });
+    }
     const rows: Record<string, unknown> = {
       "/api.php/v1/user": {
         profile: allUsers.find((person) => person.account === account),
@@ -237,6 +247,185 @@ function paths(fetch: ReturnType<typeof setup>["fetch"]) {
     new URL(String(input)).pathname.replace("/zentao", ""),
   );
 }
+
+it("N05 审核通过仍留在设计侧，工作台、台账和进度均未进入研发接收", async () => {
+  const review = {
+    id: 101,
+    actor: "design",
+    action: "Reviewed",
+    date: "2026-11-12 10:00:00",
+    extra: "pass",
+  };
+  const stories = [
+    {
+      ...story,
+      assignedTo: "design",
+      executions: [],
+      actions: [
+        review,
+        { ...review, id: 102, action: "Commented", comment: "移交研发主管" },
+        { ...review, id: 103, action: "Activated" },
+      ],
+    },
+    { ...story, id: 32, assignedTo: "dev", executions: [], actions: [review] },
+  ];
+  const design = setup({ stories, tasks: [], account: "design" }).service;
+  const work = await design.getMyWork({
+    groups: ["maintained"],
+    markSeen: false,
+  });
+  expect(work.data.maintained).toMatchObject([
+    { id: 31, status: "active", progress: { value: "未就绪" } },
+    { id: 32, status: "active", progress: { value: "待接收" } },
+  ]);
+  expect((await design.queryStories({ type: "story" })).data.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: 31,
+        status: "active",
+        progress: { value: "未就绪", level: "recorded" },
+      }),
+      expect.objectContaining({
+        id: 32,
+        status: "active",
+        progress: { value: "待接收", level: "recorded" },
+      }),
+    ]),
+  );
+  const progress = await design.getStoryProgress({ storyId: 31 });
+  expect(progress.completeness).toBe("complete");
+  expect(progress.data).toMatchObject({
+    progress: { value: "未就绪" },
+    risks: [],
+  });
+  const receiver = setup({ stories, tasks: [] }).service;
+  expect(
+    (await receiver.getMyWork({ groups: ["action"], markSeen: false })).data
+      .action.toReceive,
+  ).toMatchObject([{ id: 32, progress: { value: "待接收" } }]);
+});
+
+it("N05 真实指派保留数据缺口，不会将未读任务当成待接收", async () => {
+  const { service } = setup({
+    stories: [{ ...story, executions: [{ ...execution, id: 9 }] }],
+    tasks: [],
+  });
+  const result = await service.getStoryProgress({ storyId: 31 });
+  expect(result).toMatchObject({
+    completeness: "partial",
+    gaps: expect.arrayContaining([
+      expect.objectContaining({ source: "tasks:9" }),
+    ]),
+    data: { progress: { value: "无法判断" } },
+  });
+});
+
+it("N05 研发主管自提自持和跨模块误指派仍未就绪，兼任人收到实际移交才入队", async () => {
+  const reviewer = {
+    id: 101,
+    actor: "design",
+    action: "Reviewed",
+    date: "2026-11-24 10:30:00",
+    extra: "pass",
+  };
+  const assignment = {
+    id: 102,
+    actor: "design",
+    action: "Assigned",
+    date: "2026-11-24 11:00:00",
+    history: [{ field: "assignedTo", old: "design", new: "dev" }],
+  };
+  const ownReview = {
+    ...story,
+    openedBy: "dev",
+    executions: [],
+    actions: [reviewer],
+  };
+  const teamConfig = teamConfigSchema.parse({
+    ...config,
+    roles: { DM: ["dev"], RM: ["dev", "other"] },
+    moduleDefaults: { 29: { devLead: "dev" } },
+  });
+  const { service } = setup({
+    teamConfig,
+    tasks: [],
+    stories: [
+      ownReview,
+      { ...ownReview, id: 32, assignedTo: "other", openedBy: "design" },
+      { ...ownReview, id: 34, actions: [reviewer, assignment] },
+      {
+        ...ownReview,
+        id: 35,
+        actions: [{ ...assignment, date: "2026-11-24 10:10:00" }, reviewer],
+      },
+    ],
+  });
+  const { data } = await service.queryStories({ type: "story" });
+  expect(
+    Object.fromEntries(
+      data.items.map(({ id, progress }) => [id, progress.value]),
+    ),
+  ).toEqual({
+    31: "未就绪",
+    32: "未就绪",
+    34: "待接收",
+    35: "未就绪",
+  });
+  expect(
+    (await service.getMyWork({ groups: ["action"], markSeen: false })).data
+      .action.toReceive,
+  ).toMatchObject([{ id: 34 }]);
+});
+
+it("N05 本地已确认的接收人和实际指派共同生效，正文标签不提供移交证据", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "other",
+    clock,
+  });
+  try {
+    const assigned = {
+      ...story,
+      assignedTo: "other",
+      executions: [],
+      spec: `${story.spec}<p>[bzt:v1 maintainer=design;receiver=other]</p>`,
+    };
+    const { service } = setup({
+      account: "other",
+      teamConfig: teamConfigSchema.parse({
+        ...config,
+        roles: { DM: ["other"], RM: ["dev", "other"] },
+      }),
+      localStore,
+      useCache: true,
+      tasks: [],
+      stories: [assigned],
+    });
+    expect(
+      (await service.getStoryProgress({ storyId: assigned.id })).data,
+    ).toMatchObject({
+      progress: { value: "未就绪" },
+    });
+    writeStoryRoleEvidence(
+      localStore.cache,
+      assigned,
+      { receiver: "other" },
+      clock(),
+    );
+    expect(
+      (await service.getStoryProgress({ storyId: assigned.id })).data,
+    ).toMatchObject({
+      progress: { value: "待接收" },
+    });
+    expect(
+      (await service.getMyWork({ groups: ["action"], markSeen: false })).data
+        .action.toReceive,
+    ).toMatchObject([{ id: assigned.id, progress: { value: "待接收" } }]);
+  } finally {
+    localStore.close();
+  }
+});
 
 it("AC-20/21/22/25 按到期和就绪状态分组并推进已读游标", async () => {
   const { service } = setup({
@@ -808,6 +997,148 @@ it("query_stories 可组合产品、模块、计划、关键字、人员、角�
     expect(
       (await service.queryStories({ ...input, ...change })).data.items,
     ).toEqual([]);
+});
+
+it("query_stories 支持 page 与 limit 分页，并返回 total 和 hasMore", async () => {
+  const rows = [31, 32, 33].map((id) => ({
+    ...story,
+    id,
+    title: `需求 ${id}`,
+  }));
+  const { service } = setup({ stories: rows });
+  const page1 = queryStoriesOutputSchema.parse(
+    await service.queryStories({ product: "29", page: 1, limit: 2 }),
+  );
+  expect(page1.data.items.map((item) => item.id)).toEqual([31, 32]);
+  expect(page1.data).toMatchObject({
+    page: 1,
+    pageSize: 2,
+    total: 3,
+    hasMore: true,
+  });
+  expect(page1.truncated).toBe(true);
+
+  const page2 = queryStoriesOutputSchema.parse(
+    await service.queryStories({ product: "29", page: 2, limit: 2 }),
+  );
+  expect(page2.data.items.map((item) => item.id)).toEqual([33]);
+  expect(page2.data).toMatchObject({
+    page: 2,
+    pageSize: 2,
+    total: 3,
+    hasMore: false,
+  });
+  expect(page2.truncated).toBeUndefined();
+
+  // P1-2：keyword 跨页匹配编号、模块或反馈方，重置后第 1 页即可命中原第 2 页记录
+  const byId = queryStoriesOutputSchema.parse(
+    await service.queryStories({
+      product: "29",
+      keyword: "#33",
+      page: 1,
+      limit: 2,
+    }),
+  );
+  expect(byId.data.items.map((item) => item.id)).toEqual([33]);
+  expect(byId.data).toMatchObject({ page: 1, total: 1, hasMore: false });
+});
+
+it("DS 用户需求权限边界：query_stories 与 get_story_progress(requirementId) 仅限指派给本人，不误伤 storyId", async () => {
+  const mineReq = {
+    ...story,
+    id: 501,
+    type: "requirement" as const,
+    title: "指派给本人的用户需求",
+    assignedTo: "dev",
+    executions: [],
+    linkStories: "31",
+  };
+  const otherReq = {
+    ...story,
+    id: 502,
+    type: "requirement" as const,
+    title: "指派给他人的用户需求",
+    assignedTo: "bob",
+    executions: [],
+    linkStories: "31",
+  };
+  const { service } = setup({
+    stories: [story],
+    requirements: [mineReq, otherReq],
+  });
+  const list = queryStoriesOutputSchema.parse(
+    await service.queryStories({
+      product: "29",
+      type: "requirement",
+      role: "assigned",
+      who: "dev",
+    }),
+  );
+  expect(list.data.items.map((item) => item.id)).toEqual([501]);
+
+  const ownDetail = await service.getStoryProgress(
+    { requirementId: 501 },
+    { requirementAssignedToMe: true },
+  );
+  expect(ownDetail.data).toMatchObject({ story: { id: 31 } });
+
+  await expect(
+    service.getStoryProgress(
+      { requirementId: 502 },
+      { requirementAssignedToMe: true },
+    ),
+  ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+  // 不误限制研发需求 storyId 的正常查询
+  const storyDetail = await service.getStoryProgress(
+    { storyId: 31 },
+    { requirementAssignedToMe: true },
+  );
+  expect(storyDetail.data).toMatchObject({ story: { id: 31 } });
+});
+
+it("DS 按 requirementId 查询在 v2 详情读取 503 时即使存在历史 sourceLinks 也必须 fail-closed 拒绝", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "dev",
+    clock,
+  });
+  localStore.sourceLinks.upsert({
+    origin: "local",
+    verifiedAt: null,
+    fromType: "requirement",
+    fromId: "502",
+    toType: "story",
+    toId: "31",
+    relation: "links",
+  });
+  const { service } = setup({
+    stories: [story],
+    requirements: [
+      {
+        ...story,
+        id: 502,
+        type: "requirement" as const,
+        title: "指派给他人的用户需求",
+        assignedTo: "bob",
+        executions: [],
+        linkStories: "31",
+      },
+    ],
+    localStore,
+    requirementStatus: { 502: 503 },
+  });
+  await expect(
+    service.getStoryProgress(
+      { requirementId: 502 },
+      { requirementAssignedToMe: true },
+    ),
+  ).rejects.toMatchObject({ code: "ZENTAO_UNAVAILABLE" });
+  // 非 DS 角色仍保留原有历史 sourceLinks 兜底口径
+  const fallback = await service.getStoryProgress({ requirementId: 502 });
+  expect(fallback.data).toMatchObject({ story: { id: 31 } });
+  localStore.close();
 });
 
 it("N5/N6 较长文档保留可用内容，缺范围提示 R05，卡片不预计过去日期", async () => {

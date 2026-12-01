@@ -29,6 +29,7 @@ export function evaluate(
   const progress = featureProgress({
     ...story,
     ...summarizeStages(tasks),
+    handedOff: true,
     tasksComplete,
   });
   if (progress.progress !== "待接收") return [];

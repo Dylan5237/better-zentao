@@ -192,6 +192,19 @@ it.each(["wait", "doing", "pause", "changed", "cancel", "done", "closed"])(
   },
 );
 
+it("B1-B 随需求收尾的已完成任务重新变为进行中时不取消或关闭", async () => {
+  const { client, request } = setup(() =>
+    Response.json({ ...task, id: 4873, status: "doing", deleted: false }),
+  );
+  await expect(
+    closeTask(client, 4873, { doneOnly: true }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { phase: "pre_send" },
+  });
+  expect(request).toHaveBeenCalledTimes(2); // 登录及最后一次任务读取
+});
+
 it("取消后未读到 cancel 时不发送关闭请求", async () => {
   const { client, request } = setup((url, init) =>
     url.pathname.endsWith("/cancel")

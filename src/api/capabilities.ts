@@ -59,6 +59,26 @@ const registrations = [
     note: "v1 close，已验证关闭原因为 cancel",
   },
   {
+    id: "story.close.done",
+    state: "unverified",
+    note: "完成关闭的独立写入及回读待 #29 验证",
+  },
+  {
+    id: "story.close.duplicate",
+    state: "unverified",
+    note: "重复关闭的独立写入及回读待验",
+  },
+  {
+    id: "story.close.postponed",
+    state: "unverified",
+    note: "延期关闭的独立写入及回读待验",
+  },
+  {
+    id: "story.close.willnotdo",
+    state: "unverified",
+    note: "不做关闭的独立写入及回读待验",
+  },
+  {
     id: "story.comment",
     state: "verified",
     verifiedOn: "22.6",
@@ -95,6 +115,91 @@ const registrations = [
   { id: "task.finish", state: "disabled", note: "事实性字段，禁止代填" },
   { id: "bug.create", state: "disabled" },
   { id: "story.delete", state: "cli-only" },
+  {
+    id: "story.edit.fields",
+    state: "unverified",
+    note: "候选 PUT v1/stories/{id}，title/pri/module/category 待 #29 回读",
+  },
+  {
+    id: "story.change",
+    state: "unverified",
+    note: "原生变更表单保存待提交，必需审核配置、版本时间及保留字段待 #29 回读",
+  },
+  {
+    id: "story.submitReview",
+    state: "unverified",
+    note: "原生送审需选择合资格测试审核人，实例写入与回读待 #29 核定",
+  },
+  {
+    id: "story.unlinkStory",
+    state: "unverified",
+    note: "原生 story/linkStory 的 remove 分支待 #29 实测双向回读",
+  },
+  {
+    id: "requirement.unlinkStory",
+    state: "unverified",
+    note: "原生 requirement/linkStory 的 remove 分支待 #29 实测双向回读",
+  },
+  {
+    id: "story.review",
+    state: "unverified",
+    note: "候选 POST v2/story/review，审核结论及状态待 #29 回读",
+  },
+  {
+    id: "story.reopen",
+    state: "unverified",
+    note: "候选 POST v2/story/activate，关闭后重开待 #29 回读",
+  },
+  {
+    id: "task.create.subtask",
+    state: "unverified",
+    note: "候选 POST v2/task/batchCreate，上次返回 fail，L4 父子关系待 #29 回读",
+  },
+  {
+    id: "task.edit",
+    state: "unverified",
+    note: "候选 PUT v1/tasks/{id}，计划字段和迭代归属待 #29 回读",
+  },
+  {
+    id: "task.assign",
+    state: "unverified",
+    note: "候选 POST v2/task/assignTo，单账号指派待 #29 回读",
+  },
+  {
+    id: "task.start",
+    state: "unverified",
+    note: "候选 POST v2/task/start，状态和服务端事实待 #29 回读",
+  },
+  {
+    id: "task.pause",
+    state: "unverified",
+    note: "候选 POST v2/task/pause，待 #29 回读",
+  },
+  {
+    id: "task.restart",
+    state: "unverified",
+    note: "候选 POST v2/task/restart，待 #29 回读",
+  },
+  {
+    id: "task.cancel",
+    state: "unverified",
+    note: "候选 POST v2/task/cancel，独立取消待 #29 回读，不改变 task.close 的既有复合配方",
+  },
+  {
+    id: "task.activate",
+    state: "unverified",
+    note: "候选 POST v2/task/activate，恢复状态待 #29 回读",
+  },
+  {
+    id: "task.comment",
+    state: "unverified",
+    note: "候选 POST v2/action/comment (task)，动作回读待 #29 验证",
+  },
+  {
+    id: "task.recordEffort",
+    state: "unverified",
+    note: "候选 POST/GET v1/tasks/{id}/estimate（原厂工时表单），仅人工 CLI，工时明细待 #29 回读",
+  },
 ] as const satisfies readonly Registration[];
 
 export type CapabilityId = (typeof registrations)[number]["id"];

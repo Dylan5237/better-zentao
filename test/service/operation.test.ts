@@ -65,6 +65,7 @@ function setup(
     dbPath?: string;
     channel?: "mcp" | "cli";
     instanceVersion?: string;
+    lifecycle?: ConstructorParameters<typeof OperationExecutor>[0]["lifecycle"];
   } = {},
 ) {
   let now = start;
@@ -100,6 +101,7 @@ function setup(
     clock,
     channel: options.channel,
     instanceVersion: options.instanceVersion,
+    ...(options.lifecycle && { lifecycle: options.lifecycle }),
   });
   const advance = (ms = 3000) => {
     now += ms;
@@ -603,7 +605,11 @@ describe("操作边界与恢复", () => {
       snapshot: updated,
     });
     const { opId } = await executor.prepare(
-      plan(assignStep, { ...assignStep, action: "story.close", fields: {} }),
+      plan(assignStep, {
+        ...assignStep,
+        action: "story.close",
+        fields: { closedReason: field("cancel") },
+      }),
     );
     expect(store.operations.get(opId).planJson).not.toContain(story.spec);
     advance();
@@ -808,4 +814,61 @@ it("SV-02 反查容忍本地毫秒截断与 ±60 秒时钟偏差，超窗保持 
     const result = await localExecutor.confirm({ opId });
     expect(result.status).toBe(expectedStatus);
   }
+});
+
+describe("生命周期操作执行期间重新授权", () => {
+  const changes: OperationPlan = {
+    ...plan(assignStep, assignStep),
+    kind: "story_edit",
+    lifecycleRole: "DM",
+  };
+  function guarded() {
+    let allowed = true;
+    const fixture = setup({
+      lifecycle: {
+        kind: "story",
+        role: "DM",
+        recheck: async () => {
+          if (!allowed)
+            throw new BztError("PERMISSION_DENIED", "维护范围已变更。");
+        },
+      },
+    });
+    return {
+      ...fixture,
+      revoke() {
+        allowed = false;
+      },
+    };
+  }
+
+  it("前一步之后撤销对象授权会阻断下一步写入", async () => {
+    const { executor, gateway, advance, revoke } = guarded();
+    const { opId } = await executor.prepare(changes);
+    gateway.write.mockImplementationOnce(async ({ id }) => {
+      revoke();
+      return { id: id ?? 9 };
+    });
+    advance();
+    await expect(
+      executor.confirm({ opId, previewAck: true }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(gateway.write).toHaveBeenCalledTimes(1);
+  });
+
+  it("恢复未知结果时在读取对象前核实当前维护范围", async () => {
+    const { executor, gateway, advance, revoke } = guarded();
+    const { opId } = await executor.prepare(changes);
+    gateway.readback.mockResolvedValue({ verified: false });
+    advance();
+    expect((await executor.confirm({ opId, previewAck: true })).status).toBe(
+      "unknown",
+    );
+    revoke();
+    gateway.readback.mockClear();
+    await expect(
+      executor.resume({ opId, previewAck: true }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(gateway.readback).not.toHaveBeenCalled();
+  });
 });

@@ -608,7 +608,7 @@ export class DirectoryService {
   async catalogPeople(
     query: string,
     limit: number,
-    allowed?: ReadonlySet<string>,
+    allowed?: ReadonlySet<string> | ((user: User) => boolean),
   ) {
     const state: ReadState = { gaps: [] };
     const rows = await readRows(state, "users", () => this.listUsers(), true);
@@ -620,8 +620,12 @@ export class DirectoryService {
     const needle = key(query);
     const active = uniqueBy(
       rows.items.filter(
-        ({ account, deleted }) =>
-          account && !deleted && (!allowed || allowed.has(account)),
+        (user) =>
+          user.account &&
+          !user.deleted &&
+          (typeof allowed === "function"
+            ? allowed(user)
+            : allowed?.has(user.account) !== false),
       ),
       ({ account }) => account ?? "",
     );

@@ -48,6 +48,61 @@ async function prepare(client: Browser) {
   return (response.body as { opId: string }).opId;
 }
 
+it("B1-B 集中端 DS 写入坚持同职责，确认前复核对象维护范围与配置", async () => {
+  const client = browser(await fixture.start({ readOnly: false }));
+  const configure = (withLead: boolean) =>
+    writeFile(
+      fixture.teamPath("instanceA"),
+      JSON.stringify({
+        roles: { DS: ["alice"], RM: ["alice"] },
+        products: { 29: { name: "示例", state: "runtime" } },
+        ...(withLead
+          ? { modules: { "29:3": { name: "模块", designLead: "alice" } } }
+          : {}),
+      }),
+    );
+  await configure(false);
+  await login(client);
+  const upstream = fixture.upstream();
+  const { story } = upstream.instances.instanceA;
+  const dsAssign = {
+    ...assignment,
+    role: "DS",
+    input: { ...assignment.input, to: "alice", comment: "请复核" },
+  };
+  const prepared = await client.call(dsAssign);
+  expect(prepared.status).toBe(200);
+  const { opId } = prepared.body as { opId: string };
+  fixture.advance(3001);
+  expectPermissionDenied(await client.call(confirmation(opId)));
+  story.openedBy = "bob";
+  expectPermissionDenied(
+    await client.call({ ...confirmation(opId), role: "DS" }),
+  );
+  expect(upstream.writes()).toEqual([]);
+  await configure(true);
+  const second = await client.call(dsAssign);
+  expect(second.status).toBe(200);
+  fixture.advance(3001);
+  await configure(false);
+  expectPermissionDenied(
+    await client.call({
+      ...confirmation((second.body as { opId: string }).opId),
+      role: "DS",
+    }),
+  );
+  expect(upstream.writes()).toEqual([]);
+  expectPermissionDenied(
+    await client.call({
+      role: "DS",
+      tool: "import_stories",
+      input: {
+        source: { kind: "file", path: "server-private.csv", format: "csv" },
+      },
+    }),
+  );
+});
+
 it("SRV-ISO-01 两实例同账号、同编号需求在 HTTP 和 SQLite 两侧都隔离", async () => {
   const server = await fixture.start();
   const a = browser(server);
@@ -584,16 +639,16 @@ it("Gate C P1-3 详情返回 403/404 时失效缓存，且缩短 TTL 后旧快�
 
 it("Gate C P1-4 配置版本变更作废旧预览，撤权后即使新角色共享同一工具也不可读原回执", async () => {
   const file = fixture.teamPath("instanceA");
-  await writeFile(
-    file,
-    JSON.stringify({
-      roles: {
-        RM: ["alice", "bob"],
-        DM: ["alice", "bob"],
-        RD: ["alice", "bob"],
-      },
-    }),
-  );
+  const authorization = {
+    roles: {
+      RM: ["alice", "bob"],
+      DM: ["alice", "bob"],
+      RD: ["alice", "bob"],
+    },
+    products: { 29: { name: "合成产品", state: "runtime" } },
+    modules: { "29:3": { name: "模块", devLead: "alice" } },
+  };
+  await writeFile(file, JSON.stringify(authorization));
   const client = browser(await fixture.start({ readOnly: false }));
   await login(client);
   const opId = await prepare(client);
@@ -601,14 +656,7 @@ it("Gate C P1-4 配置版本变更作废旧预览，撤权后即使新角色共�
 
   await writeFile(
     file,
-    JSON.stringify({
-      roles: {
-        RM: ["alice", "bob"],
-        DM: ["alice", "bob"],
-        RD: ["alice", "bob"],
-      },
-      timeState: { dueSoonWorkdays: 4 },
-    }),
+    JSON.stringify({ ...authorization, timeState: { dueSoonWorkdays: 4 } }),
   );
   expectPermissionDenied(await client.call(confirmation(opId)));
   expect(fixture.upstream().writes()).toEqual([]);

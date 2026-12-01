@@ -49,6 +49,14 @@ import {
   stageRequirementApprovers,
 } from "./structured-notes.ts";
 import { DirectoryService } from "./directory.ts";
+import {
+  assertPortalActor,
+  designMembers,
+  hasDesignModuleScope,
+  managesStoryModule,
+  readStoryHandoff,
+  type PortalActorScope,
+} from "./portal-story-scope.ts";
 
 interface RiskOptions {
   readonly client: ZentaoReadClient;
@@ -144,15 +152,6 @@ function bounded(text: string) {
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;
 }
 
-function handoffTime(story: StoryDetail, receiver: string | null) {
-  const activations = (story.actions ?? [])
-    .filter(({ action }) => action.toLowerCase() === "activated")
-    .flatMap(({ date }) => (date == null ? [] : [date]));
-  if (receiver && receiver === story.assignedTo && story.assignedDate != null)
-    activations.push(story.assignedDate);
-  return activations.length ? Math.max(...activations) : null;
-}
-
 export class RiskService {
   private readonly directory: DirectoryService;
 
@@ -160,7 +159,10 @@ export class RiskService {
     this.directory = new DirectoryService(options);
   }
 
-  async scanWorkflowRisks(raw: unknown): Promise<ScanWorkflowRisksOutput> {
+  async scanWorkflowRisks(
+    raw: unknown,
+    actor?: PortalActorScope,
+  ): Promise<ScanWorkflowRisksOutput> {
     const parsed = scanWorkflowRisksInputSchema.safeParse(raw);
     if (!parsed.success)
       throw new BztError(
@@ -245,10 +247,32 @@ export class RiskService {
       (scope.module && !module)
     )
       return finish();
-    const me = scope.mine
-      ? (lookup?.me ?? (await read(gaps, "me", () => getCurrentUser(client))))
-      : undefined;
-    if (scope.mine && !me?.account) return finish();
+    const me =
+      scope.mine || actor?.role === "DM"
+        ? (lookup?.me ?? (await read(gaps, "me", () => getCurrentUser(client))))
+        : undefined;
+    if ((scope.mine || actor?.role === "DM") && !me?.account) return finish();
+    const dm = actor?.role === "DM" ? actor : undefined;
+    if (dm && me) assertPortalActor(config, dm, me.account);
+    const designAccounts = dm ? new Set(designMembers(config, dm)) : undefined;
+    const scopedDm = dm && hasDesignModuleScope(config, dm) ? dm : undefined;
+    if (scopedDm) filters.mine = false;
+    const matchesManaged = (row: {
+      product: number;
+      module?: number | null | undefined;
+    }) => {
+      const product = config.products[row.product];
+      return (
+        !scopedDm ||
+        (product?.enabled !== false &&
+          !product?.probeOnly &&
+          managesStoryModule(config, scopedDm, row))
+      );
+    };
+    const matchesDesign = (account: string | null | undefined) =>
+      !scopedDm ||
+      account === scopedDm.account ||
+      (account != null && designAccounts?.has(account) === true);
 
     const storyRules = selected.some(({ id }) => !["R01", "R08"].includes(id));
     const taskRules = selected.some(({ id }) =>
@@ -266,7 +290,7 @@ export class RiskService {
     const evidenceMonth = month ?? today.slice(0, 7);
     const products = product
       ? [product]
-      : storyRules || enabled.has("R08")
+      : scopedDm || storyRules || enabled.has("R08")
         ? ((await page(gaps, "products", () => listProducts(client)))?.items
             .filter(({ deleted }) => !deleted)
             .map(({ id }) => id) ?? [])
@@ -274,7 +298,7 @@ export class RiskService {
     const storyRows = new Map(
       (
         await Promise.all(
-          (storyRules || (product && taskRules)
+          (storyRules || (taskRules && (product || scopedDm))
             ? [...new Set(products)]
             : []
           ).map(async (id) => {
@@ -293,7 +317,7 @@ export class RiskService {
         .map((story) => [story.id, story]),
     );
     const matchesOwner = (account: string | null | undefined) =>
-      (!me || account === me.account) &&
+      (scopedDm || !me || account === me.account) &&
       (!team ||
         account === team.lead ||
         (account != null && team.members.includes(account)));
@@ -322,6 +346,7 @@ export class RiskService {
         story !== undefined &&
         !story.deleted &&
         (!module || story.module === module) &&
+        matchesManaged(story) &&
         matchesOwner(story.assignedTo),
     );
     const executionPage =
@@ -493,6 +518,17 @@ export class RiskService {
         const task = taskIndex.get(hit.objectId);
         if (!task || !matchesOwner(task.assignedTo)) continue;
         const parent = task.story ? storyRows.get(task.story) : undefined;
+        if (
+          scopedDm &&
+          (!matchesDesign(task.assignedTo) ||
+            !(parent
+              ? matchesManaged(parent)
+              : !task.story &&
+                task.product &&
+                task.module &&
+                matchesManaged({ product: task.product, module: task.module })))
+        )
+          continue;
         if (product && (parent?.product ?? task.product) !== product) continue;
         if (module && (task.module || parent?.module) !== module) continue;
         const waiver = await this.waivers("task", task.id, gaps);
@@ -597,7 +633,15 @@ export class RiskService {
           devLead: moduleConfig?.devLead ?? defaults?.devLead,
         },
       };
-      const { receiver, maintainer } = resolveStoryRoles({ story, ...roles });
+      const { maintainer } = resolveStoryRoles({ story, ...roles });
+      const handoff = await read(gaps, `storyRoleEvidence:${story.id}`, () =>
+        readStoryHandoff(
+          config,
+          story,
+          this.options.store?.cache,
+          story.actions,
+        ),
+      );
       const waivers = await this.waivers("story", story.id, gaps, {
         actions: story.actions,
         approvers: [...(config.roles.PM ?? []), maintainer],
@@ -683,7 +727,7 @@ export class RiskService {
           linkedStories,
           required,
           waivers,
-          handoffAt: handoffTime(story, receiver),
+          handoffAt: handoff?.handoffAt ?? null,
         },
         { ...storyContext, disabledRules: available },
       );
@@ -695,6 +739,7 @@ export class RiskService {
           if (
             !task ||
             !matchesOwner(task.assignedTo) ||
+            !matchesDesign(task.assignedTo) ||
             (month && !monthExecutions.has(task.execution))
           )
             continue;
@@ -722,6 +767,7 @@ export class RiskService {
           progress: featureProgress({
             ...story,
             ...stages,
+            handedOff: handoff?.handedOff ?? null,
             required,
             tasksComplete,
             bugs,
@@ -743,6 +789,7 @@ export class RiskService {
             row.product !== id ||
             row.deleted ||
             (module && row.module !== module) ||
+            !matchesManaged(row) ||
             !matchesOwner(row.assignedTo) ||
             (month &&
               (row.openedDate == null ||
@@ -771,6 +818,7 @@ export class RiskService {
         for (const bug of bugsByProduct.get(id)?.items ?? []) {
           if (
             bug.product !== id ||
+            !matchesManaged(storyRows.get(bug.story ?? 0) ?? bug) ||
             (module &&
               (bug.module ?? storyRows.get(bug.story ?? 0)?.module) !==
                 module) ||

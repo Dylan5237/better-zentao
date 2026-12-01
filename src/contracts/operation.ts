@@ -1,4 +1,5 @@
 ﻿import { z } from "zod";
+import { cleanupSchema } from "./flow-scope.ts";
 import type {
   OperationLevel,
   OperationStatus,
@@ -15,13 +16,20 @@ const fields = z.record(
   }),
 );
 
+const targetType = z.enum(["story", "task", "comment", "link", "requirement"]);
+
 export const operationStepSchema = z.strictObject({
   action: nonempty,
-  type: z.enum(["story", "task", "comment", "link"]),
+  type: targetType,
   product: seq,
   id: seq.optional(),
   fromStep: seq.optional(),
   fields,
+  // Stored server-side with the approved step and excluded from write payloads.
+  readbackBasis: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
   cacheKeys: z
     .array(
       nonempty.regex(
@@ -38,6 +46,22 @@ export const operationPlanSchema = z.strictObject({
   affects: z.array(nonempty).optional(),
   warnings: z
     .array(z.strictObject({ code: nonempty, message: nonempty }))
+    .optional(),
+  lifecycleRole: nonempty.optional(),
+  flowRole: nonempty.optional(),
+  flowCleanup: cleanupSchema.optional(),
+  flowHandoffSource: z
+    .strictObject({ id: seq, product: seq, module: seq.nullable() })
+    .optional(),
+  lifecycleTargets: z
+    .array(
+      z.strictObject({
+        type: targetType,
+        id: seq,
+        product: seq,
+        revision: z.string(),
+      }),
+    )
     .optional(),
 });
 

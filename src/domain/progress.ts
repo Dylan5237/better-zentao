@@ -10,6 +10,7 @@ type ProgressInput = Pick<Story, "status"> &
   };
 
 interface FeatureInput extends ProgressInput, Pick<Story, "closedReason"> {
+  readonly handedOff?: boolean | null;
   readonly required?: Readonly<Partial<Record<Stage, boolean>>>;
   readonly bugs?: readonly (Pick<Bug, "status" | "severity"> &
     Pick<Bug, "deleted">)[];
@@ -59,7 +60,10 @@ function classifyFeature(input: FeatureInput): FeatureProgress {
       : "已关闭·证据缺失";
   }
   if (input.tasksComplete === false) return "无法判断";
-  if (!hasTasks(input)) return "待接收";
+  if (!hasTasks(input)) {
+    if (status === "active" && input.handedOff === null) return "无法判断";
+    return status === "active" && input.handedOff ? "待接收" : "未就绪";
+  }
   if (inProgress("dev") || inProgress("interface")) return "研发中";
   if (hasUnknownTasks && !featureStages.some(completed)) return "无法判断";
   const testMissing = !stages.test || stages.test.status === "missing";

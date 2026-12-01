@@ -86,6 +86,16 @@ function setup(role: PortalRole = "DM", seed: MemoryProviderSeed = {}) {
     ],
     stories: [
       {
+        id: 44,
+        product: 29,
+        module: 3,
+        title: "审批研发需求",
+        openedBy: "bob",
+        status: "active",
+      },
+    ],
+    requirements: [
+      {
         id: 41,
         product: 29,
         module: 3,
@@ -306,7 +316,7 @@ describe("CR-009 §13 当前主体的提需目录", () => {
     expect(
       await catalog.checkField("requirementId", "41", { product: "29" }),
     ).toEqual({ ok: true });
-    for (const id of ["42", "43", "999"])
+    for (const id of ["42", "43", "44", "999"])
       expect(
         await catalog.checkField("requirementId", id, { product: "29" }),
       ).toMatchObject({ ok: false });

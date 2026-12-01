@@ -18,6 +18,8 @@ import { normalizeZentaoBaseUrl } from "../core/base-url.ts";
 import type { Clock } from "../core/clock.ts";
 import type { TeamConfig } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { operationSendCheck } from "../core/http-policy.ts";
+import { storyCloseCapability } from "../core/story-close.ts";
 import type {
   OperationLevel,
   OperationRecord,
@@ -60,7 +62,13 @@ interface ExecutorOptions {
   /** CR-008 §4.4：跨账号同目标写入协调器，可选注入。 */
   writeCoordinator?: TargetWriteCoordinator | undefined;
   /** CR-008 Gate C / CR-009 F-P1-01：派发写请求前的最终会话/授权校验钩子。 */
-  assertBeforeDispatch?: (() => void | Promise<void>) | undefined;
+  assertBeforeDispatch?: ((seq?: number) => void | Promise<void>) | undefined;
+  /** Internal lifecycle plans may only be confirmed through the matching service. */
+  lifecycle?: {
+    role: string;
+    kind: "story" | "task";
+    recheck: (plan: OperationPlan) => Promise<void>;
+  };
   /** CR-009 §4.1（G-02）：能力校验注入，默认为禅道能力注册表。 */
   checkCapability?:
     | ((
@@ -88,6 +96,7 @@ const storedPlanSchema = z.strictObject({
 const checkpointSchema = z.strictObject({
   attemptedAt: z.int(),
   fingerprint: fingerprintSchema.optional(),
+  relatedFingerprint: fingerprintSchema.optional(),
   actionId: idSchema.optional(),
 });
 
@@ -109,6 +118,14 @@ const createsObject = new Set([
   "story.create.design",
   "story.create.feedbackBy",
   "task.create",
+  "task.create.subtask",
+]);
+const requiresReadbackBasis = new Set([
+  "story.submitReview",
+  "story.review",
+  "task.start",
+  "task.restart",
+  "task.close",
 ]);
 const repeatable = new Set([
   "story.assign",
@@ -117,7 +134,11 @@ const repeatable = new Set([
   "story.linkStory",
   "requirement.linkStory",
 ]);
-const destructive = new Set(["story.delete", "task.finish"]);
+const destructive = new Set([
+  "story.delete",
+  "task.finish",
+  "task.recordEffort",
+]);
 const staleStepAction = "plan.stale";
 const unknownError = "无法确认禅道写入结果。";
 const reverseLookupSkewMs = 60_000;
@@ -158,14 +179,13 @@ function parseStored<T>(schema: z.ZodType<T>, json: string): T {
   }
 }
 
-function fingerprint({
-  spec,
-  plan,
-  executions,
-  ...fields
-}: OperationTargetSnapshot): Fingerprint {
+function fingerprint(
+  { spec, plan, executions, revision, ...fields }: OperationTargetSnapshot,
+  lifecycle?: boolean,
+): Fingerprint {
   return {
     ...fields,
+    ...(lifecycle && revision !== undefined ? { revision } : {}),
     plan: plan && [...new Set(plan)].sort((a, b) => a - b),
     executions: executions && [...new Set(executions)].sort((a, b) => a - b),
     spec: typeof spec === "string" ? hash(spec) : spec,
@@ -194,6 +214,19 @@ function stepTarget(step: OperationStep): string {
   return `产品 #${step.product} 的${step.type}`;
 }
 
+function isIntakePlanEdit(step: OperationStep | undefined): boolean {
+  return step?.action === "story.edit" && step.fromStep !== undefined;
+}
+
+function canResume(row: OperationStepRecord, plan: OperationPlan): boolean {
+  return (
+    row.state === "pending" ||
+    (row.state === "failed" &&
+      row.zentaoId === null &&
+      (repeatable.has(row.action) || isIntakePlanEdit(plan.steps[row.seq - 1])))
+  );
+}
+
 function determineLevel(
   plan: OperationPlan,
   actor: string,
@@ -203,6 +236,7 @@ function determineLevel(
   const [first] = plan.steps;
   if (plan.steps.every(({ action }) => action === "read")) return "W0";
   if (plan.steps.some(({ action }) => destructive.has(action))) return "W3";
+  if (plan.steps.some(isIntakePlanEdit)) return "W2";
   if (
     mode === "strict-ai" ||
     first === undefined ||
@@ -370,7 +404,7 @@ export class OperationExecutor {
         })),
       },
       warnings: plan.warnings ?? [],
-      requiresPreviewAck: level === "W2",
+      requiresPreviewAck: level === "W2" || level === "W3",
     };
   }
 
@@ -390,6 +424,10 @@ export class OperationExecutor {
     for (const [index, step] of plan.steps.entries()) {
       if (step.action !== "read") {
         const capabilities = new Set([step.action]);
+        if (step.action === "story.close")
+          capabilities.add(
+            storyCloseCapability(step.fields.closedReason?.value),
+          );
         if (createsObject.has(step.action) && step.type === "story") {
           if (step.fields.category?.value === "design")
             capabilities.add("story.create.design");
@@ -426,6 +464,20 @@ export class OperationExecutor {
           );
         continue;
       }
+      if (
+        step.action === "story.edit" &&
+        (isIntakePlanEdit(step) ||
+          plan.kind === "create_story" ||
+          plan.kind === "import_stories") &&
+        (!isIntakePlanEdit(step) ||
+          (plan.kind !== "create_story" && plan.kind !== "import_stories") ||
+          Object.keys(step.fields).length !== 1 ||
+          !idSchema.safeParse(step.fields.plan?.value).success)
+      )
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "提需后续编辑只允许挂接本计划新建需求的 L3 计划。",
+        );
       if (step.fromStep === undefined && step.id !== undefined) continue;
       const source =
         step.fromStep === undefined ? undefined : plan.steps[step.fromStep - 1];
@@ -449,10 +501,16 @@ export class OperationExecutor {
       throw new BztError("INVALID_INPUT", "只读操作不能与写入步骤混合。");
   }
 
-  private async readSnapshot(target: Target): Promise<Fingerprint> {
+  private async readSnapshot(
+    target: Target,
+    lifecycle = false,
+  ): Promise<Fingerprint> {
     try {
       const snapshot = fingerprint(
-        targetSnapshot.parse(await this.options.gateway.readTarget(target)),
+        targetSnapshot.parse(
+          await this.options.gateway.readTarget(target, lifecycle),
+        ),
+        lifecycle,
       );
       if (snapshot.id === target.id && snapshot.type === target.type)
         return snapshot;
@@ -476,9 +534,25 @@ export class OperationExecutor {
       if (step.id === undefined || step.action === "read") continue;
       const target = getTarget(step, step.id);
       const key = targetKey(target);
-      const current = targets.get(key) ?? (await this.readSnapshot(target));
+      const current =
+        targets.get(key) ??
+        (await this.readSnapshot(target, plan.lifecycleRole !== undefined));
       if (current.product !== target.product)
         throw new BztError("INVALID_INPUT", "操作步骤的产品与禅道对象不一致。");
+      targets.set(key, current);
+    }
+    for (const target of plan.lifecycleTargets ?? []) {
+      const key = targetKey(target);
+      const current =
+        targets.get(key) ?? (await this.readSnapshot(target, true));
+      if (
+        current.product !== target.product ||
+        current.revision !== target.revision
+      )
+        throw new BztError(
+          "PLAN_STALE",
+          "目标在生成预览期间已变化，请重新预检。",
+        );
       targets.set(key, current);
     }
     return [...targets.values()];
@@ -599,12 +673,37 @@ export class OperationExecutor {
     }
     if (rows.length !== plan.steps.length)
       throw new BztError("INVALID_INPUT", "本地操作的步骤记录不完整。");
+    const lifecycle = this.options.lifecycle;
+    if (
+      plan.lifecycleRole !== lifecycle?.role ||
+      (lifecycle && !plan.kind.startsWith(`${lifecycle.kind}_`))
+    )
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "仅限原职责的内部生命周期入口确认此操作。",
+      );
+    if (lifecycle && query.excludeSteps?.length)
+      throw new BztError("INVALID_INPUT", "生命周期预览的步骤不可单独排除。");
     if (
       record.executedAt !== null &&
       (!query.resume ||
         rows.every(({ state }) => state === "done" || state === "skipped"))
     )
       return this.result(record, plan);
+    if (
+      plan.kind === "handoff_story" &&
+      plan.steps.some(({ action }) => action === "story.create")
+    ) {
+      if (!plan.flowRole || !plan.flowHandoffSource)
+        throw new BztError("PLAN_STALE", "请按当前职责重新生成设计移交预览。");
+      if (!this.options.assertBeforeDispatch)
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "请通过原职责入口确认设计移交。",
+        );
+      if (query.excludeSteps?.length)
+        throw new BztError("INVALID_INPUT", "设计移交的配套步骤不可单独排除。");
+    }
     this.checkExpiry(record);
     this.checkCapabilities(plan);
     this.checkAuthorization(record, query);
@@ -620,31 +719,48 @@ export class OperationExecutor {
     for (const seq of excluded) {
       this.store.operationSteps.update(opId, seq, { state: "skipped" });
     }
-    // 未知步骤先核对回执，再用已确认的写入结果校验其余目标。
+    // 恢复回读前也重新授权，不能借 unknown 回执核对已失去范围的对象。
     for (const row of rows) {
       if (row.state !== "unknown") continue;
       const step = plan.steps[row.seq - 1];
       if (step === undefined) continue;
-      const request = this.resolveRequest(opId, row.seq, step);
-      if (request) await this.reconcile(request, row);
+      const request = this.resolveRequest(
+        opId,
+        row.seq,
+        step,
+        plan.lifecycleRole !== undefined,
+      );
+      if (!request) continue;
+      await lifecycle?.recheck(plan);
+      await this.options.assertBeforeDispatch?.(row.seq);
+      if (
+        !(await this.reconcile(request, row)) &&
+        query.resume &&
+        isIntakePlanEdit(step)
+      )
+        await this.retryUnchangedPlanEdit(request);
     }
     const current = this.store.operationSteps.list(opId);
     if (current.some(({ state }) => state === "unknown"))
       return this.finish(record, plan);
-    const eligible = current.filter(
-      (row) =>
-        row.state === "pending" ||
-        (row.state === "failed" &&
-          row.zentaoId === null &&
-          repeatable.has(row.action)),
-    );
+    const eligible = current.filter((row) => canResume(row, plan));
+    if (
+      eligible.some(({ seq }) => {
+        const step = plan.steps[seq - 1];
+        return (
+          step && requiresReadbackBasis.has(step.action) && !step.readbackBasis
+        );
+      })
+    )
+      throw new BztError("PLAN_STALE", "原预览缺少回读依据，请重新预检。");
     // CR-008 §4.4：同一实例同目标「预检 → 写入 → 回读」串行化，
     // 防止账号 A 与 B 同时通过预检后互相覆盖（F-08）。
     const dispatch = async () => {
-      await this.checkTargets(opId, targets, current, eligible, plan);
       this.checkExpiry(record);
       await this.options.assertBeforeDispatch?.();
-      // 首次异步授权检查返回后、落盘 executedAt 前再次复核过期，避免未派发计划留下 executedAt。
+      await lifecycle?.recheck(plan);
+      await this.checkTargets(opId, targets, current, eligible, plan);
+      // 异步授权和目标检查后再次复核过期，避免未派发计划留下 executedAt。
       this.checkExpiry(record);
       const hadExecutedAt = record.executedAt !== null;
       this.store.operations.updateStatus(opId, {
@@ -654,7 +770,6 @@ export class OperationExecutor {
       try {
         for (const row of eligible) {
           this.checkExpiry(record);
-          await this.options.assertBeforeDispatch?.();
           const step = plan.steps[row.seq - 1];
           if (!step) continue;
           if (
@@ -667,19 +782,47 @@ export class OperationExecutor {
             });
             continue;
           }
-          const request = this.resolveRequest(opId, row.seq, step);
+          const request = this.resolveRequest(
+            opId,
+            row.seq,
+            step,
+            plan.lifecycleRole !== undefined,
+          );
           if (!request) continue;
-          if (!(await this.runStep(request))) break;
+          await lifecycle?.recheck(plan);
+          await this.options.assertBeforeDispatch?.(row.seq);
+          this.checkExpiry(record);
+          const guard = this.options.assertBeforeDispatch;
+          const run = () => this.runStep(request);
+          const done =
+            plan.flowRole && guard
+              ? await operationSendCheck.run(async () => {
+                  try {
+                    await guard(row.seq);
+                    this.checkExpiry(record);
+                  } catch (error) {
+                    const failure =
+                      error instanceof BztError
+                        ? error
+                        : new BztError(
+                            "PERMISSION_DENIED",
+                            "无法确认当前授权。",
+                          );
+                    throw new BztError(failure.code, failure.message, {
+                      ...failure.details,
+                      phase: "pre_send",
+                      authRevoked: true,
+                    });
+                  }
+                }, run)
+              : await run();
+          if (!done) break;
         }
       } catch (error) {
         // 若全部步骤尚未实际派发（发送前因过期或撤权阻断），恢复 executedAt=null，
         // 确保后续重复确认继续走过期与授权校验，而非误入幂等 not_executed 返回。
         if (
           !hadExecutedAt &&
-          error instanceof BztError &&
-          (error.code === "PLAN_EXPIRED" ||
-            (error.details?.phase === "pre_send" &&
-              error.details?.authRevoked === true)) &&
           this.store.operationSteps
             .list(opId)
             .every(({ state }) => state === "pending" || state === "skipped")
@@ -712,10 +855,19 @@ export class OperationExecutor {
     for (const row of rows) {
       if (!resolved.has(row.seq)) continue;
       const step = plan.steps[row.seq - 1];
-      if (!step || step.action === "read" || step.id === undefined) continue;
-      const id = step.id;
+      if (!step || step.action === "read") continue;
+      const id = this.resolveRequest(
+        row.opId,
+        row.seq,
+        step,
+        plan.lifecycleRole !== undefined,
+      )?.id;
+      if (id === undefined) continue;
       const key = `${step.type}:${id}`;
       targets.set(key, { type: step.type, id });
+    }
+    for (const { type, id } of plan.lifecycleTargets ?? []) {
+      targets.set(`${type}:${id}`, { type, id });
     }
     return [...targets.values()];
   }
@@ -732,22 +884,38 @@ export class OperationExecutor {
     );
     for (const row of rows) {
       if (row.state !== "done" || row.readbackJson === null) continue;
-      const { fingerprint } = parseStored(checkpointSchema, row.readbackJson);
-      if (fingerprint) baseline.set(targetKey(fingerprint), fingerprint);
+      const checkpoint = parseStored(checkpointSchema, row.readbackJson);
+      for (const snapshot of [
+        checkpoint.fingerprint,
+        checkpoint.relatedFingerprint,
+      ]) {
+        if (snapshot) baseline.set(targetKey(snapshot), snapshot);
+      }
     }
     const verified = new Set<string>();
+    const keys = (plan.lifecycleTargets ?? []).map(targetKey);
     for (const row of eligible) {
       const step = plan.steps[row.seq - 1];
       if (!step || step.action === "read") continue;
-      const target = this.resolveRequest(opId, row.seq, step);
-      if (target?.id === undefined) continue;
-      const key = targetKey(getTarget(step, target.id));
+      const target = this.resolveRequest(
+        opId,
+        row.seq,
+        step,
+        plan.lifecycleRole !== undefined,
+      );
+      if (target?.id !== undefined)
+        keys.push(targetKey(getTarget(step, target.id)));
+    }
+    for (const key of keys) {
       const before = baseline.get(key);
       if (!before || verified.has(key)) continue;
       verified.add(key);
       let fields: string[];
       try {
-        fields = changedFields(before, await this.readSnapshot(before));
+        fields = changedFields(
+          before,
+          await this.readSnapshot(before, plan.lifecycleRole !== undefined),
+        );
       } catch (error) {
         if (!(error instanceof BztError) || error.code !== "NOT_FOUND")
           throw error;
@@ -777,11 +945,25 @@ export class OperationExecutor {
     opId: string,
     seq: number,
     step: OperationStep,
+    lifecycle: boolean,
   ): StepRequest | undefined {
-    if (step.fromStep === undefined) return { opId, seq, step, id: step.id };
+    if (step.fromStep === undefined)
+      return {
+        opId,
+        seq,
+        step,
+        id: step.id,
+        ...(lifecycle ? { lifecycle } : {}),
+      };
     const source = this.store.operationSteps.get(opId, step.fromStep);
     if (source.state !== "done" || source.zentaoId === null) return undefined;
-    return { opId, seq, step, id: source.zentaoId };
+    return {
+      opId,
+      seq,
+      step,
+      id: source.zentaoId,
+      ...(lifecycle ? { lifecycle } : {}),
+    };
   }
 
   private invalidate(step: OperationStep): void {
@@ -808,15 +990,27 @@ export class OperationExecutor {
       });
       return true;
     }
-    // 先持久化不可重发的检查点。崩溃发生于发送前后，恢复都只能核对。
+    // 使用已确认创建的快照作为挂接基线，不能把挂接后的漂移当作原值。
+    const before = isIntakePlanEdit(step)
+      ? parseStored(
+          checkpointSchema,
+          this.store.operationSteps.get(opId, idSchema.parse(step.fromStep))
+            .readbackJson ?? "{}",
+        ).fingerprint
+      : undefined;
+    // 先持久化检查点。恢复只能核对；仅为未变化的新需求补挂幂等计划。
     this.store.operationSteps.update(opId, seq, {
       state: "unknown",
-      readbackJson: JSON.stringify({ attemptedAt }),
+      readbackJson: JSON.stringify({ attemptedAt, fingerprint: before }),
       error: unknownError,
     });
     let result: z.infer<typeof writeReceipt>;
     try {
-      result = writeReceipt.parse(await gateway.write(request));
+      result = writeReceipt.parse(
+        await gateway.write(
+          before ? { ...request, priorPlan: before.plan ?? [] } : request,
+        ),
+      );
     } catch (error) {
       if (
         error instanceof BztError &&
@@ -830,10 +1024,40 @@ export class OperationExecutor {
         });
         throw error;
       }
-      if (rejectWrite(error)) {
+      if (
+        request.lifecycle &&
+        (step.action === "story.submitReview" ||
+          step.action === "story.review") &&
+        error instanceof BztError &&
+        error.details?.phase === "pre_send" &&
+        [
+          "PLAN_STALE",
+          "RULE_VIOLATION",
+          "CAPABILITY_DISABLED",
+          "PERMISSION_DENIED",
+        ].includes(error.code)
+      ) {
+        this.store.operationSteps.update(opId, seq, {
+          state: "skipped",
+          readbackJson: null,
+          error: error.message + "请重新预检。",
+        });
+        return false;
+      }
+      if (
+        rejectWrite(error) ||
+        (error instanceof BztError &&
+          ((isIntakePlanEdit(step) &&
+            (error.code === "RULE_VIOLATION" || error.code === "NOT_FOUND")) ||
+            (error.code === "RULE_VIOLATION" &&
+              error.details?.phase === "pre_send")))
+      ) {
         this.store.operationSteps.update(opId, seq, {
           state: "failed",
-          error: "禅道明确拒绝执行此步骤。",
+          error:
+            error instanceof BztError && error.code === "RULE_VIOLATION"
+              ? error.message
+              : "禅道明确拒绝执行此步骤。",
         });
         return false;
       }
@@ -849,6 +1073,7 @@ export class OperationExecutor {
         zentaoId,
         readbackJson: JSON.stringify({
           attemptedAt,
+          fingerprint: before,
           actionId: result.actionId,
         }),
       });
@@ -858,6 +1083,34 @@ export class OperationExecutor {
     )
       return true;
     return this.reconcile(request, this.store.operationSteps.get(opId, seq));
+  }
+
+  private async retryUnchangedPlanEdit(request: StepRequest): Promise<void> {
+    const { opId, seq, step, id } = request;
+    const row = this.store.operationSteps.get(opId, seq);
+    const { fingerprint: before } = parseStored(
+      checkpointSchema,
+      row.readbackJson ?? "{}",
+    );
+    if (!before || id === undefined) return;
+    let snapshot: Fingerprint;
+    try {
+      snapshot = await this.readSnapshot(getTarget(step, id));
+    } catch {
+      return;
+    }
+    // 有目标计划时只能核对；计划未落库且对象仍与确认创建时一致，才恢复补挂。
+    if (
+      snapshot.plan?.includes(idSchema.parse(step.fields.plan?.value)) ||
+      changedFields(before, snapshot).length
+    )
+      return;
+    this.store.operationSteps.update(opId, seq, {
+      state: "pending",
+      zentaoId: null,
+      readbackJson: null,
+      error: null,
+    });
   }
 
   private async reconcile(
@@ -894,6 +1147,10 @@ export class OperationExecutor {
           title,
           ...(typeof step.fields.execution?.value === "number"
             ? { execution: step.fields.execution.value }
+            : {}),
+          ...(step.action === "task.create.subtask" &&
+          typeof step.fields.parent?.value === "number"
+            ? { parent: step.fields.parent.value }
             : {}),
           createdBy,
           since,
@@ -948,6 +1205,20 @@ export class OperationExecutor {
     }
     if (!receipt.verified) return false;
     const snapshot = receipt.snapshot;
+    if (isIntakePlanEdit(step)) {
+      const { fingerprint: before } = parseStored(
+        checkpointSchema,
+        this.store.operationSteps.get(opId, seq).readbackJson ?? "{}",
+      );
+      if (
+        before &&
+        (!snapshot ||
+          changedFields(before, fingerprint(snapshot)).some(
+            (field) => field !== "plan" && field !== "lastEditedDate",
+          ))
+      )
+        return false;
+    }
     if (
       snapshot &&
       (snapshot.id !== zentaoId ||
@@ -962,7 +1233,10 @@ export class OperationExecutor {
       error: null,
       readbackJson: JSON.stringify({
         attemptedAt,
-        fingerprint: snapshot && fingerprint(snapshot),
+        fingerprint: snapshot && fingerprint(snapshot, request.lifecycle),
+        relatedFingerprint:
+          receipt.relatedSnapshot &&
+          fingerprint(receipt.relatedSnapshot, request.lifecycle),
       }),
     });
     return true;
@@ -1014,17 +1288,16 @@ export class OperationExecutor {
       steps,
       created,
     };
+    const resume = `confirm_operation(${record.opId}, resume=true)`;
     if (status === "unknown")
-      result.nextActions = ["请在禅道人工核对处理结果，避免重复创建。"];
-    if (
-      status === "partial" &&
-      rows.some(
+      result.nextActions = rows.some(
         (row) =>
-          row.state === "pending" ||
-          (row.state === "failed" && repeatable.has(row.action)),
+          row.state === "unknown" && isIntakePlanEdit(plan.steps[row.seq - 1]),
       )
-    )
-      result.nextActions = [`confirm_operation(${record.opId}, resume=true)`];
+        ? [resume, "无法确认挂接时请在禅道核对已有需求，不要重新创建。"]
+        : ["请在禅道人工核对处理结果，避免重复创建。"];
+    if (status === "partial" && rows.some((row) => canResume(row, plan)))
+      result.nextActions = [resume];
     return result;
   }
 }

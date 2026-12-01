@@ -51,6 +51,7 @@ class ElementStub {
   disabled = false;
   hidden = false;
   open = false;
+  focused = false;
   className = "";
 
   constructor(readonly tagName: string) {}
@@ -90,6 +91,10 @@ class ElementStub {
 
   contains(child: ElementStub): boolean {
     return this === child || this.children.some((item) => item.contains(child));
+  }
+
+  focus(): void {
+    this.focused = true;
   }
 
   setAttribute(name: string, value: string): void {
@@ -612,7 +617,7 @@ describe("CR-009 §12 提需求四步向导", () => {
     });
     expect(root.textContent).toContain("已确认");
     await buttonByText(root, "查看已创建需求").emit("click");
-    expect(onOpenStory).toHaveBeenCalledWith(201);
+    expect(onOpenStory).toHaveBeenCalledWith(201, "maint");
     await buttonByText(root, "拆解任务").emit("click");
     expect(onDecompose).toHaveBeenCalledWith([201]);
   });
@@ -691,6 +696,99 @@ describe("CR-009 §12 提需求四步向导", () => {
     await fill(root, { "backfilled.actualStartedAt": "2026-11-28" });
     await buttonByText(root, "下一步：完善需求内容").emit("click");
     expect(writer.wizard.getStep()).toBe(3);
+  });
+
+  it("IW-05: 第三步目录候选未选定只回第三步并聚焦实际控件，已选归属保留", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root, writer } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    expect(writer.wizard.getStep()).toBe(3);
+
+    await fill(root, {
+      "spec.scope": "按部门导出",
+      verify: "导出结果与筛选一致",
+      "feedbackBy.search": "王",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "feedbackBy").value).toBe("");
+
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    // 第三步的候选未选定必须回到第三步与实际控件，而不是第二步。
+    expect(writer.wizard.getStep()).toBe(3);
+    expect(root.textContent).toContain(
+      "第 3 步 · 请从候选中选择提出人 / 反馈者。",
+    );
+    expect(root.textContent).not.toContain(
+      "第 2 步 · 请从候选中选择提出人 / 反馈者。",
+    );
+    expect(control(root, "feedbackBy.search").focused).toBe(true);
+    const feedbackSearch = control(root, "feedbackBy.search");
+    expect(feedbackSearch.attributes.get("aria-invalid")).toBe("true");
+    // 已选归属保持，步骤摘要不应因第三步候选未定而退回“待选产品与模块”。
+    expect(control(root, "product").value).toBe("29");
+    expect(control(root, "module").value).toBe("3");
+    expect(root.textContent).toContain("协同平台 / 报表中心");
+    // 第二步自身已完成，顶部步骤条不应仍标为未完成。
+    expect(stepBtn(root, 2).parent?.classList.contains("is-done")).toBe(true);
+
+    // 重选反馈者后继续预检，已选归属随同一草稿保留。
+    const candidate = root.find(
+      (el) => el.dataset.candidateAccount === "wang.a",
+    );
+    // 点击候选时搜索框会先触发 change；目标按钮必须保留到随后的 click。
+    await control(root, "feedbackBy.search").emit("change");
+    expect(
+      root.find((el) => el.dataset.candidateAccount === "wang.a") === candidate,
+    ).toBe(true);
+    await candidate.emit("click");
+    expect(control(root, "feedbackBy").value).toBe("wang.a");
+    expect(feedbackSearch.attributes.has("aria-invalid")).toBe(false);
+    const validation = root.find((el) =>
+      el.classList.contains("intake-validation-box"),
+    );
+    expect(validation.hidden).toBe(false);
+    expect(validation.textContent).not.toContain("请从候选中选择提出人");
+    expect(validation.textContent).toContain("请填写需求标题");
+    expect(control(root, "title").attributes.get("aria-invalid")).toBe("true");
+    await fill(root, { title: "反馈者候选校验" });
+    expect(validation.hidden).toBe(true);
+    expect(control(root, "title").attributes.has("aria-invalid")).toBe(false);
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.wizard.getStep()).toBe(4);
+    expect(call).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({
+        product: "29",
+        module: "3",
+        feedbackBy: "wang.a",
+      }),
+    );
+  });
+
+  it("IW-05: 第二步目录候选未选定留在第二步并聚焦实际控件", async () => {
+    const { root, writer } = mountWizard(
+      vi.fn<Call>().mockResolvedValue(preparedPlan()),
+      "DM",
+    );
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await fill(root, { "maintainer.search": "王" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control(root, "maintainer").value).toBe("");
+
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    expect(writer.wizard.getStep()).toBe(2);
+    expect(root.textContent).toContain("第 2 步 · 请从候选中选择状态维护人。");
+    expect(control(root, "maintainer.search").focused).toBe(true);
+    expect(control(root, "product").value).toBe("29");
+    expect(control(root, "module").value).toBe("3");
   });
 
   it("IW-06: AI 原位协作共享同一向导草稿，不覆盖手写标题并支持精准撤销", async () => {
@@ -1197,6 +1295,72 @@ describe("CR-009 §12 提需求四步向导", () => {
       "create_story",
       expect.objectContaining({ plan: "2027-01" }),
     );
+  });
+
+  it("自动匹配 L3 不由前端冒充用户指定，人工选择计划后才透传", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("报表中心月度计划");
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    await fill(root, {
+      title: "自动匹配计划",
+      "spec.scope": "按自动匹配计划创建",
+      verify: "计划回读一致",
+    });
+    await buttonByText(root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const automatic = call.mock.calls.find(
+      ([tool]) => tool === "create_story",
+    )?.[1];
+    expect(automatic).not.toHaveProperty("plan");
+
+    const manualCall = vi.fn<Call>(async () => preparedPlan());
+    const manual = mountWizard(manualCall, "DM");
+    await buttonByText(manual.root, "下一步：确定业务归属").emit("click");
+    await selectCandidate(manual.root, "product", "29");
+    await selectCandidate(manual.root, "module", "3");
+    await selectCandidate(manual.root, "plan", "129");
+    await buttonByText(manual.root, "下一步：完善需求内容").emit("click");
+    await fill(manual.root, {
+      title: "人工选择计划",
+      "spec.scope": "按人工选择计划创建",
+      verify: "计划回读一致",
+    });
+    await buttonByText(manual.root, "下一步：核对并提交").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manualCall).toHaveBeenCalledWith(
+      "create_story",
+      expect.objectContaining({ plan: "129" }),
+    );
+  });
+
+  it("键盘步进后把焦点目标移到新步骤标题而不是页尾按钮", async () => {
+    const call = vi.fn<Call>(async () => preparedPlan());
+    const { root } = mountWizard(call, "DM");
+    await buttonByText(root, "下一步：确定业务归属").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const heading = root.findAll(
+      (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
+    )[0];
+    expect(heading?.textContent).toContain("确定产品、模块与计划排期");
+    expect(heading?.focused).toBe(true);
+    await selectCandidate(root, "product", "29");
+    await selectCandidate(root, "module", "3");
+    await vi.advanceTimersByTimeAsync(0);
+    await buttonByText(root, "下一步：完善需求内容").emit("click");
+    await vi.advanceTimersByTimeAsync(0);
+    const nextHeading = root.findAll(
+      (el) => el.tagName === "h3" && el.attributes.get("tabindex") === "-1",
+    );
+    expect(
+      nextHeading.some(
+        (el) => el.textContent.includes("完善需求内容") && el.focused,
+      ),
+    ).toBe(true);
   });
 
   it("纯函数校验：规范类别预判与月份查询判断与后端口径一致", () => {

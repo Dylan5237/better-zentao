@@ -218,6 +218,8 @@ function buildZentaoHarness(
       plan: string;
       executions: (typeof execution)[];
       openedDate: string;
+      deleted: boolean;
+      twins: string;
     }
   >([
     [
@@ -227,6 +229,8 @@ function buildZentaoHarness(
         type: "story",
         executions: [execution],
         plan: "22",
+        deleted: false,
+        twins: "",
       },
     ],
     [
@@ -236,6 +240,8 @@ function buildZentaoHarness(
         type: "story",
         executions: [execution],
         plan: "22",
+        deleted: false,
+        twins: "",
       },
     ],
   ]);
@@ -545,7 +551,7 @@ describe.each(providerCases)("PC-02 写入契约 ($name)", ({ build }) => {
     expect(receipt.status).toBe("confirmed");
     expect(harness.upstreamWriteCount()).toBe(1);
     expect(harness.storyAssignedTo(31)).toBe("other");
-    expect(wb.getOperation({ opId: preview.opId })).toMatchObject({
+    expect(await wb.getOperation({ opId: preview.opId })).toMatchObject({
       opId: preview.opId,
       status: "confirmed",
     });
@@ -809,6 +815,209 @@ describe("PC-03 OperationStateStore 端口", () => {
     expect(replay.opId).toBe(receipt.opId);
     expect(replay.status).toBe("confirmed");
     expect(harness.upstreamWriteCount()).toBe(1);
+  });
+
+  it.each([
+    "confirmed",
+    "partial",
+    "unknown",
+    "failed",
+    "not_executed",
+  ] as const)("B1-A 内存底座草稿挂接五态：%s", async (status) => {
+    const provider = createMemoryBusinessProvider({
+      currentUser: users[0],
+      plans: [
+        { ...planSeed, parent: 20 },
+        { ...planSeed, id: 23, product: 30, parent: 20 },
+        { ...planSeed, id: 24, status: "closed", parent: 20 },
+        { ...planSeed, id: 25, deleted: true, parent: 20 },
+      ],
+      writeFaults: {
+        "story.create":
+          status === "failed"
+            ? [{ kind: "reject", code: "ZENTAO_BUSINESS_ERROR" }]
+            : [],
+        "story.edit":
+          status === "partial"
+            ? [{ kind: "reject", code: "ZENTAO_BUSINESS_ERROR" }]
+            : status === "unknown"
+              ? [{ kind: "unknown" }]
+              : [],
+      },
+    });
+    const { clock: tick, advance } = ticking();
+    const store = createInMemoryOperationStore({
+      instanceHash: provider.instanceHash,
+      account: "dev",
+      clock: tick,
+    });
+    const gateway = provider.createOperationGateway({
+      account: "dev",
+      storyRoles: store.storyRoles,
+    });
+    const executor = new OperationExecutor({
+      store,
+      baseUrl: memoryBaseUrl,
+      config,
+      gateway,
+      clock: tick,
+      checkCapability: (id, options) => provider.checkCapability(id, options),
+    });
+    const create = {
+      action: "story.create",
+      type: "story",
+      product: 29,
+      fields: {
+        title: { value: "草稿", origin: "user" },
+        status: { value: "draft", origin: "default" },
+        assignedTo: { value: "dev", origin: "default" },
+        spec: { value: "保留正文", origin: "user" },
+        keywords: { value: "其他标签", origin: "user" },
+      },
+    } as const;
+    const edit = {
+      action: "story.edit",
+      type: "story",
+      product: 29,
+      fromStep: 1,
+      fields: { plan: { value: 22, origin: "user" } },
+    } as const;
+    await expect(
+      executor.prepare({
+        kind: "create_story",
+        summary: "测试",
+        steps: [
+          { ...create, fields: { ...create.fields, plan: edit.fields.plan } },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNVERIFIED" });
+    for (const [kind, step] of [
+      ["create_story", { ...edit, id: 31, fromStep: undefined }],
+      ["set_story_meta", edit],
+      [
+        "import_stories",
+        {
+          ...edit,
+          fields: { ...edit.fields, keywords: create.fields.keywords },
+        },
+      ],
+    ] as const) {
+      await expect(
+        executor.prepare({ kind, summary: "测试", steps: [create, step] }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    }
+    const preview = await executor.prepare({
+      kind: "create_story",
+      summary: "测试",
+      steps: [create, edit],
+    });
+    expect(preview.level).toBe("W2");
+    advance();
+    const confirm = { opId: preview.opId, previewAck: true };
+    const receipt = await executor.confirm({
+      ...confirm,
+      ...(status === "not_executed" ? { excludeSteps: [1] } : {}),
+    });
+    expect(receipt.status).toBe(status);
+    const resumed = await executor.confirm({ ...confirm, resume: true });
+    expect(resumed.status).toBe(
+      status === "partial" || status === "unknown" ? "confirmed" : status,
+    );
+    expect(await executor.confirm(confirm)).toEqual(resumed);
+    if (resumed.status === "confirmed") {
+      expect(resumed.created).toMatchObject([{ id: 1 }]);
+      expect(provider.inspectStory(1)).toMatchObject({
+        plan: [22],
+        spec: "保留正文",
+        keywords: "其他标签",
+        status: "draft",
+      });
+      expect(provider.upstreamWriteCount()).toBe(2);
+      for (const value of [23, 24, 25]) {
+        await expect(
+          gateway.write({
+            opId: preview.opId,
+            seq: 2,
+            id: 1,
+            step: { ...edit, fields: { plan: { value, origin: "user" } } },
+          }),
+        ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+      }
+      await expect(
+        gateway.write({
+          opId: preview.opId,
+          seq: 2,
+          id: 1,
+          step: {
+            ...edit,
+            product: 30,
+            fields: { plan: { value: 23, origin: "user" } },
+          },
+        }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(provider.upstreamWriteCount()).toBe(2);
+    }
+  });
+
+  it("B1-C 内存底座普通评论 readback 要求实际收到与匹配的动作，未知时不重发", async () => {
+    const provider = createMemoryBusinessProvider({
+      currentUser: users[0],
+      stories: [storySeed],
+      writeFaults: { "story.comment": [{ kind: "unknown" }] },
+    });
+    const { clock: tick, advance } = ticking();
+    const store = createInMemoryOperationStore({
+      instanceHash: provider.instanceHash,
+      account: "dev",
+      clock: tick,
+    });
+    const executor = new OperationExecutor({
+      store,
+      baseUrl: memoryBaseUrl,
+      config,
+      gateway: provider.createOperationGateway({
+        account: "dev",
+        storyRoles: store.storyRoles,
+      }),
+      clock: tick,
+    });
+    const plan = {
+      kind: "set_story_meta",
+      summary: "留言",
+      steps: [
+        {
+          action: "story.comment",
+          type: "story",
+          product: 29,
+          id: 31,
+          fields: { comment: { value: "已核对现场情况", origin: "user" } },
+        },
+      ],
+    } as const;
+    const first = await executor.prepare({ ...plan, steps: [...plan.steps] });
+    advance();
+    expect(
+      (await executor.confirm({ opId: first.opId, previewAck: true })).status,
+    ).toBe("unknown");
+    expect(
+      (
+        await executor.confirm({
+          opId: first.opId,
+          previewAck: true,
+          resume: true,
+        })
+      ).status,
+    ).toBe("unknown");
+    expect(provider.upstreamWriteCount()).toBe(0);
+    const second = await executor.prepare({ ...plan, steps: [...plan.steps] });
+    advance();
+    expect(
+      (await executor.confirm({ opId: second.opId, previewAck: true })).status,
+    ).toBe("confirmed");
+    expect((await provider.getStoryDetail(31)).actions).toMatchObject([
+      { actor: "dev", comment: "已核对现场情况" },
+    ]);
+    expect(provider.upstreamWriteCount()).toBe(1);
   });
 
   it("内存实现 transaction 异常时原子回滚（operations / operationSteps / listRecent 零残留）", () => {

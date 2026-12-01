@@ -20,7 +20,7 @@ function isStage(value: string): value is Stage {
 }
 
 const stages = Object.keys(stageRules).filter(isStage);
-const designStages: readonly Stage[] = ["design", "review", "handoff"];
+export const designStages: readonly Stage[] = ["design", "review", "handoff"];
 
 const defaultWeights = {
   title: 3,

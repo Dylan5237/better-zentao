@@ -264,6 +264,35 @@ describe("CAP-01 CapabilityRuntime 跨渠道一致性", () => {
         view: "all_open",
         members: ["rd-user"],
       });
+
+      // DS 调用 query_stories(type="requirement") 在 GUI 与 AI 渠道统一收窄为 role="assigned", who=account。
+      const dsCalls: unknown[] = [];
+      const dsRuntime = createCapabilityRuntime({
+        principal: principalOf({ roles: ["DS"], account: "ds-user" }),
+        channel,
+        execute: async (_tool, input) => {
+          dsCalls.push(input);
+          return {
+            ok: true,
+            data: { items: [], countsByProgress: {} },
+            scope: { asOf: "2026-11-24T04:00:00.000Z", filters: {} },
+            completeness: "complete",
+            gaps: [],
+            inferences: [],
+          };
+        },
+      });
+      await dsRuntime.invoke("DS", "query_stories", {
+        type: "requirement",
+        unlinked: true,
+        who: "other",
+      });
+      expect(dsCalls.at(-1)).toEqual({
+        type: "requirement",
+        unlinked: true,
+        role: "assigned",
+        who: "ds-user",
+      });
     },
   );
 
@@ -457,6 +486,14 @@ describe("CAP-02 / SRV-OP-03 集中端在途撤权与终态零上游重放", () 
         writes.push(url.pathname);
         return Response.json({ id: 101 }, { status: 200 });
       }
+      if (url.pathname.endsWith("/api.php/v1/stories/101"))
+        return Response.json({
+          id: 101,
+          product: 29,
+          type: "story",
+          deleted: false,
+          twins: "",
+        });
       return Response.json({}, { status: 404 });
     });
     vi.stubGlobal("fetch", stubFetch);

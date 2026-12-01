@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>阶段拆解草稿的离线浏览器验收</title>
+  <main></main>
+  <output id="result">running</output>
+  <script type="module">
+    import { renderWrite } from "/web/write-views.js";
+    import { createInContextCopilotController } from "/web/ai-copilot.js";
+    const result = document.querySelector("#result");
+    const check = (pass, message) => {
+      if (!pass) throw new Error(message);
+    };
+    try {
+      let writes = 0;
+      const root = document.querySelector("main");
+      const { draftBridge } = renderWrite(
+        root,
+        "decompose_stories",
+        () => {
+          writes++;
+        },
+        "DS",
+        "demo",
+        { template: "design", storyIds: [42] },
+        { targetObjectId: 42 },
+      );
+      const hours = root.querySelector('[name="estimates.design"]');
+      hours.value = "2";
+      hours.dispatchEvent(new Event("input", { bubbles: true }));
+      const before = draftBridge.getDraftSnapshot();
+      check(
+        before.userEditedFields.includes("estimates.design"),
+        "人工填写未进入共享草稿",
+      );
+      const copilot = createInContextCopilotController({
+        getContextMeta: () => ({
+          role: "DS",
+          view: "stories",
+          selectedStoryId: 42,
+          month: "2026-11",
+        }),
+        invokeCopilot: async (request) => {
+          const res = await fetch("/copilot", {
+            method: "POST",
+            body: JSON.stringify(request),
+          });
+          if (!res.ok) throw new Error("服务端未接受表单");
+          return res.json();
+        },
+      });
+      copilot.bindForm(draftBridge);
+      await copilot.sendPrompt("请调整预计工时");
+      const conflicts = copilot.snapshot().pendingConflicts;
+      check(
+        conflicts.length === 1 && hours.value === "2",
+        "AI 改动覆盖了手填值或未生成建议",
+      );
+      check(
+        draftBridge.acceptAiSuggestion(
+          conflicts[0].field,
+          conflicts[0].proposedValue,
+        ) && hours.value === "3",
+        "无法采纳预计工时建议",
+      );
+      check(
+        draftBridge.undoLastAiPatch() && hours.value === "2",
+        "撤销未恢复手工值",
+      );
+      const late = draftBridge.applyAiPatch({
+        formId: before.formId,
+        tool: before.tool,
+        targetObjectId: 42,
+        baseRevision: before.revision,
+        patches: [
+          { field: "estimates.design", value: "7", mode: "fill_empty" },
+        ],
+      });
+      check(
+        late.stale && hours.value === "2" && writes === 0,
+        "旧建议或业务写入越过草稿边界",
+      );
+      result.textContent = "passed";
+    } catch (error) {
+      result.textContent = String(error);
+    }
+  </script>
+</html>

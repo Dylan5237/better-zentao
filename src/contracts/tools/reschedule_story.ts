@@ -2,13 +2,8 @@ import { z } from "zod";
 
 export { preparedOperationSchema as rescheduleStoryOutputSchema } from "../operation.ts";
 
-export const normalizedMonthSchema = z
-  .string()
-  .regex(/^\d{4}-(?:0[1-9]|1[0-2])$/u);
-export const flowMonthSchema = z
-  .string()
-  .trim()
-  .pipe(z.union([normalizedMonthSchema, z.enum(["本月", "下月", "上月"])]));
+import { flowMonthSchema } from "../flow-scope.ts";
+export { flowMonthSchema, normalizedMonthSchema } from "../flow-scope.ts";
 
 // docs/07 §4.5。
 export const rescheduleStoryInputSchema = z

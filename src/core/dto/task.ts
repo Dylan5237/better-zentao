@@ -40,6 +40,7 @@ function taskFieldsFor(timezone: string) {
     story: zNullableId,
     storyTitle: z.string().optional(),
     parent: zNullableId,
+    fromBug: zNullableId.optional(),
     isParent: zBool,
     name: z.string().min(1),
     type: z.string().min(1),
@@ -50,6 +51,8 @@ function taskFieldsFor(timezone: string) {
     assignedTo: zAccount.optional(),
     openedBy: zAccount.optional(),
     finishedBy: zAccount.optional(),
+    canceledBy: zAccount.optional(),
+    closedBy: zAccount.optional(),
     closedReason: z.string().nullable().optional(),
     estStarted: zDate,
     deadline: zDate,
@@ -60,6 +63,7 @@ function taskFieldsFor(timezone: string) {
     assignedDate: datetime.optional(),
     realStarted: datetime.optional(),
     finishedDate: datetime.optional(),
+    canceledDate: datetime.optional(),
     closedDate: datetime.optional(),
     lastEditedDate: datetime.optional(),
     deleted: zBool.optional(),
@@ -87,6 +91,7 @@ const taskTeamMemberDto = z
 export function taskDetailDtoFor(timezone: string) {
   return taskFieldsFor(timezone)
     .extend({
+      path: z.string().optional(),
       // 22.6 已关闭任务用 false 表示没有多人团队（docs/06 Q6）。
       team: z
         .union([

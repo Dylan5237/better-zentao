@@ -66,7 +66,10 @@ export function createProviderWorkbench(options: ProviderWorkbenchOptions) {
   };
   const tracking = new TrackingService(common);
 
-  const createExecutor = (instanceVersion?: string) =>
+  const createExecutor = (
+    instanceVersion?: string,
+    guard = options.assertBeforeDispatch,
+  ) =>
     new OperationExecutor({
       store,
       baseUrl: provider.baseUrl,
@@ -83,7 +86,7 @@ export function createProviderWorkbench(options: ProviderWorkbenchOptions) {
         provider.checkCapability(id, capabilityOptions),
       formatObjectUrl: (type, id) => provider.formatObjectUrl(type, id),
       writeCoordinator: options.writeCoordinator,
-      assertBeforeDispatch: options.assertBeforeDispatch,
+      assertBeforeDispatch: guard,
     });
 
   function flowStoreView() {
@@ -101,31 +104,64 @@ export function createProviderWorkbench(options: ProviderWorkbenchOptions) {
   const readExecutor = createExecutor();
 
   /** 每次生成或确认写入计划前均实时核验底座实例版本，严禁绕过版本门禁（PC-02）。 */
-  async function forWrite() {
+  async function forWrite(guard?: (seq?: number) => Promise<void>) {
     const instanceVersion = await provider.resolveInstanceVersion();
-    const executor = createExecutor(instanceVersion);
+    const executor = createExecutor(instanceVersion, guard);
     const flow = new FlowService({
       provider,
       executor,
       config,
       store: flowStoreView(),
-      directory,
+      directory: new DirectoryService({ provider, config, clock }),
       clock,
       baseUrl: provider.baseUrl,
     });
     return { executor, flow };
   }
 
+  let authenticated = false;
+  async function authenticate() {
+    if (!authenticated) {
+      if ((await provider.getCurrentUser()).account !== store.location.account)
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "底座登录账号与操作存储不一致。",
+        );
+      authenticated = true;
+    }
+  }
+
   return {
     directory,
     tracking,
     async assignStory(input: unknown) {
-      return (await forWrite()).flow.assignStory(input);
+      await authenticate();
+      return (await forWrite()).flow.prepareExternal("assign_story", input);
     },
     async confirmOperation(input: ConfirmOperation) {
-      return (await forWrite()).executor.confirm(input);
+      await authenticate();
+      const record = store.operations.get(input.opId);
+      if (record.kind !== "assign_story")
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "当前底座入口仅支持确认需求指派。",
+        );
+      if (
+        record.executedAt !== null &&
+        (!input.resume ||
+          store.operationSteps
+            .list(input.opId)
+            .every(({ state }) => state === "done" || state === "skipped"))
+      )
+        return readExecutor.confirm(input);
+      const { executor, flow } = await forWrite(async (seq) => {
+        await options.assertBeforeDispatch?.();
+        await flow.checkPortalWrite(input.opId, undefined, seq);
+      });
+      return executor.confirm(input);
     },
-    getOperation(input: GetOperation) {
+    async getOperation(input: GetOperation) {
+      await authenticate();
       return readExecutor.getOperation(input);
     },
   };

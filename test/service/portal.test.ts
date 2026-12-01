@@ -53,6 +53,39 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       "2026-11",
     );
   });
+  it("设计人员（DS）查询用户需求时服务端强制限定指派给本人", async () => {
+    const execute = vi.fn(async () => {
+      throw new Error("scope verified");
+    });
+    const run = runPortalAction(execute, "alice", async () =>
+      portalRoles({ DS: ["alice"] }, "alice"),
+    );
+    await expect(
+      run("DS", "query_stories", {
+        type: "requirement",
+        unlinked: true,
+        who: "bob",
+      }),
+    ).rejects.toThrow("scope verified");
+    expect(execute).toHaveBeenLastCalledWith(
+      "query_stories",
+      {
+        type: "requirement",
+        unlinked: true,
+        role: "assigned",
+        who: "alice",
+      },
+      "DS",
+    );
+    await expect(
+      run("DS", "query_stories", { type: "story", status: ["all"] }),
+    ).rejects.toThrow("scope verified");
+    expect(execute).toHaveBeenLastCalledWith(
+      "query_stories",
+      { type: "story", status: ["all"] },
+      "DS",
+    );
+  });
   it("个人排期强制限定本人、拒绝临时指派，设计主管可读队列和版本", async () => {
     const execute = vi.fn(async () => {
       throw new Error("scope verified");
@@ -162,7 +195,7 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
     vi.stubGlobal("fetch", fixtureFetch);
     const config = {
       mode: "strict-ai",
-      roles: { DM: ["alice"], FB: ["alice"] },
+      roles: { DM: ["alice"], FB: ["alice"], DS: ["alice"] },
       products: { 29: { name: "产品甲", state: "runtime" } },
       moduleDefaults: { 29: { designLead: "alice", devLead: "bob" } },
     };
@@ -173,7 +206,11 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
         { code: "AUTH_FAILED" },
       );
       session = await loginPortal(runtime, "alice", "demo");
-      expect(session.identity.roles.map((row) => row.id)).toEqual(["FB", "DM"]);
+      expect(session.identity.roles.map((row) => row.id)).toEqual([
+        "FB",
+        "DM",
+        "DS",
+      ]);
       expect(
         await session.call("FB", "query_stories", {
           role: "assigned",
@@ -229,7 +266,34 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       expect(await session.call("DM", "get_operation", { opId })).toMatchObject(
         { data: { opId, status: "confirmed" } },
       );
-      expect(fake.writes()).toBe(1);
+      expect(fake.writes()).toBe(2);
+      const batch = z.object({ opId: z.string() }).parse(
+        await session.call("DS", "import_stories", {
+          source: {
+            kind: "table",
+            rows: [
+              { ...draft, title: "批量甲" },
+              { ...draft, title: "批量乙" },
+            ],
+          },
+        }),
+      );
+      now += 3100;
+      await expect(
+        session.call("DS", "confirm_operation", {
+          opId: batch.opId,
+          previewAck: true,
+        }),
+      ).resolves.toMatchObject({
+        status: "confirmed",
+        steps: [
+          { action: "story.create" },
+          { action: "story.edit" },
+          { action: "story.create" },
+          { action: "story.edit" },
+        ],
+      });
+      expect(fake.writes()).toBe(6);
       const pending = z
         .object({ opId: z.string() })
         .parse(await session.call("DM", "create_story", draft));
@@ -246,7 +310,7 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
           previewAck: true,
         }),
       ).rejects.toMatchObject({ code: "PLAN_STALE" });
-      expect(fake.writes()).toBe(1);
+      expect(fake.writes()).toBe(6);
       await writeFile(file, JSON.stringify({ ...config, roles: {} }));
       expect(await session.readRoles()).toEqual([]);
       expect(

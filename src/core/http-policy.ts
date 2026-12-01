@@ -1,7 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { BztError } from "./errors.ts";
 
 export const readRetryDelaysMs = Object.freeze([300, 900]);
+
+// 绑定到当前步骤的异步调用链，同一账号并发确认不同计划时互不覆盖。
+export const operationSendCheck = new AsyncLocalStorage<() => Promise<void>>();
 
 const concurrencySetting = z.int().positive();
 
@@ -34,7 +38,7 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
       perInstanceLimit: concurrencySetting,
       perUserLimit: concurrencySetting,
       authReserve: concurrencySetting,
-      maxQueueSize: concurrencySetting.default(64),
+      maxQueueSize: concurrencySetting.default(256),
     })
     .safeParse(options);
   if (!setting.success)

@@ -324,6 +324,11 @@ export function createInContextCopilotController({
             meta.selectedStoryId > 0
               ? { selectedStoryId: meta.selectedStoryId }
               : {}),
+            ...(typeof meta.selectedTaskId === "number" &&
+            Number.isInteger(meta.selectedTaskId) &&
+            meta.selectedTaskId > 0
+              ? { selectedTaskId: meta.selectedTaskId }
+              : {}),
             ...(formSnapshot ? { form: formSnapshot } : {}),
           },
         },
@@ -435,6 +440,7 @@ export function mountInContextCopilot({
   getCurrentSection,
   getSelectedMonth,
   getActiveStoryId,
+  getActiveTaskId,
   openSection,
   onApplyFilters,
   toast,
@@ -470,6 +476,7 @@ export function mountInContextCopilot({
   }
 
   const doc = drawer.ownerDocument;
+  const drawerHome = drawer.parentNode;
   let aiMeta = {
     enabled: false,
     available: false,
@@ -486,6 +493,44 @@ export function mountInContextCopilot({
   let settingsAbort = null;
   let pageFormBridge = null;
   let overlayFormBridge = null;
+  let overlayAssistant;
+
+  function restoreOverlayAssistant() {
+    if (!overlayAssistant) return;
+    const { dialog, cancel, toggle, wasOpen } = overlayAssistant;
+    overlayAssistant = undefined;
+    dialog.removeEventListener("cancel", cancel);
+    toggle.remove();
+    drawerHome.append(drawer);
+    drawer.classList.add("ai-copilot-drawer");
+    drawer.classList.remove("panel-card");
+    drawerOpen = wasOpen;
+    updateViewTabs();
+  }
+
+  function mountOverlayAssistant(host) {
+    const dialog = host?.closest("dialog");
+    if (!dialog || !drawerHome || !aiMeta.enabled) return;
+    const toggle = btn(
+      doc,
+      "btn-secondary btn-sm",
+      "AI 辅助填表",
+      toggleDrawer,
+    );
+    toggle.setAttribute("aria-controls", "ai-copilot-drawer");
+    const cancel = (event) => {
+      if (!drawerOpen) return;
+      event.preventDefault();
+      closeDrawer();
+    };
+    overlayAssistant = { dialog, cancel, toggle, wasOpen: drawerOpen };
+    drawerOpen = false;
+    drawer.classList.remove("ai-copilot-drawer");
+    drawer.classList.add("panel-card");
+    host.append(toggle, drawer);
+    dialog.addEventListener("cancel", cancel);
+    updateViewTabs();
+  }
 
   function activeHumanBridge() {
     return overlayFormBridge ?? pageFormBridge;
@@ -514,7 +559,8 @@ export function mountInContextCopilot({
       role: session.role?.id ?? "",
       view: activeMode === "ai" ? "ai-workspace" : getCurrentSection(),
       month: getSelectedMonth(),
-      selectedStoryId: getActiveStoryId(),
+      selectedStoryId: getActiveStoryId?.(),
+      selectedTaskId: getActiveTaskId?.(),
     }),
     onUpdate: () => {
       renderDrawer();
@@ -532,6 +578,10 @@ export function mountInContextCopilot({
     workspace.hidden = showAiWorkspace;
     aiWorkspaceContainer.hidden = !showAiWorkspace;
     drawer.hidden = !aiMeta.enabled || !drawerOpen || activeMode === "ai";
+    overlayAssistant?.toggle.setAttribute(
+      "aria-expanded",
+      String(!drawer.hidden),
+    );
   }
 
   function renderDrawer() {
@@ -586,6 +636,7 @@ export function mountInContextCopilot({
     }
 
     const snap = controller.snapshot();
+    const taskCreateDraft = snap.boundForm?.tool === "task_create";
     const storyId = getActiveStoryId();
     const strip = el(doc, "div", "ai-context-strip");
     strip.append(
@@ -599,7 +650,9 @@ export function mountInContextCopilot({
             ? snap.wizardMeta
               ? `提出需求 · 第 ${snap.wizardMeta.step}/4 步（${snap.wizardMeta.stepTitle}） · r${snap.boundForm.revision}`
               : `提出需求表单 · r${snap.boundForm.revision}`
-            : `${snap.boundForm.tool} · r${snap.boundForm.revision}`
+            : taskCreateDraft
+              ? `新建常规任务 · 需求 #${snap.boundForm.targetObjectId}`
+              : `${snap.boundForm.tool} · r${snap.boundForm.revision}`
           : `${getCurrentSection()}${storyId ? " · #" + storyId : ""}`,
       ),
       el(doc, "span", "bzt-badge", session.role?.id ?? ""),
@@ -608,9 +661,11 @@ export function mountInContextCopilot({
 
     const promptCard = el(doc, "div", "ai-card");
     const textarea = el(doc, "textarea", "bzt-input ai-prompt-input");
-    textarea.placeholder = snap.boundForm
-      ? "描述需求或修改意见，例如：帮我按描述补全实现范围与可测验收标准…"
-      : "用自然语言查进展、扫风险，或说“帮我提一个需求：…”直接打开正式表单预填…";
+    textarea.placeholder = taskCreateDraft
+      ? "例如：标题写「核对月度报表」，预计工时填 2.5 小时"
+      : snap.boundForm
+        ? "描述需求或修改意见，例如：帮我按描述补全实现范围与可测验收标准…"
+        : "用自然语言查进展、扫风险，或说“帮我提一个需求：…”直接打开正式表单预填…";
     const row = el(doc, "div", "ai-actions-row");
     const submitBtn = btn(
       doc,
@@ -626,13 +681,20 @@ export function mountInContextCopilot({
     row.append(submitBtn);
 
     if (snap.boundForm) {
-      const verifyBtn = btn(doc, "btn-secondary btn-sm", "补全验收标准", () => {
-        void controller.sendPrompt(
-          "请结合当前草稿补全清晰可测量的验收标准，不要覆盖我已写好的其他字段。",
+      if (!taskCreateDraft) {
+        const verifyBtn = btn(
+          doc,
+          "btn-secondary btn-sm",
+          "补全验收标准",
+          () => {
+            void controller.sendPrompt(
+              "请结合当前草稿补全清晰可测量的验收标准，不要覆盖我已写好的其他字段。",
+            );
+          },
         );
-      });
-      verifyBtn.disabled = snap.busy;
-      row.append(verifyBtn);
+        verifyBtn.disabled = snap.busy;
+        row.append(verifyBtn);
+      }
       if (snap.hasUndo) {
         row.append(
           btn(doc, "btn-secondary btn-sm", "撤销上次 AI 修改", () => {
@@ -1062,22 +1124,29 @@ export function mountInContextCopilot({
     });
   }
 
-  drawerToggle.addEventListener("click", () => {
+  function toggleDrawer() {
     if (!aiMeta.enabled) return;
     if (activeMode === "ai") {
       activeMode = "human";
       updateViewTabs();
       syncActiveFormBinding();
     }
-    drawerOpen = !drawerOpen;
+    if (drawerOpen) return closeDrawer();
+    drawerOpen = true;
     updateViewTabs();
-    if (drawerOpen) renderDrawer();
-  });
+    renderDrawer();
+    if (overlayAssistant)
+      (drawerBody.querySelector("textarea") ?? drawerClose)?.focus();
+  }
 
-  drawerClose?.addEventListener("click", () => {
+  function closeDrawer() {
     drawerOpen = false;
     updateViewTabs();
-  });
+    overlayAssistant?.toggle.focus();
+  }
+
+  drawerToggle.addEventListener("click", toggleDrawer);
+  drawerClose?.addEventListener("click", closeDrawer);
 
   settingsBtn.addEventListener("click", () => {
     const popover = byId("account-popover");
@@ -1116,6 +1185,7 @@ export function mountInContextCopilot({
         aiConfigDetail = null;
         pendingOpenProposal = null;
         if (principalChanged) {
+          restoreOverlayAssistant();
           pageFormBridge = null;
           overlayFormBridge = null;
           activeMode = "human";
@@ -1137,9 +1207,12 @@ export function mountInContextCopilot({
       updateViewTabs();
       if (aiMeta.enabled && drawerOpen) renderDrawer();
     },
-    bindForm(bridge, { inModal = false } = {}) {
-      if (inModal) overlayFormBridge = bridge ?? null;
-      else pageFormBridge = bridge ?? null;
+    bindForm(bridge, { inModal = false, assistantHost } = {}) {
+      if (inModal) {
+        restoreOverlayAssistant();
+        overlayFormBridge = bridge ?? null;
+        if (bridge) mountOverlayAssistant(assistantHost);
+      } else pageFormBridge = bridge ?? null;
       if (activeMode !== "ai") {
         controller.bindForm(activeHumanBridge());
       }
@@ -1161,10 +1234,12 @@ export function mountInContextCopilot({
     },
     unbindOverlayForm() {
       if (!overlayFormBridge) return;
+      restoreOverlayAssistant();
       overlayFormBridge = null;
       syncActiveFormBinding();
     },
     clearForm() {
+      restoreOverlayAssistant();
       pageFormBridge = null;
       overlayFormBridge = null;
       controller.clearContext();

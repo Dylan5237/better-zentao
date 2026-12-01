@@ -46,6 +46,11 @@ import {
   type PersonalModelStore,
 } from "./ai/personal-model-store.ts";
 import { createCapabilityRuntime } from "./capability-runtime.ts";
+import {
+  isLifecyclePreview,
+  type LifecycleKind,
+  type PortalLifecycleRoute,
+} from "./portal-lifecycle.ts";
 
 export { loadServerConfig, type Clock, type ConfigEnv, type ServerConfig };
 
@@ -109,6 +114,8 @@ interface PreviewGrant {
   readonly role: PortalRole;
   readonly configVersion: string;
   readonly intake?: PortalIntakeGrant;
+  // 生命周期计划与回执随发起会话授权，通用工具的跨会话终态回执仍走持久授权。
+  readonly lifecycle?: LifecycleKind;
 }
 
 interface ServerSession {
@@ -429,11 +436,60 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return { config: loaded.config, version };
   }
 
+  async function assertDispatchAllowed(
+    session: ServerSession,
+    configVersion: string,
+    role: PortalRole,
+  ) {
+    const details = { phase: "pre_send", authRevoked: true };
+    const assertSession = () => {
+      if (!isSessionStillValid(session))
+        throw new BztError("AUTH_FAILED", "本次会话已结束。", details);
+    };
+    assertSession();
+    const latest = await loadInstanceTeamConfig(session.instanceId);
+    assertSession();
+    if (latest.version !== configVersion)
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "团队配置已变更，请重新确认操作。",
+        details,
+      );
+    if (
+      !portalRoles(latest.config.roles, session.account).some(
+        ({ id }) => id === role,
+      )
+    )
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "当前职责已被撤销，无法继续执行写入。",
+        details,
+      );
+  }
+
+  function matchesDurableOperationGrant(
+    session: ServerSession,
+    role: string,
+    opId: string,
+  ): boolean {
+    try {
+      const raw = session.userContext.store.cache.get(opGrantPrefix + opId, 0);
+      if (!raw) return false;
+      const parsed = storedOpGrantSchema.safeParse(JSON.parse(raw));
+      return (
+        parsed.success &&
+        parsed.data.instanceId === session.instanceId &&
+        parsed.data.role === role
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * CR-009 F-P1-02（SRV-OP-03）：终态幂等重放校验。
-   * 仅当操作记录属于 (session.account, session.instanceHash)、持久化的
-   * opGrant 匹配 (session.instanceId, roleId)、已执行（executedAt 非空）、
-   * 且操作已终态（confirmed/failed 或全部步骤 done/skipped）时允许重放。
+   * 记录须已执行并到达终态。内部生命周期还须匹配原预览会话及职责，
+   * 通用工具则核对持久授权与该职责仍可调用的工具。
    */
   function terminalReplayAllowed(
     session: ServerSession,
@@ -445,19 +501,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const store = session.userContext.store;
       const record = store.operations.get(opId);
       const meta = storedInstanceSchema.safeParse(JSON.parse(record.planJson));
-      const rawGrant = store.cache.get(opGrantPrefix + opId, 0);
-      const parsedGrant = rawGrant
-        ? storedOpGrantSchema.safeParse(JSON.parse(rawGrant))
-        : undefined;
+      const preview = session.previews.get(opId);
+      const grantAllows = preview?.lifecycle
+        ? preview.role === page.id &&
+          record.kind.startsWith(preview.lifecycle + "_")
+        : page.actions.includes(record.kind) &&
+          matchesDurableOperationGrant(session, page.id, opId);
       if (
         record.actor !== session.account ||
         !meta.success ||
         meta.data.instanceHash !== session.instanceHash ||
         record.executedAt === null ||
-        !parsedGrant?.success ||
-        parsedGrant.data.instanceId !== session.instanceId ||
-        parsedGrant.data.role !== page.id ||
-        !page.actions.some((action) => action === record.kind)
+        !grantAllows
       )
         return false;
       const steps = store.operationSteps.list(opId);
@@ -477,13 +532,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
   }
 
-  function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
-    const roles = portalRoles(teamConfig.roles, session.account);
-    const granted = new Set<string>(roles.map(({ id }) => id));
-    for (const [opId, grant] of session.previews) {
-      if (!granted.has(grant.role)) session.previews.delete(opId);
-    }
-    const wb = createServerWorkbench({
+  function sessionWorkbench(
+    session: ServerSession,
+    teamConfig: TeamConfig,
+    guard?: () => Promise<void>,
+  ) {
+    return createServerWorkbench({
       client: session.client,
       viewer: session.viewer,
       config: teamConfig,
@@ -494,7 +548,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
       logSink,
       writeCoordinator,
+      ...(guard && { assertBeforeDispatch: guard }),
     });
+  }
+
+  function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
+    const roles = portalRoles(teamConfig.roles, session.account);
+    const granted = new Set<string>(roles.map(({ id }) => id));
+    for (const [opId, grant] of session.previews) {
+      if (!granted.has(grant.role)) session.previews.delete(opId);
+    }
+    const wb = sessionWorkbench(session, teamConfig);
     const teams = wb.portalTeams();
     return {
       instanceId: session.instanceId,
@@ -780,49 +844,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         if (config.readOnly && writeTools.has(request.tool))
           throw new BztError("PERMISSION_DENIED", "当前服务处于只读模式。");
 
-        const verifyDispatchAllowed = async () => {
-          // CR-009 F-P1-01 / CAP-02：在执行器步骤前与 HTTP 写锁内最终发送前
-          // 双重重检会话、团队配置版本与角色授权，撤权后零上游写入。
-          if (session.revoked)
-            throw new BztError("AUTH_FAILED", "本次会话已结束。", {
-              phase: "pre_send",
-              authRevoked: true,
-            });
-          const latest = await loadInstanceTeamConfig(session.instanceId);
-          // 异步读取配置返回后再次同步复核会话状态，防止在读取期间登出后继续放行。
-          if (session.revoked)
-            throw new BztError("AUTH_FAILED", "本次会话已结束。", {
-              phase: "pre_send",
-              authRevoked: true,
-            });
-          if (team.version !== latest.version)
-            throw new BztError(
-              "PERMISSION_DENIED",
-              "团队配置已变更，请重新确认操作。",
-              { phase: "pre_send", authRevoked: true },
-            );
-          const active = portalRoles(latest.config.roles, session.account);
-          if (!active.some(({ id }) => id === page.id))
-            throw new BztError(
-              "PERMISSION_DENIED",
-              "当前职责已被撤销，无法继续执行写入。",
-              { phase: "pre_send", authRevoked: true },
-            );
-        };
+        const verifyDispatchAllowed = () =>
+          assertDispatchAllowed(session, team.version, page.id);
 
-        const wb = createServerWorkbench({
-          client: session.client,
-          viewer: session.viewer,
-          config: team.config,
-          stateDir: config.dataDir,
-          clock,
-          baseUrl: session.baseUrl,
-          store: session.userContext.store,
-          env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
-          logSink,
-          writeCoordinator,
-          assertBeforeDispatch: verifyDispatchAllowed,
-        });
+        const wb = sessionWorkbench(
+          session,
+          team.config,
+          verifyDispatchAllowed,
+        );
 
         // 集中端独立处理 get_operation 与 confirm_operation（F-07 / SRV-OP-01）：
         // 未执行预览绑定发起会话、角色与配置版本；已派发回执对原主体且具备对应工具权限的角色跨重启可读。
@@ -831,26 +860,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           if (!parsed.success || !parsed.data.opId)
             throw new BztError("PERMISSION_DENIED", "当前职责无权执行该操作。");
           const opId = parsed.data.opId;
-          let grantMatches = false;
-          try {
-            const rawGrant = session.userContext.store.cache.get(
-              opGrantPrefix + opId,
-              0,
-            );
-            const parsedGrant = rawGrant
-              ? storedOpGrantSchema.safeParse(JSON.parse(rawGrant))
-              : undefined;
-            grantMatches =
-              parsedGrant !== undefined &&
-              parsedGrant.success &&
-              parsedGrant.data.instanceId === session.instanceId &&
-              parsedGrant.data.role === page.id;
-          } catch {
-            grantMatches = false;
-          }
+          const preview = session.previews.get(opId);
+          const grantMatches = preview?.lifecycle
+            ? preview.role === page.id
+            : matchesDurableOperationGrant(session, page.id, opId);
           if (!grantMatches)
             throw new BztError("PERMISSION_DENIED", "无权查看该操作回执。");
-          const hasPreview = session.previews.get(opId)?.role === page.id;
+          const hasPreview = preview?.role === page.id;
           if (!hasPreview) {
             let ownedDispatched = false;
             try {
@@ -910,11 +926,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 throw new BztError("AUTH_FAILED", "本次会话已结束。");
               return projected;
             }
-            if (grant) session.previews.delete(parsed.data.opId);
+            if (grant && grant.configVersion !== team.version)
+              session.previews.delete(parsed.data.opId);
             throw new BztError("PERMISSION_DENIED", "无权确认该操作计划。");
           }
           if (parsed.data.previewAck !== true)
             throw new BztError("PREVIEW_REQUIRED", "请先确认已阅读预览。");
+          if (grant.lifecycle && parsed.data.excludeSteps?.length)
+            throw new BztError(
+              "INVALID_INPUT",
+              "生命周期预览的步骤不可单独排除。",
+            );
           const opId = parsed.data.opId;
           // CR-009 CAP-02：仅由取得执行权的请求独占 writeGuards，
           // 并发重复确认直接返回 409 conflict，绝不覆盖或提前删除在途请求的派发校验。
@@ -924,7 +946,34 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               "本地操作正在执行，请稍后查询回执。",
               { conflict: true },
             );
-          const verifyConfirmDispatch = async () => {
+          if (grant.lifecycle && terminalReplayAllowed(session, opId, page)) {
+            const projected = await projectLinks(
+              session,
+              wb.getOperation({ opId }).data,
+              true,
+            );
+            if (!isSessionStillValid(session))
+              throw new BztError("AUTH_FAILED", "本次会话已结束。");
+            return allTools.confirm_operation.output.parse(projected);
+          }
+          const lifecycle =
+            grant.lifecycle && wb.portalLifecycle(page.id, config.readOnly);
+          const actor = lifecycle ? undefined : wb.portalActor(page.id);
+          let activeSeq: number | undefined;
+          const verifyConfirmDispatch = async (atWriteBoundary = false) => {
+            await verifyDispatchAllowed();
+            try {
+              if (lifecycle && grant.lifecycle && atWriteBoundary)
+                await lifecycle.recheck(grant.lifecycle, opId);
+              if (actor) await wb.checkPortalWrite(opId, actor, activeSeq);
+            } catch (error) {
+              if (!(error instanceof BztError)) throw error;
+              throw new BztError(error.code, error.message, {
+                ...error.details,
+                phase: "pre_send",
+                authRevoked: true,
+              });
+            }
             await verifyDispatchAllowed();
             const record = session.userContext.store.operations.get(opId);
             if (record.expiresAt !== null && clock() >= record.expiresAt)
@@ -934,7 +983,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 { phase: "pre_send", authRevoked: true },
               );
           };
-          session.writeGuards.set(opId, verifyConfirmDispatch);
+          const wireGuard = () => verifyConfirmDispatch(true);
+          session.writeGuards.set(opId, wireGuard);
           let result: unknown;
           try {
             if (grant.intake) {
@@ -942,18 +992,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               await verifyDispatchAllowed();
             }
             result = allTools.confirm_operation.output.parse(
-              await wb.confirmOperation(parsed.data),
+              lifecycle && grant.lifecycle
+                ? await lifecycle.confirm(grant.lifecycle, parsed.data, () =>
+                    verifyConfirmDispatch(),
+                  )
+                : await wb.confirmOperation(parsed.data, async (seq) => {
+                    activeSeq = seq;
+                    await verifyConfirmDispatch();
+                  }),
             );
           } finally {
-            if (session.writeGuards.get(opId) === verifyConfirmDispatch)
+            if (session.writeGuards.get(opId) === wireGuard)
               session.writeGuards.delete(opId);
           }
-          session.previews.delete(opId);
-          if (
-            ["confirmed", "partial", "unknown"].includes(
-              z.object({ status: z.string() }).parse(result).status,
-            )
-          )
+          const { status } = z.object({ status: z.string() }).parse(result);
+          if (!grant.lifecycle && status !== "partial" && status !== "unknown")
+            session.previews.delete(opId);
+          if (["confirmed", "partial", "unknown"].includes(status))
             session.userContext.snapshots.invalidate();
           const projected = await projectLinks(session, result);
           if (session.revoked)
@@ -1057,6 +1112,57 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     },
 
+    async invokeLifecycle(
+      sessionId: string,
+      route: PortalLifecycleRoute,
+      request: { readonly role: string; readonly input: unknown },
+    ) {
+      const session = getActiveSession(sessionId, true);
+      session.busy += 1;
+      try {
+        const team = await loadInstanceTeamConfig(session.instanceId);
+        const page = portalRoles(team.config.roles, session.account).find(
+          ({ id }) => id === request.role,
+        );
+        if (!page)
+          throw new BztError("PERMISSION_DENIED", "当前职责无权执行该操作。");
+        if (!isSessionStillValid(session))
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const wb = sessionWorkbench(session, team.config);
+        const aclStamp = session.userContext.snapshots.aclVersion();
+        const value = await wb
+          .portalLifecycle(page.id, config.readOnly)
+          .invoke(route, request.input);
+        const projected =
+          route.action === "candidates"
+            ? value
+            : await projectLinks(session, value);
+        await assertDispatchAllowed(session, team.version, page.id);
+        if (session.userContext.snapshots.aclVersion() !== aclStamp)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "上游权限已变更，请重新读取。",
+          );
+        if (isLifecyclePreview(route)) {
+          const { opId } = previewIdSchema.parse(value);
+          session.previews.set(opId, {
+            role: page.id,
+            configVersion: team.version,
+            lifecycle: route.kind,
+          });
+        }
+        return projected;
+      } catch (error) {
+        if (session.revoked)
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        throw error;
+      } finally {
+        session.busy -= 1;
+        if (session.busy === 0 && session.revoked)
+          releaseUserContext(session.userContext);
+      }
+    },
+
     /**
      * CR-009 §12：当前认证会话的受信提需目录（只读枚举/搜索）。
      * 职责与字段授权由 portal-policy 与 IntakeCatalogService 双重校验；不新增 MCP 工具。
@@ -1080,18 +1186,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
         if (config.readOnly || !page?.actions.includes("create_story"))
           throw new BztError("PERMISSION_DENIED", "当前职责无权读取提需目录。");
-        const wb = createServerWorkbench({
-          client: session.client,
-          viewer: session.viewer,
-          config: team.config,
-          stateDir: config.dataDir,
-          clock,
-          baseUrl: session.baseUrl,
-          store: session.userContext.store,
-          env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
-          logSink,
-          writeCoordinator,
-        });
+        const wb = sessionWorkbench(session, team.config);
         const value = await wb.intakeCandidates(
           request.input,
           page.id,
@@ -1408,18 +1503,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           logSink,
         });
 
-        const wb = createServerWorkbench({
-          client: session.client,
-          viewer: session.viewer,
-          config: team.config,
-          stateDir: config.dataDir,
-          clock,
-          baseUrl: session.baseUrl,
-          store: session.userContext.store,
-          env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
-          logSink,
-          writeCoordinator,
-        });
+        const wb = sessionWorkbench(session, team.config);
 
         const capabilityRuntime = createCapabilityRuntime({
           principal: {
@@ -1482,6 +1566,22 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           isRevoked: () => !isSessionStillValid(session),
           abortSignal: abort.signal,
           request,
+          authorizeLifecycleForm: async (role, tool, targetId) => {
+            await assertAiTurnStillAuthorized();
+            const fields = await wb
+              .portalLifecycle(role, config.readOnly, "ai")
+              .authorizeForm(tool, targetId);
+            await assertAiTurnStillAuthorized();
+            return fields;
+          },
+          validateWorkflowCandidate: async (form, field, value) => {
+            await assertAiTurnStillAuthorized();
+            const choice = await wb
+              .portalLifecycle(page.id, config.readOnly, "ai")
+              .validateFormCandidate(form, field, value);
+            await assertAiTurnStillAuthorized();
+            return choice;
+          },
           validateCandidate: async (field, value, context) => {
             await assertAiTurnStillAuthorized();
             const check = await wb.intakeCandidateCheck(

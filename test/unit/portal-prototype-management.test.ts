@@ -277,6 +277,48 @@ describe("WEB-03 / WEB-04 原型管理页面", () => {
     expect(ctx.call).toHaveBeenCalledTimes(1);
   });
 
+  it("AC-42 台账多选直接进入需求批量指派与收尾", async () => {
+    const root = new ElementStub("main");
+    const ctx = context(
+      "RM",
+      [
+        "get_monthly_dev_queue",
+        "decompose_stories",
+        "assign_story",
+        "close_stories",
+      ],
+      () =>
+        query({
+          buckets: {
+            toReceive: [toReceive, { ...toReceive, id: 73 }],
+            inDev: [],
+            carriedOver: [],
+            planNoIteration: [],
+            iterationNoPlan: [],
+          },
+          counts: { mainPool: 2 },
+        }),
+    );
+    renderSchedule(root, ctx);
+    await vi.waitFor(() => expect(root.textContent).toContain(toReceive.title));
+    for (const id of [72, 73]) {
+      const pick = root.get(
+        (node) => node.attributes.get("aria-label") === `选择需求 #${id}`,
+      );
+      pick.checked = true;
+      pick.emit("change");
+    }
+    root.button("批量指派 (2)").emit("click");
+    expect(ctx.openTool).toHaveBeenCalledWith("assign_story", {
+      storyIds: [72, 73],
+    });
+    root.button("批量收尾 (2)").emit("click");
+    expect(ctx.openTool).toHaveBeenCalledWith("close_stories", {
+      mode: "story",
+      storyIds: [72, 73],
+    });
+  });
+
   it("AC-40 / AC-41 从排期契约展示四周负荷，提交工时和日期试算", async () => {
     const root = new ElementStub("main");
     const ctx = context("PJ", ["get_member_schedule"], (_name, input) =>
