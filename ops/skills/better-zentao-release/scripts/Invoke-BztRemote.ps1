@@ -1,5 +1,5 @@
 # Thin transport shim for better-zentao-release. Child of linux-server-ops invoke-with-local-credentials.ps1.
-# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, requiredKey, file, remoteDir};
+# Reads a JSON params file {action, host, user, hostKeyMd5, plinkPath, pscpPath, sshKeyPath, requiredKey, file, remotePath};
 # runs plink (action=run, LF-normalized) or pscp (action=upload). Zero hardcoded hosts or secrets.
 # Auth precedence:
 #   1. Dedicated PuTTY private key (-i sshKeyPath) if configured and present (recommended, avoids password args).
@@ -83,10 +83,11 @@ try {
   } elseif ($p.action -eq 'upload') {
     if (-not (Test-Path -LiteralPath $pscp)) { throw "PSCP_NOT_FOUND: $pscp" }
     if (-not (Test-Path -LiteralPath $p.file)) { throw "FILE_NOT_FOUND: $($p.file)" }
-    $rd = [string]$p.remoteDir
-    if ([string]::IsNullOrWhiteSpace($rd)) { throw 'REMOTE_DIR_MISSING' }
+    $destination = [string]$p.remotePath
+    if ($destination -cnotmatch '^/[A-Za-z0-9._/-]+/\.bzt-upload\.[A-Za-z0-9]+/payload$' -or
+        ($destination -split '/') -contains '..') { throw 'INVALID_UPLOAD_STAGING_PATH' }
     [Console]::Error.WriteLine("BZT_REMOTE_AUTH=$authMethod")
-    & $pscp -batch @authArgs -hostkey $hostKeyMd5 $p.file "${target}:$rd"
+    & $pscp -batch -sftp @authArgs -hostkey $hostKeyMd5 $p.file "${target}:$destination"
     exit $LASTEXITCODE
   } else {
     throw "UNKNOWN_ACTION: $($p.action)"

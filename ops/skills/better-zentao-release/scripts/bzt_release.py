@@ -115,8 +115,7 @@ def _quote_cmd(parts: list[str]) -> str:
     return " ".join(shlex.quote(str(x)) for x in parts)
 
 
-def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | None = None, capture: bool = False):
-    incoming = f"{target['appRoot']}/incoming/"
+def remote(target: dict, action: str, file_path: str | Path, remote_path: str | None = None, capture: bool = False):
     params = {
         "action": action,
         "host": target["host"],
@@ -127,7 +126,7 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
         "sshKeyPath": target.get("sshKeyPath", ""),
         "requiredKey": target["requiredKey"],
         "file": str(file_path),
-        "remoteDir": remote_dir or incoming,
+        "remotePath": remote_path,
     }
     fd, pj = tempfile.mkstemp(suffix=".json", prefix="bzt-params-")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -162,17 +161,77 @@ def normalize_shell_script(source: Path, destination: Path) -> None:
     destination.write_text(source.read_text(encoding="utf-8-sig"), encoding="utf-8", newline="\n")
 
 
-def upload(target: dict, local_path: str | Path, remote_dir: str | None = None) -> None:
+def upload(
+    target: dict, local_path: str | Path, remote_path: str | None = None, *, expected_sha256: str | None = None,
+) -> str:
     source = Path(local_path)
-    if source.suffix.lower() == ".sh":
-        with tempfile.TemporaryDirectory(prefix="bzt-upload-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bzt-upload-") as tmp:
+        if source.suffix.lower() == ".sh":
             normalized = Path(tmp) / source.name
             normalize_shell_script(source, normalized)
-            rc, out = remote(target, "upload", normalized, remote_dir=remote_dir, capture=True)
-    else:
-        rc, out = remote(target, "upload", source, remote_dir=remote_dir, capture=True)
-    if rc != 0:
-        die(f"upload failed ({local_path}): {out}")
+            source = normalized
+        digest = sha256_file(source)
+        if expected_sha256 is not None and digest != expected_sha256:
+            die("upload source no longer matches the trusted archive sha256")
+        incoming = target["appRoot"] + "/incoming"
+        label = re.sub(r"[^A-Za-z0-9._-]", "_", source.name)
+        final = _validate_posix_path(remote_path or f"{incoming}/{digest}-{label}", "upload path")
+        if final.rsplit("/", 1)[0] != incoming:
+            die("upload path must be a direct child of incoming")
+
+        variables = "\n".join((f"final={shlex.quote(final)}", f"digest={digest}"))
+        match = r"""
+same_digest() {
+  [[ -f "$1" && ! -L "$1" ]] &&
+    [[ "$(sha256sum -- "$1")" == "$digest  $1" ]]
+}
+"""
+        incoming_path = shlex.quote(incoming)
+        prepare = f"""
+{variables}
+{match}
+[[ -d {incoming_path} && ! -L {incoming_path} ]]
+if [[ -e "$final" || -L "$final" ]]; then
+  if same_digest "$final"; then echo REUSED; else echo CONFLICT; exit 1; fi
+else
+  mktemp -d -- {incoming_path}/.bzt-upload.XXXXXXXX
+fi
+"""
+        rc, response = run_remote_cmd(target, prepare, capture=True)
+        staging = response.strip()
+        if rc == 0 and staging == "REUSED":
+            return final
+        pattern = re.escape(incoming) + r"/\.bzt-upload\.[A-Za-z0-9]+"
+        if rc or not re.fullmatch(pattern, staging):
+            die(f"could not reserve upload staging for {final}: {staging}")
+
+        partial = staging + "/payload"
+        rc, _ = remote(target, "upload", source, remote_path=partial, capture=True)
+        if rc:
+            die(f"upload interrupted; staging retained: {staging}")
+        publish = f"""
+{variables}
+{match}
+staging={shlex.quote(staging)}
+partial="$staging/payload"
+if ! same_digest "$partial"; then echo BAD_SHA256; exit 1; fi
+chmod 0400 -- "$partial"
+# A hard link publishes the fully verified inode atomically, without replacement.
+if ln -T -- "$partial" "$final" 2>/dev/null; then
+  echo PUBLISHED
+elif same_digest "$final"; then
+  echo REUSED
+else
+  echo CONFLICT
+  exit 1
+fi
+rm -- "$partial"
+rmdir -- "$staging"
+"""
+        rc, response = run_remote_cmd(target, publish, capture=True)
+        if rc or response.strip() not in {"PUBLISHED", "REUSED"}:
+            die(f"upload publication unconfirmed; inspect {final} and {staging}: {response.strip()}")
+        return final
 
 
 def run_remote_cmd(target: dict, command: str, capture: bool = False):
@@ -458,20 +517,20 @@ def cmd_bootstrap(args):
     if rc != 0:
         die(f"failed to create incoming dir: {out}")
 
-    upload(target, REMOTE / "bootstrap.sh", incoming)
-    upload(target, srv_cfg, incoming + "server.json.upload")
-    upload(target, team_cfg, incoming + "team.primary.json.upload")
+    bootstrap = upload(target, REMOTE / "bootstrap.sh")
+    server_config = upload(target, srv_cfg)
+    team_config = upload(target, team_cfg)
 
     cmd_parts = [
-        "bash", incoming + "bootstrap.sh",
+        "bash", bootstrap,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
         "--host-ip", target["host"],
         "--backend-port", str(target["backendPort"]),
         "--https-port", str(target["httpsPort"]),
-        "--server-config-src", incoming + "server.json.upload",
-        "--team-config-src", incoming + "team.primary.json.upload",
+        "--server-config-src", server_config,
+        "--team-config-src", team_config,
     ]
     if args.allow_write_mode:
         cmd_parts.append("--allow-write-mode")
@@ -486,10 +545,9 @@ def cmd_backup(args):
     tag = args.tag or f"manual-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     if not TAG_RE.match(tag):
         die(f"invalid backup tag: {tag}")
-    incoming = f"{target['appRoot']}/incoming/"
-    upload(target, REMOTE / "backup.sh", incoming)
+    backup = upload(target, REMOTE / "backup.sh")
     cmd_parts = [
-        "bash", incoming + "backup.sh",
+        "bash", backup,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
@@ -549,24 +607,17 @@ def cmd_release(args):
         die(f"invalid release id: {release_id}")
 
     incoming = f"{target['appRoot']}/incoming/"
-    archive_path = Path(b["archive"])
-    remote_archive = incoming + archive_path.name
-    quoted = shlex.quote(remote_archive)
-    rc, out = run_remote_cmd(target, (
-        f"if [[ -e {quoted} || -L {quoted} ]]; then "
-        f"[[ -f {quoted} && ! -L {quoted} ]] && sha256sum -- {quoted} | cut -d ' ' -f 1; "
-        'else echo MISSING; fi'
-    ), capture=True)
-    if rc != 0 or out.strip() not in {"MISSING", b["sha256"]}:
-        die("incoming archive conflicts with this release ID")
-    if out.strip() == "MISSING":
-        upload(target, archive_path, incoming)
-    upload(target, REMOTE / "verify-package.py", incoming)
-    upload(target, REMOTE / "deploy.sh", incoming)
-    upload(target, REMOTE / "backup.sh", incoming)
+    remote_archive = upload(
+        target, b["archive"], incoming + f"bzt-release-{release_id}.tar.gz", expected_sha256=b["sha256"],
+    )
+    verifier = upload(target, REMOTE / "verify-package.py")
+    deploy = upload(target, REMOTE / "deploy.sh")
+    backup = upload(target, REMOTE / "backup.sh")
 
     base_deploy_args = [
-        "bash", incoming + "deploy.sh",
+        "bash", deploy,
+        "--verify-package", verifier,
+        "--backup-script", backup,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
@@ -578,7 +629,7 @@ def cmd_release(args):
     ]
     rc, out = run_remote_cmd(target, _quote_cmd(base_deploy_args + ["--check"]), capture=True)
     print(out)
-    if rc == 0 and "CHECK_ALREADY_DEPLOYED" in out:
+    if rc == 0 and "INSTALLED_ARCHIVE_OK" in out and "CHECK_ALREADY_DEPLOYED" in out:
         print(f"ALREADY_DEPLOYED: {release_id} is current; nothing to do.")
         return
     if rc != 0 or "CHECK_READY" not in out or "PACKAGE_STARTUP_OK" not in out:
@@ -623,10 +674,9 @@ def cmd_rollback(args):
     prefix = f"{target['appRoot']}/backups/"
     if not backup_dir.startswith(prefix):
         die(f"--backup-dir must start with {prefix}")
-    incoming = f"{target['appRoot']}/incoming/"
-    upload(target, REMOTE / "rollback.sh", incoming)
+    rollback = upload(target, REMOTE / "rollback.sh")
     cmd_parts = [
-        "bash", incoming + "rollback.sh",
+        "bash", rollback,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--backend-port", str(target["backendPort"]),

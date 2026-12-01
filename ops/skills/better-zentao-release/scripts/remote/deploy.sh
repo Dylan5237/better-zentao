@@ -10,6 +10,9 @@ EXPECTED_SHA256=""
 RELEASE=""
 SOURCE_SHA=""
 CHECK_ONLY="0"
+SCRIPT_DIR="$(dirname -- "$0")"
+PACKAGE_VERIFIER="$SCRIPT_DIR/verify-package.py"
+BACKUP_SCRIPT="$SCRIPT_DIR/backup.sh"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,6 +24,8 @@ while [[ $# -gt 0 ]]; do
     --sha256) EXPECTED_SHA256="$2"; shift 2 ;;
     --release) RELEASE="$2"; shift 2 ;;
     --source-sha) SOURCE_SHA="$2"; shift 2 ;;
+    --verify-package) PACKAGE_VERIFIER="$2"; shift 2 ;;
+    --backup-script) BACKUP_SCRIPT="$2"; shift 2 ;;
     --check) CHECK_ONLY="1"; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -79,27 +84,27 @@ if [[ "$CURRENT_TARGET" != "$RELEASE_DIR" ]] &&
   exit 1
 fi
 
-TMP_VERIFY="$(mktemp -d)"
+TMP_VERIFY="$(mktemp -d /tmp/bzt-release-check.XXXXXXXX)"
 trap 'rm -rf "$TMP_VERIFY"' EXIT
 NODE="$APP_ROOT/runtime/node/bin/node"
 if [[ ! -x "$NODE" ]]; then
   echo "ERROR: isolated Node runtime missing" >&2
   exit 1
 fi
-python3 "$(dirname -- "$0")/verify-package.py" "$ARCHIVE" "$TMP_VERIFY/tree" "$RELEASE" "$SOURCE_SHA" "$NODE"
-
-if [[ "$CURRENT_TARGET" == "$RELEASE_DIR" && -f "$APP_ROOT/deployment.json" ]]; then
-  verify_tree "$RELEASE_DIR" >/dev/null
+VERIFY_ARGS=("$ARCHIVE" "$TMP_VERIFY/tree" "$RELEASE" "$SOURCE_SHA" "$NODE" "$ACTUAL_SHA256")
+if [[ "$CURRENT_TARGET" == "$RELEASE_DIR" ]]; then
+  python3 "$PACKAGE_VERIFIER" "${VERIFY_ARGS[@]}" --installed "$RELEASE_DIR" --deployment "$APP_ROOT/deployment.json"
+  [[ -L "$APP_ROOT/current" && "$(readlink -f "$APP_ROOT/current")" == "$RELEASE_DIR" ]]
   echo "CHECK_ALREADY_DEPLOYED release=$RELEASE"
   exit 0
 fi
+python3 "$PACKAGE_VERIFIER" "${VERIFY_ARGS[@]}"
 if [[ "$CHECK_ONLY" == "1" ]]; then
   echo "CHECK_READY release=$RELEASE current=$CURRENT_TARGET"
   exit 0
 fi
 
 # Reserve a fresh backup directory before creating the immutable release.
-BACKUP_SCRIPT="$APP_ROOT/incoming/backup.sh"
 if [[ ! -f "$BACKUP_SCRIPT" ]]; then
   echo "ERROR: backup.sh missing in $APP_ROOT/incoming/" >&2
   exit 1

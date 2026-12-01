@@ -15,6 +15,7 @@
   - `node_modules/**` (pure JS production dependencies installed with the frozen lockfile and hoisted linker; regular files and directories)
   - `release.json` (manifest containing `release`, `sourceSha`, `sourceCommittedAt`, `buildNodeVersion`, and `files`: map of relative POSIX path to SHA-256 for all app files outside `node_modules`).
 - The archive normalizes ownership, modes and timestamps and uses the source commit timestamp. The local build receipt records the actual build time and SHA-256 of the complete archive. Identical source, release ID and toolchain on the same build platform produce identical bytes.
+- Uploads use pinned SFTP to an exclusive staging directory under `incoming/`. The target verifies the whole SHA-256 and publishes the verified inode by an atomic hard link. Existing files with the same digest are reused. Conflicting final files and unsuccessful staging paths are preserved for inspection. A retry checks the final digest and otherwise uses a new staging path. Release scripts use content-addressed names so overlapping operations can select their own script versions.
 
 ## 2. Host Layout (Immutable Releases)
 
@@ -56,7 +57,9 @@
 
 ## 5. Verification Assertions
 
-Before READY or a switch, the Linux target checks the archive hash, accepts only expected paths containing regular files and directories, and verifies the extracted manifest. It boots the extracted `bzt.js serve` with the installed Node runtime under an isolated loopback configuration and an ephemeral port. The fixture uses temporary data, enables read-only mode and disables notifications. Health, the workbench shell and startup must return 200, and anonymous session access must return 401. Use Python 3.10 or newer for the Linux archive check.
+Before READY or a switch, the Linux target checks the archive hash, accepts regular files and directories under the expected paths, and verifies the extracted manifest. The system systemd manager boots the packaged `bzt.js serve` in a private root under a dynamic unprivileged account and with a separate loopback network. The sandbox exposes the extracted package as read-only, carries the installed Node binary and its shared libraries, and uses a temporary filesystem for fixture state. The fixture enables read-only mode and disables notifications. Health, the workbench shell and startup must return 200, and anonymous session access must return 401. The target requires Python 3.10 or newer and working systemd mount and network namespaces. A sandbox error blocks READY.
+
+`ALREADY_DEPLOYED` requires a `current` symlink matching the requested release, a deployment record matching the source and the verified archive digest, and an exact match between the installed tree and the extracted archive. This comparison covers directory and file types and all regular file hashes, including runtime dependencies.
 
 A deployment is `DEPLOYED_AND_VERIFIED` only when all of the following pass:
 1. Archive SHA-256 and manifest file hashes match on the remote host.

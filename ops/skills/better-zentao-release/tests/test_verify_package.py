@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/remote/verify-package.py"
 SPEC = importlib.util.spec_from_file_location("verify_package", SCRIPT)
@@ -13,6 +14,14 @@ SPEC.loader.exec_module(verify_package)
 
 
 class VerifyPackageTest(unittest.TestCase):
+    def test_startup_without_system_sandbox_access_fails_closed(self):
+        with mock.patch.object(verify_package.os, "geteuid", return_value=1000, create=True), mock.patch.object(
+            verify_package.subprocess, "run"
+        ) as run:
+            with self.assertRaisesRegex(ValueError, "requires the system systemd sandbox"):
+                verify_package.smoke(Path("fixture"), Path("node"))
+        run.assert_not_called()
+
     def test_rejects_unsafe_paths_and_links(self):
         for name, kind in (
             ("../escape", tarfile.REGTYPE),

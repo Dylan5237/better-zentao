@@ -94,13 +94,13 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
 ## Script contracts
 
 - `scripts/bzt_release.py` — main Python CLI: `probe`, `verify`, `logs`, `build`, `bootstrap`, `backup`, `release`, `rollback`.
-- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper); executes LF-normalized bash via `plink` or uploads via `pscp` with pinned MD5 host key. The Python CLI stages `.sh` uploads as UTF-8 without BOM with LF line endings and preserves archive bytes.
+- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper). It runs LF-normalized Bash via `plink` and transfers uploads to unique staging files via pinned SFTP. The Python CLI normalizes `.sh` line endings and verifies and atomically publishes the transferred bytes.
 - `scripts/remote/probe.sh` — read-only host/service/config/health inspection (non-secret allowlist only).
 - `scripts/remote/logs.sh` — read-only systemd journal and Nginx error log diagnostics.
 - `scripts/remote/bootstrap.sh` — idempotent first-time host initialization.
 - `scripts/remote/backup.sh` — captures `current.link`, `deployment.json`, `config/`, `data.tar.gz` (+ `SHA256SUMS`), systemd unit, and Nginx site.
 - `scripts/remote/deploy.sh` — integrity and isolated startup verification in `--check` mode, or full switch with pre-switch backup and automatic rollback on failure.
-- `scripts/remote/verify-package.py` — safe archive extraction, per-file manifest checks and a bounded startup test on the target Node runtime.
+- `scripts/remote/verify-package.py` — safe archive extraction, manifest and installed tree checks, and a bounded startup test using the target Node runtime in a systemd sandbox.
 - `scripts/remote/rollback.sh` — restores previous release symlink (and optionally `data/`) and verifies health.
 
 ## Failure handling
