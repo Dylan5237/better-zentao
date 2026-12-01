@@ -12,3 +12,5 @@
 FX2 收紧上述接入及发布边界。中断事务记录发布前后的内容摘要，发现手工改动时保全现场并停止。当前宿主凭据属主或权限不可用时保留原引用，告警并跳过只读联网自检。Claude 通过 `--project` 显式选择项目注册，省略参数时只提示项目入口。仓库与单文件包使用同一 Skill 查找规则，均在加载 SQLite 前检查 Node。发布传输仅接受专用 SSH 密钥或 PuTTY 的 `-pwfile`。接入状态使用中文人读输出，预演仅显示计划，失败提供统一求助提示。本机登录页说明凭据存放位置并提示返回 WorkBuddy。八项均以离线回归验证。
 
 CI 在 Windows runner 上连续失败后收紧“未完成”的口径。现象：凭据与安装用例耗时均略超 10 s，被归为 `PERMISSION_DENIED` 或 `TARGET_PATH_LINKED`。根因：PowerShell 校验 10 s 超时，`Get-Acl` 触发 Security 模块加载，单次启动本机约 1.45 s，并发时在 runner 上超限。改法：属主与 ACL 改用 `[IO.File]::GetAccessControl` 读取同一安全描述符，本机约 0.4 s，判定规则不变；同一进程内的校验排队执行，等待上限 90 s；未得出结论时以 `SECURITY_CHECK_UNAVAILABLE` 提示重新运行；安装目标的重解析点只由 `lstat` 识别，Windows 上它报告全部重解析点；PowerShell 的启动目录改用临时目录。回归覆盖读取与接入两层的未完成校验。
+
+runner 上的只读诊断进一步显示：新建文件自带 SYSTEM 与 Administrators 的显式完全控制授权，`icacls /inheritance:r` 只移除继承项，保存后的凭据文件被校验判为可被其他主体访问。改法：保存时经 .NET 直接写入只含本人一条（读、写、删除）的受保护权限列表，不依赖继承状态；校验规则不变。回归覆盖文件已有 SYSTEM 与 Administrators 显式授权的情形，产品保存与测试夹具各一条。

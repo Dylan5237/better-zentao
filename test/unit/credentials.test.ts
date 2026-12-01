@@ -14,7 +14,10 @@ import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { protectFixture } from "../helpers/setup-private-file.ts";
-import { checkInstallTargetPaths } from "../../src/services/credential-file-access.ts";
+import {
+  checkInstallTargetPaths,
+  restrictWindowsAcl,
+} from "../../src/services/credential-file-access.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -122,6 +125,38 @@ it("CI-REG 主目录本身是联接时仍可读取凭据并安装", async () => 
     }
   }
 }, 60_000);
+
+it.skipIf(process.platform !== "win32")(
+  "CI-REG 收紧权限时清除文件上已有的 SYSTEM 与 Administrators 显式授权",
+  async () => {
+    // Some profile trees copy the parent's entries onto new files as explicit grants.
+    const file = join(homeDir, "explicit.env");
+    await writeFile(file, "ZENTAO_ACCOUNT=tester");
+    const icacls = join(
+      process.env.SystemRoot ?? "C:\\Windows",
+      "System32",
+      "icacls.exe",
+    );
+    const grants = ["/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"];
+    const grant = () =>
+      execFileSync(icacls, [file, ...grants], {
+        timeout: 40_000,
+        windowsHide: true,
+      });
+    grant();
+    protectFixture(file);
+    await expect(readEnvFile(file)).resolves.toEqual({
+      ZENTAO_ACCOUNT: "tester",
+    });
+    grant();
+    expect(await restrictWindowsAcl(file)).toBe(true);
+    await expect(readEnvFile(file)).resolves.toEqual({
+      ZENTAO_ACCOUNT: "tester",
+    });
+    expect(await restrictWindowsAcl(file, "relative-system-root")).toBe(false);
+  },
+  60_000,
+);
 
 it.skipIf(process.platform !== "win32")(
   "CI-REG Windows 安全检查未完成时报告可重试结果而非权限不足",

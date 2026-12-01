@@ -33,6 +33,20 @@ foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.Security
 exit 0`,
 );
 
+// Read, write and delete: atomic replacement and cleanup also need DELETE when the parent grants no DELETE_CHILD.
+const windowsRestrict = encodePowerShell(
+  `
+# Start from an empty list. Removing inheritance alone keeps the explicit grants that some profile trees put on new files.
+$acl = [Security.AccessControl.FileSecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$rights = [Security.AccessControl.FileSystemRights]'Read, Write, Delete'
+$type = [Security.AccessControl.AccessControlType]::Allow
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $type))
+[IO.File]::SetAccessControl($env:BZT_PROTECTED_FILE, $acl)
+exit 0`,
+);
+
 type DenialReason =
   | "owner"
   | "acl"
@@ -152,6 +166,16 @@ async function checkWindows(path: string, root?: string) {
       exitCode: exit,
       ...(stderr && { stderr }),
     });
+  }
+}
+
+/** Leaves the file with a single entry that grants the current user read, write and delete. */
+export async function restrictWindowsAcl(path: string, root = "C:\\Windows") {
+  try {
+    await runWindowsCheck(windowsRestrict, { BZT_PROTECTED_FILE: path }, root);
+    return true;
+  } catch {
+    return false;
   }
 }
 

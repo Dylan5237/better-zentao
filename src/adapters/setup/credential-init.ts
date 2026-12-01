@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { win32 } from "node:path";
-import { promisify } from "node:util";
 import { z } from "zod";
+import { restrictWindowsAcl } from "../../services/credential-file-access.ts";
 import {
   credentialInitError,
   normalizeCredentialInstance,
@@ -151,36 +149,6 @@ async function readForm(chunks: AsyncIterable<unknown>) {
     new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(buffers)),
   );
   return credentialForm.safeParse(input).data;
-}
-
-const exec = promisify(execFile);
-
-async function restrictWindowsAcl(
-  path: string,
-  systemRoot = "C:\\Windows",
-): Promise<boolean> {
-  if (!win32.isAbsolute(systemRoot)) return false;
-  const system32 = win32.join(systemRoot, "System32");
-  // A SID identifies the current security principal across local and domain accounts.
-  const options = {
-    windowsHide: true,
-    timeout: 5000,
-    env: { SystemRoot: systemRoot },
-  };
-  const { stdout } = await exec(
-    win32.join(system32, "whoami.exe"),
-    ["/user", "/fo", "csv", "/nh"],
-    options,
-  );
-  const sid = /,"(S-1-(?:\d+-)*\d+)"\s*$/u.exec(stdout)?.[1];
-  if (!sid) return false;
-  // Atomic replacement and cleanup also need DELETE when the parent grants no DELETE_CHILD.
-  await exec(
-    win32.join(system32, "icacls.exe"),
-    [path, "/inheritance:r", "/grant:r", "*" + sid + ":(R,W,DE)"],
-    options,
-  );
-  return true;
 }
 
 export async function runCredentialInit(
