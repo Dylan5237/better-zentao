@@ -49,7 +49,11 @@ node dist/adapters/cli/bzt.js install-agent claude --config "<你的team.json路
 node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路径>"
 ```
 
+- **可选联动（批量草稿可交互审阅）**：如需在批量提需时启用 `answer-me-with-html`（v0.6.3）离线审阅页，可将经核验的 `answer-me-with-html`（含 `scripts/am.mjs`）安装到对应 Agent 技能目录（如 `~/.workbuddy/skills/answer-me-with-html`），并建议执行 `am config set update_check off` 关闭后台更新检查；勿开启全局 `always-on`。未安装时会自动退回普通 Markdown 差异表，不影响核心提需。
+
 ## 4. 典型使用方式（脱敏合成示例）
+
+> **批量提需三阶段体验**：① **对话澄清**（先确认材料归属/月份与清单去留，不写临时脚本）→ ② **可交互审阅**（批量清单收敛后调用 `answer-me-with-html` 生成离线 HTML 面板供逐条批注、点 Reply 复制反馈回对话局部修订；简单单条仍用短文本对话）→ ③ **正式提报**（对选定条目做 MCP 完整查重、W2 预览、人工下一轮确认写入与回读）。
 
 ### 示例 A：月初把工作计划整理为研发需求草稿
 > 你：这是我下月（2026-12）的工作计划（贴入表格/截图/要点）：
@@ -57,10 +61,10 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 > 2. 协助跟进上月网关续期需求 #3105
 > 3. 部门内设计规范分享会
 >
-> Agent（遵守 Skill 闭环）：
-> 1. 自动调用 `resolve_context` 与 `query_stories` 查重，把 3 项分别归类为：① 新增设计类研发需求；② 已有需求 #3105 跟进（不重复建单）；③ 非禅道交付事项（建议跳过）。
-> 2. 合并补问第 ① 项缺失的模块、验收标准与反馈方，明确标出目标月份为 `2026-12`（默认）、状态为 `draft`（默认）。
-> 3. 调用 `create_story` 生成 W2 预览并完整展示，**等待你下一轮明确回复“确认提交”**后再调用 `confirm_operation(previewAck=true)` 落库，返回需求编号与禅道链接。
+> Agent（遵守三阶段闭环）：
+> 1. 先按稳定编号分类并确认归属、目标月与保留事项（不写额外脚本、不在澄清轮生成 HTML）。
+> 2. 若需批量建单且本机已装 `answer-me-with-html`，输出含公共默认值与逐条草稿面板的离线审阅页，等待你在页面批注并复制 Reply 回来修订；若单条或未装则用简明文本草稿表收敛。
+> 3. 对最终保留项完成完整查重并调用 `create_story` / `import_stories` 生成 W2 预览，**等待你下一轮明确回复“确认提交”**后再调用 `confirm_operation(previewAck=true)` 落库，返回需求编号与禅道链接。
 
 ### 示例 B：首次提需先走小样，再批量确认与来源文档留痕
 > 你：这批会议纪要共 5 条，来源于《12月规划会议纪要》（链接：`https://...`），先挑第 1 条试跑一条看看字段和计划对不对，确认没问题再提剩下 4 条。
@@ -90,7 +94,7 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 ## 6. 安全边界与已知限制（1.0 试用口径）
 
 - **定位分工**：本地 Agent（Skill + MCP）负责受控理解与写入，集中 Web 工作台保持只读跟踪（服务端配置 `readOnly: true`），禅道原生界面负责高危或未开放动作人工兜底。
-- **W2 强制确认与预览有效期**：所有涉及创建、批量导入、任务拆解、移交与关闭的操作均返回 W2 预览与 `opId`，必须由用户在下一轮明确确认后才能调用 `confirm_operation(previewAck=true)`；未确认或过快确认会被服务端拒绝。W2 预览默认有效期为 **10 分钟**（`write.planExpiresMinutes`，以回执 `expiresAt` 为准），超期会触发 `PLAN_EXPIRED` 并拦截确认，须重新生成预览。
+- **W2 强制确认与预览有效期**：所有涉及创建、批量导入、任务拆解、移交与关闭的操作均返回 W2 预览与 `opId`，必须由用户在下一轮明确确认后才能调用 `confirm_operation(previewAck=true)`；未确认或过快确认会被服务端拒绝。**交互 HTML 审阅页仅作草稿收敛与批注载体，审阅回传（Reply）不构成写入授权，审阅期不提前生成 `opId`**。W2 预览默认有效期为 **10 分钟**（`write.planExpiresMinutes`，以回执 `expiresAt` 为准），超期会触发 `PLAN_EXPIRED` 并拦截确认，须重新生成预览。
 - **Web DS 工作台与本地 stdio MCP 的用户需求可见范围边界**：Web DS 职责页在本人禅道 ACL 基础上，由服务端额外收敛为仅显示指派给本人的用户需求（`role="assigned"` / `requirementAssignedToMe`）；本地 stdio MCP 无 Web 职责切换器，按本人禅道账号的**禅道原生 ACL**查询 `type="requirement"`。切换至真实内网禅道前，须先用真实 DS 账号执行 `bzt doctor --live` 与只读查询，核实真实禅道 ACL 下的可见范围符合团队预期后再放行真实使用。
 - **已知能力边界（需在禅道手工处理）**：
   - `requirement.linkStory`（研发需求在禅道内显式挂接用户需求）尚未开放线上自动写回，当前由服务端在创建回读后登记本地关联表，并提示在禅道页面手工补挂；
