@@ -3,16 +3,18 @@
 ## 1. Source Authority & Build Integrity
 
 - Releases MUST be built from a commit merged into `origin/main` (`git merge-base --is-ancestor <sha> origin/main`).
-- Builds run in an isolated detached git worktree under `.worktrees/bzt-release-<sha8>` so uncommitted local edits never enter a release.
+- Builds run in an isolated detached git worktree under `.worktrees/bzt-release-<sha8>` with its own frozen lockfile install. Corepack uses the pnpm version in the source commit's `packageManager`.
 - Archive naming: `bzt-release-<YYYYMMDD>-<sha8>.tar.gz`.
+- Use the actual release date and a fresh merged commit. An existing archive, release directory, or before-backup reserves the ID, including after an automatic rollback.
 - Archive contents:
   - `package.json`
   - `dist/**` (compiled TypeScript output)
   - `web/**` (static web portal assets)
   - `skills/**` (agent skill metadata)
   - `templates/**` (report/template files)
-  - `node_modules/**` (production dependencies only; pure JS, zero devDependencies, zero `.env` or `.git`)
-  - `release.json` (manifest containing `release`, `sourceSha`, `builtAt`, `nodeVersion`, and `files`: map of relative POSIX path → SHA-256 hex for all non-`node_modules` app files plus `package.json`).
+  - `node_modules/**` (pure JS production dependencies installed with the frozen lockfile and hoisted linker; regular files and directories)
+  - `release.json` (manifest containing `release`, `sourceSha`, `sourceCommittedAt`, `buildNodeVersion`, and `files`: map of relative POSIX path to SHA-256 for all app files outside `node_modules`).
+- The archive normalizes ownership, modes and timestamps and uses the source commit timestamp. The local build receipt records the actual build time and SHA-256 of the complete archive. Identical source, release ID and toolchain on the same build platform produce identical bytes.
 
 ## 2. Host Layout (Immutable Releases)
 
@@ -53,6 +55,8 @@
 - Manual rollback (`rollback --backup-dir <dir> --confirm ROLLBACK_BZT`) restores `current` symlink and restarts the service. Pass `--restore-data` only when reverting a release that migrated SQLite schemas (stops service before extracting `data.tar.gz` so WAL files stay consistent).
 
 ## 5. Verification Assertions
+
+Before READY or a switch, the Linux target checks the archive hash, accepts only expected paths containing regular files and directories, and verifies the extracted manifest. It boots the extracted `bzt.js serve` with the installed Node runtime under an isolated loopback configuration and an ephemeral port. The fixture uses temporary data, enables read-only mode and disables notifications. Health, the workbench shell and startup must return 200, and anonymous session access must return 401. Use Python 3.10 or newer for the Linux archive check.
 
 A deployment is `DEPLOYED_AND_VERIFIED` only when all of the following pass:
 1. Archive SHA-256 and manifest file hashes match on the remote host.

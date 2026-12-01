@@ -62,11 +62,11 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
    ```
    Creates system user `better-zentao`, `/opt/better-zentao/*` layout, isolated Node 24 runtime, dedicated self-signed TLS cert, uploads configs (`0640`), installs `better-zentao.service` and Nginx site (`nginx -t` + reload).
 
-4. **Prepare release (build + upload + remote zero-write check; stops at `READY`)**
+4. **Prepare release (build, upload and isolated Linux startup check; stops at `READY`)**
    ```bash
    python ops/skills/better-zentao-release/scripts/bzt_release.py release --commit origin/main
    ```
-   Verifies commit ancestry on `origin/main`, builds `dist/` and production `node_modules` in a clean worktree, writes `release.json` (per-file SHA-256), uploads archive + `deploy.sh`, and runs `deploy.sh --check`. Reports `ALREADY_DEPLOYED` or `READY` without switching.
+   Run the release CLI from the merged checkout that contains the archive checker. It verifies commit ancestry on `origin/main`, compiles in a clean worktree, and stages production dependencies with the frozen lockfile and hoisted pnpm linker. It writes the manifest, uploads the archive and release scripts, then runs `deploy.sh --check` against the target's Node runtime using a temporary, read-only service. Reports `ALREADY_DEPLOYED` or `READY` without switching.
 
 5. **Backup (standalone, optional before manual maintenance)**
    ```bash
@@ -99,7 +99,8 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
 - `scripts/remote/logs.sh` — read-only systemd journal and Nginx error log diagnostics.
 - `scripts/remote/bootstrap.sh` — idempotent first-time host initialization.
 - `scripts/remote/backup.sh` — captures `current.link`, `deployment.json`, `config/`, `data.tar.gz` (+ `SHA256SUMS`), systemd unit, and Nginx site.
-- `scripts/remote/deploy.sh` — `--check` (zero-write integrity verification) or full switch with pre-switch backup and automatic rollback on failure.
+- `scripts/remote/deploy.sh` — integrity and isolated startup verification in `--check` mode, or full switch with pre-switch backup and automatic rollback on failure.
+- `scripts/remote/verify-package.py` — safe archive extraction, per-file manifest checks and a bounded startup test on the target Node runtime.
 - `scripts/remote/rollback.sh` — restores previous release symlink (and optionally `data/`) and verifies health.
 
 ## Failure handling
