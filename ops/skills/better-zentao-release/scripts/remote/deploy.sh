@@ -10,6 +10,9 @@ EXPECTED_SHA256=""
 RELEASE=""
 SOURCE_SHA=""
 CHECK_ONLY="0"
+SCRIPT_DIR="$(dirname -- "$0")"
+PACKAGE_VERIFIER="$SCRIPT_DIR/verify-package.py"
+BACKUP_SCRIPT="$SCRIPT_DIR/backup.sh"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,6 +24,8 @@ while [[ $# -gt 0 ]]; do
     --sha256) EXPECTED_SHA256="$2"; shift 2 ;;
     --release) RELEASE="$2"; shift 2 ;;
     --source-sha) SOURCE_SHA="$2"; shift 2 ;;
+    --verify-package) PACKAGE_VERIFIER="$2"; shift 2 ;;
+    --backup-script) BACKUP_SCRIPT="$2"; shift 2 ;;
     --check) CHECK_ONLY="1"; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -28,6 +33,11 @@ done
 
 [[ -f "$ARCHIVE" ]] || { echo "ERROR: archive missing: $ARCHIVE" >&2; exit 2; }
 [[ -n "$EXPECTED_SHA256" && -n "$RELEASE" && -n "$SOURCE_SHA" ]] || { echo "ERROR: missing required flags" >&2; exit 2; }
+
+[[ "$RELEASE" =~ ^[0-9]{8}-[a-f0-9]{7,40}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || {
+  echo "ERROR: invalid release or source identity" >&2
+  exit 2
+}
 
 ACTUAL_SHA256="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
 if [[ "${ACTUAL_SHA256,,}" != "${EXPECTED_SHA256,,}" ]]; then
@@ -63,45 +73,54 @@ print(f"MANIFEST_OK files={len(files)} release={expected_release} sourceSha={exp
 PY
 }
 
-TMP_VERIFY="$(mktemp -d)"
-trap 'rm -rf "$TMP_VERIFY"' EXIT
-tar -xzf "$ARCHIVE" -C "$TMP_VERIFY"
-verify_tree "$TMP_VERIFY"
-
 CURRENT_TARGET="NONE"
 [[ -L "$APP_ROOT/current" ]] && CURRENT_TARGET="$(readlink -f "$APP_ROOT/current")"
-RELEASE_DIR="${APP_ROOT}/releases/${RELEASE}"
+RELEASE_DIR="$APP_ROOT/releases/$RELEASE"
+BACKUP_DIR="$APP_ROOT/backups/$RELEASE-before"
 
-if [[ "$CHECK_ONLY" == "1" ]]; then
-  if [[ "$CURRENT_TARGET" == "$RELEASE_DIR" && -f "$APP_ROOT/deployment.json" ]]; then
-    verify_tree "$RELEASE_DIR" >/dev/null
-    echo "CHECK_ALREADY_DEPLOYED release=${RELEASE}"
-    exit 0
-  fi
-  echo "CHECK_READY release=${RELEASE} current=${CURRENT_TARGET}"
-  exit 0
-fi
-
-# Full switch: pre-switch backup
-BACKUP_SCRIPT="${APP_ROOT}/incoming/backup.sh"
-if [[ -f "$BACKUP_SCRIPT" ]]; then
-  bash "$BACKUP_SCRIPT" --app-root "$APP_ROOT" --service "$SERVICE_NAME" --nginx-site "$NGINX_SITE" --tag "${RELEASE}-before"
-else
-  echo "ERROR: backup.sh missing in ${APP_ROOT}/incoming/" >&2
+if [[ "$CURRENT_TARGET" != "$RELEASE_DIR" ]] &&
+   [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" || -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ]]; then
+  echo "ERROR: release or before-backup already exists: $RELEASE" >&2
   exit 1
 fi
 
-if [[ -d "$RELEASE_DIR" ]]; then
-  echo "[deploy] verifying existing immutable release dir: $RELEASE_DIR"
-  verify_tree "$RELEASE_DIR"
-else
-  STAGE_DIR="${APP_ROOT}/releases/.staging-${RELEASE}-$$"
-  mkdir -p "$STAGE_DIR"
-  tar -xzf "$ARCHIVE" -C "$STAGE_DIR"
-  verify_tree "$STAGE_DIR" >/dev/null
-  chown -R root:better-zentao "$STAGE_DIR"
-  chmod -R a+rX "$STAGE_DIR"
-  mv "$STAGE_DIR" "$RELEASE_DIR"
+TMP_VERIFY="$(mktemp -d /tmp/bzt-release-check.XXXXXXXX)"
+trap 'rm -rf "$TMP_VERIFY"' EXIT
+NODE="$APP_ROOT/runtime/node/bin/node"
+if [[ ! -x "$NODE" ]]; then
+  echo "ERROR: isolated Node runtime missing" >&2
+  exit 1
+fi
+VERIFY_ARGS=("$ARCHIVE" "$TMP_VERIFY/tree" "$RELEASE" "$SOURCE_SHA" "$NODE" "$ACTUAL_SHA256")
+if [[ "$CURRENT_TARGET" == "$RELEASE_DIR" ]]; then
+  python3 "$PACKAGE_VERIFIER" "${VERIFY_ARGS[@]}" --installed "$RELEASE_DIR" --deployment "$APP_ROOT/deployment.json"
+  [[ -L "$APP_ROOT/current" && "$(readlink -f "$APP_ROOT/current")" == "$RELEASE_DIR" ]]
+  echo "CHECK_ALREADY_DEPLOYED release=$RELEASE"
+  exit 0
+fi
+python3 "$PACKAGE_VERIFIER" "${VERIFY_ARGS[@]}"
+if [[ "$CHECK_ONLY" == "1" ]]; then
+  echo "CHECK_READY release=$RELEASE current=$CURRENT_TARGET"
+  exit 0
+fi
+
+# Reserve a fresh backup directory before creating the immutable release.
+if [[ ! -f "$BACKUP_SCRIPT" ]]; then
+  echo "ERROR: backup.sh missing in $APP_ROOT/incoming/" >&2
+  exit 1
+fi
+mkdir -m 0700 "$BACKUP_DIR"
+bash "$BACKUP_SCRIPT" --app-root "$APP_ROOT" --service "$SERVICE_NAME" --nginx-site "$NGINX_SITE" --tag "$RELEASE-before"
+
+STAGE_DIR="$(mktemp -d "$APP_ROOT/releases/.staging-$RELEASE.XXXXXX")"
+cp -a "$TMP_VERIFY/tree/." "$STAGE_DIR/"
+verify_tree "$STAGE_DIR" >/dev/null
+chown -R root:better-zentao "$STAGE_DIR"
+chmod -R a+rX "$STAGE_DIR"
+mv -nT "$STAGE_DIR" "$RELEASE_DIR"
+if [[ -e "$STAGE_DIR" ]]; then
+  echo "ERROR: release directory already exists: $RELEASE" >&2
+  exit 1
 fi
 
 PREV_TARGET="$CURRENT_TARGET"

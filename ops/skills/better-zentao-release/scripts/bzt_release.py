@@ -18,6 +18,7 @@ Subcommands:
 """
 import argparse
 import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ import re
 import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -113,8 +115,7 @@ def _quote_cmd(parts: list[str]) -> str:
     return " ".join(shlex.quote(str(x)) for x in parts)
 
 
-def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | None = None, capture: bool = False):
-    incoming = f"{target['appRoot']}/incoming/"
+def remote(target: dict, action: str, file_path: str | Path, remote_path: str | None = None, capture: bool = False):
     params = {
         "action": action,
         "host": target["host"],
@@ -125,7 +126,7 @@ def remote(target: dict, action: str, file_path: str | Path, remote_dir: str | N
         "sshKeyPath": target.get("sshKeyPath", ""),
         "requiredKey": target["requiredKey"],
         "file": str(file_path),
-        "remoteDir": remote_dir or incoming,
+        "remotePath": remote_path,
     }
     fd, pj = tempfile.mkstemp(suffix=".json", prefix="bzt-params-")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -160,17 +161,77 @@ def normalize_shell_script(source: Path, destination: Path) -> None:
     destination.write_text(source.read_text(encoding="utf-8-sig"), encoding="utf-8", newline="\n")
 
 
-def upload(target: dict, local_path: str | Path, remote_dir: str | None = None) -> None:
+def upload(
+    target: dict, local_path: str | Path, remote_path: str | None = None, *, expected_sha256: str | None = None,
+) -> str:
     source = Path(local_path)
-    if source.suffix.lower() == ".sh":
-        with tempfile.TemporaryDirectory(prefix="bzt-upload-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="bzt-upload-") as tmp:
+        if source.suffix.lower() == ".sh":
             normalized = Path(tmp) / source.name
             normalize_shell_script(source, normalized)
-            rc, out = remote(target, "upload", normalized, remote_dir=remote_dir, capture=True)
-    else:
-        rc, out = remote(target, "upload", source, remote_dir=remote_dir, capture=True)
-    if rc != 0:
-        die(f"upload failed ({local_path}): {out}")
+            source = normalized
+        digest = sha256_file(source)
+        if expected_sha256 is not None and digest != expected_sha256:
+            die("upload source no longer matches the trusted archive sha256")
+        incoming = target["appRoot"] + "/incoming"
+        label = re.sub(r"[^A-Za-z0-9._-]", "_", source.name)
+        final = _validate_posix_path(remote_path or f"{incoming}/{digest}-{label}", "upload path")
+        if final.rsplit("/", 1)[0] != incoming:
+            die("upload path must be a direct child of incoming")
+
+        variables = "\n".join((f"final={shlex.quote(final)}", f"digest={digest}"))
+        match = r"""
+same_digest() {
+  [[ -f "$1" && ! -L "$1" ]] &&
+    [[ "$(sha256sum -- "$1")" == "$digest  $1" ]]
+}
+"""
+        incoming_path = shlex.quote(incoming)
+        prepare = f"""
+{variables}
+{match}
+[[ -d {incoming_path} && ! -L {incoming_path} ]]
+if [[ -e "$final" || -L "$final" ]]; then
+  if same_digest "$final"; then echo REUSED; else echo CONFLICT; exit 1; fi
+else
+  mktemp -d -- {incoming_path}/.bzt-upload.XXXXXXXX
+fi
+"""
+        rc, response = run_remote_cmd(target, prepare, capture=True)
+        staging = response.strip()
+        if rc == 0 and staging == "REUSED":
+            return final
+        pattern = re.escape(incoming) + r"/\.bzt-upload\.[A-Za-z0-9]+"
+        if rc or not re.fullmatch(pattern, staging):
+            die(f"could not reserve upload staging for {final}: {staging}")
+
+        partial = staging + "/payload"
+        rc, _ = remote(target, "upload", source, remote_path=partial, capture=True)
+        if rc:
+            die(f"upload interrupted; staging retained: {staging}")
+        publish = f"""
+{variables}
+{match}
+staging={shlex.quote(staging)}
+partial="$staging/payload"
+if ! same_digest "$partial"; then echo BAD_SHA256; exit 1; fi
+chmod 0400 -- "$partial"
+# A hard link publishes the fully verified inode atomically, without replacement.
+if ln -T -- "$partial" "$final" 2>/dev/null; then
+  echo PUBLISHED
+elif same_digest "$final"; then
+  echo REUSED
+else
+  echo CONFLICT
+  exit 1
+fi
+rm -- "$partial"
+rmdir -- "$staging"
+"""
+        rc, response = run_remote_cmd(target, publish, capture=True)
+        if rc or response.strip() not in {"PUBLISHED", "REUSED"}:
+            die(f"upload publication unconfirmed; inspect {final} and {staging}: {response.strip()}")
+        return final
 
 
 def run_remote_cmd(target: dict, command: str, capture: bool = False):
@@ -208,114 +269,141 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def is_link(path: Path) -> bool:
+    metadata = path.lstat()
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def pnpm(worktree: Path, *args: str) -> None:
+    launcher = "corepack.cmd" if os.name == "nt" else "corepack"
+    command = [launcher, "pnpm", *args]
+    if subprocess.run(command, cwd=worktree).returncode != 0:
+        die(f"corepack pnpm {' '.join(args)} failed")
+
+
+def collect_members(path: Path, name: str, entries: dict[str, Path]) -> None:
+    if path.name in {".bin", ".pnpm", ".modules.yaml", ".pnpm-workspace-state-v1.json"}:
+        return
+    if path.name in {".git", ".env"} or path.name.startswith(".env.") or "\\" in name:
+        die(f"forbidden entry in release: {name}")
+    if is_link(path) or not (path.is_file() or path.is_dir()):
+        die(f"unsupported entry in release: {name}")
+    if path.is_file() and path.suffix.lower() == ".node":
+        die(f"unexpected native binary in release: {name}")
+    entries[name] = path
+    if path.is_dir():
+        for child in sorted(path.iterdir()):
+            collect_members(child, f"{name}/{child.name}", entries)
+
+
+def write_archive(archive_path: Path, entries: dict[str, Path], timestamp: int) -> None:
+    def normalize(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        member.uid = member.gid = 0
+        member.uname = member.gname = ""
+        member.mtime = timestamp
+        member.mode = 0o755 if member.isdir() else 0o644
+        return member
+
+    # An existing artifact is immutable, including a prior failed candidate.
+    stream = archive_path.open("xb")
+    try:
+        with stream, gzip.GzipFile(fileobj=stream, filename="", mode="wb", mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w", dereference=True) as archive:
+                for name, path in entries.items():
+                    archive.add(path, arcname=name, recursive=False, filter=normalize)
+    except BaseException:
+        archive_path.unlink(missing_ok=True)
+        raise
+
+
+def package_checkout(worktree: Path, out_dir: Path, release_id: str, sha: str) -> dict:
+    """Build one immutable archive. Production callers must verify origin/main first."""
+    if not RELEASE_RE.fullmatch(release_id) or not SHA40_RE.fullmatch(sha):
+        die("invalid package identity")
+    archive_path = out_dir / f"bzt-release-{release_id}.tar.gz"
+    if archive_path.exists():
+        die(f"release archive already exists: {archive_path}")
+    rc, commit_time, _ = git(worktree, "show", "-s", "--format=%ct", sha)
+    if rc != 0 or not commit_time.isdecimal():
+        die("could not resolve source commit timestamp")
+    timestamp = int(commit_time)
+    dependencies = worktree / "node_modules"
+    if dependencies.exists() and is_link(dependencies):
+        die("release worktree must have its own dependencies")
+    pnpm(worktree, "install", "--frozen-lockfile")
+    pnpm(worktree, "run", "build")
+
+    with tempfile.TemporaryDirectory(prefix="bzt-prod-") as temporary:
+        staging = Path(temporary)
+        for filename in ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"):
+            shutil.copyfile(worktree / filename, staging / filename)
+        # Hoisted node_modules is a portable physical tree. Dereferencing pnpm's
+        # default layout instead would move a module away from its dependencies.
+        pnpm(staging, "install", "--prod", "--frozen-lockfile", "--ignore-scripts", "--config.node-linker=hoisted")
+        entries: dict[str, Path] = {}
+        for name in ("package.json", "dist", "web", "skills", "templates"):
+            src = worktree / name
+            if src.exists():
+                collect_members(src, name, entries)
+        collect_members(staging / "node_modules", "node_modules", entries)
+        files = {
+            name: sha256_file(path)
+            for name, path in entries.items()
+            if not name.startswith("node_modules/") and path.is_file()
+        }
+        node_ver = subprocess.check_output(["node", "--version"], text=True).strip()
+        manifest = {
+            "release": release_id,
+            "sourceSha": sha,
+            "sourceCommittedAt": datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).isoformat(),
+            "buildNodeVersion": node_ver,
+            "files": files,
+        }
+        manifest_path = staging / "release.json"
+        manifest_path.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        entries["release.json"] = manifest_path
+        out_dir.mkdir(parents=True, exist_ok=True)
+        write_archive(archive_path, entries, timestamp)
+    return {
+        "release": release_id,
+        "sourceSha": sha,
+        "archive": str(archive_path.resolve()),
+        "sha256": sha256_file(archive_path),
+        "manifestFileCount": len(files),
+        "worktree": str(worktree.resolve()),
+    }
+
+
 def build_release(repo: Path, commit: str, date_str: str) -> dict:
     sha = verify_origin_main_ancestor(repo, commit)
     sha8 = sha[:8]
     release_id = f"{date_str}-{sha8}"
     worktree = repo / ".worktrees" / f"bzt-release-{sha8}"
-
     if worktree.exists():
         rc, head, _ = git(worktree, "rev-parse", "HEAD")
-        if head != sha:
+        if rc != 0 or head != sha:
             die(f"worktree sha mismatch: {worktree} at {head}, expected {sha}")
         rc, status, _ = git(worktree, "status", "--porcelain")
-        if status:
+        if rc != 0 or status:
             die(f"worktree dirty: {worktree}")
     else:
         rc, _, err = git(repo, "worktree", "add", "--detach", str(worktree), sha)
         if rc != 0:
             die(f"git worktree add failed: {err}")
 
-    main_modules = repo / "node_modules"
-    wt_modules = worktree / "node_modules"
-    if not main_modules.exists():
-        die("main repo node_modules missing; run corepack pnpm install --frozen-lockfile first")
-    if not wt_modules.exists():
-        r = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-Command",
-             f"New-Item -ItemType Junction -Path '{wt_modules}' -Target '{main_modules}' | Out-Null"],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            die(f"junction failed: {r.stderr}")
-
+    out_dir = repo / "artifacts" / "bzt-release" / release_id
+    receipt = out_dir / "build.json"
+    if receipt.exists():
+        die(f"release build receipt already exists: {receipt}")
     print(f"[build] compiling {release_id} in {worktree} ...", flush=True)
-    r = subprocess.run("corepack pnpm run build", cwd=str(worktree), shell=True)
-    if r.returncode != 0:
-        die("corepack pnpm run build failed")
-
-    stage_root = Path(tempfile.mkdtemp(prefix=f"bzt-stage-{sha8}-"))
-    try:
-        deploy_dir = stage_root / "prod"
-        r = subprocess.run(
-            f'corepack pnpm deploy --prod --legacy "{deploy_dir}"',
-            cwd=str(worktree), shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        if r.returncode != 0 or not (deploy_dir / "node_modules").exists():
-            deploy_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(worktree / "package.json", deploy_dir / "package.json")
-            r2 = subprocess.run(
-                "npm install --omit=dev --ignore-scripts --no-audit --no-fund",
-                cwd=str(deploy_dir), shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            if r2.returncode != 0:
-                die(f"prod dependency staging failed:\npnpm: {r.stderr}\nnpm: {r2.stderr}")
-
-        native_bins = list((deploy_dir / "node_modules").rglob("*.node"))
-        if native_bins:
-            die(f"unexpected native binaries in prod node_modules: {native_bins[:3]}")
-
-        pkg_root = stage_root / "pkg"
-        pkg_root.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(worktree / "package.json", pkg_root / "package.json")
-        for sub in ("dist", "web", "skills", "templates"):
-            src = worktree / sub
-            if src.exists():
-                shutil.copytree(src, pkg_root / sub)
-        shutil.copytree(deploy_dir / "node_modules", pkg_root / "node_modules", symlinks=False)
-
-        files_manifest = {"package.json": sha256_file(pkg_root / "package.json")}
-        for sub in ("dist", "web", "skills", "templates"):
-            sub_dir = pkg_root / sub
-            if not sub_dir.exists():
-                continue
-            for fp in sorted(sub_dir.rglob("*")):
-                if fp.is_file():
-                    rel = fp.relative_to(pkg_root).as_posix()
-                    files_manifest[rel] = sha256_file(fp)
-
-        node_ver = subprocess.run("node -v", shell=True, capture_output=True, text=True).stdout.strip()
-        manifest = {
-            "release": release_id,
-            "sourceSha": sha,
-            "builtAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "buildNodeVersion": node_ver,
-            "files": files_manifest,
-        }
-        (pkg_root / "release.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        out_dir = repo / "artifacts" / "bzt-release" / release_id
-        out_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = out_dir / f"bzt-release-{release_id}.tar.gz"
-
-        with tarfile.open(archive_path, "w:gz") as tar:
-            for item in sorted(pkg_root.iterdir()):
-                tar.add(item, arcname=item.name)
-
-        archive_sha = sha256_file(archive_path)
-        result = {
-            "release": release_id,
-            "sourceSha": sha,
-            "archive": str(archive_path),
-            "sha256": archive_sha,
-            "manifestFileCount": len(files_manifest),
-            "worktree": str(worktree),
-            "sourceOnMain": True,
-        }
-        (out_dir / "build.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return result
-    finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
+    result = package_checkout(worktree, out_dir, release_id, sha)
+    result["sourceOnMain"] = True
+    result["builtAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with receipt.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    return result
 
 
 def https_readback(target: dict, require_read_only: bool = True) -> dict:
@@ -429,20 +517,20 @@ def cmd_bootstrap(args):
     if rc != 0:
         die(f"failed to create incoming dir: {out}")
 
-    upload(target, REMOTE / "bootstrap.sh", incoming)
-    upload(target, srv_cfg, incoming + "server.json.upload")
-    upload(target, team_cfg, incoming + "team.primary.json.upload")
+    bootstrap = upload(target, REMOTE / "bootstrap.sh")
+    server_config = upload(target, srv_cfg)
+    team_config = upload(target, team_cfg)
 
     cmd_parts = [
-        "bash", incoming + "bootstrap.sh",
+        "bash", bootstrap,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
         "--host-ip", target["host"],
         "--backend-port", str(target["backendPort"]),
         "--https-port", str(target["httpsPort"]),
-        "--server-config-src", incoming + "server.json.upload",
-        "--team-config-src", incoming + "team.primary.json.upload",
+        "--server-config-src", server_config,
+        "--team-config-src", team_config,
     ]
     if args.allow_write_mode:
         cmd_parts.append("--allow-write-mode")
@@ -457,10 +545,9 @@ def cmd_backup(args):
     tag = args.tag or f"manual-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     if not TAG_RE.match(tag):
         die(f"invalid backup tag: {tag}")
-    incoming = f"{target['appRoot']}/incoming/"
-    upload(target, REMOTE / "backup.sh", incoming)
+    backup = upload(target, REMOTE / "backup.sh")
     cmd_parts = [
-        "bash", incoming + "backup.sh",
+        "bash", backup,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
@@ -520,13 +607,17 @@ def cmd_release(args):
         die(f"invalid release id: {release_id}")
 
     incoming = f"{target['appRoot']}/incoming/"
-    upload(target, b["archive"], incoming)
-    upload(target, REMOTE / "deploy.sh", incoming)
-    upload(target, REMOTE / "backup.sh", incoming)
+    remote_archive = upload(
+        target, b["archive"], incoming + f"bzt-release-{release_id}.tar.gz", expected_sha256=b["sha256"],
+    )
+    verifier = upload(target, REMOTE / "verify-package.py")
+    deploy = upload(target, REMOTE / "deploy.sh")
+    backup = upload(target, REMOTE / "backup.sh")
 
-    remote_archive = incoming + Path(b["archive"]).name
     base_deploy_args = [
-        "bash", incoming + "deploy.sh",
+        "bash", deploy,
+        "--verify-package", verifier,
+        "--backup-script", backup,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--nginx-site", target["nginxSiteName"],
@@ -538,10 +629,10 @@ def cmd_release(args):
     ]
     rc, out = run_remote_cmd(target, _quote_cmd(base_deploy_args + ["--check"]), capture=True)
     print(out)
-    if "CHECK_ALREADY_DEPLOYED" in out:
+    if rc == 0 and "INSTALLED_ARCHIVE_OK" in out and "CHECK_ALREADY_DEPLOYED" in out:
         print(f"ALREADY_DEPLOYED: {release_id} is current; nothing to do.")
         return
-    if rc != 0 or "CHECK_READY" not in out:
+    if rc != 0 or "CHECK_READY" not in out or "PACKAGE_STARTUP_OK" not in out:
         die("remote check failed")
 
     if args.confirm != "DEPLOY_BZT":
@@ -583,10 +674,9 @@ def cmd_rollback(args):
     prefix = f"{target['appRoot']}/backups/"
     if not backup_dir.startswith(prefix):
         die(f"--backup-dir must start with {prefix}")
-    incoming = f"{target['appRoot']}/incoming/"
-    upload(target, REMOTE / "rollback.sh", incoming)
+    rollback = upload(target, REMOTE / "rollback.sh")
     cmd_parts = [
-        "bash", incoming + "rollback.sh",
+        "bash", rollback,
         "--app-root", target["appRoot"],
         "--service", target["serviceName"],
         "--backend-port", str(target["backendPort"]),

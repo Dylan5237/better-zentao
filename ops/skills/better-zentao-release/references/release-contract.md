@@ -3,16 +3,19 @@
 ## 1. Source Authority & Build Integrity
 
 - Releases MUST be built from a commit merged into `origin/main` (`git merge-base --is-ancestor <sha> origin/main`).
-- Builds run in an isolated detached git worktree under `.worktrees/bzt-release-<sha8>` so uncommitted local edits never enter a release.
+- Builds run in an isolated detached git worktree under `.worktrees/bzt-release-<sha8>` with its own frozen lockfile install. Corepack uses the pnpm version in the source commit's `packageManager`.
 - Archive naming: `bzt-release-<YYYYMMDD>-<sha8>.tar.gz`.
+- Use the actual release date and a fresh merged commit. An existing archive, release directory, or before-backup reserves the ID, including after an automatic rollback.
 - Archive contents:
   - `package.json`
   - `dist/**` (compiled TypeScript output)
   - `web/**` (static web portal assets)
   - `skills/**` (agent skill metadata)
   - `templates/**` (report/template files)
-  - `node_modules/**` (production dependencies only; pure JS, zero devDependencies, zero `.env` or `.git`)
-  - `release.json` (manifest containing `release`, `sourceSha`, `builtAt`, `nodeVersion`, and `files`: map of relative POSIX path → SHA-256 hex for all non-`node_modules` app files plus `package.json`).
+  - `node_modules/**` (pure JS production dependencies installed with the frozen lockfile and hoisted linker; regular files and directories)
+  - `release.json` (manifest containing `release`, `sourceSha`, `sourceCommittedAt`, `buildNodeVersion`, and `files`: map of relative POSIX path to SHA-256 for all app files outside `node_modules`).
+- The archive normalizes ownership, modes and timestamps and uses the source commit timestamp. The local build receipt records the actual build time and SHA-256 of the complete archive. Identical source, release ID and toolchain on the same build platform produce identical bytes.
+- Uploads use pinned SFTP to an exclusive staging directory under `incoming/`. The target verifies the whole SHA-256 and publishes the verified inode by an atomic hard link. Existing files with the same digest are reused. Conflicting final files and unsuccessful staging paths are preserved for inspection. A retry checks the final digest and otherwise uses a new staging path. Release scripts use content-addressed names so overlapping operations can select their own script versions.
 
 ## 2. Host Layout (Immutable Releases)
 
@@ -53,6 +56,10 @@
 - Manual rollback (`rollback --backup-dir <dir> --confirm ROLLBACK_BZT`) restores `current` symlink and restarts the service. Pass `--restore-data` only when reverting a release that migrated SQLite schemas (stops service before extracting `data.tar.gz` so WAL files stay consistent).
 
 ## 5. Verification Assertions
+
+Before READY or a switch, the Linux target checks the archive hash, accepts regular files and directories under the expected paths, and verifies the extracted manifest. The system systemd manager boots the packaged `bzt.js serve` in a private root under a dynamic unprivileged account and with a separate loopback network. The sandbox exposes the extracted package as read-only, carries the installed Node binary and its shared libraries, and uses a temporary filesystem for fixture state. The fixture enables read-only mode and disables notifications. Health, the workbench shell and startup must return 200, and anonymous session access must return 401. The target requires Python 3.10 or newer and working systemd mount and network namespaces. A sandbox error blocks READY.
+
+`ALREADY_DEPLOYED` requires a `current` symlink matching the requested release, a deployment record matching the source and the verified archive digest, and an exact match between the installed tree and the extracted archive. This comparison covers directory and file types and all regular file hashes, including runtime dependencies.
 
 A deployment is `DEPLOYED_AND_VERIFIED` only when all of the following pass:
 1. Archive SHA-256 and manifest file hashes match on the remote host.

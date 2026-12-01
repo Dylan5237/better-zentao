@@ -62,11 +62,11 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
    ```
    Creates system user `better-zentao`, `/opt/better-zentao/*` layout, isolated Node 24 runtime, dedicated self-signed TLS cert, uploads configs (`0640`), installs `better-zentao.service` and Nginx site (`nginx -t` + reload).
 
-4. **Prepare release (build + upload + remote zero-write check; stops at `READY`)**
+4. **Prepare release (build, upload and isolated Linux startup check; stops at `READY`)**
    ```bash
    python ops/skills/better-zentao-release/scripts/bzt_release.py release --commit origin/main
    ```
-   Verifies commit ancestry on `origin/main`, builds `dist/` and production `node_modules` in a clean worktree, writes `release.json` (per-file SHA-256), uploads archive + `deploy.sh`, and runs `deploy.sh --check`. Reports `ALREADY_DEPLOYED` or `READY` without switching.
+   Run the release CLI from the merged checkout that contains the archive checker. It verifies commit ancestry on `origin/main`, compiles in a clean worktree, and stages production dependencies with the frozen lockfile and hoisted pnpm linker. It writes the manifest, uploads the archive and release scripts, then runs `deploy.sh --check` against the target's Node runtime using a temporary, read-only service. Reports `ALREADY_DEPLOYED` or `READY` without switching.
 
 5. **Backup (standalone, optional before manual maintenance)**
    ```bash
@@ -94,12 +94,13 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
 ## Script contracts
 
 - `scripts/bzt_release.py` — main Python CLI: `probe`, `verify`, `logs`, `build`, `bootstrap`, `backup`, `release`, `rollback`.
-- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper); executes LF-normalized bash via `plink` or uploads via `pscp` with pinned MD5 host key. The Python CLI stages `.sh` uploads as UTF-8 without BOM with LF line endings and preserves archive bytes.
+- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper). It runs LF-normalized Bash via `plink` and transfers uploads to unique staging files via pinned SFTP. The Python CLI normalizes `.sh` line endings and verifies and atomically publishes the transferred bytes.
 - `scripts/remote/probe.sh` — read-only host/service/config/health inspection (non-secret allowlist only).
 - `scripts/remote/logs.sh` — read-only systemd journal and Nginx error log diagnostics.
 - `scripts/remote/bootstrap.sh` — idempotent first-time host initialization.
 - `scripts/remote/backup.sh` — captures `current.link`, `deployment.json`, `config/`, `data.tar.gz` (+ `SHA256SUMS`), systemd unit, and Nginx site.
-- `scripts/remote/deploy.sh` — `--check` (zero-write integrity verification) or full switch with pre-switch backup and automatic rollback on failure.
+- `scripts/remote/deploy.sh` — integrity and isolated startup verification in `--check` mode, or full switch with pre-switch backup and automatic rollback on failure.
+- `scripts/remote/verify-package.py` — safe archive extraction, manifest and installed tree checks, and a bounded startup test using the target Node runtime in a systemd sandbox.
 - `scripts/remote/rollback.sh` — restores previous release symlink (and optionally `data/`) and verifies health.
 
 ## Failure handling
