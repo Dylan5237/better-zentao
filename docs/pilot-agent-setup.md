@@ -35,9 +35,12 @@ node dist/adapters/cli/bzt.js doctor --live
 
 ## 3. 一键接入主流本地 Agent
 
-支持 Codex、Claude Code、Gemini CLI，可使用内置命令安装 Skill 与 MCP 配置模板（先 `--dry-run` 核对目标路径）：
+支持 WorkBuddy、Codex、Claude Code、Gemini CLI。内置命令安装完整 Skill 并合并 MCP 配置。先用 `--dry-run` 核对目标路径。
 
 ```bash
+# WorkBuddy（将 --entry 换成本机构建入口的绝对路径）
+node dist/adapters/cli/bzt.js install-agent workbuddy --entry "<dist/adapters/cli/bzt.js 的绝对路径>" --config "<你的team.json路径>"
+
 # Codex
 node dist/adapters/cli/bzt.js install-agent codex --config "<你的team.json路径>" --dry-run
 node dist/adapters/cli/bzt.js install-agent codex --config "<你的team.json路径>"
@@ -49,11 +52,12 @@ node dist/adapters/cli/bzt.js install-agent claude --config "<你的team.json路
 node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路径>"
 ```
 
-- **可选联动（批量草稿可交互审阅）**：如需在批量提需时启用 `answer-me-with-html`（v0.6.3）离线审阅页，可将经核验的 `answer-me-with-html`（含 `scripts/am.mjs`）安装到对应 Agent 技能目录（如 `~/.workbuddy/skills/answer-me-with-html`），并建议执行 `am config set update_check off` 关闭后台更新检查；勿开启全局 `always-on`。未安装时会自动退回普通 Markdown 差异表，不影响核心提需。
+- 批量草稿审阅使用 Skill 内置的离线渲染器，页面保存在本机 `~/.better-zentao/review-html/`。渲染失败时用 Markdown 差异表继续审阅。
+- MCP 启动时需要能找到 `bzt`。从本地构建目录运行且 `bzt` 不在 PATH 时，各宿主都可用 WorkBuddy 示例中的 `--entry` 指定入口。
 
 ## 4. 典型使用方式（脱敏合成示例）
 
-> **批量提需三阶段体验**：① **对话澄清**（先确认材料归属/月份与清单去留，不写临时脚本）→ ② **可交互审阅**（批量清单收敛后调用 `answer-me-with-html` 生成离线 HTML 面板供逐条批注、点 Reply 复制反馈回对话局部修订；简单单条仍用短文本对话）→ ③ **正式提报**（对选定条目做 MCP 完整查重、W2 预览、人工下一轮确认写入与回读）。
+> **批量提需三阶段体验**：① **对话澄清**（确认材料归属、月份与清单去留）→ ② **可交互审阅**（用内置渲染器出页，逐条批注，用 Reply 复制反馈回对话局部修订）→ ③ **正式提报**（对选定条目查重，展示 W2 预览，等下一轮明确确认后写入并回读）。
 
 ### 示例 A：月初把工作计划整理为研发需求草稿
 > 你：这是我下月（2026-12）的工作计划（贴入表格/截图/要点）：
@@ -63,7 +67,7 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 >
 > Agent（遵守三阶段闭环）：
 > 1. 先按稳定编号分类并确认归属、目标月与保留事项（不写额外脚本、不在澄清轮生成 HTML）。
-> 2. 若需批量建单且本机已装 `answer-me-with-html`，输出含公共默认值与逐条草稿面板的离线审阅页，等待你在页面批注并复制 Reply 回来修订；若单条或未装则用简明文本草稿表收敛。
+> 2. 若需批量建单，输出含公共默认值和逐条草稿面板的离线审阅页，等待你在页面批注并复制 Reply 回来修订。单条提需或出页失败时使用简明文本草稿。
 > 3. 对最终保留项完成完整查重并调用 `create_story` / `import_stories` 生成 W2 预览，**等待你下一轮明确回复“确认提交”**后再调用 `confirm_operation(previewAck=true)` 落库，返回需求编号与禅道链接。
 
 ### 示例 B：首次提需先走小样，再批量确认与来源文档留痕
@@ -85,11 +89,11 @@ node dist/adapters/cli/bzt.js install-agent gemini --config "<你的team.json路
 
 | 交付物 | 用途 | 位置 |
 | --- | --- | --- |
-| 本地 Agent 技能包 | 19 工具路由、主动澄清、草稿预览与安全防线 | `skills/better-zentao/SKILL.md` |
-| MCP 配置模板 | Codex / Claude Code / Gemini CLI 环境变量与启动模板 | `templates/`（通过 `bzt install-agent` 安装） |
+| 本地 Agent 技能包 | 19 工具路由、主动澄清、内置 HTML 审阅与安全防线 | `skills/better-zentao/` |
+| MCP 注册 | 合并 WorkBuddy、Codex、Claude Code 或 Gemini CLI 的 MCP 配置 | 由 `bzt install-agent` 写入宿主配置 |
 | 集中只读 Web 工作台（团队共享） | 团队多角色台账、详情、进度与状态查询（由服务端配置启用 `readOnly: true`） | `bzt serve --server-config <server.json>` |
 | 单人本地门户（个人本机） | 单人本机浏览器查看台账与详情 | `bzt web [--config <team.json>] [--port <端口>]` |
-| 员工接入与自检 CLI | 配置自检、一键安装 Skill/MCP 模板 | `bzt doctor --live` / `bzt install-agent` |
+| 员工接入与自检 CLI | 配置自检、安装 Skill 和注册 MCP | `bzt doctor --live` / `bzt install-agent` |
 
 ## 6. 安全边界与已知限制（1.0 试用口径）
 

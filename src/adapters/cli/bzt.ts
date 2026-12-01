@@ -22,6 +22,7 @@ try {
     homeDir: homedir(),
     clock: () => Date.now(),
     nodeVersion: process.versions.node,
+    nodePath: process.execPath,
     onShutdown: (hook) => {
       shutdownHooks.push(hook);
     },

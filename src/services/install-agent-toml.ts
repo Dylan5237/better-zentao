@@ -105,11 +105,15 @@ const tomlNumber =
 const tomlDate =
   /^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/u;
 
-function validateValue(raw: string): void {
-  const value = [...raw.matchAll(tokens)]
+function withoutComments(raw: string): string {
+  return [...raw.matchAll(tokens)]
     .map(([token]) => (token.startsWith("#") ? "" : token))
     .join("")
     .trim();
+}
+
+function validateValue(raw: string): void {
+  const value = withoutComments(raw);
   if (
     value === "true" ||
     value === "false" ||
@@ -227,7 +231,20 @@ function updateInlineEnv(
   );
 }
 
-export function mergeCodexToml(original: string, config?: string): string {
+function launcherString(value: string): string {
+  if (!/^["']/u.test(value)) syntaxError();
+  const width = value.startsWith('"""') || value.startsWith("'''") ? 3 : 1;
+  const content = value.slice(width, -width);
+  const text = width === 3 ? content.replace(/^\r?\n/u, "") : content;
+  return value.startsWith('"') ? decodeBasicString(text, width === 3) : text;
+}
+
+export function mergeCodexToml(
+  original: string,
+  launcher: { command: string; args: string[] },
+  assertManagedLauncher: (command?: string, args?: string[]) => void,
+  config?: string,
+) {
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
   const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const lines = statements(original.slice(bom.length), "\n");
@@ -297,8 +314,33 @@ export function mergeCodexToml(original: string, config?: string): string {
     return section;
   }
   const main = managed[0] ?? addSection(server);
-  setAssignment(main.body, "args", '["mcp"]', newline);
-  setAssignment(main.body, "command", '"bzt"', newline);
+  const command = assignment(
+    main.body[findAssignment(main.body, "command")] ?? "",
+  );
+  const args = assignment(main.body[findAssignment(main.body, "args")] ?? "");
+  const argsValue = args && withoutComments(args.value);
+  if (
+    findAssignment(main.body, "url") !== -1 ||
+    (argsValue !== undefined &&
+      !(argsValue.startsWith("[") && argsValue.endsWith("]")))
+  )
+    throw new Error("同名 MCP 条目未指向 better-zentao。");
+  assertManagedLauncher(
+    command && launcherString(withoutComments(command.value)),
+    argsValue === undefined
+      ? undefined
+      : statements(argsValue.slice(1, -1), ",")
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map(launcherString),
+  );
+  setAssignment(main.body, "args", JSON.stringify(launcher.args), newline);
+  setAssignment(
+    main.body,
+    "command",
+    JSON.stringify(launcher.command),
+    newline,
+  );
   if (config !== undefined) {
     const value = JSON.stringify(config);
     const inlineIndex = findAssignment(main.body, "env");
@@ -324,5 +366,8 @@ export function mergeCodexToml(original: string, config?: string): string {
       header === undefined ? body : [header, ...body],
     )
     .join(newline);
-  return bom + (original === "" ? result.replace(/^\r?\n/u, "") : result);
+  return {
+    after: bom + (original === "" ? result.replace(/^\r?\n/u, "") : result),
+    existed: managed.length > 0,
+  };
 }

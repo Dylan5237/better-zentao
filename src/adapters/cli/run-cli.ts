@@ -20,6 +20,7 @@ interface CliRuntime {
   readonly homeDir?: string;
   readonly clock: () => number;
   readonly nodeVersion: string;
+  readonly nodePath?: string;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
 }
 
@@ -31,8 +32,9 @@ const help = `用法
   bzt probe write --all --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
-  bzt install-agent <codex|claude|gemini> [--config 路径] [--project 目录] [--dry-run]
-      也接受 --agent <codex|claude|gemini>，--project 仅用于 Claude Code
+  bzt install-agent <codex|claude|gemini|workbuddy> [--config 路径] [--project 目录] [--dry-run] [--json]
+      也接受 --agent <宿主>，--project 仅用于 Claude Code
+      [--entry 绝对路径 [--node 绝对路径] [--credentials 绝对路径]]
   bzt config-ui [--config 路径] [--out HTML路径]    生成配置编辑页
   bzt web [--config 团队配置路径] [--port 端口]    启动单人本地门户
   bzt serve --server-config 路径    启动集中部署多用户服务
@@ -89,6 +91,10 @@ export async function runCli(
         all: { type: "boolean" },
         agent: { type: "string" },
         project: { type: "string" },
+        entry: { type: "string" },
+        node: { type: "string" },
+        credentials: { type: "string" },
+        json: { type: "boolean" },
         "dry-run": { type: "boolean" },
       },
       allowPositionals: true,
@@ -123,6 +129,10 @@ export async function runCli(
     (!install &&
       (values.agent !== undefined ||
         values.project !== undefined ||
+        values.entry !== undefined ||
+        values.node !== undefined ||
+        values.credentials !== undefined ||
+        values.json !== undefined ||
         values["dry-run"] !== undefined)) ||
     (install &&
       (values.product !== undefined ||
@@ -182,6 +192,10 @@ export async function runCli(
       agent: action ?? values.agent,
       config: values.config,
       project: values.project,
+      entry: values.entry,
+      node: values.node,
+      defaultNode: runtime.nodePath,
+      envFilePath: values.credentials,
       dryRun: values["dry-run"],
       homeDir: runtime.homeDir,
       env: runtime.env,
@@ -190,7 +204,21 @@ export async function runCli(
       runtime.stderr(result.message + "\n");
       return result.invalidArgs ? 2 : 1;
     }
-    runtime.stdout(JSON.stringify(result) + "\n");
+    const {
+      ok,
+      agent,
+      dryRun,
+      files,
+      status,
+      skill,
+      mcp,
+      config,
+      envFilePath,
+    } = result;
+    const output = values.json
+      ? { ok, agent, dryRun, status, skill, mcp, config, envFilePath }
+      : { ok, agent, dryRun, files };
+    runtime.stdout(JSON.stringify(output) + "\n");
     return 0;
   }
   if (command === "doctor") {

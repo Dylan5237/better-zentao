@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -74,6 +75,7 @@ it.each([
   ["codex", ".codex"],
   ["claude", ".claude"],
   ["gemini", ".gemini"],
+  ["workbuddy", ".workbuddy"],
 ])("WP-21 编译入口可安装 %s Skill", (agent, dir) => {
   expect(run(["install-agent", agent], undefined, credentialsEnv).status).toBe(
     0,
@@ -81,6 +83,48 @@ it.each([
   expect(
     existsSync(join(homeDir, dir, "skills", "better-zentao", "SKILL.md")),
   ).toBe(true);
+  const renderer = join("skills", "better-zentao", "scripts", "am.mjs");
+  expect(
+    readFileSync(join(homeDir, dir, renderer)).equals(
+      readFileSync(join(repo, renderer)),
+    ),
+  ).toBe(true);
+});
+
+it("AC-SKILL-02 编译入口升级旧 WorkBuddy Skill 并输出启动器与结构化结果", () => {
+  const dir = join(homeDir, ".workbuddy", "skills", "better-zentao");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "旧版 Skill");
+  const envFile = join(homeDir, "路径测试.env");
+  mkdirSync(envFile);
+  const result = run([
+    "install-agent",
+    "workbuddy",
+    "--entry",
+    command,
+    "--credentials",
+    envFile,
+    "--json",
+  ]);
+  expect(result.status).toBe(0);
+  const launcher = {
+    command: process.execPath,
+    args: ["--env-file-if-exists=" + envFile, command, "mcp"],
+  };
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    status: "upgraded",
+    skill: { dir, changed: true },
+    mcp: { status: "installed", ...launcher },
+    envFilePath: envFile,
+  });
+  const config = JSON.parse(
+    readFileSync(join(homeDir, ".workbuddy", "mcp.json"), "utf8"),
+  );
+  expect(config.mcpServers["better-zentao"]).toEqual({
+    type: "stdio",
+    ...launcher,
+  });
+  expect(existsSync(join(dir, "references", "html-review.md"))).toBe(true);
 });
 
 it.each(["config-ui", "snapshot", "digest", "schedule-task"])(
