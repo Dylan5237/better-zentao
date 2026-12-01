@@ -116,6 +116,7 @@ function fakeZentao(
     omitLifecycleChildren?: boolean;
     v1TaskCloseNoop?: boolean;
     issue12?: boolean;
+    executionTeam?: string[];
     nativeReview?: "ready" | "twin" | "wrong-history" | "exempt" | "self";
     driftForm?: "change" | "submitReview" | "review";
     changePreservedFields?: boolean;
@@ -350,7 +351,7 @@ function fakeZentao(
       status: options.taskScopeStatus === "execution-wait" ? "wait" : "doing",
       type: options.executionType ?? "sprint",
       products: options.executionProducts,
-      teamMembers: [account, alternate],
+      teamMembers: options.executionTeam ?? [account, alternate],
       path:
         options.taskStatsScope === "missing-path"
           ? undefined
@@ -1334,6 +1335,93 @@ describe("Issue #12 单一 #29 台账", () => {
     product: "29",
     assignee: alternate,
   } as const;
+
+  it.each([true, false])(
+    "仅指定任务接收人时，按执行成员改派且保留原需求指派和审核范围：成员 %s",
+    async (member) => {
+      const zen = fakeZentao({
+        issue12: true,
+        executionProducts: [29],
+        executionTeam: member ? [account, alternate] : [account],
+        nativeReview: "ready",
+      });
+      const homeDir = await makeIssue12Home();
+      const stdout = vi.fn();
+      const probePrompt = vi.fn(async (prompt: string) => {
+        if (prompt.includes("#29 story.submitReview")) return "录入";
+        if (prompt.includes("请选择该需求原生审核人账号")) return alternate;
+        return "";
+      });
+      try {
+        await runCli(
+          [
+            "probe",
+            "write",
+            "--product",
+            "29",
+            "--issue-12",
+            "--task-assignee",
+            alternate,
+            "--manual-facts",
+          ],
+          {
+            ...runtime,
+            homeDir,
+            nodeVersion: "24.11.0",
+            stdout,
+            stderr: vi.fn(),
+            probePrompt,
+          },
+        );
+        expect(stdout).toHaveBeenCalledOnce();
+        const report = JSON.parse(String(stdout.mock.lastCall?.[0]));
+        expect(report.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "task.assign",
+            status: member ? "confirmed" : "not_executed",
+          }),
+        );
+        expect(
+          zen.sends("/task/assignTo").map(({ body }) => body?.assignedTo),
+        ).toEqual(member ? [alternate] : []);
+        expect(
+          zen.entries.filter(
+            ({ method, body, path }) =>
+              method !== "GET" &&
+              body?.assignedTo === alternate &&
+              !path.includes("/task/assignTo"),
+          ),
+        ).toEqual([]);
+        expect(report.attempts).toContainEqual(
+          expect.objectContaining({
+            capability: "story.submitReview",
+            status: "not_executed",
+            reason: expect.stringContaining("已经指定的测试账号"),
+          }),
+        );
+        expect(zen.sends("/story/submitReview")).toHaveLength(0);
+      } finally {
+        await rm(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    ["--all", "--task-assignee", alternate],
+    ["--issue-12", "--task-assignee", alternate, "--assignee", alternate],
+    ["--issue-12", "--task-assignee", " "],
+  ])("拒绝不明确的专项任务接收人参数 %j", async (...flags) => {
+    const zen = fakeZentao({ issue12: true });
+    expect(
+      await runCli(["probe", "write", "--product", "29", ...flags], {
+        ...runtime,
+        nodeVersion: "24.11.0",
+        stdout: vi.fn(),
+        stderr: vi.fn(),
+      }),
+    ).toBe(2);
+    expect(zen.entries).toHaveLength(0);
+  });
 
   it("只在明确审核人、本轮无孪生草稿与双 SR 的确切边上执行送审和撤销", async () => {
     const zen = fakeZentao({

@@ -9,10 +9,12 @@
 沿用本机已经安全加载的 `ZENTAO_BASE_URL`、`ZENTAO_ACCOUNT` 和 `ZENTAO_PASSWORD`。如果凭据存放在已有的私有本地文件，由协调人使用 Node 的 `--env-file` 加载。用已批准的禅道基址替代配置中的实例地址，命令、回执和分享材料可以只包含变量名与脱敏证据。
 
 ```powershell
-node --env-file='<私有环境文件路径>' dist/adapters/cli/bzt.js probe write --issue-12 --product 29 --assignee '<另一测试账号>' --requirement 4878 --manual-facts --dry-run
+node --env-file='<私有环境文件路径>' dist/adapters/cli/bzt.js probe write --issue-12 --product 29 --task-assignee '<任务接收测试账号>' --requirement 4878 --manual-facts --dry-run
 ```
 
-预演只登录和读取。它可以重复运行，不创建专项台账、研发需求或任务。检查 `scope`、`preview.alreadyRecorded`、`preview.plannedAtMost`。`alreadyRecorded: true` 表示一次执行已登记，可继续查看已有对象与收尾状态。需验证真实改派时，`--assignee` 使用另一个具备测试范围权限的有效账号。`--requirement 4878` 明确选择已经获批的测试用户需求。省略此参数会跳过该关联。`--manual-facts` 在执行时打开人工录入。在预演中，它仅显示该选项。
+预演只登录和读取。它可以重复运行，不创建专项台账、研发需求或任务。检查 `scope`、`preview.alreadyRecorded`、`preview.plannedAtMost`。`alreadyRecorded: true` 表示一次执行已登记，可继续查看已有对象与收尾状态。`--requirement 4878` 明确选择已经获批的测试用户需求。省略此参数会跳过该关联。`--manual-facts` 在执行时打开人工录入。在预演中，它仅显示该选项。
+
+按本轮授权选择接收人参数。只验证任务改派时使用 `--task-assignee`，接收账号须有效且属于执行 #315 的原生团队。该参数仅用于本轮未完成任务的改派。另行获得需求改派、任务改派及测试审核人范围的授权后，才可使用兼容参数 `--assignee`。这两个参数互斥。省略两者时，专项跳过跨账号改派。
 
 移去 `--dry-run` 执行一次。可加 `--out '<新证据目录>'` 收集能够脱敏的自动探查夹具。协调人本人在专用交互终端逐项选择送审审核人、录入审核结论、工时和完成事实。键入 `录入` 后逐字段输入，核对显示的对象、路由和实际提交值，再键入该项确认文字。每项都可直接回车跳过。跳过、缺少有效输入或未确认的项会留 `not_executed` 回执。事实原文只显示在交互终端。首次确认人工写入后，自动夹具停止采集，台账继续记录回执与回读结论。
 

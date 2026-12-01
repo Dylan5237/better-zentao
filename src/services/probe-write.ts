@@ -106,6 +106,7 @@ type WriteCli = {
   readonly capability?: string;
   readonly all?: boolean;
   readonly assignee?: string;
+  readonly taskAssignee?: string;
   readonly visibleTag?: boolean;
   readonly out?: string;
   readonly issue12?: boolean;
@@ -3459,7 +3460,7 @@ async function probeIssue12(
           draft,
           disabled,
           attempts,
-          cli.assignee,
+          cli.taskAssignee ?? cli.assignee,
         );
       else
         attempts.push({
@@ -3759,6 +3760,15 @@ export async function runProbeWrite({
   const capability =
     cli.action === "write" ? supportedProbe(cli.capability) : undefined;
   const issue12 = cli.action === "write" && cli.issue12 === true;
+  if (
+    cli.action === "write" &&
+    cli.taskAssignee !== undefined &&
+    (!issue12 || cli.assignee !== undefined || !cli.taskAssignee.trim())
+  )
+    return emptyReport(
+      "--task-assignee 仅用于 Issue #12 专项，须指定任务接收账号并与 --assignee 分开使用。",
+      true,
+    );
   const dryRun = issue12 && cli.dryRun === true;
   const cleanupId = cli.action === "cleanup" ? validId(cli.story) : undefined;
   if (

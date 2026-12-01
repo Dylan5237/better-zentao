@@ -33,7 +33,7 @@ const help = `用法
   bzt probe capture [--out 目录] [--config 路径] [--product ID]    只读采集脱敏夹具
   bzt probe write <能力> --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
   bzt probe write --all --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
-  bzt probe write --issue-12 --product 29 [--dry-run] [--config 路径] [--assignee 测试账号] [--out 目录]
+  bzt probe write --issue-12 --product 29 [--dry-run] [--config 路径] [--task-assignee 任务接收账号 | --assignee 综合测试账号] [--out 目录]
       专项单次台账。用户批准后可加 --requirement 4878；有权人亲自录入时加 --manual-facts
       同时使用 --complete-validation 可按需执行同一需求的实际测试和验收
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
@@ -168,6 +168,7 @@ export async function runCli(
         story: { type: "string" },
         confirm: { type: "boolean" },
         assignee: { type: "string" },
+        "task-assignee": { type: "string" },
         "visible-tag": { type: "boolean" },
         all: { type: "boolean" },
         "issue-12": { type: "boolean" },
@@ -201,6 +202,7 @@ export async function runCli(
     (!capture && !write && !configUi && values.out !== undefined) ||
     (!write &&
       (values.assignee !== undefined ||
+        values["task-assignee"] !== undefined ||
         values.all !== undefined ||
         values["visible-tag"] !== undefined ||
         values["issue-12"] !== undefined ||
@@ -335,6 +337,7 @@ export async function runCli(
             capability,
             all: values.all,
             assignee: values.assignee,
+            taskAssignee: values["task-assignee"],
             visibleTag: values["visible-tag"],
             out: values.out,
             issue12: values["issue-12"],
