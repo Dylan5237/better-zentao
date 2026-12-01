@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import {
   copyFile,
   mkdir,
-  mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   stat,
@@ -16,10 +17,16 @@ import type { ConfigEnv } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
 import { mergeCodexToml } from "./install-agent-toml.ts";
 import { normalizeCredentialInstance } from "./credentials.ts";
-import { credentialReferences } from "./setup-registration.ts";
+import {
+  checkInstallTargetPaths,
+  InstallTargetPathError,
+} from "./credential-file-access.ts";
+import {
+  credentialReferences,
+  parseSetupRegistration,
+} from "./setup-registration.ts";
 import {
   checkRenderer,
-  materializeRenderer,
   mergeInstalledSkill,
   readSkill,
   rendererPath,
@@ -51,6 +58,7 @@ export interface InstallAgentOptions {
   /** Setup can retain the original Node flags of the selected host. */
   readonly existingEnvFile?: { args: string[]; cwd?: string };
   readonly homeDir?: string;
+  readonly ownerProcess?: InstallProcess;
   readonly env: ConfigEnv;
 }
 
@@ -275,133 +283,331 @@ interface SkillUpdate {
 }
 
 class InstallInterruptedError extends Error {
+  readonly code = "INSTALL_INTERRUPTED";
   constructor() {
     super(
-      "安装锁仍存在。若没有其他安装进程，请先查看宿主 skills 目录下 .bzt-install-lock 的恢复记录。",
+      "安装正在运行或无法自动恢复。请确认没有其他安装进程，再检查宿主 skills 目录下 .bzt-install-lock 的恢复记录和暂存备份。",
     );
   }
 }
 
+export interface InstallProcess {
+  pid: number;
+  isAlive: (pid: number) => boolean;
+}
+
+function installTargets(
+  home: string,
+  agent: z.infer<typeof agentName>,
+  project?: string,
+) {
+  const host = resolve(home, "." + agent);
+  const config =
+    agent === "claude"
+      ? project === undefined
+        ? resolve(home, ".claude.json")
+        : resolve(project, ".mcp.json")
+      : join(
+          host,
+          {
+            codex: "config.toml",
+            gemini: "settings.json",
+            workbuddy: "mcp.json",
+          }[agent],
+        );
+  const skill = join(host, "skills", "better-zentao");
+  const guide =
+    agent === "codex"
+      ? join(host, "AGENTS.md")
+      : agent === "gemini"
+        ? join(host, "GEMINI.md")
+        : undefined;
+  return {
+    skill,
+    config,
+    guide,
+    lock: join(dirname(skill), ".bzt-install-lock"),
+  };
+}
+
+type InstallTargets = ReturnType<typeof installTargets>;
+const ownerPattern = /^owner-([1-9]\d*)-[a-f0-9-]{36}$/u;
+const journalSchema = z.strictObject({
+  id: z.uuid(),
+  targets: z
+    .array(z.strictObject({ path: z.string(), existed: z.boolean() }))
+    .min(1)
+    .max(3),
+});
+
+type StagedTarget = {
+  path: string;
+  existed: boolean;
+  stage: string;
+  pending: string;
+  previous: string;
+};
+function stagedTargets(journal: z.infer<typeof journalSchema>): StagedTarget[] {
+  return journal.targets.map((target, index) => {
+    const stage = join(
+      dirname(target.path),
+      ".bzt-install-" + journal.id + "-" + index,
+    );
+    return {
+      ...target,
+      stage,
+      pending: join(stage, "pending"),
+      previous: join(stage, "previous"),
+    };
+  });
+}
+
+type InterruptedInstall = {
+  owner: string;
+  staged: StagedTarget[];
+  needsRollback: boolean;
+};
+
+async function inspectTargets(
+  targets: InstallTargets,
+  env: ConfigEnv,
+  ownerProcess?: InstallProcess,
+): Promise<InterruptedInstall | undefined> {
+  const { skill, config, guide, lock } = targets;
+  const allowed = [skill, config, ...(guide ? [guide] : [])];
+  const windowsRoot = env.SystemRoot ?? env.SYSTEMROOT;
+  await checkInstallTargetPaths([...allowed, lock], windowsRoot);
+  if (!(await statIfPresent(lock, false))) return;
+  try {
+    const owners = (await readdir(lock)).filter((name) =>
+      ownerPattern.test(name),
+    );
+    const owner = owners[0];
+    const pid = Number(owner && ownerPattern.exec(owner)?.[1]);
+    if (
+      owners.length !== 1 ||
+      !owner ||
+      !ownerProcess ||
+      !Number.isSafeInteger(pid) ||
+      ownerProcess.isAlive(pid)
+    )
+      throw new InstallInterruptedError();
+    const journalPath = join(lock, "transaction.json");
+    const ready = join(lock, "ready");
+    const complete = join(lock, "complete");
+    await checkInstallTargetPaths(
+      [journalPath, ready, complete, join(lock, owner)],
+      windowsRoot,
+    );
+    const journal = journalSchema.parse(
+      JSON.parse(await readFile(journalPath, "utf8")),
+    );
+    const staged = stagedTargets(journal);
+    if (
+      new Set(staged.map(({ path }) => path)).size !== staged.length ||
+      staged.some(({ path }) => !allowed.includes(path))
+    )
+      throw new InstallInterruptedError();
+    await checkInstallTargetPaths(
+      staged.flatMap(({ pending, previous }) => [pending, previous]),
+      windowsRoot,
+    );
+    return {
+      owner,
+      staged,
+      needsRollback:
+        !(await statIfPresent(complete, false)) &&
+        !!(await statIfPresent(ready, false)),
+    };
+  } catch (error) {
+    if (error instanceof InstallTargetPathError) throw error;
+    throw new InstallInterruptedError();
+  }
+}
+
+async function originalPath(path: string, interrupted?: InterruptedInstall) {
+  const target =
+    interrupted?.needsRollback &&
+    interrupted.staged.find((item) => item.path === path);
+  if (!target) return path;
+  if (!target.existed) return undefined;
+  if (await statIfPresent(target.previous, false)) return target.previous;
+  if (
+    (await statIfPresent(target.pending, false)) &&
+    (await statIfPresent(path, false))
+  )
+    return path;
+  throw new InstallInterruptedError();
+}
+
+async function readOriginalFile(
+  path: string,
+  interrupted?: InterruptedInstall,
+) {
+  const original = await originalPath(path, interrupted);
+  return original === undefined ? undefined : readExisting(original);
+}
+
+export async function readInstalledSetupRegistration(
+  home: string,
+  agent: z.infer<typeof agentName>,
+  env: ConfigEnv,
+  ownerProcess?: InstallProcess,
+  cwd?: string,
+) {
+  const targets = installTargets(home, agent);
+  const interrupted = await inspectTargets(targets, env, ownerProcess);
+  const content = await readOriginalFile(targets.config, interrupted);
+  return parseSetupRegistration(content, targets.config, agent, home, cwd);
+}
+
+async function restoreTargets(staged: StagedTarget[]) {
+  for (const { path, pending, previous, existed } of [...staged].reverse()) {
+    const hasPending = !!(await statIfPresent(pending, false));
+    const hasPrevious = !!(await statIfPresent(previous, false));
+    const hasCurrent = !!(await statIfPresent(path, false));
+    if (existed) {
+      if (!hasPending && (!hasCurrent || !hasPrevious))
+        throw new InstallInterruptedError();
+      if (!hasCurrent && !hasPrevious) throw new InstallInterruptedError();
+      if (!hasPending) await rename(path, pending);
+      if (hasPrevious && (!hasPending || !hasCurrent))
+        await rename(previous, path);
+    } else {
+      if (hasPrevious || hasCurrent === hasPending)
+        throw new InstallInterruptedError();
+      if (hasCurrent) await rename(path, pending);
+    }
+  }
+}
+
+async function finishTransaction(lock: string, staged: StagedTarget[]) {
+  await Promise.all(
+    staged.map(({ stage }) => rm(stage, { recursive: true, force: true })),
+  );
+  await rm(lock, { recursive: true, force: true });
+}
+
+function ownerName(ownerProcess?: InstallProcess) {
+  return "owner-" + (ownerProcess?.pid ?? "unknown") + "-" + randomUUID();
+}
+
+async function recover(
+  lock: string,
+  interrupted: InterruptedInstall,
+  ownerProcess?: InstallProcess,
+) {
+  try {
+    // Only one process can rename this particular owner marker, even if several see a dead PID.
+    await rename(
+      join(lock, interrupted.owner),
+      join(lock, ownerName(ownerProcess)),
+    );
+    if (interrupted.needsRollback) {
+      await restoreTargets(interrupted.staged);
+      await writeFile(join(lock, "complete"), "", { flag: "wx", mode: 0o600 });
+    }
+    await finishTransaction(lock, interrupted.staged);
+  } catch {
+    throw new InstallInterruptedError();
+  }
+}
+
 async function publish(
+  lock: string,
   skill: SkillUpdate,
   updates: FileUpdate[],
+  interrupted?: InterruptedInstall,
+  ownerProcess?: InstallProcess,
 ): Promise<void> {
-  if (!skill.changed && updates.every(({ before, after }) => before === after))
-    return;
-  const skills = dirname(skill.path);
-  await mkdir(skills, { recursive: true });
-  const lock = join(skills, ".bzt-install-lock");
+  if (interrupted) await recover(lock, interrupted, ownerProcess);
+  const changedFiles = updates.filter(({ before, after }) => before !== after);
+  if (!skill.changed && !changedFiles.length) return;
+  await mkdir(dirname(lock), { recursive: true });
   try {
-    await mkdir(lock);
+    await mkdir(lock, { mode: 0o700 });
   } catch (error) {
     if (ioError.safeParse(error).data?.code === "EEXIST")
       throw new InstallInterruptedError();
     throw error;
   }
-  const staged: Array<
-    FileUpdate & { pending: string; previous: string; staging: string }
-  > = [];
-  const publishedFiles: typeof staged = [];
-  const journal = join(lock, "transaction.json");
-  let skillStaging: string | undefined;
-  let backedUp = false;
-  let installed = false;
-  let rollbackFailed = false;
+
+  const journal = {
+    id: randomUUID(),
+    targets: [...(skill.changed ? [skill] : []), ...changedFiles].map(
+      ({ path, before }) => ({ path, existed: before !== undefined }),
+    ),
+  };
+  const staged = stagedTargets(journal);
+  let ready = false;
   try {
-    await writeFile(
-      journal,
-      JSON.stringify({ phase: "preparing", skill: skill.path }),
-      { mode: 0o600 },
-    );
-    if (skill.changed) {
-      skillStaging = await mkdtemp(join(skills, ".bzt-install-"));
-      const pending = join(skillStaging, "pending");
-      await mkdir(pending);
-      for (const [name, content] of skill.after) {
-        const path = join(pending, name);
-        if (content === null) await mkdir(path);
-        else if (skill.before?.get(name)?.equals(content))
-          await copyFile(join(skill.path, name), path);
-        else await writeFile(path, content, { flag: "wx" });
+    await writeFile(join(lock, ownerName(ownerProcess)), "", {
+      flag: "wx",
+      mode: 0o600,
+    });
+    // Record every staging path before any staged or published file can exist.
+    await writeFile(join(lock, "transaction.json"), JSON.stringify(journal), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    for (const { path, stage, pending, previous, existed } of staged) {
+      await mkdir(dirname(path), { recursive: true });
+      await mkdir(stage, { mode: 0o700 });
+      if (path === skill.path) {
+        await mkdir(pending);
+        for (const [name, content] of skill.after) {
+          const destination = join(pending, name);
+          if (content === null) await mkdir(destination);
+          else if (skill.before?.get(name)?.equals(content))
+            await copyFile(join(skill.path, name), destination);
+          else await writeFile(destination, content, { flag: "wx" });
+        }
+      } else {
+        const update = changedFiles.find((item) => item.path === path);
+        if (!update) throw new Error("安装暂存记录不完整。");
+        const mode = existed ? (await stat(path)).mode & 0o777 : 0o600;
+        await writeFile(pending, update.after, {
+          encoding: "utf8",
+          mode,
+          flag: "wx",
+        });
+        if (existed) await copyFile(path, previous);
       }
     }
-    for (const update of updates) {
-      const { path, before, after } = update;
-      if (before === after) continue;
-      const dir = dirname(path);
-      await mkdir(dir, { recursive: true });
-      const staging = await mkdtemp(join(dir, ".bzt-install-"));
-      const pending = join(staging, "pending");
-      const previous = join(staging, "previous");
-      staged.push({ ...update, pending, previous, staging });
-      const mode =
-        before === undefined ? 0o600 : (await stat(path)).mode & 0o777;
-      await writeFile(pending, after, { encoding: "utf8", mode, flag: "wx" });
-      if (before !== undefined) await copyFile(path, previous);
-    }
-    for (const { path, before } of staged) {
-      if ((await readExisting(path)) !== before) throw new Error("????????");
+    for (const { path, before } of updates) {
+      if ((await readExisting(path)) !== before)
+        throw new Error("安装目标已在准备期间变更。");
     }
     if (!sameSkill(skill.before, await readSkill(skill.path)))
-      throw new Error("Skill ????????");
+      throw new Error("Skill 已在准备期间变更。");
 
-    // The presence of pending/previous distinguishes published files after interruption.
-    await writeFile(
-      join(lock, "prepared.json"),
-      JSON.stringify({
-        skill: skillStaging && {
-          path: skill.path,
-          staging: skillStaging,
-          existed: skill.before !== undefined,
-        },
-        files: staged.map(({ path, staging, before }) => ({
-          path,
-          staging,
-          existed: before !== undefined,
-        })),
-      }),
-      { mode: 0o600, flag: "wx" },
-    );
-    if (skillStaging) {
-      if (skill.before) {
-        await rename(skill.path, join(skillStaging, "previous"));
-        backedUp = true;
-      }
-      await rename(join(skillStaging, "pending"), skill.path);
-      installed = true;
+    await writeFile(join(lock, "ready"), "", { flag: "wx", mode: 0o600 });
+    ready = true;
+    for (const { path, pending, previous, existed } of staged) {
+      if (path === skill.path && existed) await rename(path, previous);
+      await rename(pending, path);
     }
-    for (const file of staged) {
-      await rename(file.pending, file.path);
-      publishedFiles.push(file);
-    }
-    await writeFile(join(lock, "committed"), "", { flag: "wx", mode: 0o600 });
   } catch (error) {
-    for (const file of publishedFiles.reverse()) {
-      try {
-        if (file.before === undefined) await rm(file.path);
-        else await rename(file.previous, file.path);
-      } catch {
-        rollbackFailed = true;
+    try {
+      if (ready) {
+        await restoreTargets(staged);
+        await writeFile(join(lock, "complete"), "", {
+          flag: "wx",
+          mode: 0o600,
+        });
       }
-    }
-    if (skillStaging) {
-      try {
-        if (installed) await rename(skill.path, join(skillStaging, "pending"));
-        if (backedUp) await rename(join(skillStaging, "previous"), skill.path);
-      } catch {
-        rollbackFailed = true;
-      }
+      await finishTransaction(lock, staged);
+    } catch {
+      throw new InstallInterruptedError();
     }
     throw error;
-  } finally {
-    if (!rollbackFailed) {
-      const cleanup = staged.map(({ staging }) => staging);
-      if (skillStaging) cleanup.push(skillStaging);
-      await Promise.all(
-        cleanup.map((dir) => rm(dir, { recursive: true, force: true })),
-      );
-      await rm(lock, { recursive: true, force: true });
-    }
+  }
+
+  try {
+    await writeFile(join(lock, "complete"), "", { flag: "wx", mode: 0o600 });
+    await finishTransaction(lock, staged);
+  } catch {
+    throw new InstallInterruptedError();
   }
 }
 
@@ -417,7 +623,11 @@ export type InstallAgentResult =
       ok: false;
       invalidArgs: boolean;
       message: string;
-      code?: "SKILL_ASSET_INVALID" | "INSTALL_INTERRUPTED";
+      code?:
+        | "SKILL_ASSET_INVALID"
+        | "INSTALL_INTERRUPTED"
+        | "TARGET_PATH_LINKED"
+        | "CREDENTIAL_INSTANCE_MISMATCH";
     }
   | {
       ok: true;
@@ -451,6 +661,7 @@ export async function installAgent(
     skillDir: inputSkillDir,
     setupTarget,
     existingEnvFile,
+    ownerProcess,
   } = options;
   const launcherNode = node ?? defaultNode;
   const parsed = agentName.safeParse(options.agent);
@@ -533,39 +744,43 @@ export async function installAgent(
         ],
       };
     }
-    const agentDir = resolve(homeDir, "." + agent);
-    const configFile =
-      agent === "claude"
-        ? project === undefined
-          ? resolve(homeDir, ".claude.json")
-          : resolve(project, ".mcp.json")
-        : join(
-            agentDir,
-            {
-              codex: "config.toml",
-              gemini: "settings.json",
-              workbuddy: "mcp.json",
-            }[agent],
-          );
-    const skillDir = join(agentDir, "skills", "better-zentao");
-    if (
-      await statIfPresent(join(dirname(skillDir), ".bzt-install-lock"), false)
-    )
-      throw new InstallInterruptedError();
-    const guideFile =
-      agent === "codex"
-        ? join(agentDir, "AGENTS.md")
-        : agent === "gemini"
-          ? join(agentDir, "GEMINI.md")
-          : undefined;
+    const targets = installTargets(homeDir, agent, project);
+    const {
+      skill: skillDir,
+      config: configFile,
+      guide: guideFile,
+      lock,
+    } = targets;
+    const interrupted = await inspectTargets(targets, env, ownerProcess);
+    const priorSkillPath = await originalPath(skillDir, interrupted);
     const [before, oldSkill, skill, guide] = await Promise.all([
-      readExisting(configFile),
-      readSkill(skillDir),
+      readOriginalFile(configFile, interrupted),
+      priorSkillPath === undefined ? undefined : readSkill(priorSkillPath),
       readSkill(inputSkillDir ?? skillSource),
-      guideFile && readExisting(guideFile),
+      guideFile && readOriginalFile(guideFile, interrupted),
     ]);
+    if (setupTarget !== undefined) {
+      const current = parseSetupRegistration(
+        before,
+        configFile,
+        agent,
+        homeDir,
+      );
+      if (
+        [current.setupTarget, current.registeredBaseUrl].some(
+          (saved) =>
+            saved !== undefined &&
+            normalizeCredentialInstance(saved) !== setupTarget,
+        )
+      )
+        return {
+          ok: false,
+          invalidArgs: false,
+          code: "CREDENTIAL_INSTANCE_MISMATCH",
+          message: "现有 MCP 注册的禅道实例与目标实例不匹配。",
+        };
+    }
     if (!skill?.get("SKILL.md")) throw new Error("安装包缺少 Skill。");
-    materializeRenderer(skill);
     if (inputSkillDir !== undefined) checkRenderer(skill.get(rendererPath));
     const installedSkill = mergeInstalledSkill(oldSkill, skill);
     const changed = !sameSkill(oldSkill, installedSkill);
@@ -596,8 +811,11 @@ export async function installAgent(
       });
     if (!dryRun)
       await publish(
+        lock,
         { path: skillDir, before: oldSkill, after: installedSkill, changed },
         updates,
+        interrupted,
+        ownerProcess,
       );
     return {
       ok: true,
@@ -642,11 +860,14 @@ export async function installAgent(
       ],
     };
   } catch (error) {
-    if (error instanceof InstallInterruptedError)
+    if (
+      error instanceof InstallInterruptedError ||
+      error instanceof InstallTargetPathError
+    )
       return {
         ok: false,
         invalidArgs: false,
-        code: "INSTALL_INTERRUPTED",
+        code: error.code,
         message: error.message,
       };
     if (error instanceof SkillAssetError)

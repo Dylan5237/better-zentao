@@ -10,9 +10,8 @@ import {
   stat,
 } from "node:fs/promises";
 import { platform, userInfo } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
-import { z } from "zod";
 import {
   createZentaoReadClient,
   revokeZentaoReadClient,
@@ -65,139 +64,39 @@ export type CredentialCandidate = {
   | { kind: "mcp-env-file" | "credentials-file"; path: string }
 );
 
-async function readSmallFile(path: string): Promise<string> {
-  const info = await stat(path);
-  if (!info.isFile() || info.size > 1024 * 1024) {
-    throw new BztError("INVALID_INPUT", "本机凭据来源不是有效的配置文件。");
-  }
-  return readFile(path, "utf8");
-}
-
 export async function readEnvFile(
   path: string,
   windowsRoot?: string,
 ): Promise<CredentialEnv> {
   try {
-    const env = parseEnv(
-      (await readPrivateCredentialFile(path, windowsRoot)).replace(
-        /^\uFEFF/u,
-        "",
-      ),
+    return parseCredentialEnv(
+      await readPrivateCredentialFile(path, windowsRoot),
     );
-    if (Object.keys(env).some((key) => key.toUpperCase() === "NODE_OPTIONS"))
-      throw new BztError("INVALID_INPUT", "凭据文件不能指定 Node 启动选项。");
-    const credentials: CredentialEnv = {};
-    for (const key of credentialKeys) {
-      if (env[key] !== undefined) credentials[key] = env[key];
-    }
-    return credentials;
   } catch (error) {
     if (error instanceof BztError) throw error;
     throw new BztError("INVALID_INPUT", "无法读取本机禅道凭据文件。");
   }
 }
 
-const jsonHost = z.object({
-  mcpServers: z.object({
-    "better-zentao": z.object({
-      args: z.array(z.string()),
-      cwd: z.string().optional(),
-    }),
-  }),
-});
-
-// Consume strings and comments before looking for TOML table or array boundaries.
-const tomlTokens =
-  /"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}|'''(?:'(?!'')|[^'])*'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|\r?\n|[[\]{},]|[\s\S]/gu;
-const codexTable =
-  /^\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:better-zentao|"better-zentao"|'better-zentao')\s*\]$/u;
-const tomlString = /"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'/gu;
-
-function codexArgs(text: string): string[] {
-  let managed = false;
-  let found = false;
-  let args: string[] | undefined;
-  let line = "";
-  const nesting: string[] = [];
-  for (const [token] of (text + "\n").matchAll(tomlTokens)) {
-    if (token.startsWith("#")) continue;
-    if (token === '"' || token === "'") return [];
-    if (token === "[" || token === "{") nesting.push(token);
-    if (
-      (token === "]" && nesting.pop() !== "[") ||
-      (token === "}" && nesting.pop() !== "{")
-    )
-      return [];
-    if (nesting.length || !token.endsWith("\n")) {
-      line += token;
-      continue;
-    }
-    const statement = line.trim();
-    line = "";
-    if (statement.startsWith("[")) {
-      managed = codexTable.test(statement);
-      if (managed && found) return [];
-      found ||= managed;
-    } else if (managed) {
-      const value = /^(?:args|"args"|'args')\s*=\s*([\s\S]*)$/u.exec(
-        statement,
-      )?.[1];
-      if (value === undefined) continue;
-      if (args || !value.startsWith("[") || !value.endsWith("]")) return [];
-      const array = value.slice(1, -1);
-      if (
-        !/^\s*(?:s(?:\s*,\s*s)*\s*,?)?\s*$/u.test(
-          array.replace(tomlString, "s"),
-        )
-      )
-        return [];
-      args = [...array.matchAll(tomlString)].map(([quoted]) => {
-        if (quoted.startsWith("'")) return quoted.slice(1, -1);
-        return z.string().parse(JSON.parse(quoted));
-      });
-    }
+function parseCredentialEnv(content: string): CredentialEnv {
+  const env = parseEnv(content.replace(/^\uFEFF/u, ""));
+  if (Object.keys(env).some((key) => key.toUpperCase() === "NODE_OPTIONS"))
+    throw new BztError("INVALID_INPUT", "凭据文件不能指定 Node 启动选项。");
+  const credentials: CredentialEnv = {};
+  for (const key of credentialKeys) {
+    if (env[key] !== undefined) credentials[key] = env[key];
   }
-  return nesting.length ? [] : (args ?? []);
+  return credentials;
 }
 
-function envFilePaths(args: string[], cwd?: string): string[] {
-  const paths: string[] = [];
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (!arg?.startsWith("-") || arg === "--" || arg === "-") break;
-    const flag = /^--env-file(?:-if-exists)?(?:=(.*))?$/u.exec(arg);
-    if (!flag) continue;
-    const path = flag[1] ?? args[++index];
-    if (!path || path.includes("\0")) continue;
-    if (isAbsolute(path)) paths.push(resolve(path));
-    else if (cwd && isAbsolute(cwd)) paths.push(resolve(cwd, path));
-  }
-  return paths;
-}
-
-async function readHostPaths(homeDir: string) {
-  return Promise.all(
-    [
-      ".codex/config.toml",
-      ".claude.json",
-      ".gemini/settings.json",
-      ".workbuddy/mcp.json",
-    ].map(async (name) => {
-      try {
-        const text = (await readSmallFile(join(homeDir, name))).replace(
-          /^\uFEFF/u,
-          "",
-        );
-        if (name.endsWith(".toml")) return envFilePaths(codexArgs(text));
-        const entry = jsonHost.parse(JSON.parse(text)).mcpServers[
-          "better-zentao"
-        ];
-        return envFilePaths(entry.args, entry.cwd);
-      } catch {
-        return [];
-      }
-    }),
-  );
+/** Node already loaded this explicitly registered file. Re-read only to keep all three values from one source. */
+export async function readLauncherEnvFile(
+  path: string,
+): Promise<CredentialEnv> {
+  const info = await stat(path);
+  if (!info.isFile() || info.size > 1024 * 1024)
+    throw new BztError("INVALID_INPUT", "MCP 凭据文件无法读取。");
+  return parseCredentialEnv(await readFile(path, "utf8"));
 }
 
 function identity(env: ConfigEnv) {
@@ -220,6 +119,7 @@ export function normalizeCredentialInstance(value: string): string {
 
 export async function discoverCredentialCandidates(options: {
   homeDir?: string;
+  registeredPaths?: readonly string[];
   env: ConfigEnv;
   targetBaseUrl: string;
 }): Promise<CredentialCandidate[]> {
@@ -234,14 +134,11 @@ export async function discoverCredentialCandidates(options: {
   const candidates: CredentialCandidate[] = ambient.hasAll
     ? [{ kind: "ambient-env", ...ambient }]
     : [];
-  const paths = homeDir?.trim()
-    ? (await readHostPaths(homeDir.trim())).flat()
-    : [];
   const stateDir =
     env.BZT_HOME?.trim() ||
     (homeDir?.trim() && join(homeDir.trim(), ".better-zentao"));
   const files: { path: string; kind: "mcp-env-file" | "credentials-file" }[] = [
-    ...new Set(paths),
+    ...new Set(options.registeredPaths),
   ].map((path) => ({ kind: "mcp-env-file", path }));
   if (stateDir)
     files.push({

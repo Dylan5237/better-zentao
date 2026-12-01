@@ -23,6 +23,8 @@ interface SetupRuntime {
   readonly nodeVersion: string;
   readonly nodePath?: string;
   readonly entryPath?: string;
+  readonly cwd?: string;
+  readonly ownerProcess?: SetupOptions["ownerProcess"];
 }
 
 function describe(plan: SetupPlan) {
@@ -151,6 +153,8 @@ export async function runSetupCommand(
       dryRun: values["dry-run"],
       node: runtime.nodePath,
       nodeVersion: runtime.nodeVersion,
+      cwd: runtime.cwd,
+      ownerProcess: runtime.ownerProcess,
       clock: runtime.clock,
       env,
       onPlan: values.json

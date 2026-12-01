@@ -1,13 +1,11 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 
 export const rendererSha256 =
   "18b4e7d794bc0d890608ba4bd88421c01d3783415559ac31d5181565d556b0c6";
 export const rendererPath = "scripts/am.mjs";
-const compressedPath = rendererPath + ".gz";
 const managedManifest = ".bzt-managed.json";
 
 export class SkillAssetError extends Error {
@@ -74,22 +72,6 @@ export function checkRenderer(bytes: Buffer | null | undefined): void {
     createHash("sha256").update(bytes).digest("hex") !== rendererSha256
   )
     throw new SkillAssetError();
-}
-
-export function materializeRenderer(tree: SkillTree): void {
-  if (tree.has(rendererPath) || !tree.has(compressedPath)) return;
-  const compressed = tree.get(compressedPath);
-  if (!compressed) throw new SkillAssetError();
-  let bytes;
-  try {
-    bytes = gunzipSync(compressed, { maxOutputLength: 1_179_715 });
-  } catch {
-    throw new SkillAssetError();
-  }
-  // Validate before staging so a corrupt archive cannot replace an installation.
-  checkRenderer(bytes);
-  tree.delete(compressedPath);
-  tree.set(rendererPath, bytes);
 }
 
 const managedNames = z.array(

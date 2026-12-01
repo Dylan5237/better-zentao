@@ -9,6 +9,8 @@ import { setupAgent } from "../../src/services/setup.ts";
 import { rendererSha256 } from "../../src/services/skill-assets.ts";
 import { protectFixture } from "../helpers/setup-private-file.ts";
 
+vi.setConfig({ testTimeout: 60_000 });
+
 const skillDir = fileURLToPath(
   new URL("../../skills/better-zentao", import.meta.url),
 );

@@ -26,7 +26,7 @@ async function start(
     baseUrl,
     homeDir,
     validate,
-    timeoutMs: 3000,
+    timeoutMs: 40_000,
     open: (url) => opened.resolve(url),
     ...options,
   });

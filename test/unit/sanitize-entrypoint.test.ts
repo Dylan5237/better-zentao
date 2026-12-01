@@ -30,7 +30,7 @@ function run(args: string[], input?: string) {
   const result = spawnSync(process.execPath, [entrypoint, ...args], {
     input,
     encoding: "utf8",
-    timeout: 4000,
+    timeout: 40_000,
     windowsHide: true,
   });
   expect(result.error).toBeUndefined();

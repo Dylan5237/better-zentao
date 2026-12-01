@@ -268,9 +268,14 @@ export function readCodexSetupRegistration(original: string) {
   }
   const config = values.get("env.BZT_CONFIG");
   const baseUrl = values.get("env.ZENTAO_BASE_URL");
+  const setupTarget = values.get("env.BZT_SETUP_TARGET");
+  const cwd = values.get("cwd");
   const args = values.get("args");
   return {
     config: config === undefined ? undefined : launcherString(config),
+    cwd: cwd === undefined ? undefined : launcherString(cwd),
+    setupTarget:
+      setupTarget === undefined ? undefined : launcherString(setupTarget),
     registeredBaseUrl:
       baseUrl === undefined ? undefined : launcherString(baseUrl),
     args:

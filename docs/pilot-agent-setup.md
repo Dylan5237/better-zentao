@@ -6,7 +6,7 @@
 ## 同事接入三步
 
 1. 在 AI 应用广场的禅道条目点「接入我的 Agent」，在 WorkBuddy 中执行接入提示。需要 Node 24.x（最低 24.11.0）。安装方式以公司 IT 为准，可从 nodejs.org 的 Previous Releases 获取 24.x。请勿安装 Node 26。
-2. 接入程序运行 `node "<稳定目录>/start.mjs" setup --agent workbuddy`。有匹配的本人凭据会自动复用，否则在弹出的本机页面输入一次。查看安装与只读自检结果。
+2. 接入程序运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy`。它会复用当前环境、WorkBuddy 已有接入或本机保存的匹配凭据。需要初始化时，在弹出的本机页面输入一次。查看安装与只读自检结果。
 3. 新开一个会话说：帮我梳理本月绩效，先不要提交。可在原 Web 工作台入口查看进度。
 
 ## 1. 从源码接入的环境准备
@@ -42,6 +42,8 @@ node dist/adapters/cli/bzt.js doctor --live
 ## 3. 一键接入主流本地 Agent
 
 从源码构建后，在启用了团队目标 `ZENTAO_BASE_URL` 的本机环境执行 `node dist/adapters/cli/bzt.js setup --agent workbuddy --config "<团队配置路径>"`。下面是只配置安装的 `install-agent` 入口。
+
+升级沿用当前宿主已经绑定的禅道实例。安装目标经过联接或其他重解析点时需改用普通目录。若安装中途关闭，重新执行同一命令可按有效记录自动恢复后继续。凭据文件的属主、权限和链接校验在接入时执行。MCP 启动读取已注册文件中的完整凭据并继续核对实例。
 
 支持 WorkBuddy、Codex、Claude Code、Gemini CLI。内置命令安装完整 Skill 并合并 MCP 配置。先用 `--dry-run` 核对目标路径。
 

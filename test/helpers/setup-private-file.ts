@@ -12,13 +12,13 @@ export function protectFixture(path: string): void {
   const output = execFileSync(
     join(system32, "whoami.exe"),
     ["/user", "/fo", "csv", "/nh"],
-    { encoding: "utf8", windowsHide: true },
+    { encoding: "utf8", timeout: 40_000, windowsHide: true },
   );
   const sid = /,"(S-1-(?:\d+-)*\d+)"\s*$/u.exec(output)?.[1];
   if (!sid) throw new Error("No SID for test fixture");
   execFileSync(
     join(system32, "icacls.exe"),
     [path, "/inheritance:r", "/grant:r", "*" + sid + ":(R,W,DE)"],
-    { windowsHide: true },
+    { timeout: 40_000, windowsHide: true },
   );
 }

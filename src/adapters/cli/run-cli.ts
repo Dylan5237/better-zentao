@@ -6,7 +6,10 @@ import { runDigestCommand } from "../scheduler/digest.ts";
 import { renderTeamConfigEditorHtml } from "./render/config-editor-html.ts";
 import { runDeleteStory } from "../../services/delete-story.ts";
 import { getDoctorStatus } from "../../services/doctor.ts";
-import { installAgent } from "../../services/install-agent.ts";
+import {
+  installAgent,
+  type InstallProcess,
+} from "../../services/install-agent.ts";
 import { runProbeCapture } from "../../services/probe-capture.ts";
 import { runProbeWrite } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
@@ -26,6 +29,7 @@ interface CliRuntime {
   readonly entryPath?: string;
   readonly execArgs?: string[];
   readonly cwd?: string;
+  readonly ownerProcess?: InstallProcess;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
 }
 
@@ -206,10 +210,22 @@ export async function runCli(
       envFilePath: values.credentials,
       dryRun: values["dry-run"],
       homeDir: runtime.homeDir,
+      ownerProcess: runtime.ownerProcess,
       env: runtime.env,
     });
     if (!result.ok) {
-      runtime.stderr(result.message + "\n");
+      if (values.json)
+        runtime.stdout(
+          JSON.stringify({
+            ok: false,
+            code: result.code,
+            message: result.message,
+          }) + "\n",
+        );
+      else
+        runtime.stderr(
+          (result.code ? result.code + " " : "") + result.message + "\n",
+        );
       return result.invalidArgs ? 2 : 1;
     }
     const {

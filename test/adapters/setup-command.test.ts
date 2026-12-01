@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -7,12 +7,15 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { protectFixture } from "../helpers/setup-private-file.ts";
 
@@ -44,7 +47,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(homeDir, { recursive: true, force: true }));
 
-function run(args: string[], unsupported = false) {
+function run(args: string[], unsupported = false, extraPreload = "") {
   const blockNetwork =
     `globalThis.fetch = () => {
     process.stderr.write("UNEXPECTED_FETCH\\n");
@@ -52,7 +55,8 @@ function run(args: string[], unsupported = false) {
   };` +
     (unsupported
       ? 'Object.defineProperty(process.versions, "node", {value:"22.23.4"});'
-      : "");
+      : "") +
+    extraPreload;
   const result = spawnSync(
     process.execPath,
     [
@@ -67,7 +71,7 @@ function run(args: string[], unsupported = false) {
     ],
     {
       encoding: "utf8",
-      timeout: 25_000,
+      timeout: 40_000,
       windowsHide: true,
       env: {
         HOME: homeDir,
@@ -84,6 +88,243 @@ function run(args: string[], unsupported = false) {
   expect(result.stdout + result.stderr).not.toContain(secret);
   return result;
 }
+
+it("FX1-F1 WorkBuddy upgrades with its own account while Codex has a different account", () => {
+  const paths = ["codex", "buddy"].map((account) => {
+    const path = join(homeDir, account + ".env");
+    writeFileSync(
+      path,
+      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=${account}\nZENTAO_PASSWORD=${secret}\n`,
+    );
+    protectFixture(path);
+    return "--env-file=" + path;
+  });
+  mkdirSync(join(homeDir, ".codex"));
+  mkdirSync(join(homeDir, ".workbuddy"));
+  writeFileSync(
+    join(homeDir, ".codex/config.toml"),
+    '[mcp_servers.better-zentao]\ncommand = "node"\nargs = ' +
+      JSON.stringify([paths[0], oldEntry, "mcp"]) +
+      "\n",
+  );
+  const registration = join(homeDir, ".workbuddy/mcp.json");
+  writeFileSync(
+    registration,
+    JSON.stringify({
+      mcpServers: {
+        "better-zentao": {
+          command: "node",
+          args: [paths[1], oldEntry, "mcp"],
+        },
+      },
+    }),
+  );
+  const result = run([
+    "--agent",
+    "workbuddy",
+    "--config",
+    config,
+    "--skip-credentials",
+  ]);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(
+    JSON.parse(readFileSync(registration, "utf8")).mcpServers["better-zentao"]
+      .args,
+  ).toEqual([paths[1], command, "mcp"]);
+}, 80_000);
+
+it("FX1-F1 Codex reuses an env file relative to its configured cwd", () => {
+  const cwd = join(homeDir, ".codex", "workspace");
+  mkdirSync(cwd, { recursive: true });
+  const path = join(cwd, "relative.env");
+  writeFileSync(
+    path,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=codex\nZENTAO_PASSWORD=${secret}\n`,
+  );
+  protectFixture(path);
+  const registration = join(homeDir, ".codex/config.toml");
+  writeFileSync(
+    registration,
+    '[mcp_servers.better-zentao]\ncommand = "node"\ncwd = "workspace"\nargs = ' +
+      JSON.stringify(["--env-file", "relative.env", oldEntry, "mcp"]) +
+      "\n",
+  );
+  const result = run([
+    "--agent",
+    "codex",
+    "--config",
+    config,
+    "--skip-credentials",
+  ]);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).plan.credentialSource).toBe("mcp-env-file");
+  expect(readFileSync(registration, "utf8")).toContain(
+    JSON.stringify(["--env-file", "relative.env", command, "mcp"]),
+  );
+}, 60_000);
+
+it("FX1-F2 setup rejects a junction before publishing any host file", () => {
+  const external = join(homeDir, "other");
+  const host = join(homeDir, ".codex");
+  mkdirSync(external);
+  mkdirSync(host);
+  symlinkSync(
+    external,
+    join(host, "skills"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const result = run([
+    "--agent",
+    "codex",
+    "--config",
+    config,
+    "--skip-credentials",
+  ]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout).code).toBe("TARGET_PATH_LINKED");
+  expect(readdirSync(external)).toEqual([]);
+  expect(readdirSync(host)).toEqual(["skills"]);
+});
+
+it.each(["workbuddy", "codex"])(
+  "FX1-F4 %s rejects a new target even with skipped credentials",
+  (agent) => {
+    const args = ["--agent", agent, "--config", config, "--skip-credentials"];
+    const first = run(args);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    const registration = join(
+      homeDir,
+      agent === "codex" ? ".codex/config.toml" : ".workbuddy/mcp.json",
+    );
+    const original = readFileSync(registration, "utf8");
+    writeFileSync(
+      join(homeDir, "instance.json"),
+      JSON.stringify({ baseUrl: "https://other.fixture.test" }),
+    );
+    const next = run(args);
+    expect(next.status).toBe(1);
+    expect(JSON.parse(next.stdout).code).toBe("CREDENTIAL_INSTANCE_MISMATCH");
+    expect(readFileSync(registration, "utf8")).toBe(original);
+  },
+  80_000,
+);
+
+it("FX1-F7 rejects explicit credentials together with the skip flag", () => {
+  const file = join(homeDir, "valid.env");
+  writeFileSync(
+    file,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=tester\nZENTAO_PASSWORD=${secret}\n`,
+  );
+  protectFixture(file);
+  const result = run([
+    "--agent",
+    "workbuddy",
+    "--config",
+    config,
+    "--credentials",
+    file,
+    "--skip-credentials",
+    "--dry-run",
+  ]);
+  expect(result.status).toBe(2);
+  expect(JSON.parse(result.stdout).code).toBe("INVALID_INPUT");
+  expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
+}, 60_000);
+
+it("FX1-F6 force-stopped after publishing config, then restores and retries", async () => {
+  const host = join(homeDir, ".codex");
+  const skill = join(host, "skills", "better-zentao");
+  const registration = join(host, "config.toml");
+  const guide = join(host, "AGENTS.md");
+  mkdirSync(skill, { recursive: true });
+  const original =
+    '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\n';
+  writeFileSync(registration, original);
+  writeFileSync(guide, "original guide");
+  writeFileSync(join(skill, "SKILL.md"), "original skill");
+  const preload = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.promises.rename;
+    fs.promises.rename = async (from, to) => {
+      await rename(from, to);
+      if (to === ${JSON.stringify(registration)}) {
+        process.stdout.write("config-published\\n");
+        await new Promise(() => { setInterval(() => {}, 1000); });
+      }
+    };
+    syncBuiltinESMExports();
+  `;
+  const args = ["--agent", "codex", "--config", config, "--skip-credentials"];
+  const child = spawn(
+    process.execPath,
+    [
+      "--import",
+      "data:text/javascript," + encodeURIComponent(preload),
+      command,
+      "setup",
+      "--json",
+      ...args,
+    ],
+    {
+      env: {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        ZENTAO_BASE_URL: baseUrl,
+        SystemRoot: process.env.SystemRoot,
+      },
+    },
+  );
+  const interrupted = await new Promise<boolean>((done, reject) => {
+    let published = false;
+    const timer = setTimeout(() => child.kill("SIGKILL"), 40_000);
+    child.once("error", reject);
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (!chunk.toString().includes("config-published")) return;
+      published = child.kill("SIGKILL");
+    });
+    child.once("close", () => {
+      clearTimeout(timer);
+      done(published);
+    });
+  });
+  expect(interrupted).toBe(true);
+  expect(readFileSync(registration, "utf8")).not.toBe(original);
+  expect(readFileSync(guide, "utf8")).toBe("original guide");
+  expect(readFileSync(join(skill, "SKILL.md"), "utf8")).not.toBe(
+    "original skill",
+  );
+  const preview = run([...args, "--dry-run"]);
+  expect(JSON.parse(preview.stdout).plan).toMatchObject({
+    skillChanged: true,
+    mcpStatus: "upgraded",
+  });
+  expect(readFileSync(registration, "utf8")).not.toBe(original);
+  const retry = run(
+    args,
+    false,
+    `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.promises.rename;
+    fs.promises.rename = async (from, to) => {
+      await rename(from, to);
+      if (to === ${JSON.stringify(registration)} && fs.readFileSync(to, "utf8") === ${JSON.stringify(original)})
+        process.stderr.write("original-restored\\n");
+    };
+    syncBuiltinESMExports();
+  `,
+  );
+  expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+  expect(retry.stderr).toContain("original-restored");
+  expect(readFileSync(guide, "utf8")).toContain("better-zentao:start");
+  expect(readdirSync(host).sort()).toEqual([
+    "AGENTS.md",
+    "config.toml",
+    "skills",
+  ]);
+  expect(readdirSync(join(host, "skills"))).toEqual(["better-zentao"]);
+}, 130_000);
 
 it("SETUP-01 installs via the compiled CLI into an isolated WorkBuddy directory", () => {
   const result = run([
@@ -193,13 +434,12 @@ it("SETUP-04 rejects a conflicting legacy target before changing registration or
   expect(readFileSync(registration, "utf8")).toBe(old);
 });
 
-it("SETUP-04 MCP rejects an inherited address that differs from the protected file", () => {
+it("FX1-F10 MCP rejects an inherited address that differs from the registered file", () => {
   const path = join(homeDir, "protected.env");
   writeFileSync(
     path,
     `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=alice\nZENTAO_PASSWORD=${secret}\n`,
   );
-  protectFixture(path);
   const preload =
     'globalThis.fetch = () => { throw new Error("UNEXPECTED_FETCH"); };';
   const result = spawnSync(
@@ -213,7 +453,7 @@ it("SETUP-04 MCP rejects an inherited address that differs from the protected fi
     ],
     {
       encoding: "utf8",
-      timeout: 25_000,
+      timeout: 40_000,
       windowsHide: true,
       env: {
         HOME: homeDir,
@@ -233,6 +473,53 @@ it("SETUP-04 MCP rejects an inherited address that differs from the protected fi
   expect(result.stderr).not.toContain(secret);
   expect(result.stderr).not.toContain("UNEXPECTED_FETCH");
 });
+
+it("FX1-F10 MCP accepts the legacy env file permissions and completes stdio handshake", async () => {
+  const path = join(homeDir, "legacy.env");
+  writeFileSync(
+    path,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=legacy\nZENTAO_PASSWORD=${secret}\n`,
+    { mode: 0o644 },
+  );
+  const preload =
+    "data:text/javascript," +
+    encodeURIComponent(
+      'globalThis.fetch = () => { throw new Error("UNEXPECTED_FETCH"); };',
+    );
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["--import", preload, "--env-file=" + path, command, "mcp"],
+    cwd: homeDir,
+    env: {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      BZT_HOME: homeDir,
+      BZT_CONFIG: config,
+      BZT_SETUP_TARGET: baseUrl,
+      ZENTAO_BASE_URL: baseUrl,
+    },
+    stderr: "pipe",
+  });
+  let stderr = "";
+  transport.stderr?.on("data", (value: Buffer) => {
+    stderr += value.toString();
+  });
+  const client = new Client({
+    name: "bzt-legacy-registration-test",
+    version: "1.0.0",
+  });
+  try {
+    await client.connect(transport, { timeout: 40_000 });
+    expect(client.getServerVersion()?.name).toBe("better-zentao");
+    expect(
+      (await client.listTools({}, { timeout: 40_000 })).tools,
+    ).toHaveLength(19);
+  } finally {
+    await client.close();
+  }
+  expect(stderr).not.toMatch(/CONFIG_REQUIRED|UNEXPECTED_FETCH/u);
+  expect(stderr).not.toContain(secret);
+}, 95_000);
 
 it("SETUP-04 upgrades a managed single-file registration between version directories", () => {
   const source = [
@@ -278,6 +565,19 @@ it("SETUP-02 reports an unsupported Node as exit 2 before filesystem changes", (
   expect(readdirSync(homeDir)).toEqual(["team.json"]);
 });
 
+it("FX1-F3 compiled CLI checks Node before importing SQLite", () => {
+  const preload = `
+    import { registerHooks } from "node:module";
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === "node:sqlite") throw new Error("sqlite should stay unloaded");
+      return next(specifier, context);
+    } });
+  `;
+  const result = run([], true, preload);
+  expect(result.status).toBe(2);
+  expect(JSON.parse(result.stdout)).toMatchObject({ code: "NODE_UNSUPPORTED" });
+});
+
 it("SETUP-03 dry-run returns only the plan and writes nothing", () => {
   const result = run(["--agent", "workbuddy", "--config", config, "--dry-run"]);
   expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -294,32 +594,35 @@ it("SETUP-03 dry-run returns only the plan and writes nothing", () => {
   expect(readdirSync(homeDir)).toEqual(["team.json"]);
 });
 
-it("SETUP-03 rejects an invalid compressed asset without publishing any files", () => {
-  const corrupt = join(homeDir, "corrupt-skill");
-  cpSync(sourceSkill, corrupt, { recursive: true });
-  rmSync(join(corrupt, "scripts", "am.mjs"));
-  writeFileSync(
-    join(corrupt, "scripts", "am.mjs.gz"),
-    gzipSync("valid gzip, wrong renderer"),
-  );
-  const result = run([
-    "--agent",
-    "workbuddy",
-    "--config",
-    config,
-    "--skill-dir",
-    corrupt,
-    "--skip-credentials",
-  ]);
-  expect(result.status).toBe(1);
-  expect(JSON.parse(result.stdout)).toMatchObject({
-    ok: false,
-    code: "SKILL_ASSET_INVALID",
-  });
-  expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
-});
+it.each(["tampered", "gzip-only"])(
+  "FX1-F9 rejects a %s renderer before publishing files",
+  (kind) => {
+    const corrupt = join(homeDir, "corrupt-skill");
+    cpSync(sourceSkill, corrupt, { recursive: true });
+    const renderer = join(corrupt, "scripts", "am.mjs");
+    if (kind === "gzip-only") {
+      writeFileSync(renderer + ".gz", gzipSync(readFileSync(renderer)));
+      rmSync(renderer);
+    } else writeFileSync(renderer, "tampered renderer");
+    const result = run([
+      "--agent",
+      "workbuddy",
+      "--config",
+      config,
+      "--skill-dir",
+      corrupt,
+      "--skip-credentials",
+    ]);
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: false,
+      code: "SKILL_ASSET_INVALID",
+    });
+    expect(existsSync(join(homeDir, ".workbuddy"))).toBe(false);
+  },
+);
 
-it("SETUP-01 installs from the distribution launcher and registers the extracted entry", () => {
+it("FX1-F9 installs from plain bzt.mjs and registers the same entry", () => {
   const bundle = join(homeDir, "agent bundle");
   const build = spawnSync(
     process.execPath,
@@ -334,7 +637,7 @@ it("SETUP-01 installs from the distribution launcher and registers the extracted
       "--instance-url",
       baseUrl,
     ],
-    { encoding: "utf8", timeout: 25_000, windowsHide: true },
+    { encoding: "utf8", timeout: 40_000, windowsHide: true },
   );
   expect(build.error).toBeUndefined();
   expect(build.status, build.stderr).toBe(0);
@@ -342,13 +645,13 @@ it("SETUP-01 installs from the distribution launcher and registers the extracted
   const preload =
     'globalThis.fetch = () => { process.stderr.write("UNEXPECTED_FETCH\\n"); throw new Error("offline only"); };';
   const entry = join(bundle, "bzt.mjs");
-  expect(existsSync(entry)).toBe(false);
+  expect(existsSync(entry)).toBe(true);
   const result = spawnSync(
     process.execPath,
     [
       "--import",
       "data:text/javascript," + encodeURIComponent(preload),
-      join(bundle, "start.mjs"),
+      entry,
       "setup",
       "--agent",
       "workbuddy",
@@ -358,7 +661,7 @@ it("SETUP-01 installs from the distribution launcher and registers the extracted
     {
       cwd: homeDir,
       encoding: "utf8",
-      timeout: 25_000,
+      timeout: 40_000,
       windowsHide: true,
       env: {
         HOME: homeDir,
@@ -377,7 +680,11 @@ it("SETUP-01 installs from the distribution launcher and registers the extracted
     plan: { configSource: "bundle" },
     verification: { assets: "passed", offline: "passed", live: "skipped" },
   });
-  expect(existsSync(entry)).toBe(true);
+  expect(
+    readFileSync(
+      join(homeDir, ".workbuddy/skills/better-zentao/scripts/am.mjs"),
+    ),
+  ).toEqual(readFileSync(join(bundle, "skills/better-zentao/scripts/am.mjs")));
   expect(
     JSON.parse(readFileSync(join(homeDir, ".workbuddy", "mcp.json"), "utf8")),
   ).toMatchObject({

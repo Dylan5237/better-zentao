@@ -1,6 +1,6 @@
 import {
   normalizeCredentialInstance,
-  readEnvFile,
+  readLauncherEnvFile,
 } from "../../services/credentials.ts";
 import { credentialReferences } from "../../services/setup-registration.ts";
 import type { SetupOptions } from "../../services/setup.ts";
@@ -30,10 +30,7 @@ export async function resolveMcpCredentialEnvironment({
     }
     const source = refs.length === 1 && refs[0];
     if (!source) return invalidSource();
-    const values = await readEnvFile(
-      source.path,
-      env.SystemRoot ?? env.SYSTEMROOT,
-    );
+    const values = await readLauncherEnvFile(source.path);
     if (
       !values.ZENTAO_BASE_URL ||
       !values.ZENTAO_ACCOUNT?.trim() ||
@@ -68,6 +65,6 @@ function invalidSource() {
   return {
     ok: false as const,
     code: "CONFIG_REQUIRED",
-    message: "MCP 启动需要同一受保护文件中的完整禅道凭据。",
+    message: "MCP 启动需要同一可读文件中的完整禅道凭据。",
   };
 }

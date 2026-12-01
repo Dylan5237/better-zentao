@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
@@ -81,39 +82,35 @@ it("SETUP-04 拒绝共享凭据和经联接目录到达的凭据", async () => {
   ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
 
-it("CR-009 按进程、四种宿主注册和 BZT_HOME 顺序输出脱敏候选", async () => {
+it.skipIf(process.platform !== "win32").each(["W", "DE"])(
+  "FX1-F5 rejects a protected Windows credential file granting Everyone (%s)",
+  async (rights) => {
+    const file = await write("restricted.env", "ZENTAO_ACCOUNT=synthetic");
+    execFileSync(
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"),
+      [file, "/grant", "*S-1-1-0:(" + rights + ")"],
+      { timeout: 40_000, windowsHide: true },
+    );
+    await expect(readEnvFile(file)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+  },
+  60_000,
+);
+
+it("CR-009 按进程、当前宿主引用和 BZT_HOME 顺序输出脱敏候选", async () => {
   const content =
     "ZENTAO_BASE_URL=HTTPS://ZENTAO.TEST:443/team\nZENTAO_ACCOUNT=tester\nZENTAO_PASSWORD=synthetic-only\n";
-  const codex = await write("codex with spaces.env", content);
-  const claude = await write("claude.env", "ZENTAO_ACCOUNT=partial\n");
-  const gemini = await write("gemini.env", content.replace("/team", "/other"));
-  const workbuddy = await write("workbuddy.env", content);
-  const file = await write("custom-state/credentials.env", content);
-  await write(
-    ".codex/config.toml",
-    `[mcp_servers."better-zentao"]\nargs = [\n  ${JSON.stringify("--env-file-if-exists=" + codex)}, # comment\n  "dist/bzt.js", "mcp",\n]\n`,
+  const host = await write("host with spaces.env", content);
+  const mismatched = await write(
+    "other-instance.env",
+    content.replace("/team", "/other"),
   );
-  for (const [config, arg] of [
-    [".claude.json", "--env-file=" + claude],
-    [".gemini/settings.json", "--env-file=" + gemini],
-    [".workbuddy/mcp.json", "--env-file-if-exists=" + workbuddy],
-  ]) {
-    await write(
-      config!,
-      JSON.stringify({
-        mcpServers: {
-          "better-zentao": {
-            command: "node",
-            args: [arg, "dist/bzt.js", "mcp"],
-          },
-          unrelated: { args: ["--env-file=" + file] },
-        },
-      }),
-    );
-  }
+  const file = await write("custom-state/credentials.env", content);
   const processEnv = { ...env, BZT_HOME: dirname(file) };
   const candidates = await discoverCredentialCandidates({
     homeDir,
+    registeredPaths: [host, mismatched, host],
     env: processEnv,
     targetBaseUrl: baseUrl,
   });
@@ -126,10 +123,8 @@ it("CR-009 按进程、四种宿主注册和 BZT_HOME 顺序输出脱敏候选",
     ]),
   ).toEqual([
     ["ambient-env", undefined, true, true],
-    ["mcp-env-file", codex, true, true],
-    ["mcp-env-file", claude, false, false],
-    ["mcp-env-file", gemini, true, false],
-    ["mcp-env-file", workbuddy, true, true],
+    ["mcp-env-file", host, true, true],
+    ["mcp-env-file", mismatched, true, false],
     ["credentials-file", file, true, true],
   ]);
   expect(candidates[0]).toEqual({
@@ -146,39 +141,26 @@ it("CR-009 按进程、四种宿主注册和 BZT_HOME 顺序输出脱敏候选",
   expect((await loadCredentialEnv(candidates[1]!)).ZENTAO_PASSWORD).toBe(
     "synthetic-only",
   );
-  await expect(loadCredentialEnv(candidates[3]!)).rejects.toMatchObject({
+  await expect(loadCredentialEnv(candidates[2]!)).rejects.toMatchObject({
     code: "AUTH_FAILED",
   });
-  await write("codex with spaces.env", content.replace("/team", "/different"));
+  await write("host with spaces.env", content.replace("/team", "/different"));
   await expect(loadCredentialEnv(candidates[1]!)).rejects.toMatchObject({
     code: "AUTH_FAILED",
   });
 }, 45_000);
 
-it("CR-009 只接受真实注册节与可确定的文件路径", async () => {
+it("CR-009 没有当前宿主引用时只检查本机凭据文件", async () => {
   const file = await write(
     ".better-zentao/credentials.env",
     "ZENTAO_BASE_URL=https://zentao.test/team/\n",
   );
   await write(
     ".codex/config.toml",
-    `notes = """\n[mcp_servers.better-zentao]\nargs = [${JSON.stringify("--env-file=" + file)}]\n"""\n`,
+    "[mcp_servers.better-zentao]\nargs = [" +
+      JSON.stringify("--env-file=" + file) +
+      "]\n",
   );
-  await write(
-    ".claude.json",
-    JSON.stringify({
-      mcpServers: {
-        "better-zentao": {
-          args: [
-            "--env-file=unknown-relative.env",
-            "dist/bzt.js",
-            "--env-file=" + file,
-          ],
-        },
-      },
-    }),
-  );
-  await write(".gemini/settings.json", "{");
   expect(
     await discoverCredentialCandidates({
       homeDir,

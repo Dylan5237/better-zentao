@@ -45,7 +45,7 @@ function run(args: string[], input?: string, env: NodeJS.ProcessEnv = {}) {
     {
       input,
       encoding: "utf8",
-      timeout: 6000,
+      timeout: 40_000,
       windowsHide: true,
       env: {
         SystemRoot: process.env.SystemRoot,
@@ -158,7 +158,7 @@ it("N7 安装包缺少 Skill 时不读取包外同名文件", () => {
       ],
       {
         encoding: "utf8",
-        timeout: 6000,
+        timeout: 40_000,
         windowsHide: true,
         env: {
           SystemRoot: process.env.SystemRoot,

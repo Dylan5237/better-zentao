@@ -254,6 +254,7 @@ describe("CR-003 INIT-02 至 INIT-04 本地门户职责设置", () => {
         ["-e", script, join(home, ".team.json.bzt-roles.lock")],
         {
           windowsHide: true,
+          timeout: 40_000,
         },
       ),
     ).rejects.toMatchObject({ code: 19 });

@@ -12,19 +12,19 @@ import {
 import {
   agentName,
   installAgent,
+  readInstalledSetupRegistration,
   type InstallAgentOptions,
   type InstallAgentResult,
+  type InstallProcess,
 } from "./install-agent.ts";
 import {
   credentialReferences,
-  readSetupRegistration,
   type SetupAgentName,
   type SetupRegistration,
 } from "./setup-registration.ts";
 import {
   checkRenderer,
   containsSkill,
-  materializeRenderer,
   readSkill,
   rendererPath,
   SkillAssetError,
@@ -41,6 +41,7 @@ type ErrorCode =
   | "INVALID_INPUT"
   | "INSTALL_FAILED"
   | "INSTALL_INTERRUPTED"
+  | "TARGET_PATH_LINKED"
   | "CREDENTIAL_INIT_FAILED"
   | "VERIFICATION_FAILED";
 
@@ -80,6 +81,8 @@ export interface SetupOptions {
   env: ConfigEnv;
   node?: string;
   nodeVersion: string;
+  cwd?: string;
+  ownerProcess?: InstallProcess;
   clock: () => number;
   onPlan?: (plan: SetupPlan) => void;
 }
@@ -217,7 +220,10 @@ async function selectConfig(
   if (!path.trim()) throw configRequired("团队配置路径不能为空。");
   const config = /^~(?:[/\\]|$)/u.test(path)
     ? resolve(homeDir, ...path.slice(1).split(/[/\\]+/u))
-    : resolve(path);
+    : resolve(
+        source === "existing-registration" ? (registration.cwd ?? ".") : ".",
+        path,
+      );
   const env: ConfigEnv = { ...options.env, BZT_CONFIG: config };
   let target: string | undefined;
   try {
@@ -279,8 +285,10 @@ async function prepareCredentials(
   const refs = credentialReferences(registration.args ?? [], registration.cwd);
   if (
     target &&
-    registration.registeredBaseUrl &&
-    normalizeCredentialInstance(registration.registeredBaseUrl) !== target
+    [registration.setupTarget, registration.registeredBaseUrl].some(
+      (saved) =>
+        saved !== undefined && normalizeCredentialInstance(saved) !== target,
+    )
   )
     throw instanceMismatch();
   if (!target) {
@@ -313,6 +321,7 @@ async function prepareCredentials(
   }
   const candidates = await (deps.discover ?? discoverCredentialCandidates)({
     homeDir,
+    registeredPaths: refs.map(({ path }) => path),
     env,
     targetBaseUrl: target,
   });
@@ -386,6 +395,8 @@ export async function setupAgent(
         2,
       );
     }
+    if (options.credentials !== undefined && options.skipCredentials)
+      throw invalidInput("--credentials 和 --skip-credentials 不能同时使用。");
     const { env: inputEnv, homeDir, node, entry } = options;
     if (
       !homeDir?.trim() ||
@@ -404,29 +415,49 @@ export async function setupAgent(
       throw new SkillAssetError();
     });
     if (!expected?.get("SKILL.md")) throw new SkillAssetError();
-    materializeRenderer(expected);
     checkRenderer(expected.get(rendererPath));
 
-    const registration = await readSetupRegistration(homeDir, agent).catch(
-      () => {
-        throw new SetupError(
-          "INSTALL_FAILED",
-          "无法读取现有宿主注册，请检查配置格式。",
-        );
-      },
-    );
+    const registration = await readInstalledSetupRegistration(
+      homeDir,
+      agent,
+      inputEnv,
+      options.ownerProcess,
+      options.cwd,
+    ).catch((error: unknown) => {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "INSTALL_INTERRUPTED" ||
+          error.code === "TARGET_PATH_LINKED")
+      )
+        throw new SetupError(error.code, error.message);
+      throw new SetupError(
+        "INSTALL_FAILED",
+        "无法读取现有宿主注册，请检查配置格式。",
+      );
+    });
     if (registration.passwordInRegistration)
       throw new SetupError(
         "INSTALL_FAILED",
         "现有 better-zentao MCP 注册含密码字段，请先移除并改用本机凭据文件。",
       );
 
-    const { config, source, env, target } = await selectConfig(
+    const {
+      config,
+      source,
+      env,
+      target: selectedTarget,
+    } = await selectConfig(
       entry,
       homeDir,
       { ...options, env: inputEnv },
       registration,
     );
+    const target =
+      selectedTarget ??
+      (registration.setupTarget === undefined
+        ? undefined
+        : normalizeCredentialInstance(registration.setupTarget));
     const credentials = await prepareCredentials(
       options,
       deps,
@@ -446,17 +477,24 @@ export async function setupAgent(
       skillDir,
       homeDir,
       env,
+      ownerProcess: options.ownerProcess,
       setupTarget: target,
       envFilePath: reference?.path ?? candidate?.path,
-      ...(reference && {
-        existingEnvFile: { args: reference.args, cwd: registration.cwd },
-      }),
+      ...(reference &&
+        (registration.cwdIsStable ||
+          credentialReferences(reference.args).length > 0) && {
+          existingEnvFile: { args: reference.args, cwd: registration.cwd },
+        }),
     };
     async function checkedInstall(input: InstallAgentOptions) {
       const result = await install(input);
       if (!result.ok) {
         if (result.code === "SKILL_ASSET_INVALID") throw new SkillAssetError();
-        if (result.code === "INSTALL_INTERRUPTED")
+        if (
+          result.code === "INSTALL_INTERRUPTED" ||
+          result.code === "TARGET_PATH_LINKED" ||
+          result.code === "CREDENTIAL_INSTANCE_MISMATCH"
+        )
           throw new SetupError(result.code, result.message);
         throw new SetupError(
           "INSTALL_FAILED",

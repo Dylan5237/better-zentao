@@ -16,7 +16,6 @@ import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import type { Metafile } from "esbuild";
 import { z } from "zod";
@@ -39,9 +38,7 @@ const rendererPath = "scripts/am.mjs";
 const rendererSha256 =
   "18b4e7d794bc0d890608ba4bd88421c01d3783415559ac31d5181565d556b0c6";
 const bundleName = "bzt.mjs";
-const payloadName = bundleName + ".gz";
 const manifestName = "MANIFEST.json";
-const gzipOptions = { level: 9 };
 const maxFileBytes = 5 * 1024 ** 2;
 const maxTotalBytes = 20 * 1024 ** 2;
 const maxFiles = 1000;
@@ -56,61 +53,6 @@ const bundleVersion = z
   .regex(
     /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u,
   );
-
-const launcher = String.raw`import { createHash, randomUUID } from "node:crypto";
-import { closeSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
-
-const entry = new URL("./${bundleName}", import.meta.url);
-const packed = new URL("./${payloadName}", import.meta.url);
-const manifest = new URL("./${manifestName}", import.meta.url);
-
-function matches(content, expected) {
-  return content.length === expected.bytes &&
-    createHash("sha256").update(content).digest("hex") === expected.sha256;
-}
-
-function publish(content) {
-  const temporary = new URL("./.bzt-" + randomUUID() + ".tmp", import.meta.url);
-  const fd = openSync(temporary, "wx", 0o600);
-  try {
-    try {
-      writeFileSync(fd, content);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temporary, entry);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
-
-try {
-  const { files, payloads } = JSON.parse(readFileSync(manifest, "utf8"));
-  const source = files?.find((item) => item.path === "${payloadName}");
-  const target = payloads?.find((item) => item.path === "${payloadName}" && item.target === "${bundleName}");
-  if (!source || !target || !Number.isSafeInteger(target.bytes) || target.bytes < 1)
-    throw new Error("分发清单缺少有效的载荷校验信息。");
-
-  const compressed = readFileSync(packed);
-  if (!matches(compressed, source)) throw new Error("压缩载荷校验失败。");
-
-  const cached = lstatSync(entry, { throwIfNoEntry: false });
-  if (!cached?.isFile() || cached.size !== target.bytes || !matches(readFileSync(entry), target)) {
-    const content = gunzipSync(compressed, { maxOutputLength: target.bytes });
-    if (!matches(content, target)) throw new Error("解压内容校验失败。");
-    publish(content);
-    if (cached) throw new Error("入口校验失败，已恢复文件，请重新运行启动器。");
-  }
-
-  process.argv[1] = fileURLToPath(entry);
-  await import(entry.href);
-} catch (error) {
-  console.error("启动分发包失败。", error.message);
-  process.exitCode = 1;
-}
-`;
 
 function readOptionalText(path: string): string | undefined {
   if (lstatSync(path, { throwIfNoEntry: false }))
@@ -215,9 +157,9 @@ function copySkill(stage: string, root: string) {
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(source, target);
   }
-  const target = join(stage, skillPath, rendererPath + ".gz");
+  const target = join(stage, skillPath, rendererPath);
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, gzipSync(renderer, gzipOptions));
+  writeFileSync(target, renderer);
 }
 
 function forbiddenName(name: string) {
@@ -251,7 +193,7 @@ function writeInstanceConfig(stage: string, input: string) {
   writeFileSync(join(stage, "config/instance.json"), content);
 }
 
-function listPayload(stage: string) {
+function listBundleFiles(stage: string) {
   const paths = readdirSync(stage, { recursive: true, withFileTypes: true })
     .filter((entry) => {
       if (entry.isSymbolicLink() || forbiddenName(entry.name))
@@ -343,28 +285,16 @@ async function main() {
       throw new Error("esbuild 未生成唯一的 bzt.mjs。");
     if (output.imports.some((item) => item.external && !isBuiltin(item.path)))
       throw new Error("bzt.mjs 存在未打入单文件的运行依赖。");
-    writeFileSync(
-      join(stage, payloadName),
-      gzipSync(bundle.contents, gzipOptions),
-    );
-    writeFileSync(join(stage, "start.mjs"), launcher);
+    writeFileSync(join(stage, bundleName), bundle.contents);
     writeFileSync(
       join(stage, "THIRD-PARTY-NOTICES.txt"),
       bundledNotices(output),
     );
 
-    const files = listPayload(stage);
-    const payloads = [
-      {
-        path: payloadName,
-        target: bundleName,
-        bytes: bundle.contents.length,
-        sha256: createHash("sha256").update(bundle.contents).digest("hex"),
-      },
-    ];
+    const files = listBundleFiles(stage);
     const manifest =
       JSON.stringify(
-        { version, sourceSha, node: pkg.engines.node, files, payloads },
+        { version, sourceSha, node: pkg.engines.node, files },
         null,
         2,
       ) + "\n";

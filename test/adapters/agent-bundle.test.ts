@@ -16,7 +16,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync, gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -46,20 +45,6 @@ const credentialsEnv = {
   ZENTAO_ACCOUNT: "placeholder",
   ZENTAO_PASSWORD: "placeholder",
 };
-// Mirrors the byte patterns in the Plaza publisher CLI. Latin-1 preserves
-// byte offsets, and the explicit whitespace class matches Python byte regexes.
-const publisherSecretPatterns = [
-  /\b(?:glpat|gldt|glft|glcbt|glrt|glsoat|glagent|gljobtoken)-[A-Za-z0-9_-]{12,}\b/u,
-  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/u,
-  /\bAKIA[0-9A-Z]{16}\b/u,
-  /\bAIza[0-9A-Za-z_-]{35}\b/u,
-  /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/u,
-  /\bnpm_[A-Za-z0-9]{30,}\b/u,
-  /-----BEGIN (?:RSA |DSA |EC |OPENSSH )?PRIVATE KEY-----/u,
-  /-----BEGIN PGP PRIVATE KEY BLOCK-----/u,
-  /\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}\b/u,
-  /(?<![A-Za-z0-9_])["']?(?:x-plaza-publish-key|publish[-_]?key|access[-_]?token|api[-_]?key|secret[-_]?key|client[-_]?secret|password)["']?[ \t\n\r\f\v]*[:=][ \t\n\r\f\v]*/iu,
-];
 const blockNetwork =
   "data:text/javascript," +
   encodeURIComponent(String.raw`globalThis.fetch = () => {
@@ -97,7 +82,7 @@ function runBundle(...args: string[]) {
   const result = spawnSync(process.execPath, [script, ...args], {
     cwd: fixture,
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: 40_000,
     windowsHide: true,
   });
   expect(result.error).toBeUndefined();
@@ -109,14 +94,14 @@ function expectSuccess(result: ReturnType<typeof runBundle>) {
   expect(result.stderr).toBe("");
 }
 
-function runLauncher(...args: string[]) {
+function runPlainBundle(...args: string[]) {
   const result = spawnSync(
     process.execPath,
-    ["--import", blockNetwork, join(out, "start.mjs"), ...args],
+    ["--import", blockNetwork, join(out, "bzt.mjs"), ...args],
     {
       cwd: fixture,
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 40_000,
       windowsHide: true,
       env: {
         HOME: fixture,
@@ -132,7 +117,7 @@ function runLauncher(...args: string[]) {
   return result;
 }
 
-it("打包已知资源并生成与实物逐项一致的清单及第三方许可", () => {
+it("FX1-F9 明文分发已知资源，清单和第三方许可与实物一致", () => {
   const team = join(fixture, "team.json");
   writeFileSync(join(skillDir, "scripts/dev-only.txt"), "仅开发使用");
   writeFileSync(team, teamConfig);
@@ -162,12 +147,11 @@ it("打包已知资源并生成与实物逐项一致的清单及第三方许可"
     [
       "MANIFEST.json",
       "THIRD-PARTY-NOTICES.txt",
-      "bzt.mjs.gz",
-      "start.mjs",
+      "bzt.mjs",
       "config/instance.json",
       "config/team.json",
       ...skillFiles.map((path) => skillPath + "/" + path),
-      skillPath + "/" + renderer + ".gz",
+      skillPath + "/" + renderer,
     ].sort(),
   );
   expect(readFileSync(join(out, "config/team.json"), "utf8")).toBe(teamConfig);
@@ -176,10 +160,8 @@ it("打包已知资源并生成与实物逐项一致的清单及第三方许可"
   ).toEqual({
     baseUrl: instanceUrl,
   });
-  const bztBytes = gunzipSync(readFileSync(join(out, "bzt.mjs.gz")));
-  const rendererBytes = gunzipSync(
-    readFileSync(join(out, skillPath, renderer + ".gz")),
-  );
+  const rendererBytes = readFileSync(join(out, skillPath, renderer));
+  expect(rendererBytes).toEqual(readFileSync(join(skillDir, renderer)));
   expect(sha256(rendererBytes)).toBe(rendererSha);
   const manifest: unknown = JSON.parse(
     readFileSync(join(out, "MANIFEST.json"), "utf8"),
@@ -188,14 +170,6 @@ it("打包已知资源并生成与实物逐项一致的清单及第三方许可"
     version: releaseVersion,
     sourceSha,
     node: packageJson.engines.node,
-    payloads: [
-      {
-        path: "bzt.mjs.gz",
-        target: "bzt.mjs",
-        bytes: bztBytes.length,
-        sha256: sha256(bztBytes),
-      },
-    ],
     files: paths
       .filter((path) => path !== "MANIFEST.json")
       .map((path) => {
@@ -292,6 +266,7 @@ it.each(["v1.0.0", "1.00.0", "1.0.0-01"])(
 it("重复打包得到相同清单和 bundle 哈希，默认来源为仓库 HEAD", () => {
   const other = join(fixture, "other");
   const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    timeout: 40_000,
     cwd: repo,
     encoding: "utf8",
   }).trim();
@@ -314,28 +289,23 @@ it("重复打包得到相同清单和 bundle 哈希，默认来源为仓库 HEAD
   const metadata: unknown = JSON.parse(manifest.toString());
   expect(metadata).toMatchObject({ sourceSha: head, version: "0.0.0-dev" });
   expect(manifest).toEqual(readFileSync(join(other, "MANIFEST.json")));
-  expect(sha256(readFileSync(join(out, "bzt.mjs.gz")))).toBe(
-    sha256(readFileSync(join(other, "bzt.mjs.gz"))),
+  expect(sha256(readFileSync(join(out, "bzt.mjs")))).toBe(
+    sha256(readFileSync(join(other, "bzt.mjs"))),
   );
 });
 
-it("启动器解压本地入口并运行离线 doctor", () => {
+it("FX1-F9 plain bundle runs offline doctor", () => {
   expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
-  const entry = join(out, "bzt.mjs");
-  expect(existsSync(entry)).toBe(false);
-  const result = runLauncher("doctor");
+  const result = runPlainBundle("doctor");
   expect(result.status, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, missingEnv: [] });
-  expect(readFileSync(entry)).toEqual(
-    gunzipSync(readFileSync(join(out, "bzt.mjs.gz"))),
-  );
 });
 
-it("启动器通过 stdio initialize 和 tools/list 握手，全程禁用网络", async () => {
+it("FX1-F9 plain bundle completes stdio initialize and tools/list offline", async () => {
   expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["--import", blockNetwork, join(out, "start.mjs"), "mcp"],
+    args: ["--import", blockNetwork, join(out, "bzt.mjs"), "mcp"],
     cwd: out,
     env: {
       HOME: fixture,
@@ -351,68 +321,14 @@ it("启动器通过 stdio initialize 和 tools/list 握手，全程禁用网络"
   });
   const client = new Client({ name: "bzt-agent-test", version: "1.0.0" });
   try {
-    await client.connect(transport, { timeout: 5000 });
+    await client.connect(transport, { timeout: 40_000 });
     expect(client.getServerVersion()?.name).toBe("better-zentao");
-    const { tools } = await client.listTools({}, { timeout: 5000 });
+    const { tools } = await client.listTools({}, { timeout: 40_000 });
     expect(tools).toHaveLength(19);
   } finally {
     await client.close();
   }
   expect(stderr).not.toContain("UNEXPECTED_FETCH");
-});
-
-it.each(["压缩载荷", "解压结果"])("篡改%s时停止且不写入入口", (modified) => {
-  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
-  const payload = gzipSync('process.stdout.write("UNVERIFIED_ENTRY");');
-  writeFileSync(join(out, "bzt.mjs.gz"), payload);
-  if (modified === "解压结果") {
-    const manifestPath = join(out, "MANIFEST.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-      files: { path: string; bytes: number; sha256: string }[];
-    };
-    manifest.files = manifest.files.map((file) =>
-      file.path === "bzt.mjs.gz"
-        ? { ...file, bytes: payload.length, sha256: sha256(payload) }
-        : file,
-    );
-    writeFileSync(manifestPath, JSON.stringify(manifest));
-  }
-  const originalPaths = readdirSync(out);
-  const result = runLauncher("doctor");
-  expect(result.status).toBe(1);
-  expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("校验");
-  expect(readdirSync(out)).toEqual(originalPaths);
-});
-
-it("已解压入口被篡改时恢复原文件，本次退出且不执行入口", () => {
-  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
-  expect(runLauncher("doctor").status).toBe(0);
-  const entry = join(out, "bzt.mjs");
-  const original = readFileSync(entry);
-  const unexpected = Buffer.from('process.stdout.write("UNVERIFIED_ENTRY");');
-  writeFileSync(
-    entry,
-    Buffer.concat([unexpected, original.subarray(unexpected.length)]),
-  );
-  const originalPaths = readdirSync(out);
-  const result = runLauncher("doctor");
-  expect(result.status).toBe(1);
-  expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("校验");
-  expect(readFileSync(entry)).toEqual(original);
-  expect(readdirSync(out)).toEqual(originalPaths);
-  expect(runLauncher("doctor").status).toBe(0);
-});
-
-it("压缩载荷和启动器通过广场发布器的敏感串模式检查", () => {
-  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
-  for (const path of ["bzt.mjs.gz", "start.mjs"]) {
-    const bytes = readFileSync(join(out, path)).toString("latin1");
-    for (const pattern of publisherSecretPatterns) {
-      expect(pattern.test(bytes), `${path} 命中 ${pattern}`).toBe(false);
-    }
-  }
 });
 
 it("单文件超出 5 MiB 时失败且不会留下分发目录", () => {

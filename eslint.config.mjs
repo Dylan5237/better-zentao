@@ -453,6 +453,15 @@ export default [
   {
     files: [cli],
     rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          ...restrictedImportsSyntax[0],
+          selector:
+            "ImportExpression:not([source.type='Literal'][source.value='./run-cli.ts'])",
+        },
+        restrictedImportsSyntax[1],
+      ],
       "no-restricted-globals": restrictedGlobals(networkGlobals, {
         allowDate: true,
       }),

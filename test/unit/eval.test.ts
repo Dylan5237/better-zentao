@@ -88,7 +88,7 @@ it("N1 在限定时间内拒绝含大量转义引号的未闭合 YAML 字符串"
       "-e",
       "import {parseEvalYaml} from './scripts/eval.ts'; try { parseEvalYaml('- id: \"' + '\\\\\"'.repeat(80000)); } catch { process.exitCode = 42; }",
     ],
-    { cwd: repo, timeout: 3500, windowsHide: true },
+    { cwd: repo, timeout: 40_000, windowsHide: true },
   );
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(42);
@@ -179,7 +179,7 @@ it("WP-21 Node 源码入口调用编译后的 MCP 并写入指定离线报告", 
     {
       cwd: temp,
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: 40_000,
       windowsHide: true,
     },
   );

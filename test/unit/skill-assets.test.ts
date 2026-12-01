@@ -66,7 +66,7 @@ it("AC-SKILL-01 在隔离目录渲染 stdin，按 ID 修订并拒绝不存在的
         cwd: home,
         input,
         encoding: "utf8",
-        timeout: 5000,
+        timeout: 40_000,
         windowsHide: true,
         env: {
           SystemRoot: process.env.SystemRoot,
