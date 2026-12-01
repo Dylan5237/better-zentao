@@ -1,0 +1,223 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runCredentialInit } from "../../src/adapters/setup/credential-init.ts";
+import { readEnvFile } from "../../src/services/credentials.ts";
+
+const baseUrl = "https://zentao.test/team/";
+const credentials = { account: "tester", password: "fake-private-value #  " };
+let homeDir: string;
+
+beforeEach(async () => {
+  homeDir = await mkdtemp(join(tmpdir(), "bzt-init-"));
+});
+afterEach(async () => {
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+async function start(
+  options: Partial<Parameters<typeof runCredentialInit>[0]> = {},
+) {
+  const opened = Promise.withResolvers<string>();
+  const validate = vi.fn(async () => {});
+  const done = runCredentialInit({
+    baseUrl,
+    homeDir,
+    validate,
+    timeoutMs: 3000,
+    open: (url) => opened.resolve(url),
+    ...options,
+  });
+  const launch = new URL(
+    await Promise.race([
+      opened.promise,
+      done.then(() => {
+        throw new Error("未打开测试页面");
+      }),
+    ]),
+  );
+  const token = new URLSearchParams(launch.hash.slice(1)).get("init")!;
+  const url = launch.origin;
+  async function post(
+    body: unknown = credentials,
+    overrides: Record<string, string | string[]> = {},
+  ) {
+    const data = JSON.stringify(body);
+    return new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = request(
+        url + "/api/credential",
+        {
+          method: "POST",
+          headers: {
+            Origin: url,
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(data),
+            "X-Bzt-Init": token,
+            ...overrides,
+          },
+        },
+        (res) => {
+          res.setEncoding("utf8");
+          let text = "";
+          res.on("data", (chunk: string) => {
+            text += chunk;
+          });
+          res.on("end", () => resolve({ status: res.statusCode!, text }));
+          res.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+      req.end(data);
+    });
+  }
+  return { url, post, token, done, validate };
+}
+
+it("CR-009 防止 Host、Origin、令牌和内容类型绕过，成功仅保存一次", async () => {
+  const session = await start({ accountHint: '"><img src=x>' });
+  const page = await fetch(session.url);
+  const html = await page.text();
+  expect(session.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u);
+  expect(session.token).toMatch(/^[a-f0-9]{64}$/u);
+  expect(page.headers.get("cache-control")).toBe("no-store");
+  expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(page.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(page.headers.get("content-security-policy")).toContain(
+    "connect-src 'self'",
+  );
+  expect(html).toContain('type="password"');
+  expect(html).toContain('autocomplete="off"');
+  expect(html).toContain(baseUrl);
+  expect(html).not.toContain("<img src=x>");
+  expect(html).not.toContain(session.token);
+  expect((await session.post(credentials, { Host: "other.test" })).status).toBe(
+    403,
+  );
+  expect(
+    (await session.post(credentials, { Origin: "http://other.test" })).status,
+  ).toBe(403);
+  expect(
+    (await session.post(credentials, { "X-Bzt-Init": "f".repeat(64) })).status,
+  ).toBe(403);
+  expect(
+    (
+      await session.post(credentials, {
+        "X-Bzt-Init": [session.token, session.token],
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (await session.post(credentials, { "Content-Type": "text/plain" })).status,
+  ).toBe(415);
+  expect(
+    (await session.post({ ...credentials, baseUrl: "https://other.test" }))
+      .status,
+  ).toBe(400);
+  expect(session.validate).not.toHaveBeenCalled();
+  const success = await session.post();
+  expect(success.status).toBe(200);
+  expect(JSON.parse(success.text)).toEqual({ ok: true });
+  expect(session.validate).toHaveBeenCalledWith(
+    { baseUrl, ...credentials },
+    expect.any(AbortSignal),
+  );
+  expect(await session.done).toMatchObject({ status: "saved" });
+  const file = join(homeDir, "credentials.env");
+  expect(await readEnvFile(file)).toEqual({
+    ZENTAO_BASE_URL: baseUrl,
+    ZENTAO_ACCOUNT: credentials.account,
+    ZENTAO_PASSWORD: credentials.password,
+  });
+  await expect(fetch(session.url)).rejects.toThrow();
+});
+
+it("CR-009 五次验证失败即关闭，响应和错误结果都不含密码", async () => {
+  const validate = vi.fn(async () => {
+    throw new Error(credentials.password);
+  });
+  const session = await start({ validate });
+  for (let n = 0; n < 5; n++) {
+    const result = await session.post();
+    expect(result.status).toBe(400);
+    expect(result.text).not.toContain(credentials.password);
+  }
+  expect(await session.done).toEqual({ status: "attempt-limit" });
+  expect(validate).toHaveBeenCalledTimes(5);
+  expect(await readdir(homeDir)).toEqual([]);
+  await expect(fetch(session.url)).rejects.toThrow();
+});
+
+it("CR-009 并发提交只验证一次", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const validate = vi.fn(async () => {
+    entered.resolve();
+    await finish.promise;
+  });
+  const session = await start({ validate });
+  const first = session.post();
+  try {
+    await entered.promise;
+    expect(
+      (await session.post({ ...credentials, account: "another" })).status,
+    ).toBe(409);
+  } finally {
+    finish.resolve();
+  }
+  expect((await first).status).toBe(200);
+  expect(await session.done).toMatchObject({ status: "saved" });
+  expect(validate).toHaveBeenCalledTimes(1);
+});
+
+it("CR-009 超时关闭，超时后完成的验证不会落盘", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const session = await start({
+    timeoutMs: 400,
+    validate: async () => {
+      entered.resolve();
+      await finish.promise;
+    },
+  });
+  const pending = session.post().catch(() => undefined);
+  try {
+    await entered.promise;
+    expect(await session.done).toEqual({ status: "timeout" });
+  } finally {
+    finish.resolve();
+  }
+  await pending;
+  expect(await readdir(homeDir)).toEqual([]);
+  await expect(fetch(session.url)).rejects.toThrow();
+});
+
+it.skipIf(process.platform !== "win32")(
+  "CR-009 Windows ACL 无法收紧时拒绝保存",
+  async () => {
+    const session = await start({ windowsSystemRoot: "relative-system-root" });
+    for (let n = 0; n < 5; n++) {
+      expect((await session.post()).status).toBe(400);
+    }
+    expect(await session.done).toEqual({
+      status: "attempt-limit",
+      acl: "failed",
+    });
+    expect(await readdir(homeDir)).toEqual([]);
+  },
+);
+
+it("CR-009 可以更新上一轮初始化保存的凭据", async () => {
+  const previous = await start();
+  expect((await previous.post()).status).toBe(200);
+  await previous.done;
+  const updated = await start();
+  const password = "updated-fixture-password";
+  expect((await updated.post({ ...credentials, password })).status).toBe(200);
+  expect(await updated.done).toMatchObject({ status: "saved" });
+  expect(await readdir(homeDir)).toEqual(["credentials.env"]);
+  expect(
+    (await readEnvFile(join(homeDir, "credentials.env"))).ZENTAO_PASSWORD,
+  ).toBe(password);
+});

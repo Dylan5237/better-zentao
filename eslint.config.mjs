@@ -498,6 +498,35 @@ export default [
     },
   },
   {
+    files: ["src/adapters/setup/credential-init.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            { name: "node:http", allowImportNames: ["createServer"] },
+            { name: "node:child_process", allowImportNames: ["execFile"] },
+          ],
+          patterns: [
+            {
+              ...networkModules,
+              regex: "^(?!node:http$)(?:" + networkModules.regex + ")",
+            },
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["src/{domain,rules}/**/*.ts", ...pureCoreFiles],
     rules: {
       "no-restricted-globals": restrictedGlobals([
