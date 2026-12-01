@@ -37,3 +37,13 @@ Bangers, Copyright 2010 The Bangers Project Authors (https://github.com/googlefo
 ```
 
 The full Bangers font license is in [OFL-Bangers.txt](OFL-Bangers.txt).
+
+The Temml mhchem and React-derived portions are covered by the full
+[Apache License 2.0](Apache-2.0.txt), sourced from the
+[Apache Software Foundation](https://www.apache.org/licenses/LICENSE-2.0.txt).
+
+The `@dagrejs/dagre` version in the bundle is 3.1.3, as recorded in the
+[upstream 0.6.3 lockfile](https://github.com/QingYunA/answer-me-with-html/blob/v0.6.3/package-lock.json).
+The referenced `dist/dagre.esm.js.LEGAL.txt` from the
+[dagre 3.1.3 package](https://registry.npmjs.org/@dagrejs/dagre/-/dagre-3.1.3.tgz)
+is reproduced verbatim in [dagre-LICENSE.txt](dagre-LICENSE.txt).

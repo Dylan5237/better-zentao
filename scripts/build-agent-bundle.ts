@@ -31,7 +31,12 @@ const skillFiles = [
   "licenses/answer-me-with-html/LICENSE",
   "licenses/answer-me-with-html/OFL-Bangers.txt",
   "licenses/answer-me-with-html/NOTICE.md",
+  "licenses/answer-me-with-html/dagre-LICENSE.txt",
+  "licenses/answer-me-with-html/Apache-2.0.txt",
 ];
+const rendererPath = "scripts/am.mjs";
+const rendererSha256 =
+  "18b4e7d794bc0d890608ba4bd88421c01d3783415559ac31d5181565d556b0c6";
 const bundleName = "bzt.mjs";
 const manifestName = "MANIFEST.json";
 const maxFileBytes = 5 * 1024 ** 2;
@@ -42,6 +47,12 @@ const packageIdentity = z.object({
   version: z.string().min(1),
   license: z.string().min(1),
 });
+// SemVer 2.0.0 includes prerelease identifiers and build metadata.
+const bundleVersion = z
+  .string()
+  .regex(
+    /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u,
+  );
 
 function readOptionalText(path: string): string | undefined {
   if (lstatSync(path, { throwIfNoEntry: false }))
@@ -115,12 +126,12 @@ function bundledNotices(output: Metafile["outputs"][string]) {
   return ["bzt.mjs 第三方组件许可", ...[...notices].sort(), ""].join("\n\n");
 }
 
-function readSkillFile(root: string, path: string): string | undefined {
+function requireSkillFile(root: string, path: string): string {
   let current = root;
   for (const part of ["", ...path.split("/")]) {
     current = join(current, part);
     const entry = lstatSync(current, { throwIfNoEntry: false });
-    if (!entry) return;
+    if (!entry) throw new Error(`缺少必需 Skill 资源 ${path}。`);
     if (entry.isSymbolicLink())
       throw new Error(`Skill 资源含符号链接 ${path}。`);
     const expectedType = current === join(root, path) ? "file" : "directory";
@@ -131,19 +142,24 @@ function readSkillFile(root: string, path: string): string | undefined {
 }
 
 function copySkill(stage: string, root: string) {
-  for (const path of skillFiles) {
-    const source = readSkillFile(root, path);
-    if (!source) continue;
+  const files = skillFiles.map((path) => ({
+    path,
+    source: requireSkillFile(root, path),
+  }));
+  const renderer = readFileSync(requireSkillFile(root, rendererPath));
+  if (createHash("sha256").update(renderer).digest("hex") !== rendererSha256)
+    throw new Error(
+      `Skill 渲染器 ${rendererPath} 的 SHA-256 与固定版本不一致。`,
+    );
+
+  for (const { path, source } of files) {
     const target = join(stage, skillPath, path);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(source, target);
   }
-  const renderer = readSkillFile(root, "scripts/am.mjs");
-  if (renderer) {
-    const target = join(stage, skillPath, "scripts/am.mjs.gz");
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, gzipSync(readFileSync(renderer), { level: 9 }));
-  }
+  const target = join(stage, skillPath, rendererPath + ".gz");
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, gzipSync(renderer, { level: 9 }));
 }
 
 function forbiddenName(name: string) {
@@ -196,6 +212,7 @@ async function main() {
     options: {
       out: { type: "string" },
       "source-sha": { type: "string" },
+      version: { type: "string" },
       "skill-dir": { type: "string" },
       "team-config": { type: "string" },
     },
@@ -204,6 +221,11 @@ async function main() {
   if (!sha || !/^[a-f0-9]{40}$/iu.test(sha))
     throw new Error("请通过 --source-sha 指定 40 位 Git 提交 SHA。");
   const sourceSha = sha.toLowerCase();
+  if (values["source-sha"] !== undefined && values.version === undefined)
+    throw new Error("使用 --source-sha 时必须同时提供 --version <semver>。");
+  const version = values.version ?? "0.0.0-dev";
+  if (!bundleVersion.safeParse(version).success)
+    throw new Error("--version 必须是合法的 SemVer 2.0.0 版本，例如 1.0.0。");
   const skill = resolve(values["skill-dir"] ?? join(repo, skillPath));
   const out = resolve(values.out ?? join(repo, "build/agent"));
   const existing = lstatSync(out, { throwIfNoEntry: false });
@@ -251,7 +273,7 @@ async function main() {
     const files = listPayload(stage);
     const manifest =
       JSON.stringify(
-        { version: pkg.version, sourceSha, node: pkg.engines.node, files },
+        { version, sourceSha, node: pkg.engines.node, files },
         null,
         2,
       ) + "\n";

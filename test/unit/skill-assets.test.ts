@@ -39,6 +39,22 @@ it("AC-SKILL-01 固定渲染器字节与许可，Skill 使用内置入口", () =
   expect(guide.match(/previewAck=true/gu)).toHaveLength(1);
 });
 
+it("AC-SKILL-01 NOTICE 引用的许可文件随 Skill 一起提供", () => {
+  const links = Array.from(
+    license("NOTICE.md").matchAll(/\[[^\]\n]+\]\(([^)\s:]+)\)/gu),
+    ([, path]) => path!,
+  );
+  expect(links).toEqual(
+    expect.arrayContaining([
+      "LICENSE",
+      "OFL-Bangers.txt",
+      "dagre-LICENSE.txt",
+      "Apache-2.0.txt",
+    ]),
+  );
+  for (const path of links) expect(license(path).trim()).not.toBe("");
+});
+
 it("AC-SKILL-01 在隔离目录渲染 stdin，按 ID 修订并拒绝不存在的面板", () => {
   const home = mkdtempSync(join(tmpdir(), "bzt-skill-render-"));
   const amHome = join(home, "review-html");
