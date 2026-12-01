@@ -21,6 +21,8 @@ def extract_archive(archive: Path, tree: Path, expected_digest: str | None = Non
     seen = set()
     files = set()
     tree.mkdir()
+    # The published root is traversable by the service account, independent of the verifier's umask.
+    tree.chmod(0o755)
     with archive.open("rb") as stream:
         if expected_digest is not None and digest_stream(stream) != expected_digest:
             raise ValueError("archive sha256 mismatch")
@@ -171,7 +173,7 @@ def sha256(path: Path) -> str:
 def inventory(root: Path) -> dict[str, tuple[int, str | None]]:
     if root.is_symlink() or not root.is_dir():
         raise ValueError("installed release root is not a regular directory")
-    entries = {}
+    entries = {".": (stat.S_IMODE(root.lstat().st_mode), None)}
     pending = [root]
     while pending:
         for entry in pending.pop().iterdir():

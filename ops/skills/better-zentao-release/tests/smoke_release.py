@@ -51,6 +51,8 @@ def run_gate(archive: Path, node: Path, collision: str | None = None, installed:
                 (tree / "node_modules/extra.js").write_text("unexpected")
             elif installed == "permissions":
                 dependency.chmod(0o600)
+            elif installed == "root-permissions":
+                tree.chmod(0o700)
         privilege = [] if os.geteuid() == 0 else ["sudo", "-n", "--"]
         return subprocess.run(
             [
@@ -92,7 +94,7 @@ def check_existing(archive: Path, node: Path) -> None:
     valid = run_gate(archive, node, installed="valid")
     if valid.returncode or "CHECK_ALREADY_DEPLOYED" not in valid.stdout:
         raise SystemExit(f"Valid installed archive rejected:\n{valid.stdout}{valid.stderr}")
-    for drift in ("missing-record", "wrong-digest", "missing-runtime", "changed-runtime", "extra-runtime", "linked-runtime", "permissions"):
+    for drift in ("missing-record", "wrong-digest", "missing-runtime", "changed-runtime", "extra-runtime", "linked-runtime", "permissions", "root-permissions"):
         run = run_gate(archive, node, installed=drift)
         if not run.returncode or "CHECK_ALREADY_DEPLOYED" in run.stdout or "CHECK_READY" in run.stdout:
             raise SystemExit(f"Installed release drift accepted: {drift}\n{run.stdout}{run.stderr}")
