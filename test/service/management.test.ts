@@ -714,3 +714,93 @@ it("WP-38 跨产品需求共享一次人员目录读取，巡检消费禅道豁�
     requests.mock.calls.filter(([url]) => String(url).includes("/v2/users")),
   ).toHaveLength(1);
 });
+
+it("D-03 汇总视图（get_plan_progress）忽略未授权评论与未授权本地阶段要求缓存，采信有权作者", async () => {
+  const store = openLocalStore({
+    baseUrl,
+    account: "dev",
+    dbPath: ":memory:",
+    clock,
+  });
+  try {
+    store.stageRequirements.upsert({
+      storyId: 31,
+      stage: "acceptance",
+      required: false,
+      waiverReason: "未授权缓存",
+      decidedBy: "stranger",
+      decidedAt: clock(),
+    });
+    const doneTasks = [
+      { ...testTask, id: 10, name: "【研发】查询", status: "done" },
+      { ...testTask, id: 11, name: "【测试】查询", status: "done" },
+    ];
+    const unauthorizedStory = {
+      ...story,
+      status: "closed",
+      closedReason: "done",
+      actions: [
+        {
+          id: 1,
+          actor: "stranger",
+          action: "commented",
+          date: "2026-11-25 10:00:00",
+          comment:
+            '[bzt:meta v1 {"stageRequirements":{"acceptance":{"required":false}}}]',
+        },
+      ],
+    };
+    const teamConfig = teamConfigSchema.parse({
+      ...config,
+      roles: { PM: ["pm_user"] },
+      modules: { "29:2": { name: "查询模块", designLead: "module_owner" } },
+    });
+    const unauth = await setup({
+      teamConfig,
+      stories: [unauthorizedStory],
+      tasks: doneTasks,
+      bugs: [],
+      store,
+    }).service.getPlanProgress({
+      view: "plan",
+      product: "29",
+      month: "2026-11",
+    });
+    expect(unauth.data).toMatchObject({
+      counts: { completed: 0, unknown: 1 },
+      storyDeliveryRate: { numerator: 0, denominator: 1, rate: 0 },
+    });
+
+    const authorizedStory = {
+      ...unauthorizedStory,
+      actions: [
+        ...unauthorizedStory.actions,
+        {
+          id: 2,
+          actor: "pm_user",
+          action: "commented",
+          date: "2026-11-25 10:05:00",
+          comment:
+            '[bzt:meta v1 {"stageRequirements":{"acceptance":{"required":false}}}]',
+        },
+      ],
+    };
+    const auth = await setup({
+      teamConfig,
+      stories: [authorizedStory],
+      tasks: doneTasks,
+      bugs: [],
+      store,
+    }).service.getPlanProgress({
+      view: "plan",
+      product: "29",
+      month: "2026-11",
+    });
+    expect(auth.data).toMatchObject({
+      counts: { completed: 1, unknown: 0 },
+      storyDeliveryRate: { numerator: 1, denominator: 1, rate: 1 },
+    });
+  } finally {
+    store.close();
+  }
+});

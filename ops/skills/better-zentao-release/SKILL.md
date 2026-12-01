@@ -11,7 +11,7 @@ Operate the maintainer release workflow for `better-zentao` Server 1.0 (multi-us
 
 ## Shared Linux/SSH base
 
-`linux-server-ops` is the shared generic base for SSH/SCP/plink/pscp transport, host-key pinning, local credential injection (`invoke-with-local-credentials.ps1`), and error classification. `scripts/Invoke-BztRemote.ps1` is a thin transport shim invoked as a child of `linux-server-ops`'s credential wrapper; credentials never touch Python or command arguments.
+`linux-server-ops` is the shared generic base for SSH/SCP/plink/pscp transport, host-key pinning, local credential injection (`invoke-with-local-credentials.ps1`), and error classification. Python delegates credential handling to the wrapper and its PowerShell transport shim. Use a PuTTY private key via `sshKeyPath` or PuTTY 0.77 or newer for password authentication via `-pwfile`. The shim reports the selected method on stderr as `BZT_REMOTE_AUTH=key` or `BZT_REMOTE_AUTH=pwfile`.
 
 Read [references/release-contract.md](references/release-contract.md) before any bootstrap, switch, or rollback. Read [references/topology.example.md](references/topology.example.md) to prepare the local target config (`%USERPROFILE%\.config\better-zentao-release\target.json`).
 
@@ -32,6 +32,10 @@ Read [references/release-contract.md](references/release-contract.md) before any
 ## Local target configuration (outside Git)
 
 Store real host parameters in `%USERPROFILE%\.config\better-zentao-release\target.json` (or pass `--target <path>` / set `BZT_RELEASE_TARGET`). Copy from [config/target.example.json](config/target.example.json).
+
+Set `plinkPath` and `pscpPath` to your installed PuTTY executables. Both need version 0.77 or newer for `-pwfile`.
+
+The transport requires a dedicated PuTTY key via `sshKeyPath` or PuTTY 0.77 or newer with `-pwfile`. If neither method is usable, it stops with `SSH_NO_SAFE_AUTH`.
 
 ## Workflow
 
@@ -90,7 +94,7 @@ Run from the `better-zentao` repository root (or pass `--repo <path>`):
 ## Script contracts
 
 - `scripts/bzt_release.py` — main Python CLI: `probe`, `verify`, `logs`, `build`, `bootstrap`, `backup`, `release`, `rollback`.
-- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper); executes LF-normalized bash via `plink` or uploads via `pscp` with pinned MD5 host key.
+- `scripts/Invoke-BztRemote.ps1` — thin PowerShell transport shim (child of `linux-server-ops` credential wrapper); executes LF-normalized bash via `plink` or uploads via `pscp` with pinned MD5 host key. The Python CLI stages `.sh` uploads as UTF-8 without BOM with LF line endings and preserves archive bytes.
 - `scripts/remote/probe.sh` — read-only host/service/config/health inspection (non-secret allowlist only).
 - `scripts/remote/logs.sh` — read-only systemd journal and Nginx error log diagnostics.
 - `scripts/remote/bootstrap.sh` — idempotent first-time host initialization.

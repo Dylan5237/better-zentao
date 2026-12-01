@@ -70,7 +70,7 @@ corepack pnpm web
 node dist/adapters/cli/bzt.js mcp
 ```
 
-将 [better-zentao Skill](skills/better-zentao/SKILL.md) 提供给支持 Skill 的 Agent，可进一步约束需求拟稿、业务口径、写入确认与结果表达。
+用 `bzt setup` 一次安装或升级 [better-zentao Skill](skills/better-zentao/)（含本地 HTML 审阅器）和 MCP，并检查本机凭据。接入步骤见 [Agent 试用接入](docs/pilot-agent-setup.md)。
 
 可以尝试询问 Agent：
 
@@ -122,6 +122,8 @@ corepack pnpm lint
 corepack pnpm typecheck
 corepack pnpm test
 ```
+
+构建 AI 应用广场的单文件 Agent 分发包，见 [Agent 分发指南](docs/agent-distribution.md)。
 
 默认测试使用脱敏夹具和 fake-zentao，不执行真实禅道写入。真实环境只读冒烟及受控能力探查遵循 [测试与验收](docs/09-测试与验收.md) 和 [编码守则](AGENTS.md)，不能以真实环境替代离线测试。
 

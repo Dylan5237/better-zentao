@@ -6,12 +6,17 @@ import { runDigestCommand } from "../scheduler/digest.ts";
 import { renderTeamConfigEditorHtml } from "./render/config-editor-html.ts";
 import { runDeleteStory } from "../../services/delete-story.ts";
 import { getDoctorStatus } from "../../services/doctor.ts";
-import { installAgent } from "../../services/install-agent.ts";
+import {
+  installAgent,
+  type InstallProcess,
+} from "../../services/install-agent.ts";
 import { runProbeCapture } from "../../services/probe-capture.ts";
 import { runProbeWrite } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { runServeCommand } from "../server/command.ts";
 import { runWebCommand } from "../web/command.ts";
+import { runSetupCommand } from "../setup/command.ts";
+import { resolveMcpCredentialEnvironment } from "../setup/mcp-credentials.ts";
 
 interface CliRuntime {
   readonly stdout: (text: string) => void;
@@ -20,6 +25,11 @@ interface CliRuntime {
   readonly homeDir?: string;
   readonly clock: () => number;
   readonly nodeVersion: string;
+  readonly nodePath?: string;
+  readonly entryPath?: string;
+  readonly execArgs?: string[];
+  readonly cwd?: string;
+  readonly ownerProcess?: InstallProcess;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
 }
 
@@ -31,8 +41,11 @@ const help = `用法
   bzt probe write --all --product 29 [--config 路径] [--assignee 测试账号] [--visible-tag] [--out 目录]
   bzt probe cleanup --product 29 --story ID [--config 路径]    关闭 #29 测试需求
   bzt delete --story ID [--confirm] [--config 路径]    预览研发需求，添加 --confirm 删除并回读
-  bzt install-agent <codex|claude|gemini> [--config 路径] [--project 目录] [--dry-run]
-      也接受 --agent <codex|claude|gemini>，--project 仅用于 Claude Code
+  bzt install-agent <codex|claude|gemini|workbuddy> [--config 路径] [--project 目录] [--dry-run] [--json]
+      也接受 --agent <宿主>，--project 仅用于 Claude Code
+      [--entry 绝对路径 [--node 绝对路径] [--credentials 绝对路径]] [--skill-dir 绝对路径]
+  bzt setup [--agent workbuddy|codex|claude|gemini] [--config 路径] [--entry 绝对路径]
+      [--project 目录] [--skill-dir 目录] [--home 目录] [--credentials 绝对路径] [--skip-credentials] [--dry-run] [--json]
   bzt config-ui [--config 路径] [--out HTML路径]    生成配置编辑页
   bzt web [--config 团队配置路径] [--port 端口]    启动单人本地门户
   bzt serve --server-config 路径    启动集中部署多用户服务
@@ -53,6 +66,7 @@ export async function runCli(
 ): Promise<number> {
   const [first, ...rest] = args;
   if (!rest.includes("--help") && !rest.includes("-h")) {
+    if (first === "setup") return runSetupCommand(rest, runtime);
     if (first === "web") return runWebCommand(rest, runtime);
     if (first === "serve") return runServeCommand(rest, runtime);
     if (first === "digest") return runDigestCommand(rest, runtime);
@@ -65,7 +79,7 @@ export async function runCli(
       return result.exitCode;
     }
   } else if (
-    ["digest", "schedule-task", "snapshot", "web", "serve"].includes(
+    ["digest", "schedule-task", "snapshot", "web", "serve", "setup"].includes(
       first ?? "",
     )
   ) {
@@ -89,6 +103,11 @@ export async function runCli(
         all: { type: "boolean" },
         agent: { type: "string" },
         project: { type: "string" },
+        entry: { type: "string" },
+        node: { type: "string" },
+        "skill-dir": { type: "string" },
+        credentials: { type: "string" },
+        json: { type: "boolean" },
         "dry-run": { type: "boolean" },
       },
       allowPositionals: true,
@@ -123,6 +142,11 @@ export async function runCli(
     (!install &&
       (values.agent !== undefined ||
         values.project !== undefined ||
+        values.entry !== undefined ||
+        values.node !== undefined ||
+        values["skill-dir"] !== undefined ||
+        values.credentials !== undefined ||
+        values.json !== undefined ||
         values["dry-run"] !== undefined)) ||
     (install &&
       (values.product !== undefined ||
@@ -182,15 +206,46 @@ export async function runCli(
       agent: action ?? values.agent,
       config: values.config,
       project: values.project,
+      entry: values.entry,
+      node: values.node,
+      defaultNode: runtime.nodePath,
+      envFilePath: values.credentials,
+      skillDir: values["skill-dir"],
       dryRun: values["dry-run"],
       homeDir: runtime.homeDir,
+      ownerProcess: runtime.ownerProcess,
       env: runtime.env,
     });
     if (!result.ok) {
-      runtime.stderr(result.message + "\n");
+      if (values.json)
+        runtime.stdout(
+          JSON.stringify({
+            ok: false,
+            code: result.code,
+            message: result.message,
+          }) + "\n",
+        );
+      else
+        runtime.stderr(
+          (result.code ? result.code + " " : "") + result.message + "\n",
+        );
       return result.invalidArgs ? 2 : 1;
     }
-    runtime.stdout(JSON.stringify(result) + "\n");
+    const {
+      ok,
+      agent,
+      dryRun,
+      files,
+      status,
+      skill,
+      mcp,
+      config,
+      envFilePath,
+    } = result;
+    const output = values.json
+      ? { ok, agent, dryRun, status, skill, mcp, config, envFilePath }
+      : { ok, agent, dryRun, files };
+    runtime.stdout(JSON.stringify(output) + "\n");
     return 0;
   }
   if (command === "doctor") {
@@ -252,8 +307,13 @@ export async function runCli(
     values.config === undefined &&
     values.product === undefined
   ) {
+    const env = await resolveMcpCredentialEnvironment(runtime);
+    if (!env.ok) {
+      runtime.stderr(env.code + " " + env.message + "\n");
+      return 1;
+    }
     await startMcpServer({
-      env: runtime.env,
+      env: env.values,
       homeDir: runtime.homeDir,
       clock: runtime.clock,
       logSink: runtime.stderr,

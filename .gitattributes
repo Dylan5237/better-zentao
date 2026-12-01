@@ -1,0 +1,3 @@
+skills/better-zentao/scripts/am.mjs -text
+skills/better-zentao/licenses/** -text
+ops/skills/better-zentao-release/scripts/remote/*.sh text eol=lf

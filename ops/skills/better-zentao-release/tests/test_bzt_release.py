@@ -4,7 +4,10 @@
 Zero network calls, zero remote SSH, zero real intranet topology.
 """
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +48,113 @@ class TestBztReleaseOffline(unittest.TestCase):
             self.assertEqual(cfg["host"], "192.0.2.10")
             self.assertEqual(cfg["backendPort"], 17330)
             self.assertEqual(cfg["httpsUrl"], "https://192.0.2.10:17443")
+            self.assertNotIn("allowPasswordArg", cfg)
+
+    def test_remote_discards_legacy_opt_in_and_audits_to_stderr(self):
+        def fake_run(cmd, **kwargs):
+            params_path = Path(cmd[cmd.index("-ArgumentList") + 1])
+            params = json.loads(params_path.read_text(encoding="utf-8"))
+            self.assertNotIn("allowPasswordArg", params)
+            self.assertEqual(cmd[cmd.index("-InjectKey") + 1], target["requiredKey"])
+            return mock.Mock(returncode=0, stdout="probe output\n", stderr="BZT_REMOTE_AUTH=pwfile\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            for overrides in (None, {"allowPasswordArg": True}):
+                with self.subTest(overrides=overrides):
+                    target = bzt_release.load_target(str(self._write_target(Path(td), overrides)))
+                    stderr = io.StringIO()
+                    with mock.patch.object(bzt_release.subprocess, "run", side_effect=fake_run), mock.patch.object(sys, "stderr", stderr):
+                        result = bzt_release.remote(target, "run", "probe.sh", capture=True)
+                    self.assertEqual(result, (0, "probe output\n"))
+                    self.assertEqual(stderr.getvalue(), "BZT_REMOTE_AUTH=pwfile\n")
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows PowerShell")
+    def test_shim_blocks_legacy_putty_and_prefers_pwfile(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_plink = root / "plink.cmd"
+            probe_script = root / "probe.sh"
+            probe_script.write_text("true\n", encoding="ascii")
+            params_path = root / "params.json"
+            target = bzt_release.load_target(str(self._write_target(root)))
+            env = dict(os.environ, BZT_TEST_PASSWORD="synthetic", TEMP=td, TMP=td)
+
+            for reply, use_key, expected in (
+                ('unknown option "-pwfile"', False, "SSH_NO_SAFE_AUTH"),
+                ('option "-pwfile" requires an argument', False, "BZT_REMOTE_AUTH=pwfile"),
+                ('unknown option "-pwfile"', True, "BZT_REMOTE_AUTH=key"),
+            ):
+                with self.subTest(expected=expected):
+                    fake_plink.write_text(
+                        '@echo off\n'
+                        'if "%~1"=="-pwfile" (\n'
+                        f'  >&2 echo plink: {reply}\n'
+                        '  exit /b 1\n'
+                        ')\n'
+                        'if "%~3"=="-pw" exit /b 3\n'
+                        'if "%~3"=="-pwfile" if not exist "%~4" exit /b 2\n'
+                        'echo remote-called\n',
+                        encoding="ascii",
+                    )
+                    key = root / "dedicated.ppk"
+                    key.write_text("synthetic key", encoding="ascii")
+                    params_path.write_text(json.dumps({
+                        "action": "run",
+                        "file": str(probe_script),
+                        "host": target["host"],
+                        "hostKeyMd5": target["hostKeyMd5"],
+                        "plinkPath": str(fake_plink),
+                        "requiredKey": "BZT_TEST_PASSWORD",
+                        "sshKeyPath": str(key) if use_key else "",
+                        "allowPasswordArg": True,
+                    }), encoding="utf-8")
+                    result = subprocess.run([
+                        bzt_release.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", str(bzt_release.SHIM), str(params_path),
+                    ], env=env, capture_output=True, text=True, timeout=15)
+                    self.assertIn(expected, result.stderr)
+                    if expected != "SSH_NO_SAFE_AUTH":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("remote-called", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("remote-called", result.stdout)
+                    self.assertEqual(list(root.glob("bzt-pw-*")), [])
+
+    def test_normalize_shell_script_strips_bom_and_converts_line_endings(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "original.sh"
+            dest = Path(td) / "normalized.sh"
+            original = b"\xef\xbb\xbf#!/usr/bin/env bash\r\nprintf 'hello'\r\n# comment\r"
+            source.write_bytes(original)
+            bzt_release.normalize_shell_script(source, dest)
+            self.assertEqual(dest.read_bytes(), b"#!/usr/bin/env bash\nprintf 'hello'\n# comment\n")
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_upload_normalizes_script_with_original_basename_and_preserves_archive(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "deploy.sh"
+            archive = Path(td) / "release.tar.gz"
+            script.write_bytes(b"#!/usr/bin/env bash\r\n")
+            archive.write_bytes(b"\x1f\x8b\r\n\x00")
+            uploads = []
+
+            def fake_remote(target, action, file_path, remote_dir, capture):
+                path = Path(file_path)
+                uploads.append((path, path.read_bytes(), remote_dir))
+                self.assertEqual(action, "upload")
+                return 0, ""
+
+            with mock.patch.object(bzt_release, "remote", side_effect=fake_remote):
+                bzt_release.upload({}, script, "/incoming/")
+                bzt_release.upload({}, archive, "/incoming/")
+
+            uploaded_script, content, remote_dir = uploads[0]
+            self.assertEqual(uploaded_script.name, script.name)
+            self.assertNotEqual(uploaded_script, script)
+            self.assertFalse(uploaded_script.exists())
+            self.assertEqual((content, remote_dir), (b"#!/usr/bin/env bash\n", "/incoming/"))
+            self.assertEqual(uploads[1], (archive, b"\x1f\x8b\r\n\x00", "/incoming/"))
 
     def test_load_target_rejects_shell_metacharacters(self):
         with tempfile.TemporaryDirectory() as td:

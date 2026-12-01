@@ -19,6 +19,7 @@ import {
   checkZentaoVersion,
   findMissingEnv,
   loadConfig,
+  loadFileConfig,
 } from "../core/config.ts";
 import { normalizeZentaoBaseUrl } from "../core/base-url.ts";
 import { formatLocalDate } from "../core/calendar.ts";
@@ -36,7 +37,11 @@ import { DecomposeService } from "./decompose.ts";
 import { ManagementService } from "./management.ts";
 import { NotifyService } from "./notify.ts";
 import { DirectoryService } from "./directory.ts";
-import { FlowService } from "./flow.ts";
+import {
+  FlowService,
+  verifyStoryCloseGate,
+  verifyStoryMetaWriteAllowed,
+} from "./flow.ts";
 import { IntakeService } from "./intake.ts";
 import { OperationExecutor } from "./operation.ts";
 import { RiskService } from "./risk.ts";
@@ -103,6 +108,8 @@ async function assemble(
     client,
     viewer,
     config,
+    reloadConfig: async () =>
+      (await loadFileConfig({ ...runtime, optionalTeamConfig })).config,
     stateDir: config.stateDir,
     clock,
     baseUrl,
@@ -116,6 +123,7 @@ export interface ServerWorkbenchOptions {
   readonly client: ZentaoReadClient;
   readonly viewer: Awaited<ReturnType<typeof getCurrentUser>> | undefined;
   readonly config: TeamConfig;
+  readonly reloadConfig?: () => Promise<TeamConfig>;
   readonly stateDir: string;
   readonly clock: () => number;
   readonly baseUrl: string;
@@ -134,6 +142,7 @@ function assembleFromParts({
   client,
   viewer,
   config,
+  reloadConfig,
   stateDir,
   clock,
   baseUrl,
@@ -143,6 +152,8 @@ function assembleFromParts({
   writeCoordinator,
   assertBeforeDispatch,
 }: ServerWorkbenchOptions) {
+  const latestConfig = async () =>
+    reloadConfig ? await reloadConfig() : config;
   const common = { client, config, clock, baseUrl, store };
   const directory = new DirectoryService({
     ...common,
@@ -161,31 +172,56 @@ function assembleFromParts({
   const schedule = new ScheduleService(common);
   const management = new ManagementService({ ...common, directory });
   const notify = new NotifyService({ config, env, clock, store, logSink });
-  const createExecutor = (instanceVersion?: string) =>
+  const createExecutor = (activeConfig: TeamConfig, instanceVersion?: string) =>
     new OperationExecutor({
       ...common,
+      config: activeConfig,
       gateway: createZentaoGateway({
         client,
         account: store.location.account,
         instanceVersion,
         storyRoles: store.storyRoles,
         readStepId: (opId, seq) => store.operationSteps.get(opId, seq).zentaoId,
+        assertStoryCloseAllowed: async (story) =>
+          verifyStoryCloseGate({
+            client,
+            config: await latestConfig(),
+            store,
+            story,
+          }),
+        assertStoryCommentAllowed: async (story, comment, actor) =>
+          verifyStoryMetaWriteAllowed({
+            config: await latestConfig(),
+            store,
+            story,
+            actor,
+            comment,
+          }),
       }),
       channel: "mcp",
       instanceVersion,
       writeCoordinator,
       assertBeforeDispatch,
     });
-  const history = createExecutor();
+  const history = createExecutor(config);
 
   async function forWrite() {
-    // 每次生成或确认计划都刷新版本，防止运行中的实例升级后沿用旧配方。
-    const instance = await getInstanceConfig(client);
+    // 每次生成或确认计划都刷新配置与版本，防止运行中的会话或实例升级后沿用旧配方或旧角色权限。
+    const [activeConfig, instance] = await Promise.all([
+      latestConfig(),
+      getInstanceConfig(client),
+    ]);
     const instanceVersion = checkZentaoVersion(instance).ok
       ? instance.version
       : "unverified";
-    const executor = createExecutor(instanceVersion);
-    return { ...common, directory, executor, instanceVersion };
+    const executor = createExecutor(activeConfig, instanceVersion);
+    return {
+      ...common,
+      config: activeConfig,
+      directory,
+      executor,
+      instanceVersion,
+    };
   }
 
   const flow = async () =>
@@ -194,7 +230,10 @@ function assembleFromParts({
       storyRoles: store.storyRoles,
     });
 
-  async function notifyConfirmed(result: OperationResult) {
+  async function notifyConfirmed(
+    result: OperationResult,
+    activeConfig: TeamConfig = config,
+  ) {
     const { kind, planJson } = store.operations.get(result.opId);
     const event = new Map([
       ["assign_story", "assign_other"],
@@ -237,7 +276,7 @@ function assembleFromParts({
         continue;
       if (
         !env.BZT_WECOM_WEBHOOK?.trim() ||
-        !config.notify.events.some((kind) => kind === event)
+        !activeConfig.notify.events.some((kind) => kind === event)
       )
         continue;
       try {
@@ -249,7 +288,17 @@ function assembleFromParts({
           type === "task"
             ? step.fields.name?.value
             : (await getStoryDetail(client, row.zentaoId)).title;
-        const outcome = await notify.notifyEvent({
+        const activeNotify =
+          activeConfig === config
+            ? notify
+            : new NotifyService({
+                config: activeConfig,
+                env,
+                clock,
+                store,
+                logSink,
+              });
+        const outcome = await activeNotify.notifyEvent({
           event,
           type,
           id: row.zentaoId,
@@ -395,7 +444,7 @@ function assembleFromParts({
         ...options,
         storyRoles: store.storyRoles,
       }).recordConfirmed(result.opId, result);
-      await notifyConfirmed(result);
+      await notifyConfirmed(result, options.config);
       return result;
     },
     getOperation(input: GetOperation) {

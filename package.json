@@ -19,6 +19,7 @@
   "scripts": {
     "web": "node --env-file-if-exists=.env dist/adapters/cli/bzt.js web",
     "build": "tsc -p tsconfig.build.json",
+    "build:agent": "node scripts/build-agent-bundle.ts",
     "eval": "node scripts/eval.ts",
     "lint": "eslint src scripts test web && prettier --check --end-of-line auto src scripts test web eslint.config.mjs vitest.config.ts package.json tsconfig*.json config/*.json",
     "typecheck": "tsc --noEmit",
@@ -32,6 +33,7 @@
   "devDependencies": {
     "@types/node": "^24.11.0",
     "@vitest/coverage-v8": "^5.1.1",
+    "esbuild": "0.28.2",
     "eslint": "^10.0.0",
     "eslint-plugin-import-x": "^4.18.1",
     "prettier": "^3.6.0",

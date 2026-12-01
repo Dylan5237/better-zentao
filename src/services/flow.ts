@@ -37,8 +37,9 @@ import type { Task } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { instanceHashOf, type LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
+import { designProgress, featureProgress } from "../domain/progress.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
-import { detectStage } from "../domain/stage.ts";
+import { detectStage, summarizeStages, type Stage } from "../domain/stage.ts";
 import {
   buildStoryHtmlSpec,
   parseStoryRoleTag,
@@ -54,6 +55,7 @@ import * as r04 from "../rules/r04-premature-assignment.ts";
 import * as r14 from "../rules/r14-stale-tasks.ts";
 import type { DirectoryService } from "./directory.ts";
 import type { OperationExecutor } from "./operation.ts";
+import { foldStageRequirements } from "./structured-notes.ts";
 
 type StoryRoles = NonNullable<RuleInput["roles"]>;
 type FlowTask = Omit<Task, symbol>;
@@ -76,7 +78,12 @@ interface FlowOptions {
     TeamConfig,
     "roles" | "teams" | "modules" | "moduleDefaults" | "rules"
   > &
-    Partial<Pick<TeamConfig, "write" | "timezone" | "calendar" | "naming">>;
+    Partial<
+      Pick<
+        TeamConfig,
+        "write" | "timezone" | "calendar" | "naming" | "stageDefaults"
+      >
+    >;
 }
 
 const metadata = z.strictObject({
@@ -250,6 +257,416 @@ function developmentAccounts(config: FlowOptions["config"]): Set<string> {
     for (const member of members) accounts.add(member);
   }
   return accounts;
+}
+
+function readGap(source: string, reason: string) {
+  return new BztError(
+    "ZENTAO_UNAVAILABLE",
+    "禅道数据读取不完整，无法准备操作。",
+    { completeness: "partial", gaps: [{ source, reason }] },
+  );
+}
+
+async function completeList<T>(
+  source: string,
+  read: () => Promise<{ items: T[]; truncated: boolean }>,
+): Promise<T[]> {
+  let result;
+  try {
+    result = await read();
+  } catch (error) {
+    if (!(error instanceof BztError)) throw error;
+    throw readGap(source, error.code);
+  }
+  if (result.truncated) throw readGap(source, "分页结果已截断");
+  return result.items;
+}
+
+async function loadTasks(
+  client: ZentaoReadClient,
+  executionIds: number[],
+  taskIds: number[] = [],
+): Promise<FlowTask[]> {
+  const pages = await Promise.all(
+    [...new Set(executionIds)].map(async (id) => {
+      const source = `execution:${id}:tasks`;
+      const items = await completeList(source, () =>
+        listExecutionTasks(client, id),
+      );
+      if (items.some(({ execution }) => execution !== id))
+        throw readGap(source, "返回的任务与执行归属不一致");
+      return items;
+    }),
+  );
+  const tasks = new Map<number, FlowTask>(
+    pages.flat().map((task) => [task.id, task]),
+  );
+  const read = async (id: number) => {
+    try {
+      const task = await getTaskDetail(client, id);
+      if (task.id !== id)
+        throw new BztError(
+          "ZENTAO_SCHEMA_MISMATCH",
+          "返回的任务编号与请求不一致。",
+        );
+      tasks.set(id, task);
+      for (const child of task.children)
+        if (!tasks.has(child.id)) tasks.set(child.id, child);
+    } catch (error) {
+      if (!(error instanceof BztError)) throw error;
+      throw readGap(`task:${id}`, error.code);
+    }
+  };
+  await Promise.all(taskIds.filter((id) => !tasks.has(id)).map(read));
+  const inspected = new Set<number>();
+  for (;;) {
+    const parents = new Set([...tasks.values()].map(({ parent }) => parent));
+    const missing = new Set(
+      [...tasks.values()].flatMap(({ id, isParent, parent, deleted }) => {
+        if (deleted) return [];
+        return [
+          ...(parent != null && !tasks.has(parent) ? [parent] : []),
+          ...(isParent && !parents.has(id) ? [id] : []),
+        ];
+      }),
+    );
+    const pending = [...missing].filter((id) => !inspected.has(id));
+    if (!pending.length) {
+      if (missing.size) throw readGap("tasks", "父子任务关系不完整");
+      break;
+    }
+    for (const id of pending) inspected.add(id);
+    await Promise.all(pending.map(read));
+  }
+  return [...tasks.values()].map((task) => {
+    if (task.story !== null) return task;
+    const visited = new Set([task.id]);
+    let id = task.parent;
+    while (id !== null) {
+      if (visited.has(id))
+        throw readGap(`task:${task.id}`, "父子任务关系存在循环");
+      visited.add(id);
+      const parent = tasks.get(id);
+      if (!parent || parent.deleted) break;
+      if (parent.story !== null) return { ...task, story: parent.story };
+      id = parent.parent;
+    }
+    return task;
+  });
+}
+
+async function loadStoryTasks(
+  client: ZentaoReadClient,
+  story: StoryDetail,
+): Promise<FlowTask[]> {
+  const linkedIds = (story.tasks ?? []).map(({ id }) => id);
+  const tasks = await loadTasks(
+    client,
+    story.executions.map(({ id }) => id),
+    linkedIds,
+  );
+  const rows = tasks.filter((task) => !task.deleted && task.story === story.id);
+  const found = new Set(rows.map(({ id }) => id));
+  if (linkedIds.some((id) => !found.has(id)))
+    throw readGap(`story:${story.id}:tasks`, "需求关联任务读取不完整");
+  return rows;
+}
+
+const stageLabels: Record<Stage, string> = {
+  design: "设计",
+  review: "评审",
+  handoff: "传递",
+  dev: "研发",
+  interface: "接口",
+  test: "测试",
+  acceptance: "验收",
+  delivery: "交付",
+};
+
+const defaultDesignStageRequirements = {
+  design: { required: true },
+  review: { required: true },
+  handoff: { required: true },
+} as const;
+
+const defaultFeatureStageRequirements = {
+  dev: { required: true },
+  interface: { required: false },
+  test: { required: true },
+  acceptance: { required: true },
+  delivery: { required: false },
+} as const;
+
+const legacyStageComment = /^\[bzt:meta v1\]\s+stage\./u;
+const legacyR13WaiverComment =
+  /^\[bzt:waiver v1\][^\r\n]*\brule=(?:R13|RELEASE_GATE)\b/iu;
+
+function readStoredStoryRoles(
+  storyRoles:
+    { readonly get: (id: number) => StoryRoles["stored"] } | undefined,
+  storyId: number,
+): StoryRoles["stored"] {
+  try {
+    return storyRoles?.get(storyId);
+  } catch (error) {
+    if (error instanceof BztError && error.code === "NOT_FOUND")
+      return undefined;
+    throw error;
+  }
+}
+
+function resolveStoryStageApprovers(
+  config: Pick<FlowOptions["config"], "roles" | "modules" | "moduleDefaults">,
+  story: StoryDetail,
+  storedRoles: StoryRoles["stored"],
+): string[] {
+  const configuredModule = config.modules[`${story.product}:${story.module}`];
+  const defaultModule = config.moduleDefaults[story.product];
+  const { maintainer } = resolveStoryRoles({
+    story,
+    stored: storedRoles,
+    module: {
+      maintainer: configuredModule?.designLead ?? defaultModule?.designLead,
+      devLead: configuredModule?.devLead ?? defaultModule?.devLead,
+    },
+  });
+  return [...(config.roles.PM ?? []), maintainer].filter(
+    (account): account is string => Boolean(account),
+  );
+}
+
+/**
+ * docs/04 §2；docs/07 §4.7：
+ * 在生成预览、确认与续跑派发 `story.comment` 前核验阶段要求、角色元数据与 R13 例外写权限。
+ */
+export function verifyStoryMetaWriteAllowed(options: {
+  readonly config: Pick<
+    FlowOptions["config"],
+    "roles" | "modules" | "moduleDefaults"
+  >;
+  readonly store?: Pick<LocalStore, "storyRoles"> | undefined;
+  readonly story: StoryDetail;
+  readonly actor: string;
+  readonly comment: string;
+}): void {
+  const { config, store, story, actor } = options;
+  const text = options.comment.trim();
+  const meta = readNote("meta", text, metadata);
+  if (
+    meta?.stageRequirements !== undefined ||
+    meta?.roles !== undefined ||
+    legacyStageComment.test(text)
+  ) {
+    const approvers = resolveStoryStageApprovers(
+      config,
+      story,
+      readStoredStoryRoles(store?.storyRoles, story.id),
+    );
+    if (!approvers.includes(actor))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "只有产品管理或该需求状态维护人可以修改阶段要求或角色元数据。",
+      );
+  }
+  const waiver = readNote("waiver", text, waiverSchema);
+  const waiverRule = waiver?.rule.toUpperCase();
+  if (
+    waiverRule === "R13" ||
+    waiverRule === "RELEASE_GATE" ||
+    legacyR13WaiverComment.test(text)
+  ) {
+    if (!config.roles.PM?.includes(actor))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "只有产品管理角色可以登记发布门禁例外。",
+      );
+  }
+}
+
+function numericStoryIds(values: readonly (number | string)[]): number[] {
+  const ids = new Set<number>();
+  for (const value of values) {
+    const parsed =
+      typeof value === "number"
+        ? value
+        : /^\d+$/u.test(value)
+          ? Number(value)
+          : NaN;
+    if (Number.isSafeInteger(parsed) && parsed > 0) ids.add(parsed);
+  }
+  return [...ids];
+}
+
+/**
+ * docs/04 §4.4–4.5、§6；docs/07 §4.5：
+ * 需求正常完成关闭（closedReason=done）门禁。
+ * 同时供 close_stories 预览与 confirm_operation/resume 派发前重检调用，
+ * 不接受 R13 发布门禁豁免，任何读取不完整均 fail-closed 拦截。
+ */
+export async function verifyStoryCloseGate(options: {
+  readonly client: ZentaoReadClient;
+  readonly config: Pick<
+    FlowOptions["config"],
+    "roles" | "modules" | "moduleDefaults" | "naming" | "stageDefaults"
+  >;
+  readonly store?: LocalStore | undefined;
+  readonly story: StoryDetail;
+  readonly leafTasks?: readonly FlowTask[];
+  readonly bugsByProduct?: Map<number, ReturnType<typeof listProductBugs>>;
+  readonly loadStoryTasks?: (story: StoryDetail) => Promise<FlowTask[]>;
+  readonly completeList?: <T>(
+    source: string,
+    read: () => Promise<{ items: T[]; truncated: boolean }>,
+  ) => Promise<T[]>;
+}): Promise<void> {
+  const { client, config, store, story } = options;
+  const loadTasksForStory =
+    options.loadStoryTasks ??
+    ((target: StoryDetail) => loadStoryTasks(client, target));
+  const readComplete = options.completeList ?? completeList;
+  const leafTasks =
+    options.leafTasks ?? selectLeafTasks(await loadTasksForStory(story));
+  const summary = summarizeStages(
+    leafTasks.map((task) => ({
+      ...task,
+      evidence: { prefixes: config.naming?.taskPrefix },
+    })),
+  );
+  const cachedRequirements = store?.stageRequirements.listByStory(story.id);
+  const stageApprovers = resolveStoryStageApprovers(
+    config,
+    story,
+    readStoredStoryRoles(store?.storyRoles, story.id),
+  );
+
+  if (story.category === "design") {
+    const required = foldStageRequirements(
+      config.stageDefaults?.design ?? defaultDesignStageRequirements,
+      cachedRequirements,
+      story.actions,
+      stageApprovers,
+    );
+    const inbound = store?.sourceLinks.listTo("story", String(story.id)) ?? [];
+    const outbound =
+      store?.sourceLinks.listFrom("story", String(story.id)) ?? [];
+    const relatedIds = numericStoryIds([
+      ...(story.linkStories ?? []),
+      ...(story.fromStory ? [story.fromStory] : []),
+      ...inbound
+        .filter(
+          ({ fromType, relation }) =>
+            fromType === "story" &&
+            (relation === "derives" || relation === "pairs"),
+        )
+        .map(({ fromId }) => fromId),
+      ...outbound
+        .filter(
+          ({ toType, relation }) =>
+            toType === "story" &&
+            (relation === "derives" || relation === "pairs"),
+        )
+        .map(({ toId }) => toId),
+    ]).filter((id) => id !== story.id);
+    const linkedDetails = await Promise.all(
+      relatedIds.map(async (id) => {
+        try {
+          const detail = await getStoryDetail(client, id);
+          if (detail.id !== id)
+            throw new BztError(
+              "ZENTAO_SCHEMA_MISMATCH",
+              "禅道返回的需求编号与请求不一致。",
+            );
+          return detail;
+        } catch (error) {
+          if (!(error instanceof BztError)) throw error;
+          throw readGap(`story:${id}`, error.code);
+        }
+      }),
+    );
+    const hasRelatedFeature = linkedDetails.some(
+      (item) =>
+        item.type === "story" && !item.deleted && item.category === "feature",
+    );
+    const { progress } = designProgress({
+      status: story.status,
+      stages: summary.stages,
+      hasUnknownTasks: summary.hasUnknownTasks,
+      tasksComplete: true,
+      hasRelatedFeature,
+    });
+    const blockers: string[] = [];
+    if (story.status === "draft" || story.status === "reviewing")
+      blockers.push(`设计需求尚未激活（当前状态：${story.status}）`);
+    for (const stage of ["design", "review", "handoff"] as const) {
+      if (required[stage] && summary.stages[stage]?.status !== "completed")
+        blockers.push(`${stageLabels[stage]}阶段未完成`);
+    }
+    if (!hasRelatedFeature) blockers.push("未关联有效的研发类需求");
+    if (blockers.length || progress !== "已移交") {
+      if (!blockers.length) blockers.push(`当前进展为「${progress}」`);
+      throw new BztError(
+        "RULE_VIOLATION",
+        `设计需求 #${story.id} 未满足完成关闭条件（${blockers.join("；")}），不能以 done 关闭。如属取消或终止，请显式指定 closedReason。`,
+        { storyId: story.id, progress, blockers },
+      );
+    }
+    return;
+  }
+
+  let pending = options.bugsByProduct?.get(story.product);
+  if (!pending) {
+    pending = listProductBugs(client, story.product);
+    options.bugsByProduct?.set(story.product, pending);
+  }
+  const bugs = (
+    await readComplete(`bugs:${story.product}`, () => pending)
+  ).filter((bug) => bug.story === story.id);
+  const required = foldStageRequirements(
+    config.stageDefaults?.feature ?? defaultFeatureStageRequirements,
+    cachedRequirements,
+    story.actions,
+    stageApprovers,
+  );
+  // docs/04 §4.4、§6 需求完成关闭门禁复用 featureProgress 并逐项核对必需阶段；
+  // R13 发布门禁例外不得豁免需求关闭门禁。
+  const { progress } = featureProgress({
+    status: story.status,
+    closedReason: story.closedReason,
+    stages: summary.stages,
+    hasUnknownTasks: summary.hasUnknownTasks,
+    tasksComplete: true,
+    required,
+    bugs,
+  });
+  const blockers: string[] = [];
+  if (story.status === "draft" || story.status === "reviewing")
+    blockers.push(`需求尚未激活（当前状态：${story.status}）`);
+  const seriousBugs = bugs.filter(
+    ({ deleted, severity, status }) =>
+      !deleted && (severity === 1 || severity === 2) && status !== "closed",
+  );
+  if (seriousBugs.length)
+    blockers.push(
+      `存在未关闭严重 Bug（${seriousBugs.map(({ id }) => `#${id}`).join("、")}）`,
+    );
+  for (const stage of [
+    "dev",
+    "interface",
+    "test",
+    "acceptance",
+    "delivery",
+  ] as const) {
+    if (required[stage] && summary.stages[stage]?.status !== "completed")
+      blockers.push(`${stageLabels[stage]}阶段未完成`);
+  }
+  if (blockers.length || progress !== "可关闭") {
+    if (!blockers.length) blockers.push(`当前进展为「${progress}」`);
+    throw new BztError(
+      "RULE_VIOLATION",
+      `需求 #${story.id} 未满足完成关闭条件（${blockers.join("；")}），不能以 done 关闭。如属取消或终止，请显式指定 closedReason。`,
+      { storyId: story.id, progress, blockers },
+    );
+  }
 }
 
 export class FlowService {
@@ -697,17 +1114,21 @@ export class FlowService {
     );
     const steps: OperationStep[] = [];
     const warnings: Warnings = [];
+    const reason = input.closedReason ?? "done";
+    const reasonOrigin = input.closedReason === undefined ? "default" : "user";
+    const bugsByProduct = new Map<number, ReturnType<typeof listProductBugs>>();
     for (const story of stories) {
-      if (story.status !== "closed")
+      const leafTasks = selectLeafTasks(await this.storyTasks(story));
+      if (story.status !== "closed") {
+        if (reason === "done")
+          await this.assertStoryClosable(story, leafTasks, bugsByProduct);
         steps.push(
           storyStep(story, "story.close", {
-            closedReason: field(
-              input.closedReason ?? "done",
-              input.closedReason === undefined ? "default" : "user",
-            ),
+            closedReason: field(reason, reasonOrigin),
           }),
         );
-      for (const task of selectLeafTasks(await this.storyTasks(story))) {
+      }
+      for (const task of leafTasks) {
         if (task.status === "done") steps.push(taskClose(task, story.product));
         else if (!isTaskFinished(task.status))
           warnings.push({
@@ -722,6 +1143,23 @@ export class FlowService {
       : emptyPreview("close_stories", summary, warnings);
   }
 
+  private async assertStoryClosable(
+    story: StoryDetail,
+    leafTasks: readonly FlowTask[],
+    bugsByProduct: Map<number, ReturnType<typeof listProductBugs>>,
+  ): Promise<void> {
+    await verifyStoryCloseGate({
+      client: this.options.client,
+      config: this.options.config,
+      store: this.options.store,
+      story,
+      leafTasks,
+      bugsByProduct,
+      loadStoryTasks: (target) => this.storyTasks(target),
+      completeList: (source, load) => this.completeList(source, load),
+    });
+  }
+
   async setStoryMeta(raw: unknown): Promise<PreparedOperation> {
     const { storyId, version, scope, stageRequirements, roles, waiver } =
       parseInput(
@@ -732,14 +1170,15 @@ export class FlowService {
     const { client, config, executor } = this.options;
     const rule = waiver?.rule.toUpperCase();
     const releaseGate = rule === "R13" || rule === "RELEASE_GATE";
-    if (
-      releaseGate &&
-      !config.roles.PM?.includes((await this.currentUser()).account)
-    )
-      throw new BztError(
-        "PERMISSION_DENIED",
-        "只有产品管理角色可以登记发布门禁例外。",
-      );
+    let actor: string | undefined;
+    if (releaseGate) {
+      actor = (await this.currentUser()).account;
+      if (!config.roles.PM?.includes(actor))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "只有产品管理角色可以登记发布门禁例外。",
+        );
+    }
     if (scope)
       throw new BztError(
         "CAPABILITY_UNVERIFIED",
@@ -747,6 +1186,19 @@ export class FlowService {
         { manual: { kind: "story_spec", id: storyId } },
       );
     const story = await this.readStory(client, storyId);
+    if (stageRequirements || roles) {
+      actor ??= (await this.currentUser()).account;
+      const approvers = resolveStoryStageApprovers(
+        config,
+        story,
+        this.roleInputs(story).stored,
+      );
+      if (!approvers.includes(actor))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "只有产品管理或该需求状态维护人可以修改阶段要求或角色元数据。",
+        );
+    }
     const warnings: Warnings = [];
     const steps: OperationStep[] = [];
     if (version)
@@ -1060,12 +1512,19 @@ export class FlowService {
         ...task,
         evidence: { prefixes: config.naming?.taskPrefix },
       }));
-      const requirements = story
-        ? store?.stageRequirements.listByStory(story.id)
-        : undefined;
-      const required = requirements
-        ? Object.fromEntries(
-            requirements.map(({ stage, required }) => [stage, required]),
+      const required = story
+        ? foldStageRequirements(
+            story.category === "design"
+              ? (config.stageDefaults?.design ?? defaultDesignStageRequirements)
+              : (config.stageDefaults?.feature ??
+                  defaultFeatureStageRequirements),
+            store?.stageRequirements.listByStory(story.id),
+            story.actions,
+            resolveStoryStageApprovers(
+              config,
+              story,
+              readStoredStoryRoles(store?.storyRoles, story.id),
+            ),
           )
         : undefined;
       const hits = r14.evaluate(
@@ -1105,114 +1564,25 @@ export class FlowService {
   }
 
   private async storyTasks(story: StoryDetail): Promise<FlowTask[]> {
-    const linkedIds = (story.tasks ?? []).map(({ id }) => id);
-    const tasks = await this.loadTasks(
-      story.executions.map(({ id }) => id),
-      linkedIds,
-    );
-    const rows = tasks.filter(
-      (task) => !task.deleted && task.story === story.id,
-    );
-    const found = new Set(rows.map(({ id }) => id));
-    if (linkedIds.some((id) => !found.has(id)))
-      throw this.readGap(`story:${story.id}:tasks`, "需求关联任务读取不完整");
-    return rows;
+    return loadStoryTasks(this.options.client, story);
   }
 
   private async loadTasks(
     executionIds: number[],
     taskIds: number[] = [],
   ): Promise<FlowTask[]> {
-    const { client } = this.options;
-    const pages = await Promise.all(
-      [...new Set(executionIds)].map(async (id) => {
-        const source = `execution:${id}:tasks`;
-        const items = await this.completeList(source, () =>
-          listExecutionTasks(client, id),
-        );
-        if (items.some(({ execution }) => execution !== id))
-          throw this.readGap(source, "返回的任务与执行归属不一致");
-        return items;
-      }),
-    );
-    const tasks = new Map<number, FlowTask>(
-      pages.flat().map((task) => [task.id, task]),
-    );
-    const read = async (id: number) => {
-      try {
-        const task = await getTaskDetail(client, id);
-        if (task.id !== id)
-          throw new BztError(
-            "ZENTAO_SCHEMA_MISMATCH",
-            "返回的任务编号与请求不一致。",
-          );
-        tasks.set(id, task);
-        for (const child of task.children)
-          if (!tasks.has(child.id)) tasks.set(child.id, child);
-      } catch (error) {
-        if (!(error instanceof BztError)) throw error;
-        throw this.readGap(`task:${id}`, error.code);
-      }
-    };
-    await Promise.all(taskIds.filter((id) => !tasks.has(id)).map(read));
-    const inspected = new Set<number>();
-    for (;;) {
-      const parents = new Set([...tasks.values()].map(({ parent }) => parent));
-      const missing = new Set(
-        [...tasks.values()].flatMap(({ id, isParent, parent, deleted }) => {
-          if (deleted) return [];
-          return [
-            ...(parent != null && !tasks.has(parent) ? [parent] : []),
-            ...(isParent && !parents.has(id) ? [id] : []),
-          ];
-        }),
-      );
-      const pending = [...missing].filter((id) => !inspected.has(id));
-      if (!pending.length) {
-        if (missing.size) throw this.readGap("tasks", "父子任务关系不完整");
-        break;
-      }
-      for (const id of pending) inspected.add(id);
-      await Promise.all(pending.map(read));
-    }
-    return [...tasks.values()].map((task) => {
-      if (task.story !== null) return task;
-      const visited = new Set([task.id]);
-      let id = task.parent;
-      while (id !== null) {
-        if (visited.has(id))
-          throw this.readGap(`task:${task.id}`, "父子任务关系存在循环");
-        visited.add(id);
-        const parent = tasks.get(id);
-        if (!parent || parent.deleted) break;
-        if (parent.story !== null) return { ...task, story: parent.story };
-        id = parent.parent;
-      }
-      return task;
-    });
+    return loadTasks(this.options.client, executionIds, taskIds);
   }
 
   private async completeList<T>(
     source: string,
     read: () => Promise<{ items: T[]; truncated: boolean }>,
   ): Promise<T[]> {
-    let result;
-    try {
-      result = await read();
-    } catch (error) {
-      if (!(error instanceof BztError)) throw error;
-      throw this.readGap(source, error.code);
-    }
-    if (result.truncated) throw this.readGap(source, "分页结果已截断");
-    return result.items;
+    return completeList(source, read);
   }
 
   private readGap(source: string, reason: string) {
-    return new BztError(
-      "ZENTAO_UNAVAILABLE",
-      "禅道数据读取不完整，无法准备操作。",
-      { completeness: "partial", gaps: [{ source, reason }] },
-    );
+    return readGap(source, reason);
   }
 
   private async currentUser() {

@@ -1,15 +1,23 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCli } from "../../src/adapters/cli/run-cli.ts";
+import { installAgent } from "../../src/services/install-agent.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
+
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof fs>()),
+}));
 
 let homeDir: string;
 const secret = "example-private-value";
@@ -38,6 +46,7 @@ async function install(...args: string[]) {
     homeDir,
     clock: () => 0,
     nodeVersion: "24.11.0",
+    nodePath: process.execPath,
     env: { ZENTAO_PASSWORD: secret },
   });
   assertNoSensitiveData([stdout.mock.calls, stderr.mock.calls], [secret]);
@@ -47,7 +56,7 @@ async function install(...args: string[]) {
 it("WP-21 Codex 保留其他配置和注释，更新已有环境表与说明段落", async () => {
   put(
     ".codex/config.toml",
-    '# 用户配置\r\nmodel = "mine"\r\n[mcp_servers."better-zentao"] # 保留\r\ncommand = "old" # 指令\r\nargs = [\r\n  "old", # 参数\r\n]\r\n[mcp_servers.better-zentao.env]\r\nBZT_CONFIG = "old.json"\r\n[mcp_servers.other]\r\ncommand = "mine"\r\n',
+    '# 用户配置\r\nmodel = "mine"\r\n[mcp_servers."better-zentao"] # 保留\r\ncommand = "bzt" # 指令\r\nargs = [\r\n  "mcp", # 参数\r\n]\r\n[mcp_servers.better-zentao.env]\r\nBZT_CONFIG = "old.json"\r\n[mcp_servers.other]\r\ncommand = "mine"\r\n',
   );
   put(
     ".codex/AGENTS.md",
@@ -76,7 +85,7 @@ it("WP-21 Codex 保留其他配置和注释，更新已有环境表与说明段�
 it("WP-21 Codex 兼容旧模板的内联 env，保留其他成员", async () => {
   put(
     ".codex/config.toml",
-    '[mcp_servers.better-zentao]\ncommand = "old"\nargs = []\nenv = { OTHER = "a,b#c", BZT_CONFIG = "old.json" } # 保留\n',
+    '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\nenv = { OTHER = "a,b#c", BZT_CONFIG = "old.json" } # 保留\n',
   );
   expect((await install("codex", "--config", "new.json")).status).toBe(0);
   expect(read(".codex/config.toml")).toContain(
@@ -107,7 +116,8 @@ it.each([
       mcpServers: {
         other: { command: "mine" },
         "better-zentao": {
-          command: "old",
+          command: "bzt",
+          args: ["mcp"],
           timeout: 20,
           env: { OTHER: "kept" },
         },
@@ -156,7 +166,8 @@ it.each(["~/配置/团队.json", "~\\配置\\团队.json"])(
 it("N4 保留带方括号的引号表名、非 env 子表及其他服务器的数组表", async () => {
   const original = [
     "[mcp_servers.better-zentao]",
-    'command = "old"',
+    'command = "bzt"',
+    'args = ["mcp"]',
     '[mcp_servers.better-zentao."auth[cli]"] # 保留',
     '"键=名" = true',
     'command = "child"',
@@ -232,4 +243,257 @@ it("WP-21 / S01 损坏的 JSON 安全失败，技能文件也不落盘", async (
   expect(result.stderr).toHaveBeenCalledOnce();
   expect(read(".claude.json")).toContain(secret);
   expect(() => read(".claude/skills/better-zentao/SKILL.md")).toThrow();
+});
+
+it("SETUP-04 指南发布失败时回滚 Skill、MCP 和暂存目录", async () => {
+  const original =
+    '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\n';
+  const guide = join(homeDir, ".codex/AGENTS.md");
+  const skillDir = ".codex/skills/better-zentao";
+  put(".codex/config.toml", original);
+  put(".codex/AGENTS.md", "keep guide");
+  put(skillDir + "/SKILL.md", "keep old skill");
+  const rename = fs.rename;
+  const failure = vi
+    .spyOn(fs, "rename")
+    .mockImplementation(async (from, to) => {
+      if (to === guide) throw new Error("simulated locked guide");
+      await rename(from, to);
+    });
+  try {
+    expect(
+      (await install("codex", "--config", join(homeDir, "team.json"))).status,
+    ).toBe(1);
+  } finally {
+    failure.mockRestore();
+  }
+  expect(read(".codex/config.toml")).toBe(original);
+  expect(read(".codex/AGENTS.md")).toBe("keep guide");
+  expect(read(skillDir + "/SKILL.md")).toBe("keep old skill");
+  expect(readdirSync(join(homeDir, ".codex")).sort()).toEqual([
+    "AGENTS.md",
+    "config.toml",
+    "skills",
+  ]);
+  expect(readdirSync(join(homeDir, ".codex/skills"))).toEqual([
+    "better-zentao",
+  ]);
+});
+
+it("SETUP-04 仅清理已登记的过期受管文件，保留用户自加文件", async () => {
+  const dir = ".workbuddy/skills/better-zentao";
+  put(dir + "/.bzt-managed.json", JSON.stringify(["removed.txt"]));
+  put(dir + "/removed.txt", "old managed");
+  put(dir + "/personal/keep.txt", "user added");
+  expect((await install("workbuddy")).status).toBe(0);
+  expect(existsSync(join(homeDir, dir, "removed.txt"))).toBe(false);
+  expect(read(dir + "/personal/keep.txt")).toBe("user added");
+});
+
+it("SETUP-04 检测中断记录并保留恢复依据", async () => {
+  const record = ".workbuddy/skills/.bzt-install-lock/prepared.json";
+  put(record, '{"files":[]}');
+  const result = await install("workbuddy");
+  expect(result.status).toBe(1);
+  expect(result.stderr.mock.calls.flat().join()).toContain("恢复记录");
+  expect(read(record)).toBe('{"files":[]}');
+  expect(existsSync(join(homeDir, ".workbuddy", "mcp.json"))).toBe(false);
+});
+
+it("AC-SKILL-02 WorkBuddy 预演、升级旧 Skill、配置启动器并可重复安装", async () => {
+  const dir = ".workbuddy/skills/better-zentao";
+  put(dir + "/SKILL.md", "旧版 Skill");
+  put(dir + "/stale.txt", "旧资产");
+  put(".workbuddy/skills/answer-me-with-html/SKILL.md", "其他 Skill");
+  const mcpPath = ".workbuddy/mcp.json";
+  const original = JSON.stringify({
+    preferences: { enabled: true },
+    mcpServers: {
+      other: { command: "mine" },
+      "better-zentao": { command: "bzt", args: ["mcp"] },
+    },
+  });
+  put(mcpPath, original);
+  const entry = join(homeDir, "新版", "dist", "adapters", "cli", "bzt.js");
+  const config = join(homeDir, "团队.json");
+  const envFile = join(homeDir, "路径测试.env");
+  // A directory would fail a file read and requires no fixture credentials.
+  mkdirSync(envFile);
+  const args = [
+    "workbuddy",
+    "--entry",
+    entry,
+    "--credentials",
+    envFile,
+    "--config",
+    config,
+    "--json",
+  ];
+  const preview = await install(...args, "--dry-run");
+  expect(preview.status).toBe(0);
+  expect(JSON.parse(preview.stdout.mock.calls[0]![0])).toMatchObject({
+    dryRun: true,
+    status: "upgraded",
+  });
+  expect(read(dir + "/SKILL.md")).toBe("旧版 Skill");
+  expect(read(mcpPath)).toBe(original);
+
+  const first = await install(...args);
+  expect(first.status).toBe(0);
+  const launcher = {
+    command: process.execPath,
+    args: ["--env-file-if-exists=" + envFile, entry, "mcp"],
+  };
+  expect(JSON.parse(first.stdout.mock.calls[0]![0])).toMatchObject({
+    agent: "workbuddy",
+    status: "upgraded",
+    skill: {
+      dir: join(homeDir, dir),
+      changed: true,
+      files: expect.arrayContaining(["SKILL.md", "scripts/am.mjs"]),
+    },
+    mcp: { path: join(homeDir, mcpPath), status: "upgraded", ...launcher },
+    config,
+    envFilePath: envFile,
+  });
+  expect(JSON.parse(read(mcpPath))).toEqual({
+    preferences: { enabled: true },
+    mcpServers: {
+      other: { command: "mine" },
+      "better-zentao": {
+        type: "stdio",
+        ...launcher,
+        env: { BZT_CONFIG: config },
+      },
+    },
+  });
+  for (const name of [
+    "SKILL.md",
+    "scripts/am.mjs",
+    "references/html-review.md",
+    "licenses/answer-me-with-html/LICENSE",
+    "licenses/answer-me-with-html/OFL-Bangers.txt",
+    "licenses/answer-me-with-html/NOTICE.md",
+  ]) {
+    expect(
+      readFileSync(join(homeDir, dir, name)).equals(
+        readFileSync(
+          new URL("../../skills/better-zentao/" + name, import.meta.url),
+        ),
+      ),
+    ).toBe(true);
+  }
+  expect(read(dir + "/stale.txt")).toBe("旧资产");
+  expect(read(".workbuddy/skills/answer-me-with-html/SKILL.md")).toBe(
+    "其他 Skill",
+  );
+
+  const next = await install(...args);
+  expect(next.status).toBe(0);
+  expect(JSON.parse(next.stdout.mock.calls[0]![0])).toMatchObject({
+    status: "unchanged",
+    skill: { changed: false },
+    mcp: { status: "unchanged" },
+  });
+});
+
+it.each(["workbuddy", "codex"])(
+  "AC-SKILL-02 %s 替换旧 Node 入口并支持显式 Node",
+  async (agent) => {
+    const entry = join(
+      homeDir,
+      "new dist",
+      "dist",
+      "adapters",
+      "cli",
+      "bzt.js",
+    );
+    const oldEntry = join(homeDir, "old", "dist", "adapters", "cli", "bzt.js");
+    const node = join(homeDir, "node", "node.exe");
+    const path =
+      agent === "codex" ? ".codex/config.toml" : ".workbuddy/mcp.json";
+    put(
+      path,
+      agent === "codex"
+        ? '[mcp_servers.better-zentao]\ncommand = "node"\nargs = ' +
+            JSON.stringify([oldEntry, "mcp"]) +
+            "\n"
+        : JSON.stringify({
+            mcpServers: {
+              "better-zentao": {
+                type: "stdio",
+                command: "node",
+                args: [oldEntry, "mcp"],
+              },
+            },
+          }),
+    );
+    const result = await install(
+      agent,
+      "--entry",
+      entry,
+      "--node",
+      node,
+      "--json",
+    );
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.mock.calls[0]![0]).mcp).toMatchObject({
+      status: "upgraded",
+      command: node,
+      args: [entry, "mcp"],
+    });
+    expect(read(path)).toContain(JSON.stringify(entry));
+    expect(read(path)).not.toContain(JSON.stringify(oldEntry));
+  },
+);
+
+it.each([
+  [
+    "codex",
+    ".codex/config.toml",
+    '[mcp_servers.better-zentao]\ncommand = "unrelated"\nargs = ["mcp"]\n',
+  ],
+  [
+    "workbuddy",
+    ".workbuddy/mcp.json",
+    '{"mcpServers":{"better-zentao":{"type":"http","url":"https://fixture.test"}}}',
+  ],
+])(
+  "AC-SKILL-02 %s 拒绝同名冲突，不替换旧 Skill",
+  async (agent, path, original) => {
+    put(path, original);
+    const skillPath = "." + agent + "/skills/better-zentao/SKILL.md";
+    put(skillPath, "旧版 Skill");
+    expect((await install(agent)).status).toBe(1);
+    expect(read(path)).toBe(original);
+    expect(read(skillPath)).toBe("旧版 Skill");
+  },
+);
+
+it("AC-SKILL-02 拒绝相对入口和缺少入口的 Node 启动选项", async () => {
+  expect((await install("workbuddy", "--entry", "dist/bzt.js")).status).toBe(2);
+  expect(
+    (await install("workbuddy", "--credentials", join(homeDir, "test.env")))
+      .status,
+  ).toBe(2);
+  expect((await install("workbuddy", "--node", process.execPath)).status).toBe(
+    2,
+  );
+  expect(() => read(".workbuddy/mcp.json")).toThrow();
+});
+
+it("AC-SKILL-02 直接调用服务时可注入运行安装器的 Node", async () => {
+  const entry = join(homeDir, "dist", "adapters", "cli", "bzt.js");
+  const result = await installAgent({
+    agent: "workbuddy",
+    homeDir,
+    env: {},
+    entry,
+    defaultNode: process.execPath,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    status: "installed",
+    mcp: { command: process.execPath, args: [entry, "mcp"] },
+  });
 });

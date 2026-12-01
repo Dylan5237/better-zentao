@@ -105,11 +105,15 @@ const tomlNumber =
 const tomlDate =
   /^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/u;
 
-function validateValue(raw: string): void {
-  const value = [...raw.matchAll(tokens)]
+function withoutComments(raw: string): string {
+  return [...raw.matchAll(tokens)]
     .map(([token]) => (token.startsWith("#") ? "" : token))
     .join("")
     .trim();
+}
+
+function validateValue(raw: string): void {
+  const value = withoutComments(raw);
   if (
     value === "true" ||
     value === "false" ||
@@ -197,7 +201,8 @@ function setAssignment(
 
 function updateInlineEnv(
   line: string,
-  config: string,
+  key: string,
+  valueText: string,
   newline: string,
 ): string {
   const entry = assignment(line);
@@ -212,12 +217,13 @@ function updateInlineEnv(
     .trimEnd();
   if (!value.endsWith("}")) throw new Error("无法合并内联 TOML 环境表。");
   const fields = statements(value.slice(1, -1), ",");
-  const index = findAssignment(fields, "BZT_CONFIG");
+  const index = findAssignment(fields, key);
   const current = fields[index];
   if (current !== undefined)
-    fields[index] = replaceAssignment(current, config, newline);
-  else if (fields.join("").trim()) fields.push(" BZT_CONFIG = " + config + " ");
-  else fields[0] = " BZT_CONFIG = " + config + " ";
+    fields[index] = replaceAssignment(current, valueText, newline);
+  else if (fields.join("").trim())
+    fields.push(" " + key + " = " + valueText + " ");
+  else fields[0] = " " + key + " = " + valueText + " ";
   return (
     entry.prefix +
     "{" +
@@ -227,7 +233,77 @@ function updateInlineEnv(
   );
 }
 
-export function mergeCodexToml(original: string, config?: string): string {
+function launcherString(value: string): string {
+  if (!/^["']/u.test(value)) syntaxError();
+  const width = value.startsWith('"""') || value.startsWith("'''") ? 3 : 1;
+  const content = value.slice(width, -width);
+  const text = width === 3 ? content.replace(/^\r?\n/u, "") : content;
+  return value.startsWith('"') ? decodeBasicString(text, width === 3) : text;
+}
+
+export function readCodexSetupRegistration(original: string) {
+  let section = "";
+  const values = new Map<string, string>();
+  for (const line of statements(original, "\n")) {
+    const header = table.exec(line);
+    if (header?.[2]) {
+      section = normalizeKey(header[2]);
+      continue;
+    }
+    const entry = assignment(line);
+    if (!entry || (section !== server && section !== envTable)) continue;
+    const key = section === envTable ? "env." + entry.key : entry.key;
+    if (values.has(key)) throw new Error("MCP 配置键重复。");
+    values.set(key, withoutComments(entry.value));
+  }
+  const inline = values.get("env");
+  if (inline?.startsWith("{") && inline.endsWith("}")) {
+    for (const field of statements(inline.slice(1, -1), ",")) {
+      const entry = assignment(field);
+      if (!entry) continue;
+      const key = "env." + entry.key;
+      if (values.has(key)) throw new Error("MCP 环境键重复。");
+      values.set(key, entry.value.trim());
+    }
+  }
+  const config = values.get("env.BZT_CONFIG");
+  const baseUrl = values.get("env.ZENTAO_BASE_URL");
+  const setupTarget = values.get("env.BZT_SETUP_TARGET");
+  const cwd = values.get("cwd");
+  const args = values.get("args");
+  return {
+    config: config === undefined ? undefined : launcherString(config),
+    cwd: cwd === undefined ? undefined : launcherString(cwd),
+    setupTarget:
+      setupTarget === undefined ? undefined : launcherString(setupTarget),
+    registeredBaseUrl:
+      baseUrl === undefined ? undefined : launcherString(baseUrl),
+    args:
+      args?.startsWith("[") && args.endsWith("]")
+        ? statements(args.slice(1, -1), ",")
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .map(launcherString)
+        : undefined,
+    passwordInRegistration: values.has("env.ZENTAO_PASSWORD"),
+    accountInRegistration: values.has("env.ZENTAO_ACCOUNT"),
+  };
+}
+
+export function mergeCodexToml(
+  original: string,
+  launcher: { command: string; args: string[] },
+  assertManagedLauncher: (command?: string, args?: string[]) => void,
+  config?: string,
+  setupTarget?: string,
+) {
+  const managedEnv = {
+    ...(config !== undefined && { BZT_CONFIG: config }),
+    ...(setupTarget !== undefined && { BZT_SETUP_TARGET: setupTarget }),
+  };
+  const managedEnvPaths = Object.keys(managedEnv).map(
+    (key) => envTable + "." + key,
+  );
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
   const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const lines = statements(original.slice(bom.length), "\n");
@@ -250,9 +326,9 @@ export function mergeCodexToml(original: string, config?: string): string {
         name.startsWith(server + ".command.") ||
         name === server + ".args" ||
         name.startsWith(server + ".args.") ||
-        (config !== undefined &&
-          (name === envTable + ".BZT_CONFIG" ||
-            name.startsWith(envTable + ".BZT_CONFIG.")))
+        managedEnvPaths.some(
+          (key) => name === key || name.startsWith(key + "."),
+        )
       )
         throw new Error("MCP 配置键与 TOML 表冲突。");
       sections.push({ name, header: line, body: [] });
@@ -283,7 +359,7 @@ export function mergeCodexToml(original: string, config?: string): string {
           full.startsWith(server + ".")) ||
         full.startsWith(server + ".command.") ||
         full.startsWith(server + ".args.") ||
-        (config !== undefined && full.startsWith(envTable + ".BZT_CONFIG."))
+        managedEnvPaths.some((key) => full.startsWith(key + "."))
       )
         throw new Error("MCP 配置与 TOML 点分键冲突。");
     }
@@ -297,23 +373,48 @@ export function mergeCodexToml(original: string, config?: string): string {
     return section;
   }
   const main = managed[0] ?? addSection(server);
-  setAssignment(main.body, "args", '["mcp"]', newline);
-  setAssignment(main.body, "command", '"bzt"', newline);
-  if (config !== undefined) {
-    const value = JSON.stringify(config);
+  const command = assignment(
+    main.body[findAssignment(main.body, "command")] ?? "",
+  );
+  const args = assignment(main.body[findAssignment(main.body, "args")] ?? "");
+  const argsValue = args && withoutComments(args.value);
+  if (
+    findAssignment(main.body, "url") !== -1 ||
+    (argsValue !== undefined &&
+      !(argsValue.startsWith("[") && argsValue.endsWith("]")))
+  )
+    throw new Error("同名 MCP 条目未指向 better-zentao。");
+  assertManagedLauncher(
+    command && launcherString(withoutComments(command.value)),
+    argsValue === undefined
+      ? undefined
+      : statements(argsValue.slice(1, -1), ",")
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map(launcherString),
+  );
+  setAssignment(main.body, "args", JSON.stringify(launcher.args), newline);
+  setAssignment(
+    main.body,
+    "command",
+    JSON.stringify(launcher.command),
+    newline,
+  );
+  for (const [key, setting] of Object.entries(managedEnv)) {
+    const value = JSON.stringify(setting);
     const inlineIndex = findAssignment(main.body, "env");
     const inline = main.body[inlineIndex];
     if (inline !== undefined) {
       if (environment.length) throw new Error("MCP 环境表重复。");
-      main.body[inlineIndex] = updateInlineEnv(inline, value, newline);
+      main.body[inlineIndex] = updateInlineEnv(inline, key, value, newline);
     } else if (
       main.body.some((line) => assignment(line)?.key.startsWith("env."))
     ) {
-      setAssignment(main.body, "env.BZT_CONFIG", value, newline);
+      setAssignment(main.body, "env." + key, value, newline);
     } else {
       setAssignment(
-        (environment[0] ?? addSection(envTable)).body,
-        "BZT_CONFIG",
+        (sectionsNamed(envTable)[0] ?? addSection(envTable)).body,
+        key,
         value,
         newline,
       );
@@ -324,5 +425,8 @@ export function mergeCodexToml(original: string, config?: string): string {
       header === undefined ? body : [header, ...body],
     )
     .join(newline);
-  return bom + (original === "" ? result.replace(/^\r?\n/u, "") : result);
+  return {
+    after: bom + (original === "" ? result.replace(/^\r?\n/u, "") : result),
+    existed: managed.length > 0,
+  };
 }

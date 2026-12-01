@@ -32,6 +32,7 @@ import { parseStoryRoleTag } from "../domain/story-html-spec.ts";
 import { isCancelledTask } from "../domain/task.ts";
 import type { DirectoryService } from "./directory.ts";
 import type { OperationExecutor } from "./operation.ts";
+import { foldStageRequirements } from "./structured-notes.ts";
 
 type Options = {
   readonly client: ZentaoReadClient;
@@ -42,12 +43,17 @@ type Options = {
   readonly baseUrl: string;
   readonly instanceVersion?: string;
   readonly stageRequirements?: {
-    listByStory(
-      storyId: number,
-    ): readonly { stage: string; required: boolean }[];
+    listByStory(storyId: number): readonly {
+      stage: string;
+      required: boolean;
+      decidedBy?: string | null;
+    }[];
   };
   readonly storyRoles?: {
-    get(storyId: number): { maintainer?: string | null };
+    get(storyId: number): {
+      maintainer?: string | null;
+      receiver?: string | null;
+    };
   };
 };
 
@@ -186,6 +192,30 @@ function existingStages(
   return stages;
 }
 
+function resolveMaintainer(
+  story: StoryDetail,
+  config: TeamConfig,
+  storyRoles: Options["storyRoles"],
+): string | null {
+  const module = config.modules[`${story.product}:${story.module}`];
+  const defaults = config.moduleDefaults[story.product];
+  let stored:
+    { maintainer?: string | null; receiver?: string | null } | undefined;
+  try {
+    stored = storyRoles?.get(story.id);
+  } catch (error) {
+    if (!(error instanceof BztError) || error.code !== "NOT_FOUND") throw error;
+  }
+  return resolveStoryRoles({
+    story,
+    stored,
+    module: {
+      maintainer: module?.designLead ?? defaults?.designLead,
+      devLead: module?.devLead ?? defaults?.devLead,
+    },
+  }).maintainer;
+}
+
 function defaultAssignee(
   story: StoryDetail,
   stage: Stage,
@@ -205,17 +235,7 @@ function defaultAssignee(
   const team = /^team:(.+)\.lead$/u.exec(configured)?.[1];
   if (team) return { account: config.teams[team]?.lead };
   if (configured !== "story.maintainer") return { account: configured };
-  let stored: { maintainer?: string | null } | undefined;
-  try {
-    stored = storyRoles?.get(story.id);
-  } catch (error) {
-    if (!(error instanceof BztError) || error.code !== "NOT_FOUND") throw error;
-  }
-  const { maintainer } = resolveStoryRoles({
-    story,
-    stored,
-    module: { maintainer: designLead },
-  });
+  const maintainer = resolveMaintainer(story, config, storyRoles);
   return {
     account: maintainer ?? undefined,
     fromRoleTag: parseStoryRoleTag(story.spec ?? "")?.maintainer !== undefined,
@@ -240,6 +260,7 @@ export class DecomposeService {
       clock,
       instanceVersion,
       stageRequirements,
+      storyRoles,
     } = this.options;
     if (
       Object.values(input.assignees ?? {}).some((account) =>
@@ -454,23 +475,24 @@ export class DecomposeService {
         story,
         executionKinds,
       );
-      const overrides = new Map(
-        stageRequirements
-          ?.listByStory(id)
-          .map(({ stage, required }) => [stage, required]),
-      );
+      const maintainer = resolveMaintainer(story, config, storyRoles);
       const stageList = category === "design" ? design : feature;
       const defaults: Partial<Record<Stage, { required: boolean }>> =
         config.stageDefaults[category];
-      const stages = stageList.filter(
-        (stage) =>
-          !existing.has(stage) &&
-          (overrides.get(stage) ??
-            (stage === "interface" || stage === "delivery"
-              ? input.include?.[stage]
-              : undefined) ??
-            defaults[stage]?.required),
+      const folded = foldStageRequirements(
+        defaults,
+        stageRequirements?.listByStory(id) ?? [],
+        story.actions,
+        [...(config.roles.PM ?? []), maintainer],
       );
+      const stages = stageList.filter((stage) => {
+        if (existing.has(stage)) return false;
+        const explicitInclude =
+          stage === "interface" || stage === "delivery"
+            ? input.include?.[stage]
+            : undefined;
+        return explicitInclude ?? folded[stage] ?? false;
+      });
       if (!stages.length) {
         warnings.push({
           code: "NO_MISSING_STAGES",

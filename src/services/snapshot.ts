@@ -35,6 +35,7 @@ import {
 } from "../core/store/index.ts";
 import { isDevExecutionInMonth, planOverlapDays } from "../domain/month.ts";
 import { featureProgress, type FeatureProgress } from "../domain/progress.ts";
+import { resolveStoryRoles } from "../domain/roles.ts";
 import { summarizeStages } from "../domain/stage.ts";
 import { foldStageRequirements } from "./structured-notes.ts";
 
@@ -374,7 +375,10 @@ class SnapshotCapture {
   constructor(
     private readonly client: ZentaoReadClient,
     private readonly config: TeamConfig,
-    private readonly store: Pick<LocalStore, "stageRequirements">,
+    private readonly store: Pick<
+      LocalStore,
+      "stageRequirements" | "storyRoles"
+    >,
   ) {}
 
   executions() {
@@ -620,13 +624,40 @@ class SnapshotCapture {
             "stageRequirements:" + story.id,
             async () => this.store.stageRequirements.listByStory(story.id),
           );
+          const candidate = detail ?? story;
+          const storedRoles = await readEvidence(
+            this.gaps,
+            "storyRoles:" + story.id,
+            async () => {
+              try {
+                return this.store.storyRoles.get(story.id);
+              } catch (error) {
+                if (error instanceof BztError && error.code === "NOT_FOUND")
+                  return undefined;
+                throw error;
+              }
+            },
+          );
+          const configuredModule =
+            this.config.modules[`${candidate.product}:${candidate.module}`];
+          const fallbackModule = this.config.moduleDefaults[candidate.product];
+          const { maintainer } = resolveStoryRoles({
+            story: candidate,
+            module: {
+              maintainer:
+                configuredModule?.designLead ?? fallbackModule?.designLead,
+              devLead: configuredModule?.devLead ?? fallbackModule?.devLead,
+            },
+            ...(storedRoles ? { stored: storedRoles } : {}),
+          });
           const progress = featureProgress({
-            ...(detail ?? story),
+            ...candidate,
             ...tasks.stages,
             required: foldStageRequirements(
               this.config.stageDefaults.feature,
               cachedRequirements,
               detail?.actions,
+              [...(this.config.roles.PM ?? []), maintainer],
             ),
             tasksComplete:
               tasks.complete &&

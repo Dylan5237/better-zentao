@@ -71,7 +71,12 @@ function classifyFeature(input: FeatureInput): FeatureProgress {
   if ((!testMissing && !completed("test")) || seriousBug) return "测试中";
   if (isRequired("acceptance") && !completed("acceptance")) return "待验收";
   if (isRequired("delivery") && !completed("delivery")) return "待交付";
-  return featureStages.some(completed) ? "可关闭" : "无法判断";
+  const allRequiredCompleted = featureStages
+    .filter(isRequired)
+    .every(completed);
+  return allRequiredCompleted && featureStages.some(completed)
+    ? "可关闭"
+    : "无法判断";
 }
 
 export function featureProgress(input: FeatureInput) {

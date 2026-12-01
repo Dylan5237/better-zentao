@@ -654,3 +654,94 @@ it("WP-38 巡检保留本地读取的编程异常", async () => {
     store.close();
   }
 });
+
+it("D-03 风险巡检（R11）忽略未授权评论与未授权本地阶段要求缓存，采信有权作者", async () => {
+  const store = openLocalStore({
+    baseUrl,
+    account: "acct_fixture",
+    dbPath: ":memory:",
+    clock,
+  });
+  try {
+    store.stageRequirements.upsert({
+      storyId: 31,
+      stage: "delivery",
+      required: true,
+      waiverReason: "未授权缓存",
+      decidedBy: "stranger",
+      decidedAt: clock(),
+    });
+    const doneTasks = [
+      { ...task, id: 11, name: "【研发】查询", status: "done" },
+      { ...task, id: 12, name: "【测试】查询", type: "test", status: "done" },
+      { ...task, id: 13, name: "【验收】查询", type: "test", status: "done" },
+    ];
+    const storyWithUnauthComment = {
+      ...story,
+      actions: [
+        {
+          id: 1,
+          actor: "stranger",
+          action: "commented",
+          date: "2026-11-24 09:00:00",
+          comment:
+            '[bzt:meta v1 {"stageRequirements":{"delivery":{"required":true}}}]',
+        },
+      ],
+    };
+    const r11Config = teamConfigSchema.parse({
+      ...config,
+      rules: { R11: { enabled: true } },
+    });
+    const unauth = await setup(
+      {
+        "/api.php/v1/products/29/stories": {
+          stories: [storyWithUnauthComment],
+        },
+        "/api.php/v1/stories/31": storyWithUnauthComment,
+        "/api.php/v1/executions/7/tasks": { tasks: doneTasks },
+        "/api.php/v1/products/29/bugs": { bugs: [] },
+      },
+      { config: r11Config, store },
+    ).service.scanWorkflowRisks({
+      scope: { product: "29" },
+      rules: ["R11"],
+    });
+    expect(unauth.data.hits).toEqual([]);
+
+    const storyWithAuthComment = {
+      ...story,
+      actions: [
+        ...storyWithUnauthComment.actions,
+        {
+          id: 2,
+          actor: "acct_lead",
+          action: "commented",
+          date: "2026-11-24 09:05:00",
+          comment:
+            '[bzt:meta v1 {"stageRequirements":{"delivery":{"required":true}}}]',
+        },
+      ],
+    };
+    const auth = await setup(
+      {
+        "/api.php/v1/products/29/stories": { stories: [storyWithAuthComment] },
+        "/api.php/v1/stories/31": storyWithAuthComment,
+        "/api.php/v1/executions/7/tasks": { tasks: doneTasks },
+        "/api.php/v1/products/29/bugs": { bugs: [] },
+      },
+      { config: r11Config, store },
+    ).service.scanWorkflowRisks({
+      scope: { product: "29" },
+      rules: ["R11"],
+    });
+    expect(auth.data.hits).toContainEqual(
+      expect.objectContaining({
+        rule: "R11",
+        object: expect.objectContaining({ id: 31 }),
+      }),
+    );
+  } finally {
+    store.close();
+  }
+});

@@ -482,7 +482,10 @@ it("WP-38 无子命令与 capture 使用相同的采集入口", async () => {
 });
 
 it("WP-38 快照用共享评论覆盖本地阶段要求，反映可关闭进展", async () => {
-  const { store, service } = setup({ fixture: { sharedRequirements: true } });
+  const { store, service } = setup({
+    team: { ...config, roles: { PM: ["acct_owner"] } },
+    fixture: { sharedRequirements: true },
+  });
   store.stageRequirements.upsert({
     storyId: 31,
     stage: "acceptance",
@@ -495,5 +498,25 @@ it("WP-38 快照用共享评论覆盖本地阶段要求，反映可关闭进展"
   const snapId = result.snapshots[0]?.snapId ?? "";
   expect(store.snapshots.getSnapshot(snapId)?.items).toContainEqual(
     expect.objectContaining({ storyId: 31, progressAtSnap: "可关闭" }),
+  );
+});
+
+it("D-03 快照视图忽略未授权评论与未授权本地阶段要求缓存", async () => {
+  const { store, service } = setup({
+    team: { ...config, roles: { PM: ["acct_pm_only"] } },
+    fixture: { sharedRequirements: true },
+  });
+  store.stageRequirements.upsert({
+    storyId: 31,
+    stage: "acceptance",
+    required: false,
+    waiverReason: "未授权缓存",
+    decidedBy: "acct_stranger",
+    decidedAt: clock(),
+  });
+  const result = await service.capture({ month: "本月" });
+  const snapId = result.snapshots[0]?.snapId ?? "";
+  expect(store.snapshots.getSnapshot(snapId)?.items).toContainEqual(
+    expect.objectContaining({ storyId: 31, progressAtSnap: "待验收" }),
   );
 });

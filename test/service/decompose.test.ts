@@ -56,7 +56,12 @@ function setup(
     loseCreateReceipt?: boolean;
     projectProducts?: number[];
     truncatedTasks?: boolean;
-    stageRequirements?: { stage: string; required: boolean }[];
+    stageRequirements?: {
+      stage: string;
+      required: boolean;
+      decidedBy?: string | null;
+    }[];
+    storyActions?: unknown[];
   } = {},
 ) {
   let now = Date.UTC(2026, 11, 9, 1);
@@ -216,6 +221,7 @@ function setup(
         spec: options.spec ?? "",
         executions: linked.has(id) ? [{ id: executionId, name }] : [],
         tasks: [...tasks.values()].filter((task) => task.story === id),
+        ...(options.storyActions ? { actions: options.storyActions } : {}),
       });
     }
     throw new Error(`意外请求 ${path}`);
@@ -540,12 +546,12 @@ it("AC-46 设计模板创建三阶段和可见微标签，支持关闭通知", a
   ).toEqual([]);
 });
 
-it("next_stage 跳过已有未取消阶段，按实际截止日排期并应用本地阶段要求", async () => {
+it("next_stage 跳过已有未取消阶段，按实际截止日排期并应用有权本地阶段要求", async () => {
   const { service } = setup({
     existing: true,
     stageRequirements: [
-      { stage: "delivery", required: true },
-      { stage: "acceptance", required: false },
+      { stage: "delivery", required: true, decidedBy: "owner" },
+      { stage: "acceptance", required: false, decidedBy: "owner" },
     ],
   });
   const { preview } = await service.decomposeStories({
@@ -801,4 +807,71 @@ it("AC-49 禁用多人任务，未验证的 L4 降级到禅道手动创建", asy
     decomposeStoriesInputSchema.safeParse({ ...input, team: ["alice", "qa"] })
       .success,
   ).toBe(false);
+});
+
+it("D-03 拆解阶段要求忽略未授权缓存与未授权评论，采信有权作者评论并保留显式 include 优先级", async () => {
+  // 1) 未授权缓存与未授权评论均被忽略，仍按默认 dev/test/acceptance 拆解，不因未授权记录增删阶段
+  const { service: unauthService } = setup({
+    stageRequirements: [
+      { stage: "dev", required: false, decidedBy: "stranger" },
+      { stage: "delivery", required: true, decidedBy: "stranger" },
+    ],
+    storyActions: [
+      {
+        id: 1,
+        actor: "stranger",
+        action: "commented",
+        date: "2026-12-08 09:00:00",
+        comment:
+          '[bzt:meta v1 {"stageRequirements":{"dev":{"required":false},"delivery":{"required":true}}}]',
+      },
+    ],
+  });
+  const unauthPreview = await unauthService.decomposeStories({
+    storyIds: [11],
+    template: "feature",
+    assignees,
+  });
+  expect(
+    unauthPreview.preview.steps
+      .filter(({ action }) => action === "task.create")
+      .map(({ fields }) => fields.name?.value),
+  ).toEqual(["【研发】需求11", "【测试】需求11", "【验收】需求11"]);
+
+  // 2) 有权作者（模块设计负责人 owner）评论设置 delivery=true, acceptance=false 生效，
+  // 且显式 input.include.interface=true / delivery=false 优先覆盖折叠结果
+  const { service: authService } = setup({
+    storyActions: [
+      {
+        id: 2,
+        actor: "owner",
+        action: "commented",
+        date: "2026-12-08 09:05:00",
+        comment:
+          '[bzt:meta v1 {"stageRequirements":{"delivery":{"required":true},"acceptance":{"required":false}}}]',
+      },
+    ],
+  });
+  const authFolded = await authService.decomposeStories({
+    storyIds: [11],
+    template: "feature",
+    assignees,
+  });
+  expect(
+    authFolded.preview.steps
+      .filter(({ action }) => action === "task.create")
+      .map(({ fields }) => fields.name?.value),
+  ).toEqual(["【研发】需求11", "【测试】需求11", "【交付】需求11"]);
+
+  const explicitPrecedence = await authService.decomposeStories({
+    storyIds: [11],
+    template: "feature",
+    include: { interface: true, delivery: false },
+    assignees: { ...assignees, interface: "alice" },
+  });
+  expect(
+    explicitPrecedence.preview.steps
+      .filter(({ action }) => action === "task.create")
+      .map(({ fields }) => fields.name?.value),
+  ).toEqual(["【研发】需求11", "【接口】需求11", "【测试】需求11"]);
 });

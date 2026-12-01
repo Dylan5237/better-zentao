@@ -23,6 +23,108 @@ function jsonResult(payload: unknown, isError = false): CallToolResult {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function dereferenceSchema(root: unknown, ref: string): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  let current: unknown = root;
+  for (const part of ref.slice(2).split("/")) {
+    const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!isRecord(current) || !Object.hasOwn(current, key)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function expandSchemaNodes(
+  root: unknown,
+  nodes: readonly unknown[],
+): Record<string, unknown>[] {
+  const queue: unknown[] = [...nodes];
+  const seen = new Set<object>();
+  const expanded: Record<string, unknown>[] = [];
+  while (queue.length) {
+    const node = queue.shift();
+    if (!isRecord(node) || seen.has(node)) continue;
+    seen.add(node);
+    expanded.push(node);
+    if (typeof node.$ref === "string") {
+      const target = dereferenceSchema(root, node.$ref);
+      if (target !== undefined) queue.push(target);
+    }
+    for (const combinator of ["oneOf", "anyOf", "allOf"] as const) {
+      const branches = node[combinator];
+      if (Array.isArray(branches)) {
+        for (const branch of branches) {
+          const item: unknown = branch;
+          queue.push(item);
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
+export function sanitizeIssuePath(
+  rootSchema: unknown,
+  path: readonly PropertyKey[],
+): string {
+  let current: unknown[] = [rootSchema];
+  const sanitized: string[] = [];
+  for (const segment of path) {
+    const nodes = expandSchemaNodes(rootSchema, current);
+    if (typeof segment === "number") {
+      sanitized.push(String(segment));
+      const next: unknown[] = [];
+      for (const node of nodes) {
+        const items = node.items;
+        if (Array.isArray(items)) {
+          if (segment >= 0 && segment < items.length) next.push(items[segment]);
+        } else if (isRecord(items)) {
+          next.push(items);
+        }
+        const prefixItems = node.prefixItems;
+        if (
+          Array.isArray(prefixItems) &&
+          segment >= 0 &&
+          segment < prefixItems.length
+        )
+          next.push(prefixItems[segment]);
+      }
+      current = next;
+      continue;
+    }
+    if (typeof segment === "string") {
+      const staticMatches: unknown[] = [];
+      for (const node of nodes) {
+        const properties = node.properties;
+        if (isRecord(properties) && Object.hasOwn(properties, segment))
+          staticMatches.push(properties[segment]);
+      }
+      if (staticMatches.length) {
+        sanitized.push(segment);
+        current = staticMatches;
+        continue;
+      }
+      sanitized.push("*");
+      const dynamicNext: unknown[] = [];
+      for (const node of nodes) {
+        if (isRecord(node.additionalProperties))
+          dynamicNext.push(node.additionalProperties);
+        if (isRecord(node.patternProperties))
+          dynamicNext.push(...Object.values(node.patternProperties));
+      }
+      current = dynamicNext;
+      continue;
+    }
+    sanitized.push("*");
+    current = [];
+  }
+  return sanitized.join(".");
+}
+
 function register<Input extends z.ZodType>(
   contract: { input: Input; output: z.ZodType; description: string },
   run: (services: Workbench, input: z.output<Input>, raw: unknown) => unknown,
@@ -41,16 +143,44 @@ function register<Input extends z.ZodType>(
     inputSchema,
     async call(workbench: ReturnType<typeof createWorkbench>, raw: unknown) {
       const input = contract.input.safeParse(raw);
-      if (!input.success)
+      if (!input.success) {
+        let hasUnrecognized = false;
+        const fields = [
+          ...new Set(
+            input.error.issues.flatMap((issue) => {
+              if (issue.code === "unrecognized_keys") {
+                hasUnrecognized = true;
+                return [];
+              }
+              const safePath = sanitizeIssuePath(inputSchema, issue.path);
+              return safePath ? [safePath] : [];
+            }),
+          ),
+        ].slice(0, 8);
+        const hintParts: string[] = [];
+        if (fields.length) hintParts.push(`请检查字段：${fields.join("、")}`);
+        if (hasUnrecognized)
+          hintParts.push("存在未定义字段，请核对工具输入 Schema");
         return jsonResult(
           {
             ok: false,
             code: "INVALID_INPUT",
-            message: "工具参数不合法，请检查输入字段。",
+            message: hintParts.length
+              ? `工具参数不合法（${hintParts.join("；")}）。`
+              : "工具参数不合法，请检查输入字段。",
+            ...(fields.length || hasUnrecognized
+              ? {
+                  details: {
+                    ...(fields.length ? { fields } : {}),
+                    ...(hasUnrecognized ? { unrecognizedKeys: true } : {}),
+                  },
+                }
+              : {}),
             retryable: false,
           },
           true,
         );
+      }
       return jsonResult(
         contract.output.parse(
           await run(await workbench.get(), input.data, raw),

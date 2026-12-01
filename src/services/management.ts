@@ -691,9 +691,32 @@ async function storyEvidence(
     "stageRequirements:" + row.id,
     () => store?.stageRequirements?.listByStory(row.id) ?? [],
   );
+  const stored = store?.storyRoles
+    ? await state.read(`storyRoles:${row.id}`, () => {
+        try {
+          return store.storyRoles?.get(row.id);
+        } catch (error) {
+          if (error instanceof BztError && error.code === "NOT_FOUND")
+            return undefined;
+          throw error;
+        }
+      })
+    : undefined;
+  const rowModule = config.modules[row.product + ":" + row.module];
+  const rowFallback = config.moduleDefaults[row.product];
+  const initialRoles = resolveStoryRoles({
+    story: row,
+    module: {
+      maintainer: rowModule?.designLead ?? rowFallback?.designLead,
+      devLead: rowModule?.devLead ?? rowFallback?.devLead,
+    },
+    ...(stored ? { stored } : {}),
+  });
   const initialRequirements = foldStageRequirements(
     config.stageDefaults.feature,
     cached,
+    undefined,
+    [...(config.roles.PM ?? []), initialRoles.maintainer],
   );
   const knownStages = summarizeStages(stageInputs(known, config)).stages;
   const needsWaiver = featureStages.some(
@@ -757,33 +780,8 @@ async function storyEvidence(
   );
   if (incompleteTree || inspect.some((id) => !taskMap.has(id)))
     state.gap(`story:${row.id}:tasks`, "需求关联任务或父子关系读取不完整。");
-  const actions = [...(detail?.actions ?? [])].sort(
-    (a, b) => (a.date ?? 0) - (b.date ?? 0) || a.id - b.id,
-  );
-  const required = foldStageRequirements(
-    config.stageDefaults.feature,
-    cached,
-    actions,
-  );
-  const stageTasks = stageInputs(rows, config);
-  const stages = summarizeStages(stageTasks);
-  const summary = {
-    ...stages,
-    tasksComplete: tasksComplete && !incompleteTree,
-  };
   const module = config.modules[candidate.product + ":" + candidate.module];
   const fallback = config.moduleDefaults[candidate.product];
-  const stored = store?.storyRoles
-    ? await state.read(`storyRoles:${row.id}`, () => {
-        try {
-          return store.storyRoles?.get(row.id);
-        } catch (error) {
-          if (error instanceof BztError && error.code === "NOT_FOUND")
-            return undefined;
-          throw error;
-        }
-      })
-    : undefined;
   const roles = resolveStoryRoles({
     story: candidate,
     module: {
@@ -792,6 +790,21 @@ async function storyEvidence(
     },
     ...(stored ? { stored } : {}),
   });
+  const actions = [...(detail?.actions ?? [])].sort(
+    (a, b) => (a.date ?? 0) - (b.date ?? 0) || a.id - b.id,
+  );
+  const required = foldStageRequirements(
+    config.stageDefaults.feature,
+    cached,
+    actions,
+    [...(config.roles.PM ?? []), roles.maintainer],
+  );
+  const stageTasks = stageInputs(rows, config);
+  const stages = summarizeStages(stageTasks);
+  const summary = {
+    ...stages,
+    tasksComplete: tasksComplete && !incompleteTree,
+  };
   // docs/04 §4.4。测试任务完成后，严重 Bug 仍可阻止需求退出测试阶段。
   const bugs =
     options.bugs ??

@@ -541,6 +541,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           client: session.client,
           viewer: session.viewer,
           config: team.config,
+          reloadConfig: async () =>
+            (await loadInstanceTeamConfig(session.instanceId)).config,
           stateDir: config.dataDir,
           clock,
           baseUrl: session.baseUrl,

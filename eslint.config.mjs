@@ -453,6 +453,15 @@ export default [
   {
     files: [cli],
     rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          ...restrictedImportsSyntax[0],
+          selector:
+            "ImportExpression:not([source.type='Literal'][source.value='./run-cli.ts'])",
+        },
+        restrictedImportsSyntax[1],
+      ],
       "no-restricted-globals": restrictedGlobals(networkGlobals, {
         allowDate: true,
       }),
@@ -492,6 +501,88 @@ export default [
               regex: "^(?!node:http$)(?:" + networkModules.regex + ")",
             },
             restrictedModules[1],
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/services/credential-file-access.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            { name: "node:child_process", allowImportNames: ["execFile"] },
+          ],
+          patterns: [
+            networkModules,
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/adapters/setup/command.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            {
+              name: "node:child_process",
+              allowImportNames: ["execFile", "spawn"],
+            },
+          ],
+          patterns: [
+            networkModules,
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/adapters/setup/credential-init.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            { name: "node:http", allowImportNames: ["createServer"] },
+            { name: "node:child_process", allowImportNames: ["execFile"] },
+          ],
+          patterns: [
+            {
+              ...networkModules,
+              regex: "^(?!node:http$)(?:" + networkModules.regex + ")",
+            },
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
           ],
         },
       ],

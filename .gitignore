@@ -1,6 +1,10 @@
 # Dependencies & build output
 node_modules/
+.pnpm-store/
+.pnpm-cache/
+.pnpm-state/
 dist/
+/build/agent/
 coverage/
 
 # Secrets & local overrides (NEVER commit)
