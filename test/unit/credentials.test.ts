@@ -123,6 +123,20 @@ it("CI-REG 主目录本身是联接时仍可读取凭据并安装", async () => 
   }
 }, 60_000);
 
+it.skipIf(process.platform !== "win32")(
+  "CI-REG Windows 安全检查未完成时报告可重试结果而非权限不足",
+  async () => {
+    // A missing PowerShell cannot say anything about the file, so it must not be called unsafe.
+    const file = await write("protected.env", "ZENTAO_ACCOUNT=tester");
+    await expect(
+      readEnvFile(file, join(homeDir, "no-windows")),
+    ).rejects.toMatchObject({
+      code: "SECURITY_CHECK_UNAVAILABLE",
+      retryable: true,
+    });
+  },
+);
+
 it.skipIf(process.platform !== "win32").each(["W", "DE"])(
   "FX1-F5 rejects a protected Windows credential file granting Everyone (%s)",
   async (rights) => {

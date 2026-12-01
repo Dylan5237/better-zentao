@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { loadFileConfig, type ConfigEnv } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { SecurityCheckError } from "./credential-file-access.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -46,6 +47,7 @@ type ErrorCode =
   | "INSTALL_FAILED"
   | "INSTALL_INTERRUPTED"
   | "TARGET_PATH_LINKED"
+  | "SECURITY_CHECK_UNAVAILABLE"
   | "CREDENTIAL_INIT_FAILED"
   | "VERIFICATION_FAILED";
 
@@ -166,6 +168,13 @@ function instanceMismatch(): SetupError {
     "CREDENTIAL_INSTANCE_MISMATCH",
     "本机凭据的禅道实例与目标实例不匹配，请指定正确的凭据文件。",
   );
+}
+
+/** An unfinished Windows check says nothing about the file: stop and ask to run again. */
+function unfinishedCheck(error: unknown) {
+  return error instanceof SecurityCheckError
+    ? new SetupError("SECURITY_CHECK_UNAVAILABLE", error.message)
+    : undefined;
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -315,8 +324,10 @@ async function prepareCredentials(
     let candidate;
     try {
       candidate = await credentialAt(resolve(options.credentials), target, env);
-    } catch {
-      throw invalidInput("无法读取显式指定的本机凭据。");
+    } catch (error) {
+      throw (
+        unfinishedCheck(error) ?? invalidInput("无法读取显式指定的本机凭据。")
+      );
     }
     if (candidate.baseUrl && !candidate.matchesTarget) throw instanceMismatch();
     if (!candidate.hasAll) throw invalidInput("显式指定的本机凭据不完整。");
@@ -397,9 +408,12 @@ async function requireProtectedReference(path: string, env: ConfigEnv) {
   } catch (error) {
     if (error instanceof BztError && error.code === "PERMISSION_DENIED")
       return false;
-    throw new SetupError(
-      "INSTALL_FAILED",
-      "旧注册引用的本机凭据不可用，请设置安全权限或指定正确的凭据。",
+    throw (
+      unfinishedCheck(error) ??
+      new SetupError(
+        "INSTALL_FAILED",
+        "旧注册引用的本机凭据不可用，请设置安全权限或指定正确的凭据。",
+      )
     );
   }
 }
@@ -456,7 +470,7 @@ export async function setupAgent(
       agent === "claude" &&
       !project &&
       options.cwd &&
-      (await hasClaudeProjectRegistration(homeDir, options.cwd, inputEnv))
+      (await hasClaudeProjectRegistration(homeDir, options.cwd))
     ) {
       warnings = [
         {
@@ -604,10 +618,13 @@ export async function setupAgent(
         candidate = await credentialAt(path, credentials.target, env);
         if (!candidate.hasAll || !candidate.matchesTarget)
           throw new Error("凭据不可复用。");
-      } catch {
-        throw new SetupError(
-          "CREDENTIAL_INIT_FAILED",
-          "本机凭据初始化未完成，请检查浏览器提示并重新运行 setup。",
+      } catch (error) {
+        throw (
+          unfinishedCheck(error) ??
+          new SetupError(
+            "CREDENTIAL_INIT_FAILED",
+            "本机凭据初始化未完成，请检查浏览器提示并重新运行 setup。",
+          )
         );
       }
       installation = await checkedInstall({
@@ -656,10 +673,13 @@ export async function setupAgent(
         const values = await (deps.load ?? loadCredentialEnv)(candidate, env);
         if (!(await deps.doctor({ ...verifyEnv, ...values }, homeDir, true)))
           throw new Error();
-      } catch {
-        throw new SetupError(
-          "VERIFICATION_FAILED",
-          "禅道只读连接自检未通过，请检查凭据和团队配置。",
+      } catch (error) {
+        throw (
+          unfinishedCheck(error) ??
+          new SetupError(
+            "VERIFICATION_FAILED",
+            "禅道只读连接自检未通过，请检查凭据和团队配置。",
+          )
         );
       }
       live = "passed";
@@ -683,10 +703,11 @@ export async function setupAgent(
     const failure =
       error instanceof SetupError || error instanceof SkillAssetError
         ? error
-        : new SetupError(
+        : (unfinishedCheck(error) ??
+          new SetupError(
             "INSTALL_FAILED",
             "Agent 接入未完成，请检查配置和本机文件权限。",
-          );
+          ));
     return {
       ok: false,
       exitCode: failure instanceof SetupError ? failure.exitCode : 1,

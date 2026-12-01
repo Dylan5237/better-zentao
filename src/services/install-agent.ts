@@ -383,14 +383,12 @@ type InterruptedInstall = {
 
 async function inspectTargets(
   targets: InstallTargets,
-  env: ConfigEnv,
   ownerProcess?: InstallProcess,
   archiveConflicts = false,
 ): Promise<InterruptedInstall | undefined> {
   const { skill, config, guide, lock } = targets;
   const allowed = [skill, config, ...(guide ? [guide] : [])];
-  const windowsRoot = env.SystemRoot ?? env.SYSTEMROOT;
-  await checkInstallTargetPaths([...allowed, lock], windowsRoot);
+  await checkInstallTargetPaths([...allowed, lock]);
   if (!(await statIfPresent(lock, false))) return;
   try {
     const owners = (await readdir(lock)).filter((name) =>
@@ -409,10 +407,12 @@ async function inspectTargets(
     const journalPath = join(lock, "transaction.json");
     const ready = join(lock, "ready");
     const complete = join(lock, "complete");
-    await checkInstallTargetPaths(
-      [journalPath, ready, complete, join(lock, owner)],
-      windowsRoot,
-    );
+    await checkInstallTargetPaths([
+      journalPath,
+      ready,
+      complete,
+      join(lock, owner),
+    ]);
     const journal = journalSchema.parse(
       JSON.parse(await readFile(journalPath, "utf8")),
     );
@@ -424,7 +424,6 @@ async function inspectTargets(
       throw new InstallInterruptedError();
     await checkInstallTargetPaths(
       staged.flatMap(({ pending, previous }) => [pending, previous]),
-      windowsRoot,
     );
     const interrupted: InterruptedInstall = { owner, staged, skill };
     if (
@@ -477,7 +476,6 @@ export async function readInstalledSetupRegistration(
   const targets = installTargets(home, agent, project);
   const interrupted = await inspectTargets(
     targets,
-    env,
     ownerProcess,
     archiveConflicts,
   );
@@ -491,14 +489,10 @@ export async function readInstalledSetupRegistration(
   );
 }
 
-export async function hasClaudeProjectRegistration(
-  home: string,
-  cwd: string,
-  env: ConfigEnv,
-) {
+export async function hasClaudeProjectRegistration(home: string, cwd: string) {
   const { config } = installTargets(home, "claude", cwd);
   try {
-    await checkInstallTargetPaths([config], env.SystemRoot ?? env.SYSTEMROOT);
+    await checkInstallTargetPaths([config]);
     return (
       parseSetupRegistration(
         await readExisting(config),
@@ -953,12 +947,7 @@ export async function installAgent(
       guide: guideFile,
       lock,
     } = targets;
-    const interrupted = await inspectTargets(
-      targets,
-      env,
-      ownerProcess,
-      !dryRun,
-    );
+    const interrupted = await inspectTargets(targets, ownerProcess, !dryRun);
     const source = await resolveSkillSource(undefined, inputSkillDir);
     if (source === undefined) throw new Error("安装包缺少 Skill。");
     const priorSkillPath = originalPath(skillDir, interrupted);

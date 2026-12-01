@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { discoverCredentialCandidates } from "../../src/services/credentials.ts";
 import { installAgent } from "../../src/services/install-agent.ts";
 import { setupAgent } from "../../src/services/setup.ts";
 import { rendererSha256 } from "../../src/services/skill-assets.ts";
@@ -127,6 +128,39 @@ it("SETUP-02 stops before installation on an instance mismatch", async () => {
   expect(deps.install).not.toHaveBeenCalled();
   expect(deps.initialize).not.toHaveBeenCalled();
 });
+
+it.skipIf(process.platform !== "win32")(
+  "CI-REG 凭据安全检查未完成时停止接入并提示重试",
+  async () => {
+    const path = join(homeDir, ".better-zentao", "credentials.env");
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(
+      path,
+      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=alice\nZENTAO_PASSWORD=${secret}\n`,
+    );
+    protectFixture(path);
+    const deps = {
+      ...dependencies(),
+      discover: vi.fn(discoverCredentialCandidates),
+    };
+    const result = await setupAgent(
+      {
+        ...options(),
+        env: {
+          ZENTAO_BASE_URL: baseUrl,
+          SystemRoot: join(homeDir, "no-windows"),
+        },
+      },
+      deps,
+    );
+    if (result.ok) throw new Error("接入不应完成");
+    expect(result.code).toBe("SECURITY_CHECK_UNAVAILABLE");
+    expect(result.message).toContain("重新运行");
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(deps.initialize).not.toHaveBeenCalled();
+    expect(deps.install).not.toHaveBeenCalled();
+  },
+);
 
 it("SETUP-03 uses the exact repository renderer digest", async () => {
   const bytes = await readFile(join(skillDir, "scripts", "am.mjs"));

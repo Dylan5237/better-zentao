@@ -25,7 +25,10 @@ import {
   type ConfigEnv,
 } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
-import { readPrivateCredentialFile } from "./credential-file-access.ts";
+import {
+  readPrivateCredentialFile,
+  SecurityCheckError,
+} from "./credential-file-access.ts";
 import type { WorkbenchRuntime } from "./workbench.ts";
 
 const credentialKeys = [
@@ -73,7 +76,8 @@ export async function readEnvFile(
       await readPrivateCredentialFile(path, windowsRoot),
     );
   } catch (error) {
-    if (error instanceof BztError) throw error;
+    if (error instanceof BztError || error instanceof SecurityCheckError)
+      throw error;
     if (
       error instanceof Error &&
       "code" in error &&
@@ -161,6 +165,7 @@ export async function discoverCredentialCandidates(options: {
           ),
         };
       } catch (error) {
+        if (error instanceof SecurityCheckError) throw error;
         if (file.kind !== "mcp-env-file") return undefined;
         return {
           ...file,

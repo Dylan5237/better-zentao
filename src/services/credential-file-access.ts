@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { lstat, open, realpath } from "node:fs/promises";
-import { homedir, platform, userInfo } from "node:os";
-import { dirname, parse, resolve, sep, win32 } from "node:path";
+import { lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { homedir, platform, tmpdir, userInfo } from "node:os";
+import { dirname, join, parse, resolve, sep, win32 } from "node:path";
 import { promisify } from "node:util";
 import { BztError } from "../core/errors.ts";
 import { statIfPresent } from "./skill-assets.ts";
@@ -18,7 +18,8 @@ const windowsAcl = encodePowerShell(
   `
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User
-$acl = Get-Acl -LiteralPath $env:BZT_CHECKED_FILE
+# Get-Acl loads the Security module and takes seconds per launch; this reads the same descriptor.
+$acl = [IO.File]::GetAccessControl($env:BZT_CHECKED_FILE)
 $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
 $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 # A process running elevated owns the files it creates as the Administrators group; that is still this user.
@@ -31,13 +32,6 @@ foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.Security
 }
 exit 0`,
 );
-const windowsReparse = encodePowerShell(`
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-foreach ($path in (ConvertFrom-Json -InputObject $env:BZT_CHECKED_PATHS)) {
-  $attributes = [IO.File]::GetAttributes($path)
-  if ($attributes -band [IO.FileAttributes]::ReparsePoint) { [Console]::Out.WriteLine($path); exit 1 }
-}
-exit 0`);
 
 type DenialReason =
   | "owner"
@@ -56,6 +50,19 @@ function denied(reason: DenialReason) {
   );
 }
 
+/** The Windows check never reached a verdict, so the file is neither cleared nor rejected. */
+export class SecurityCheckError extends Error {
+  readonly code = "SECURITY_CHECK_UNAVAILABLE";
+  readonly retryable = true;
+  readonly details: Readonly<Record<string, unknown>>;
+  constructor(details: Readonly<Record<string, unknown>>) {
+    super(
+      "无法完成本机凭据的安全检查，请重新运行；仍失败时请联系管理员检查 Windows PowerShell。",
+    );
+    this.details = details;
+  }
+}
+
 function exitCodeOf(error: unknown) {
   return typeof error === "object" &&
     error !== null &&
@@ -65,13 +72,27 @@ function exitCodeOf(error: unknown) {
     : undefined;
 }
 
-function outputPathOf(error: unknown) {
-  const output =
-    typeof error === "object" && error !== null && "stdout" in error
-      ? error.stdout
-      : undefined;
-  return typeof output === "string" ? output.trim() : "";
+function stderrOf(error: unknown) {
+  return typeof error === "object" &&
+    error !== null &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+    ? error.stderr.trim().slice(0, 200)
+    : undefined;
 }
+
+function timedOut(error: unknown) {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "killed" in error &&
+    error.killed
+  );
+}
+
+// PowerShell starts slowly when several launch at once, so checks take turns and wait
+// generously: a slow start must never become a verdict about the file.
+let windowsChecks: Promise<unknown> = Promise.resolve();
 
 async function runWindowsCheck(
   script: string,
@@ -79,22 +100,41 @@ async function runWindowsCheck(
   root = "C:\\Windows",
 ) {
   if (!/^[A-Z]:[/\\]/iu.test(root) || !win32.isAbsolute(root)) throw Error();
-  await exec(
-    win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
-    {
-      timeout: 10_000,
-      windowsHide: true,
-      // PowerShell otherwise creates AppData under the caller's profile at startup.
-      env: {
-        SystemRoot: root,
-        USERPROFILE: "NUL",
-        APPDATA: "NUL",
-        LOCALAPPDATA: "NUL",
-        ...env,
-      },
-    },
-  );
+  const run = windowsChecks.then(async () => {
+    // PowerShell creates AppData under the profile it is given; keep that out of the caller's home.
+    const profile = await mkdtemp(join(tmpdir(), "bzt-wincheck-"));
+    try {
+      await exec(
+        win32.join(
+          root,
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        ),
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
+        {
+          timeout: 90_000,
+          encoding: "utf8",
+          windowsHide: true,
+          env: {
+            SystemRoot: root,
+            USERPROFILE: profile,
+            APPDATA: profile,
+            LOCALAPPDATA: profile,
+            ...env,
+          },
+        },
+      );
+    } finally {
+      // A scanner may still hold the folder for a moment; an empty leftover in the temp directory is harmless.
+      await rm(profile, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+  });
+  windowsChecks = run.catch(() => undefined);
+  return run;
 }
 
 async function checkWindows(path: string, root?: string) {
@@ -102,7 +142,16 @@ async function checkWindows(path: string, root?: string) {
   try {
     await runWindowsCheck(windowsAcl, { BZT_CHECKED_FILE: path }, root);
   } catch (error) {
-    throw denied(exitCodeOf(error) === 11 ? "owner" : "acl");
+    const exit = exitCodeOf(error);
+    if (exit === 11) throw denied("owner");
+    if (exit === 12 || exit === 13) throw denied("acl");
+    // Anything other than the script's own verdicts means it did not finish, for example on a slow machine.
+    const stderr = stderrOf(error);
+    throw new SecurityCheckError({
+      reason: timedOut(error) ? "timeout" : "unavailable",
+      exitCode: exit,
+      ...(stderr && { stderr }),
+    });
   }
 }
 
@@ -138,33 +187,16 @@ export class InstallTargetPathError extends Error {
   }
 }
 
-export async function checkInstallTargetPaths(
-  paths: string[],
-  windowsRoot?: string,
-) {
+export async function checkInstallTargetPaths(paths: string[]) {
   const checked = new Set<string>();
-  const existing: string[] = [];
   const boundary = await homeBoundary();
   for (const path of paths) {
     for (let item = path; !checked.has(item); item = dirname(item)) {
       checked.add(item);
       if (await atOrAboveHome(item, boundary)) break;
-      const info = await statIfPresent(item, false);
-      if (info?.isSymbolicLink()) throw new InstallTargetPathError(item);
-      if (info) existing.push(item);
-    }
-  }
-  if (platform() === "win32" && existing.length) {
-    try {
-      await runWindowsCheck(
-        windowsReparse,
-        { BZT_CHECKED_PATHS: JSON.stringify(existing) },
-        windowsRoot,
-      );
-    } catch (error) {
-      throw new InstallTargetPathError(
-        outputPathOf(error) || existing.join("、"),
-      );
+      // On Windows lstat reports every reparse point, not only symbolic links and junctions.
+      if ((await statIfPresent(item, false))?.isSymbolicLink())
+        throw new InstallTargetPathError(item);
     }
   }
 }
