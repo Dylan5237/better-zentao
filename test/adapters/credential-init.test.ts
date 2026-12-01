@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import {
   request,
@@ -5,12 +6,14 @@ import {
   type RequestOptions,
 } from "node:http";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCredentialInit } from "../../src/adapters/setup/credential-init.ts";
 import { readEnvFile } from "../../src/services/credentials.ts";
 
 const baseUrl = "https://zentao.test/team/";
+vi.mock("node:crypto", { spy: true });
 const credentials = { account: "tester", password: "fake-private-value #  " };
 let homeDir: string;
 
@@ -87,6 +90,28 @@ async function start(
   }
   return { url, page: () => send("/"), post, token, done, validate };
 }
+
+it("SETUP-04 首选端口被占用时在浏览器可用的高端口打开一次", async () => {
+  const occupied = createServer();
+  await new Promise<void>((resolve) =>
+    occupied.listen(0, "127.0.0.1", resolve),
+  );
+  try {
+    const address = occupied.address();
+    if (!address || typeof address === "string") throw new Error("缺少端口");
+    vi.mocked(randomInt).mockImplementationOnce(() => address.port);
+    const session = await start();
+    expect(randomInt).toHaveBeenCalledWith(49152, 65536);
+    expect(Number(new URL(session.url).port)).toBeGreaterThanOrEqual(49152);
+    const response = await fetch(session.url);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("禅道登录名");
+    for (let i = 0; i < 5; i++) await session.post({});
+    expect(await session.done).toEqual({ status: "attempt-limit" });
+  } finally {
+    await new Promise<void>((resolve) => occupied.close(() => resolve()));
+  }
+});
 
 it("SETUP-04 浏览器启动失败返回脱敏 BztError", async () => {
   await expect(

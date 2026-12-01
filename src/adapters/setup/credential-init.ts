@@ -1,4 +1,10 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomInt,
+  timingSafeEqual,
+} from "node:crypto";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { z } from "zod";
 import { SecurityCheckError } from "../../services/credential-file-access.ts";
@@ -156,6 +162,26 @@ async function readForm(chunks: AsyncIterable<unknown>) {
   return credentialForm.safeParse(input).data;
 }
 
+async function listenForBrowser(server: ReturnType<typeof createServer>) {
+  // Custom OS ephemeral ranges may include browser-blocked ports such as 4045.
+  // Select from IANA's private range and let listen acquire the port atomically.
+  for (let attempt = 0; attempt < 16; attempt++) {
+    try {
+      server.listen(randomInt(49152, 65536), loopback);
+      await once(server, "listening");
+      return;
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "EADDRINUSE" || error.code === "EACCES")
+      ))
+        break;
+    }
+  }
+  throw credentialInitError("无法启动本机凭据初始化页面。");
+}
+
 export async function runCredentialInit(
   options: CredentialInitOptions,
 ): Promise<CredentialInitResult> {
@@ -299,17 +325,7 @@ export async function runCredentialInit(
     }
   });
 
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, loopback, () => {
-        server.removeListener("error", reject);
-        resolve();
-      });
-    });
-  } catch {
-    throw credentialInitError("无法启动本机凭据初始化页面。");
-  }
+  await listenForBrowser(server);
   const address = server.address();
   if (!address || typeof address === "string") {
     await stop(true);
