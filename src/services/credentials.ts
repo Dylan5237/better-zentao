@@ -3,9 +3,11 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   rename,
+  rmdir,
   rm,
   stat,
 } from "node:fs/promises";
@@ -26,9 +28,14 @@ import {
 } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
 import {
+  checkInstallTargetPaths,
+  InstallTargetPathError,
+  isCredentialPermissionMismatch,
   readPrivateCredentialFile,
   SecurityCheckError,
+  writePrivateWindowsCredentialFile,
 } from "./credential-file-access.ts";
+import { statIfPresent } from "./skill-assets.ts";
 import type { WorkbenchRuntime } from "./workbench.ts";
 
 const credentialKeys = [
@@ -166,13 +173,19 @@ export async function discoverCredentialCandidates(options: {
         };
       } catch (error) {
         if (error instanceof SecurityCheckError) throw error;
+        const accessDenied = isCredentialPermissionMismatch(error);
+        if (
+          error instanceof BztError &&
+          error.code === "PERMISSION_DENIED" &&
+          !accessDenied
+        )
+          throw error;
         if (file.kind !== "mcp-env-file") return undefined;
         return {
           ...file,
           hasAll: false,
           matchesTarget: false,
-          ...(error instanceof BztError &&
-            error.code === "PERMISSION_DENIED" && { accessDenied: true }),
+          ...(accessDenied && { accessDenied: true }),
         };
       }
     }),
@@ -231,7 +244,8 @@ export async function writeCredentials(
   input: CredentialInput & { homeDir: string },
   options: {
     platform?: NodeJS.Platform;
-    restrictToCurrentUser?: (path: string) => Promise<boolean>;
+    windowsSystemRoot?: string;
+    writeWindowsFile?: typeof writePrivateWindowsCredentialFile;
     signal?: AbortSignal;
   } = {},
 ): Promise<CredentialWriteResult> {
@@ -248,32 +262,47 @@ export async function writeCredentials(
   const windows = (options.platform ?? platform()) === "win32";
   const dir = resolve(input.homeDir);
   const path = join(dir, credentialsName);
-  const pending = join(dir, ".credentials-" + randomUUID() + ".tmp");
+  let pending = join(dir, ".credentials-" + randomUUID() + ".tmp");
+  let staging: string | undefined;
   let ownsPending = false;
   try {
     options.signal?.throwIfAborted();
+    await checkInstallTargetPaths([path], options.windowsSystemRoot);
+    if ((await statIfPresent(path, false))?.isFile() === false)
+      throw new BztError("INVALID_INPUT", "本机凭据路径必须指向普通文件。");
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const info = await lstat(dir);
     if (!info.isDirectory() || (!windows && info.uid !== userInfo().uid)) {
       throw new BztError("INVALID_INPUT", "本机凭据目录必须由当前用户控制。");
     }
-    if (!windows) await chmod(dir, 0o700);
-    const file = await open(pending, "wx", 0o600);
-    ownsPending = true;
-    try {
-      if (windows) {
-        const restricted = await options
-          .restrictToCurrentUser?.(pending)
-          .catch(() => false);
-        if (!restricted) return { path, saved: false, acl: "failed" };
-      } else {
+    if (windows) {
+      // Own the staging directory even if PowerShell stops before reporting whether it created the file.
+      staging = await mkdtemp(join(dir, ".credentials-"));
+      pending = join(staging, "pending");
+      ownsPending = true;
+      const write =
+        options.writeWindowsFile ?? writePrivateWindowsCredentialFile;
+      if (
+        !(await write(
+          pending,
+          content,
+          options.windowsSystemRoot,
+          options.signal,
+        ))
+      )
+        return { path, saved: false, acl: "failed" };
+    } else {
+      await chmod(dir, 0o700);
+      const file = await open(pending, "wx", 0o600);
+      ownsPending = true;
+      try {
         await file.chmod(0o600);
+        options.signal?.throwIfAborted();
+        await file.writeFile(content, "utf8");
+        await file.sync();
+      } finally {
+        await file.close();
       }
-      options.signal?.throwIfAborted();
-      await file.writeFile(content, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
     }
     options.signal?.throwIfAborted();
     await rename(pending, path);
@@ -284,10 +313,16 @@ export async function writeCredentials(
       acl: windows ? "restricted" : "not-applicable",
     };
   } catch (error) {
-    if (error instanceof BztError) throw error;
+    if (
+      error instanceof BztError ||
+      error instanceof SecurityCheckError ||
+      error instanceof InstallTargetPathError
+    )
+      throw error;
     throw new BztError("INVALID_INPUT", "无法安全保存本机禅道凭据。");
   } finally {
     if (ownsPending) await rm(pending, { force: true }).catch(() => undefined);
+    if (staging) await rmdir(staging).catch(() => undefined);
   }
 }
 

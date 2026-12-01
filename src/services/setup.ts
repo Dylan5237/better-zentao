@@ -3,7 +3,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { loadFileConfig, type ConfigEnv } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
-import { SecurityCheckError } from "./credential-file-access.ts";
+import {
+  isCredentialPermissionMismatch,
+  SecurityCheckError,
+} from "./credential-file-access.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -342,6 +345,10 @@ async function prepareCredentials(
     registeredPaths: refs.map(({ path }) => path),
     env,
     targetBaseUrl: target,
+  }).catch((error: unknown) => {
+    if (error instanceof BztError && error.code === "PERMISSION_DENIED")
+      throw unusableCredentialPath();
+    throw error;
   });
   const inaccessible = refs.find(({ path }) =>
     candidates.some(
@@ -406,16 +413,16 @@ async function requireProtectedReference(path: string, env: ConfigEnv) {
     await readEnvFile(path, env.SystemRoot ?? env.SYSTEMROOT);
     return true;
   } catch (error) {
-    if (error instanceof BztError && error.code === "PERMISSION_DENIED")
-      return false;
-    throw (
-      unfinishedCheck(error) ??
-      new SetupError(
-        "INSTALL_FAILED",
-        "旧注册引用的本机凭据不可用，请设置安全权限或指定正确的凭据。",
-      )
-    );
+    if (isCredentialPermissionMismatch(error)) return false;
+    throw unfinishedCheck(error) ?? unusableCredentialPath();
   }
+}
+
+function unusableCredentialPath() {
+  return new SetupError(
+    "INSTALL_FAILED",
+    "本机凭据文件无法安全读取。请使用路径中没有链接的普通文件，或显式指定受保护的凭据文件。",
+  );
 }
 
 function retainInsecureReference(reference: CredentialReference) {
@@ -470,7 +477,11 @@ export async function setupAgent(
       agent === "claude" &&
       !project &&
       options.cwd &&
-      (await hasClaudeProjectRegistration(homeDir, options.cwd))
+      (await hasClaudeProjectRegistration(
+        homeDir,
+        options.cwd,
+        inputEnv.SystemRoot ?? inputEnv.SYSTEMROOT,
+      ))
     ) {
       warnings = [
         {
@@ -508,9 +519,12 @@ export async function setupAgent(
           error.code === "TARGET_PATH_LINKED")
       )
         throw new SetupError(error.code, error.message);
-      throw new SetupError(
-        "INSTALL_FAILED",
-        "无法读取现有宿主注册，请检查配置格式。",
+      throw (
+        unfinishedCheck(error) ??
+        new SetupError(
+          "INSTALL_FAILED",
+          "无法读取现有宿主注册，请检查配置格式。",
+        )
       );
     });
     if (registration.passwordInRegistration)
@@ -572,6 +586,7 @@ export async function setupAgent(
         if (
           result.code === "INSTALL_INTERRUPTED" ||
           result.code === "TARGET_PATH_LINKED" ||
+          result.code === "SECURITY_CHECK_UNAVAILABLE" ||
           result.code === "CREDENTIAL_INSTANCE_MISMATCH"
         )
           throw new SetupError(result.code, result.message);

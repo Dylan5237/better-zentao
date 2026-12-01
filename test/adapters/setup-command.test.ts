@@ -193,6 +193,25 @@ it("FX1-F2 setup rejects a junction before publishing any host file", () => {
   expect(readdirSync(host)).toEqual(["skills"]);
 });
 
+it.skipIf(process.platform !== "win32")(
+  "CR-012 Windows 路径检查无法完成时不安装",
+  () => {
+    const host = join(homeDir, ".workbuddy");
+    mkdirSync(host);
+    const preload = `process.env.SystemRoot = ${JSON.stringify(join(homeDir, "no-windows"))};`;
+    const result = run(
+      ["--agent", "workbuddy", "--config", config, "--skip-credentials"],
+      false,
+      preload,
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      code: "SECURITY_CHECK_UNAVAILABLE",
+    });
+    expect(readdirSync(host)).toEqual([]);
+  },
+);
+
 it.each(["workbuddy", "codex"])(
   "FX1-F4 %s rejects a new target even with skipped credentials",
   (agent) => {
@@ -440,6 +459,38 @@ it("FX2-G2 retains an insecure WorkBuddy reference despite a different default a
   expect(human.stderr).toContain(unsafe);
   expect(human.stderr).toContain("--credentials");
 }, 100_000);
+
+it.each([false, true])(
+  "CR-012 拒绝保留指向目录的旧凭据引用（跳过初始化=%s）",
+  (skip) => {
+    const host = join(homeDir, ".workbuddy");
+    mkdirSync(host);
+    const directory = join(homeDir, "old.env");
+    mkdirSync(directory);
+    const registration = join(host, "mcp.json");
+    const before = JSON.stringify({
+      mcpServers: {
+        "better-zentao": {
+          command: "node",
+          args: ["--env-file=" + directory, oldEntry, "mcp"],
+        },
+      },
+    });
+    writeFileSync(registration, before);
+    const result = run([
+      "--agent",
+      "workbuddy",
+      "--config",
+      config,
+      ...(skip ? ["--skip-credentials"] : []),
+    ]);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ code: "INSTALL_FAILED" });
+    expect(result.stdout).not.toContain("CREDENTIAL_FILE_INSECURE");
+    expect(readFileSync(registration, "utf8")).toBe(before);
+    expect(existsSync(join(host, "skills"))).toBe(false);
+  },
+);
 
 it("FX2-G5 Claude upgrades only the selected project registration and otherwise reports the project", () => {
   const project = join(homeDir, "project");
@@ -755,6 +806,56 @@ it("SETUP-03 dry-run returns only the plan and writes nothing", () => {
   });
   expect(readdirSync(homeDir)).toEqual(["team.json"]);
 });
+
+it.each([false, true])(
+  "CR-012 setup 输出可重试的凭据安全检查错误（JSON=%s）",
+  (json) => {
+    const aclModule = new URL(
+      "../../dist/services/credential-file-access.js",
+      import.meta.url,
+    );
+    const unavailableInit = `
+      import { SecurityCheckError } from ${JSON.stringify(aclModule.href)};
+      export async function runSetupCredentialInit() {
+        throw new SecurityCheckError({ stderr: ${JSON.stringify(secret)} });
+      }
+    `;
+    const preload = `
+      import { registerHooks } from "node:module";
+      registerHooks({ resolve(specifier, context, next) {
+        if (specifier === "./credential-init.js")
+          return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(unavailableInit))}, shortCircuit: true };
+        return next(specifier, context);
+      } });
+    `;
+    const result = run(
+      ["--agent", "workbuddy", "--config", config],
+      false,
+      preload,
+      { json },
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    if (json)
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: false,
+        code: "SECURITY_CHECK_UNAVAILABLE",
+        message: expect.stringContaining("重新运行"),
+      });
+    else {
+      expect(result.stderr).toContain("SECURITY_CHECK_UNAVAILABLE");
+      expect(result.stderr).toContain("重新运行");
+      expect(result.stderr).toContain("Windows PowerShell");
+    }
+    expect(result.stdout + result.stderr).not.toContain(
+      "CREDENTIAL_INIT_FAILED",
+    );
+    const registration = readFileSync(
+      join(homeDir, ".workbuddy", "mcp.json"),
+      "utf8",
+    );
+    expect(registration).not.toContain("credentials.env");
+  },
+);
 
 it("FX2-G7 localizes setup status, omits the preview next step and appends help on failure", () => {
   const options = { json: false };

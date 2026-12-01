@@ -14,3 +14,5 @@ FX2 收紧上述接入及发布边界。中断事务记录发布前后的内容�
 CI 在 Windows runner 上连续失败后收紧“未完成”的口径。现象：凭据与安装用例耗时均略超 10 s，被归为 `PERMISSION_DENIED` 或 `TARGET_PATH_LINKED`。根因：PowerShell 校验 10 s 超时，`Get-Acl` 触发 Security 模块加载，单次启动本机约 1.45 s，并发时在 runner 上超限。改法：属主与 ACL 改用 `[IO.File]::GetAccessControl` 读取同一安全描述符，本机约 0.4 s，判定规则不变；同一进程内的校验排队执行，等待上限 90 s；未得出结论时以 `SECURITY_CHECK_UNAVAILABLE` 提示重新运行；安装目标的重解析点只由 `lstat` 识别，Windows 上它报告全部重解析点；PowerShell 的启动目录改用临时目录。回归覆盖读取与接入两层的未完成校验。
 
 runner 上的只读诊断进一步显示：新建文件自带 SYSTEM 与 Administrators 的显式完全控制授权，`icacls /inheritance:r` 只移除继承项，保存后的凭据文件被校验判为可被其他主体访问。改法：保存时经 .NET 直接写入只含本人一条（读、写、删除）的受保护权限列表，不依赖继承状态；校验规则不变。回归覆盖文件已有 SYSTEM 与 Administrators 显式授权的情形，产品保存与测试夹具各一条。
+
+后续发布审查补充路径与保存要求。Windows 将安装目标和凭据路径的 `ReparsePoint` 属性与 Node 的 `lstat` 结果一起校验，主目录豁免仅适用于受信主目录及其祖先。只有确认属主或权限不符时才允许保留旧引用并告警。保存前检查路径祖先，Windows 通过原子创建带专用 ACL 的文件句柄接收标准输入中的凭据。PowerShell 启动失败或超时沿用 `SECURITY_CHECK_UNAVAILABLE`，关闭初始化会话并保留旧凭据。离线回归覆盖安全路径、拒绝路径、权限和超时、旧文件保留、浏览器提示及命令行文本与 JSON 输出。

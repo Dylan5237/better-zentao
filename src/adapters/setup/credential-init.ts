@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { z } from "zod";
-import { restrictWindowsAcl } from "../../services/credential-file-access.ts";
+import { SecurityCheckError } from "../../services/credential-file-access.ts";
 import {
   credentialInitError,
   normalizeCredentialInstance,
@@ -118,6 +118,11 @@ function page(baseUrl: string, accountHint = ""): string {
         status.textContent = "已保存，可以关闭此页，回到 WorkBuddy 继续";
         return;
       }
+      if (response.status === 503) {
+        const failure = await response.json();
+        status.textContent = failure.message;
+        return;
+      }
       status.textContent = "无法验证或保存凭据，请检查后重试。";
     } catch {
       status.textContent = "初始化页面已关闭，请重新打开本机接入入口。";
@@ -194,7 +199,7 @@ export async function runCredentialInit(
       res.end(JSON.stringify(value));
     };
     const finish = async (
-      result: CredentialInitResult,
+      result: CredentialInitResult | SecurityCheckError,
       status: number,
       value: unknown,
     ) => {
@@ -208,7 +213,8 @@ export async function runCredentialInit(
         await flushed;
       }
       void stop(true);
-      outcome.resolve(result);
+      if (result instanceof SecurityCheckError) outcome.reject(result);
+      else outcome.resolve(result);
     };
     const requestHeaders = req.headersDistinct;
     if (active.signal.aborted || single(requestHeaders.host) !== authority) {
@@ -257,8 +263,7 @@ export async function runCredentialInit(
       const result = await writeCredentials(
         { homeDir: options.homeDir, ...input },
         {
-          restrictToCurrentUser: (path) =>
-            restrictWindowsAcl(path, options.windowsSystemRoot),
+          windowsSystemRoot: options.windowsSystemRoot,
           signal: active.signal,
         },
       );
@@ -267,8 +272,16 @@ export async function runCredentialInit(
         throw credentialInitError("Windows 凭据权限收紧失败。", true);
       }
       await finish({ status: "saved", ...result }, 200, { ok: true });
-    } catch {
+    } catch (error) {
       if (active.signal.aborted) return;
+      if (error instanceof SecurityCheckError) {
+        await finish(error, 503, {
+          ok: false,
+          code: error.code,
+          message: error.message,
+        });
+        return;
+      }
       attempts++;
       if (attempts >= attemptLimit) {
         await finish(
@@ -317,7 +330,8 @@ export async function runCredentialInit(
         outcome.reject(credentialInitError("无法打开本机凭据初始化页面。"));
     });
     return await outcome.promise;
-  } catch {
+  } catch (error) {
+    if (error instanceof SecurityCheckError) throw error;
     throw credentialInitError("无法打开本机凭据初始化页面。");
   } finally {
     clearTimeout(timer);

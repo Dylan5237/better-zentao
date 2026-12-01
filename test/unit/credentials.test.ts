@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
@@ -16,7 +16,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { protectFixture } from "../helpers/setup-private-file.ts";
 import {
   checkInstallTargetPaths,
-  restrictWindowsAcl,
+  writePrivateWindowsCredentialFile,
 } from "../../src/services/credential-file-access.ts";
 import {
   discoverCredentialCandidates,
@@ -25,6 +25,11 @@ import {
   validateZentaoCredentials,
   writeCredentials,
 } from "../../src/services/credentials.ts";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
 
 const baseUrl = "https://zentao.test/team/";
 const password = "  假密码 # \\ \" '  ";
@@ -112,6 +117,18 @@ it("CI-REG 主目录本身是联接时仍可读取凭据并安装", async () => 
         join(linkedHome, ".workbuddy", "skills", "better-zentao", "SKILL.md"),
       ]),
     ).resolves.toBeUndefined();
+    await symlink(realHome, join(realHome, "back-to-home"), kind);
+    await expect(
+      checkInstallTargetPaths([join(linkedHome, "back-to-home", "mcp.json")]),
+    ).rejects.toMatchObject({ code: "TARGET_PATH_LINKED" });
+    await expect(
+      readEnvFile(
+        join(linkedHome, "back-to-home", ".better-zentao", "credentials.env"),
+      ),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "linked-path" },
+    });
     await symlink(outside, join(realHome, ".codex", "skills"), kind);
     await expect(
       checkInstallTargetPaths([
@@ -126,34 +143,52 @@ it("CI-REG 主目录本身是联接时仍可读取凭据并安装", async () => 
   }
 }, 60_000);
 
+it("CR-010 凭据目录的祖先是联接时不创建目录也不改写原文件", async () => {
+  const file = await write("state/credentials.env", "synthetic previous");
+  const link = join(homeDir, "linked");
+  await symlink(
+    dirname(file),
+    link,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await expect(
+    writeCredentials({ ...fields, homeDir: join(link, "new-state") }),
+  ).rejects.toMatchObject({ code: "TARGET_PATH_LINKED" });
+  expect(await readFile(file, "utf8")).toBe("synthetic previous");
+  expect(await readdir(dirname(file))).toEqual(["credentials.env"]);
+});
+
 it.skipIf(process.platform !== "win32")(
-  "CI-REG 收紧权限时清除文件上已有的 SYSTEM 与 Administrators 显式授权",
+  "CI-REG Windows 创建凭据时不继承父目录的授权且拒绝打开已有文件",
   async () => {
-    // Some profile trees copy the parent's entries onto new files as explicit grants.
-    const file = join(homeDir, "explicit.env");
-    await writeFile(file, "ZENTAO_ACCOUNT=tester");
+    const file = join(homeDir, "created.env");
     const icacls = join(
       process.env.SystemRoot ?? "C:\\Windows",
       "System32",
       "icacls.exe",
     );
-    const grants = ["/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"];
-    const grant = () =>
-      execFileSync(icacls, [file, ...grants], {
-        timeout: 40_000,
-        windowsHide: true,
-      });
-    grant();
-    protectFixture(file);
+    execFileSync(icacls, [homeDir, "/grant", "*S-1-1-0:(OI)(CI)(R)"], {
+      timeout: 40_000,
+      windowsHide: true,
+    });
+    const content = "ZENTAO_ACCOUNT=tester";
+    await expect(
+      writePrivateWindowsCredentialFile(file, content),
+    ).resolves.toBe(true);
+    const [command, args, options] = vi.mocked(execFile).mock.lastCall!;
+    expect(JSON.stringify([command, args, options])).not.toContain(content);
+    await expect(
+      writePrivateWindowsCredentialFile(file, "ignored"),
+    ).resolves.toBe(false);
     await expect(readEnvFile(file)).resolves.toEqual({
       ZENTAO_ACCOUNT: "tester",
     });
-    grant();
-    expect(await restrictWindowsAcl(file)).toBe(true);
-    await expect(readEnvFile(file)).resolves.toEqual({
-      ZENTAO_ACCOUNT: "tester",
+    await expect(
+      writePrivateWindowsCredentialFile(file, content, "relative-system-root"),
+    ).rejects.toMatchObject({
+      code: "SECURITY_CHECK_UNAVAILABLE",
+      retryable: true,
     });
-    expect(await restrictWindowsAcl(file, "relative-system-root")).toBe(false);
   },
   60_000,
 );
@@ -169,6 +204,57 @@ it.skipIf(process.platform !== "win32")(
       code: "SECURITY_CHECK_UNAVAILABLE",
       retryable: true,
     });
+    await expect(
+      writePrivateWindowsCredentialFile(
+        file,
+        "ignored",
+        join(homeDir, "no-windows"),
+      ),
+    ).rejects.toMatchObject({
+      code: "SECURITY_CHECK_UNAVAILABLE",
+      retryable: true,
+      details: { reason: "unavailable" },
+    });
+  },
+);
+
+function failNextWindowsProcess(error: Error, stdout = "") {
+  vi.mocked(execFile).mockImplementationOnce((_file, _args, _options, done) => {
+    queueMicrotask(() => done?.(error, stdout, ""));
+    return {} as ReturnType<typeof execFile>;
+  });
+}
+
+it("CR-010 Windows 权限进程超时后仍可重新检查", async () => {
+  const file = join(homeDir, "timeout.env");
+  const content = "ZENTAO_ACCOUNT=tester";
+  failNextWindowsProcess(Object.assign(new Error(), { killed: true }));
+  await expect(
+    writePrivateWindowsCredentialFile(file, content),
+  ).rejects.toMatchObject({
+    code: "SECURITY_CHECK_UNAVAILABLE",
+    retryable: true,
+    details: { reason: "timeout" },
+  });
+  if (process.platform === "win32")
+    await expect(
+      writePrivateWindowsCredentialFile(file, content),
+    ).resolves.toBe(true);
+});
+
+it.skipIf(process.platform !== "win32")(
+  "CR-012 安装路径还需通过 Windows ReparsePoint 检查",
+  async () => {
+    const path = await write("settings.json", "{}");
+    failNextWindowsProcess(Object.assign(new Error(), { code: 15 }), "0");
+    await expect(checkInstallTargetPaths([path])).rejects.toMatchObject({
+      code: "TARGET_PATH_LINKED",
+      path,
+    });
+    await expect(
+      checkInstallTargetPaths([path], join(homeDir, "no-windows")),
+    ).rejects.toMatchObject({ code: "SECURITY_CHECK_UNAVAILABLE" });
+    await expect(checkInstallTargetPaths([path])).resolves.toBeUndefined();
   },
 );
 
@@ -269,20 +355,17 @@ it("CR-009 没有当前宿主引用时只检查本机凭据文件", async () => 
 });
 
 it("CR-009 原子替换只产生可由 Node 读取的三行并限制 POSIX 权限", async () => {
-  const restrictToCurrentUser = vi.fn(async (path: string) => {
-    expect(await readFile(path, "utf8")).toBe("");
-    return true;
-  });
+  const writeWindowsFile = vi.fn(writePrivateWindowsCredentialFile);
   const state = join(homeDir, "state");
   const first = await writeCredentials(
     { ...fields, homeDir: state },
-    { restrictToCurrentUser },
+    { writeWindowsFile },
   );
   expect(first.saved).toBe(true);
   expect(JSON.stringify(first)).not.toContain(password);
   const next = await writeCredentials(
     { ...fields, homeDir: state, password: "new#password" },
-    { restrictToCurrentUser },
+    { writeWindowsFile },
   );
   const body = await readFile(next.path, "utf8");
   expect(body.trimEnd().split("\n")).toHaveLength(3);
@@ -290,7 +373,7 @@ it("CR-009 原子替换只产生可由 Node 读取的三行并限制 POSIX 权�
   expect(await readdir(state)).toEqual(["credentials.env"]);
   if (process.platform === "win32") {
     expect(first.acl).toBe("restricted");
-    expect(restrictToCurrentUser).toHaveBeenCalledTimes(2);
+    expect(writeWindowsFile).toHaveBeenCalledTimes(2);
   } else {
     expect((await stat(state)).mode & 0o777).toBe(0o700);
     expect((await stat(next.path)).mode & 0o777).toBe(0o600);
@@ -301,7 +384,7 @@ it("CR-009 ACL 失败保留旧文件，非法换行拒绝写入", async () => {
   const file = await write("state/credentials.env", "synthetic previous");
   const options = {
     platform: "win32" as const,
-    restrictToCurrentUser: vi.fn(async () => false),
+    writeWindowsFile: vi.fn(async () => false),
   };
   const input = { ...fields, homeDir: dirname(file) };
   expect(await writeCredentials(input, options)).toEqual({
@@ -367,12 +450,7 @@ it("CR-009 原子替换失败时移除暂存文件并保留原路径", async () 
   );
   const state = dirname(dirname(file));
   await expect(
-    writeCredentials(
-      { ...fields, homeDir: state },
-      {
-        restrictToCurrentUser: async () => true,
-      },
-    ),
+    writeCredentials({ ...fields, homeDir: state }),
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
   expect(await readFile(file, "utf8")).toBe("synthetic previous");
   expect(await readdir(state)).toEqual(["credentials.env"]);

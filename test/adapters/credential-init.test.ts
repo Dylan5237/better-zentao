@@ -1,5 +1,9 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
-import { request } from "node:http";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  request,
+  type IncomingHttpHeaders,
+  type RequestOptions,
+} from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -40,39 +44,48 @@ async function start(
   );
   const token = new URLSearchParams(launch.hash.slice(1)).get("init")!;
   const url = launch.origin;
-  async function post(
-    body: unknown = credentials,
-    overrides: Record<string, string | string[]> = {},
-  ) {
-    const data = JSON.stringify(body);
-    return new Promise<{ status: number; text: string }>((resolve, reject) => {
-      const req = request(
-        url + "/api/credential",
-        {
-          method: "POST",
-          headers: {
-            Origin: url,
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(data),
-            "X-Bzt-Init": token,
-            ...overrides,
-          },
-        },
-        (res) => {
-          res.setEncoding("utf8");
-          let text = "";
-          res.on("data", (chunk: string) => {
-            text += chunk;
-          });
-          res.on("end", () => resolve({ status: res.statusCode!, text }));
-          res.on("error", reject);
-        },
-      );
+  function send(path: string, options: RequestOptions = {}, data?: string) {
+    return new Promise<{
+      status: number;
+      text: string;
+      headers: IncomingHttpHeaders;
+    }>((resolve, reject) => {
+      const req = request(url + path, options, (res) => {
+        res.setEncoding("utf8");
+        let text = "";
+        res.on("data", (chunk: string) => {
+          text += chunk;
+        });
+        res.on("end", () =>
+          resolve({ status: res.statusCode!, text, headers: res.headers }),
+        );
+        res.on("error", reject);
+      });
       req.on("error", reject);
       req.end(data);
     });
   }
-  return { url, post, token, done, validate };
+  function post(
+    body: unknown = credentials,
+    overrides: Record<string, string | string[]> = {},
+  ) {
+    const data = JSON.stringify(body);
+    return send(
+      "/api/credential",
+      {
+        method: "POST",
+        headers: {
+          Origin: url,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(data),
+          "X-Bzt-Init": token,
+          ...overrides,
+        },
+      },
+      data,
+    );
+  }
+  return { url, page: () => send("/"), post, token, done, validate };
 }
 
 it("SETUP-04 浏览器启动失败返回脱敏 BztError", async () => {
@@ -95,16 +108,13 @@ it("SETUP-04 浏览器启动失败返回脱敏 BztError", async () => {
 
 it("CR-009 / FX2-G8 本机登录文案、请求校验和一次保存", async () => {
   const session = await start({ accountHint: '"><img src=x>' });
-  const page = await fetch(session.url);
-  const html = await page.text();
+  const { headers, text: html } = await session.page();
   expect(session.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u);
   expect(session.token).toMatch(/^[a-f0-9]{64}$/u);
-  expect(page.headers.get("cache-control")).toBe("no-store");
-  expect(page.headers.get("referrer-policy")).toBe("no-referrer");
-  expect(page.headers.get("x-content-type-options")).toBe("nosniff");
-  expect(page.headers.get("content-security-policy")).toContain(
-    "connect-src 'self'",
-  );
+  expect(headers["cache-control"]).toBe("no-store");
+  expect(headers["referrer-policy"]).toBe("no-referrer");
+  expect(headers["x-content-type-options"]).toBe("nosniff");
+  expect(headers["content-security-policy"]).toContain("connect-src 'self'");
   expect(html).toContain('type="password"');
   expect(html).toContain('autocomplete="off"');
   expect(html).toContain("<title>登录 better-zentao</title>");
@@ -155,7 +165,7 @@ it("CR-009 / FX2-G8 本机登录文案、请求校验和一次保存", async () 
     ZENTAO_ACCOUNT: credentials.account,
     ZENTAO_PASSWORD: credentials.password,
   });
-  await expect(fetch(session.url)).rejects.toThrow();
+  await expect(session.page()).rejects.toThrow();
 });
 
 it("CR-009 五次验证失败即关闭，响应和错误结果都不含密码", async () => {
@@ -171,7 +181,7 @@ it("CR-009 五次验证失败即关闭，响应和错误结果都不含密码", 
   expect(await session.done).toEqual({ status: "attempt-limit" });
   expect(validate).toHaveBeenCalledTimes(5);
   expect(await readdir(homeDir)).toEqual([]);
-  await expect(fetch(session.url)).rejects.toThrow();
+  await expect(session.page()).rejects.toThrow();
 });
 
 it("CR-009 并发提交只验证一次", async () => {
@@ -215,21 +225,35 @@ it("CR-009 超时关闭，超时后完成的验证不会落盘", async () => {
   }
   await pending;
   expect(await readdir(homeDir)).toEqual([]);
-  await expect(fetch(session.url)).rejects.toThrow();
+  await expect(session.page()).rejects.toThrow();
 });
 
 it.skipIf(process.platform !== "win32")(
-  "CR-009 Windows ACL 无法收紧时拒绝保存",
+  "CR-010 PowerShell 无法启动时提示重新运行，关闭页面并保留原凭据",
   async () => {
-    const session = await start({ windowsSystemRoot: "relative-system-root" });
-    for (let n = 0; n < 5; n++) {
-      expect((await session.post()).status).toBe(400);
-    }
-    expect(await session.done).toEqual({
-      status: "attempt-limit",
-      acl: "failed",
+    const file = join(homeDir, "credentials.env");
+    await writeFile(file, "# Previous file\n");
+    const session = await start({
+      windowsSystemRoot: join(homeDir, "no-windows"),
+      timeoutMs: 10_000,
     });
-    expect(await readdir(homeDir)).toEqual([]);
+    const { text: html } = await session.page();
+    const outcome = session.done.catch((error: unknown) => error);
+    const result = await session.post();
+    const body: unknown = JSON.parse(result.text);
+    expect(result.status).toBe(503);
+    expect(body).toEqual({
+      ok: false,
+      code: "SECURITY_CHECK_UNAVAILABLE",
+      message: expect.stringContaining("重新运行"),
+    });
+    expect(html).toContain("response.status === 503");
+    expect(result.text).not.toContain(credentials.password);
+    expect(await outcome).toMatchObject({ code: "SECURITY_CHECK_UNAVAILABLE" });
+    expect(session.validate).toHaveBeenCalledTimes(1);
+    expect(await readdir(homeDir)).toEqual(["credentials.env"]);
+    expect(await readFile(file, "utf8")).toBe("# Previous file\n");
+    await expect(session.page()).rejects.toThrow();
   },
 );
 

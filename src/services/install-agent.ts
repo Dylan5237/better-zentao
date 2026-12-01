@@ -29,6 +29,7 @@ import { normalizeCredentialInstance } from "./credentials.ts";
 import {
   checkInstallTargetPaths,
   InstallTargetPathError,
+  SecurityCheckError,
 } from "./credential-file-access.ts";
 import {
   credentialReferences,
@@ -385,10 +386,11 @@ async function inspectTargets(
   targets: InstallTargets,
   ownerProcess?: InstallProcess,
   archiveConflicts = false,
+  windowsRoot?: string,
 ): Promise<InterruptedInstall | undefined> {
   const { skill, config, guide, lock } = targets;
   const allowed = [skill, config, ...(guide ? [guide] : [])];
-  await checkInstallTargetPaths([...allowed, lock]);
+  await checkInstallTargetPaths([...allowed, lock], windowsRoot);
   if (!(await statIfPresent(lock, false))) return;
   try {
     const owners = (await readdir(lock)).filter((name) =>
@@ -407,12 +409,10 @@ async function inspectTargets(
     const journalPath = join(lock, "transaction.json");
     const ready = join(lock, "ready");
     const complete = join(lock, "complete");
-    await checkInstallTargetPaths([
-      journalPath,
-      ready,
-      complete,
-      join(lock, owner),
-    ]);
+    await checkInstallTargetPaths(
+      [journalPath, ready, complete, join(lock, owner)],
+      windowsRoot,
+    );
     const journal = journalSchema.parse(
       JSON.parse(await readFile(journalPath, "utf8")),
     );
@@ -424,6 +424,7 @@ async function inspectTargets(
       throw new InstallInterruptedError();
     await checkInstallTargetPaths(
       staged.flatMap(({ pending, previous }) => [pending, previous]),
+      windowsRoot,
     );
     const interrupted: InterruptedInstall = { owner, staged, skill };
     if (
@@ -438,7 +439,8 @@ async function inspectTargets(
   } catch (error) {
     if (
       error instanceof InstallTargetPathError ||
-      error instanceof InstallInterruptedError
+      error instanceof InstallInterruptedError ||
+      error instanceof SecurityCheckError
     )
       throw error;
     throw new InstallInterruptedError();
@@ -478,6 +480,7 @@ export async function readInstalledSetupRegistration(
     targets,
     ownerProcess,
     archiveConflicts,
+    env.SystemRoot ?? env.SYSTEMROOT,
   );
   const content = await readOriginalFile(targets.config, interrupted);
   return parseSetupRegistration(
@@ -489,10 +492,14 @@ export async function readInstalledSetupRegistration(
   );
 }
 
-export async function hasClaudeProjectRegistration(home: string, cwd: string) {
+export async function hasClaudeProjectRegistration(
+  home: string,
+  cwd: string,
+  windowsRoot?: string,
+) {
   const { config } = installTargets(home, "claude", cwd);
   try {
-    await checkInstallTargetPaths([config]);
+    await checkInstallTargetPaths([config], windowsRoot);
     return (
       parseSetupRegistration(
         await readExisting(config),
@@ -502,7 +509,8 @@ export async function hasClaudeProjectRegistration(home: string, cwd: string) {
         cwd,
       ).registered === true
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof SecurityCheckError) throw error;
     return false;
   }
 }
@@ -823,6 +831,7 @@ export type InstallAgentResult =
         | "SKILL_ASSET_INVALID"
         | "INSTALL_INTERRUPTED"
         | "TARGET_PATH_LINKED"
+        | "SECURITY_CHECK_UNAVAILABLE"
         | "CREDENTIAL_INSTANCE_MISMATCH";
     }
   | {
@@ -947,7 +956,12 @@ export async function installAgent(
       guide: guideFile,
       lock,
     } = targets;
-    const interrupted = await inspectTargets(targets, ownerProcess, !dryRun);
+    const interrupted = await inspectTargets(
+      targets,
+      ownerProcess,
+      !dryRun,
+      env.SystemRoot ?? env.SYSTEMROOT,
+    );
     const source = await resolveSkillSource(undefined, inputSkillDir);
     if (source === undefined) throw new Error("安装包缺少 Skill。");
     const priorSkillPath = originalPath(skillDir, interrupted);
@@ -1060,7 +1074,8 @@ export async function installAgent(
   } catch (error) {
     if (
       error instanceof InstallInterruptedError ||
-      error instanceof InstallTargetPathError
+      error instanceof InstallTargetPathError ||
+      error instanceof SecurityCheckError
     )
       return {
         ok: false,
