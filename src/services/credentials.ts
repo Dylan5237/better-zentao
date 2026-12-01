@@ -26,6 +26,7 @@ import {
   type ConfigEnv,
 } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { readPrivateCredentialFile } from "./credential-file-access.ts";
 import type { WorkbenchRuntime } from "./workbench.ts";
 
 const credentialKeys = [
@@ -34,6 +35,16 @@ const credentialKeys = [
   "ZENTAO_PASSWORD",
 ] as const;
 const credentialsName = "credentials.env";
+
+export function credentialInitError(
+  message: string,
+  permissionDenied = false,
+): BztError {
+  return new BztError(
+    permissionDenied ? "PERMISSION_DENIED" : "INVALID_INPUT",
+    message,
+  );
+}
 
 type CredentialEnv = Partial<Record<(typeof credentialKeys)[number], string>>;
 
@@ -48,6 +59,7 @@ export type CredentialCandidate = {
   matchesTarget: boolean;
   baseUrl?: string;
   account?: string;
+  accessDenied?: boolean;
 } & (
   | { kind: "ambient-env"; path?: never }
   | { kind: "mcp-env-file" | "credentials-file"; path: string }
@@ -61,15 +73,26 @@ async function readSmallFile(path: string): Promise<string> {
   return readFile(path, "utf8");
 }
 
-export async function readEnvFile(path: string): Promise<CredentialEnv> {
+export async function readEnvFile(
+  path: string,
+  windowsRoot?: string,
+): Promise<CredentialEnv> {
   try {
-    const env = parseEnv((await readSmallFile(path)).replace(/^\uFEFF/u, ""));
+    const env = parseEnv(
+      (await readPrivateCredentialFile(path, windowsRoot)).replace(
+        /^\uFEFF/u,
+        "",
+      ),
+    );
+    if (Object.keys(env).some((key) => key.toUpperCase() === "NODE_OPTIONS"))
+      throw new BztError("INVALID_INPUT", "凭据文件不能指定 Node 启动选项。");
     const credentials: CredentialEnv = {};
     for (const key of credentialKeys) {
       if (env[key] !== undefined) credentials[key] = env[key];
     }
     return credentials;
-  } catch {
+  } catch (error) {
+    if (error instanceof BztError) throw error;
     throw new BztError("INVALID_INPUT", "无法读取本机禅道凭据文件。");
   }
 }
@@ -225,16 +248,28 @@ export async function discoverCredentialCandidates(options: {
       kind: "credentials-file",
       path: resolve(stateDir, credentialsName),
     });
-  for (const file of files) {
-    try {
-      candidates.push({ ...file, ...describe(await readEnvFile(file.path)) });
-    } catch {
-      // A missing or unreadable source cannot be reused.
-      if (file.kind === "mcp-env-file") {
-        candidates.push({ ...file, hasAll: false, matchesTarget: false });
+  const discovered = await Promise.all(
+    files.map(async (file): Promise<CredentialCandidate | undefined> => {
+      try {
+        return {
+          ...file,
+          ...describe(
+            await readEnvFile(file.path, env.SystemRoot ?? env.SYSTEMROOT),
+          ),
+        };
+      } catch (error) {
+        if (file.kind !== "mcp-env-file") return undefined;
+        return {
+          ...file,
+          hasAll: false,
+          matchesTarget: false,
+          ...(error instanceof BztError &&
+            error.code === "PERMISSION_DENIED" && { accessDenied: true }),
+        };
       }
-    }
-  }
+    }),
+  );
+  candidates.push(...discovered.filter((candidate) => candidate !== undefined));
   return candidates;
 }
 
@@ -247,7 +282,9 @@ export async function loadCredentialEnv(
     new BztError("AUTH_FAILED", "本机凭据不可用或与选定账号和实例不匹配。");
   if (!candidate.hasAll || !candidate.matchesTarget) throw changed();
   const values =
-    candidate.kind === "ambient-env" ? env : await readEnvFile(candidate.path);
+    candidate.kind === "ambient-env"
+      ? env
+      : await readEnvFile(candidate.path, env.SystemRoot ?? env.SYSTEMROOT);
   const actual = identity(values);
   const password = values.ZENTAO_PASSWORD;
   if (

@@ -1,0 +1,587 @@
+import { readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { z } from "zod";
+import { loadFileConfig, type ConfigEnv } from "../core/config.ts";
+import {
+  discoverCredentialCandidates,
+  loadCredentialEnv,
+  normalizeCredentialInstance,
+  readEnvFile,
+  type CredentialCandidate,
+} from "./credentials.ts";
+import {
+  agentName,
+  installAgent,
+  type InstallAgentOptions,
+  type InstallAgentResult,
+} from "./install-agent.ts";
+import {
+  credentialReferences,
+  readSetupRegistration,
+  type SetupAgentName,
+  type SetupRegistration,
+} from "./setup-registration.ts";
+import {
+  checkRenderer,
+  containsSkill,
+  materializeRenderer,
+  readSkill,
+  rendererPath,
+  SkillAssetError,
+  statIfPresent,
+} from "./skill-assets.ts";
+
+export const setupNext = "新开一个会话说：帮我梳理本月绩效，先不要提交";
+
+type ErrorCode =
+  | "NODE_UNSUPPORTED"
+  | "SKILL_DIR_MISSING"
+  | "CONFIG_REQUIRED"
+  | "CREDENTIAL_INSTANCE_MISMATCH"
+  | "INVALID_INPUT"
+  | "INSTALL_FAILED"
+  | "INSTALL_INTERRUPTED"
+  | "CREDENTIAL_INIT_FAILED"
+  | "VERIFICATION_FAILED";
+
+class SetupError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    message: string,
+    readonly exitCode = 1,
+  ) {
+    super(message);
+  }
+}
+
+type Install = Extract<InstallAgentResult, { ok: true }>;
+type ConfigSource = "explicit" | "bundle" | "existing-registration";
+type CredentialSource =
+  CredentialCandidate["kind"] | "explicit" | "initialize" | "skipped";
+type Check = "passed" | "skipped";
+export interface SetupPlan {
+  agent: SetupAgentName;
+  configSource: ConfigSource;
+  credentialSource: CredentialSource;
+  installStatus: Install["status"];
+  mcpStatus: Install["status"];
+  skillChanged: boolean;
+}
+
+export interface SetupOptions {
+  agent?: string;
+  config?: string;
+  entry?: string;
+  skillDir?: string;
+  homeDir?: string;
+  credentials?: string;
+  skipCredentials?: boolean;
+  dryRun?: boolean;
+  env: ConfigEnv;
+  node?: string;
+  nodeVersion: string;
+  clock: () => number;
+  onPlan?: (plan: SetupPlan) => void;
+}
+
+interface SetupDependencies {
+  install?: typeof installAgent;
+  discover?: typeof discoverCredentialCandidates;
+  load?: typeof loadCredentialEnv;
+  initialize: (
+    baseUrl: string,
+    runtime: {
+      env: ConfigEnv;
+      homeDir: string;
+      clock: () => number;
+    },
+  ) => Promise<string>;
+  verifyRenderer: (node: string, renderer: string) => Promise<void>;
+  doctor: (env: ConfigEnv, homeDir: string, live: boolean) => Promise<boolean>;
+}
+
+type SetupResult =
+  | {
+      ok: false;
+      exitCode: number;
+      code: string;
+      message: string;
+      plan?: SetupPlan;
+      status?: Install["status"];
+    }
+  | { ok: true; dryRun: true; status: "planned"; plan: SetupPlan; next: string }
+  | {
+      ok: true;
+      dryRun: false;
+      status: Install["status"];
+      plan: SetupPlan;
+      credentialStatus: "initialized" | "reused" | "skipped";
+      verification: { assets: "passed"; offline: "passed"; live: Check };
+      next: string;
+    };
+
+const instanceConfig = z.strictObject({ baseUrl: z.string() });
+
+function configRequired(message: string): SetupError {
+  return new SetupError("CONFIG_REQUIRED", message);
+}
+
+function invalidInput(message: string): SetupError {
+  return new SetupError("INVALID_INPUT", message, 2);
+}
+
+function instanceMismatch(): SetupError {
+  return new SetupError(
+    "CREDENTIAL_INSTANCE_MISMATCH",
+    "本机凭据的禅道实例与目标实例不匹配，请指定正确的凭据文件。",
+  );
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  return (await statIfPresent(path))?.isFile() ?? false;
+}
+
+async function selectAgent(
+  homeDir: string,
+  explicit?: string,
+): Promise<SetupAgentName> {
+  if (explicit !== undefined) {
+    const agent = agentName.safeParse(explicit).data;
+    if (!agent) throw invalidInput("请用 --agent 指定受支持的宿主。");
+    return agent;
+  }
+  const detected = await Promise.all(
+    agentName.options.map(async (agent) => {
+      const dir = await statIfPresent(join(homeDir, "." + agent));
+      return (
+        dir?.isDirectory() ||
+        (agent === "claude" &&
+          (await fileExists(join(homeDir, ".claude.json"))))
+      );
+    }),
+  );
+  const agents = agentName.options.filter((_, index) => detected[index]);
+  if (agents.includes("workbuddy")) return "workbuddy";
+  if (agents.length === 1 && agents[0]) return agents[0];
+  const message = agents.length
+    ? "检测到多个宿主（" + agents.join("、") + "），请用 --agent 指定。"
+    : "未检测到受支持的宿主，请用 --agent 指定。";
+  throw invalidInput(message);
+}
+
+async function selectSkill(entry: string, explicit?: string): Promise<string> {
+  const entryDir = dirname(entry);
+  const paths =
+    explicit !== undefined
+      ? explicit.trim()
+        ? [resolve(explicit)]
+        : []
+      : [
+          ...(/[/\\]dist[/\\]adapters[/\\]cli[/\\]bzt\.js$/iu.test(entry)
+            ? [resolve(entryDir, "../../../skills/better-zentao")]
+            : []),
+          join(entryDir, "skills/better-zentao"),
+        ];
+  for (const path of paths) {
+    if (await fileExists(join(path, "SKILL.md"))) return path;
+  }
+  throw new SetupError(
+    "SKILL_DIR_MISSING",
+    "找不到 better-zentao Skill，请检查分发包或指定 --skill-dir。",
+  );
+}
+
+async function selectConfig(
+  entry: string,
+  homeDir: string,
+  options: SetupOptions,
+  registration: SetupRegistration,
+) {
+  const bundled = join(dirname(entry), "config", "team.json");
+  let path: string;
+  let source: ConfigSource;
+  if (options.config !== undefined) {
+    path = options.config;
+    source = "explicit";
+  } else if (await fileExists(bundled)) {
+    path = bundled;
+    source = "bundle";
+  } else if (registration.config?.trim()) {
+    path = registration.config;
+    source = "existing-registration";
+  } else {
+    throw configRequired(
+      "需要有效的团队配置，请指定 --config 或取得含 config/team.json 的分发包。",
+    );
+  }
+  if (!path.trim()) throw configRequired("团队配置路径不能为空。");
+  const config = /^~(?:[/\\]|$)/u.test(path)
+    ? resolve(homeDir, ...path.slice(1).split(/[/\\]+/u))
+    : resolve(path);
+  const env: ConfigEnv = { ...options.env, BZT_CONFIG: config };
+  let target: string | undefined;
+  try {
+    await loadFileConfig({ env, homeDir });
+    const descriptor = join(dirname(config), "instance.json");
+    if (await fileExists(descriptor)) {
+      const info = await stat(descriptor);
+      if (info.size > 4096) throw new Error("无效的实例配置。");
+      const data = instanceConfig.parse(
+        JSON.parse(await readFile(descriptor, "utf8")),
+      );
+      target = normalizeCredentialInstance(data.baseUrl);
+    } else if (env.ZENTAO_BASE_URL?.trim()) {
+      target = normalizeCredentialInstance(env.ZENTAO_BASE_URL);
+    }
+  } catch {
+    throw configRequired(
+      "团队配置或目标实例配置无效，请核对团队配置、instance.json 或 ZENTAO_BASE_URL。",
+    );
+  }
+  if (
+    !target &&
+    (!options.skipCredentials || options.credentials !== undefined)
+  )
+    throw configRequired(
+      "需要明确的目标禅道地址，请设置 ZENTAO_BASE_URL 或提供团队配置旁的 instance.json。",
+    );
+  return { config, source, env, target };
+}
+
+async function credentialAt(
+  path: string,
+  target: string,
+  env: ConfigEnv,
+): Promise<CredentialCandidate> {
+  const values = await readEnvFile(path, env.SystemRoot ?? env.SYSTEMROOT);
+  const baseUrl = values.ZENTAO_BASE_URL?.trim()
+    ? normalizeCredentialInstance(values.ZENTAO_BASE_URL)
+    : undefined;
+  const account = values.ZENTAO_ACCOUNT?.trim();
+  return {
+    path,
+    kind: "credentials-file",
+    hasAll: Boolean(baseUrl && account && values.ZENTAO_PASSWORD?.trim()),
+    matchesTarget: baseUrl === target,
+    baseUrl,
+    account,
+  };
+}
+
+async function prepareCredentials(
+  options: SetupOptions,
+  deps: SetupDependencies,
+  homeDir: string,
+  env: ConfigEnv,
+  target: string | undefined,
+  registration: SetupRegistration,
+) {
+  const refs = credentialReferences(registration.args ?? [], registration.cwd);
+  if (
+    target &&
+    registration.registeredBaseUrl &&
+    normalizeCredentialInstance(registration.registeredBaseUrl) !== target
+  )
+    throw instanceMismatch();
+  if (!target) {
+    if (refs.length > 1)
+      throw invalidInput("旧注册含多个凭据文件，请明确目标实例后再升级。");
+    const reference = refs[0];
+    if (reference) await requireProtectedReference(reference.path, env);
+    return { source: "skipped" as const, reference };
+  }
+  const defaultPath = resolve(
+    env.BZT_HOME?.trim() || join(homeDir, ".better-zentao"),
+    "credentials.env",
+  );
+  if (options.credentials !== undefined) {
+    if (!isAbsolute(options.credentials))
+      throw invalidInput("--credentials 必须是绝对路径。");
+    let candidate;
+    try {
+      candidate = await credentialAt(resolve(options.credentials), target, env);
+    } catch {
+      throw invalidInput("无法读取显式指定的本机凭据。");
+    }
+    if (candidate.baseUrl && !candidate.matchesTarget) throw instanceMismatch();
+    if (!candidate.hasAll) throw invalidInput("显式指定的本机凭据不完整。");
+    return {
+      source: "explicit" as const,
+      candidate,
+      reference: refs.find(({ path }) => path === candidate.path),
+    };
+  }
+  const candidates = await (deps.discover ?? discoverCredentialCandidates)({
+    homeDir,
+    env,
+    targetBaseUrl: target,
+  });
+  const candidate = candidates.find(
+    ({ hasAll, matchesTarget }) => hasAll && matchesTarget,
+  );
+  if (candidate) {
+    if (candidate.kind === "ambient-env" && registration.accountInRegistration)
+      throw new SetupError(
+        "INSTALL_FAILED",
+        "旧 MCP 注册含独立账号，请移除旧账号或指定受保护的凭据文件。",
+      );
+    return {
+      source: candidate.kind,
+      candidate,
+      reference: refs.find(({ path }) => path === candidate.path),
+    };
+  }
+  if (
+    candidates.some(
+      ({ baseUrl, hasAll, matchesTarget }) =>
+        (baseUrl || hasAll) && !matchesTarget,
+    )
+  )
+    throw instanceMismatch();
+
+  if (options.skipCredentials) {
+    if (refs.length > 1)
+      throw invalidInput("旧注册含多个凭据文件，请指定正确的凭据文件。");
+    const reference = refs[0];
+    if (reference) await requireProtectedReference(reference.path, env);
+    return { source: "skipped" as const, reference };
+  }
+  // An unreadable existing file may belong to an instance we cannot identify.
+  if (
+    !candidates.some(
+      ({ path, baseUrl }) => path === defaultPath && baseUrl === target,
+    ) &&
+    (await statIfPresent(defaultPath, false))
+  )
+    throw new SetupError(
+      "CREDENTIAL_INIT_FAILED",
+      "本机已有无法确认实例的凭据文件，请检查后重试。",
+    );
+  return { source: "initialize" as const, defaultPath, target };
+}
+
+async function requireProtectedReference(path: string, env: ConfigEnv) {
+  try {
+    await readEnvFile(path, env.SystemRoot ?? env.SYSTEMROOT);
+  } catch {
+    throw new SetupError(
+      "INSTALL_FAILED",
+      "旧注册引用的本机凭据不可用，请设置安全权限或指定正确的凭据。",
+    );
+  }
+}
+
+export async function setupAgent(
+  options: SetupOptions,
+  deps: SetupDependencies,
+): Promise<SetupResult> {
+  let plan: SetupPlan | undefined;
+  let status: Install["status"] | undefined;
+  try {
+    const minor = /^24\.(\d+)\.\d+$/u.exec(options.nodeVersion)?.[1];
+    if (minor === undefined || Number(minor) < 11) {
+      throw new SetupError(
+        "NODE_UNSUPPORTED",
+        "需要 Node 24.x（至少 24.11.0）。请按公司 IT 指引安装，可在 nodejs.org 的 Previous Releases 获取 24.x 安装包。请勿安装 Node 26。",
+        2,
+      );
+    }
+    const { env: inputEnv, homeDir, node, entry } = options;
+    if (
+      !homeDir?.trim() ||
+      !node ||
+      !entry ||
+      !isAbsolute(entry) ||
+      !isAbsolute(node) ||
+      !(await fileExists(entry)) ||
+      !(await fileExists(node))
+    )
+      throw invalidInput("请提供有效的用户目录、Node 与 bzt 绝对入口路径。");
+
+    const agent = await selectAgent(homeDir, options.agent);
+    const skillDir = await selectSkill(entry, options.skillDir);
+    const expected = await readSkill(skillDir).catch(() => {
+      throw new SkillAssetError();
+    });
+    if (!expected?.get("SKILL.md")) throw new SkillAssetError();
+    materializeRenderer(expected);
+    checkRenderer(expected.get(rendererPath));
+
+    const registration = await readSetupRegistration(homeDir, agent).catch(
+      () => {
+        throw new SetupError(
+          "INSTALL_FAILED",
+          "无法读取现有宿主注册，请检查配置格式。",
+        );
+      },
+    );
+    if (registration.passwordInRegistration)
+      throw new SetupError(
+        "INSTALL_FAILED",
+        "现有 better-zentao MCP 注册含密码字段，请先移除并改用本机凭据文件。",
+      );
+
+    const { config, source, env, target } = await selectConfig(
+      entry,
+      homeDir,
+      { ...options, env: inputEnv },
+      registration,
+    );
+    const credentials = await prepareCredentials(
+      options,
+      deps,
+      homeDir,
+      env,
+      target,
+      registration,
+    );
+    const { reference } = credentials;
+    let candidate = credentials.candidate;
+    const install = deps.install ?? installAgent;
+    const installOptions: InstallAgentOptions = {
+      agent,
+      config,
+      entry,
+      node,
+      skillDir,
+      homeDir,
+      env,
+      setupTarget: target,
+      envFilePath: reference?.path ?? candidate?.path,
+      ...(reference && {
+        existingEnvFile: { args: reference.args, cwd: registration.cwd },
+      }),
+    };
+    async function checkedInstall(input: InstallAgentOptions) {
+      const result = await install(input);
+      if (!result.ok) {
+        if (result.code === "SKILL_ASSET_INVALID") throw new SkillAssetError();
+        if (result.code === "INSTALL_INTERRUPTED")
+          throw new SetupError(result.code, result.message);
+        throw new SetupError(
+          "INSTALL_FAILED",
+          "Agent 接入失败，请检查配置格式、文件权限和安装目录。",
+        );
+      }
+      return result;
+    }
+    const preview = await checkedInstall({ ...installOptions, dryRun: true });
+    plan = {
+      agent,
+      configSource: source,
+      credentialSource: credentials.source,
+      installStatus: preview.status,
+      mcpStatus: preview.mcp.status,
+      skillChanged: preview.skill.changed,
+    };
+    if (options.dryRun)
+      return {
+        ok: true,
+        dryRun: true,
+        status: "planned",
+        plan,
+        next: setupNext,
+      };
+    options.onPlan?.(plan);
+    let installation = await checkedInstall(installOptions);
+    status = installation.status;
+    if (credentials.source === "initialize") {
+      try {
+        const path = await deps.initialize(credentials.target, {
+          env,
+          homeDir,
+          clock: options.clock,
+        });
+        if (path !== credentials.defaultPath)
+          throw new Error("无效的凭据文件路径。");
+        candidate = await credentialAt(path, credentials.target, env);
+        if (!candidate.hasAll || !candidate.matchesTarget)
+          throw new Error("凭据不可复用。");
+      } catch {
+        throw new SetupError(
+          "CREDENTIAL_INIT_FAILED",
+          "本机凭据初始化未完成，请检查浏览器提示并重新运行 setup。",
+        );
+      }
+      installation = await checkedInstall({
+        ...installOptions,
+        envFilePath: candidate.path,
+      });
+      if (status === "unchanged") status = installation.status;
+    }
+
+    const installed = await readSkill(installation.skill.dir).catch(() => {
+      throw new SkillAssetError();
+    });
+    if (!containsSkill(installed, expected)) throw new SkillAssetError();
+    try {
+      await deps.verifyRenderer(
+        node,
+        join(installation.skill.dir, rendererPath),
+      );
+    } catch {
+      throw new SkillAssetError();
+    }
+
+    const launcherFiles = [installation.mcp.path, node, entry, config];
+    const credentialPath = installation.envFilePath;
+    if (credentialPath && (candidate || !options.skipCredentials))
+      launcherFiles.push(credentialPath);
+    if (!(await Promise.all(launcherFiles.map(fileExists))).every(Boolean))
+      throw new SetupError(
+        "VERIFICATION_FAILED",
+        "MCP 启动器引用的文件无法读取。",
+      );
+    const verifyEnv = {
+      BZT_CONFIG: config,
+      BZT_HOME: env.BZT_HOME,
+      ZENTAO_TIMEOUT_MS: env.ZENTAO_TIMEOUT_MS,
+    };
+    if (!(await deps.doctor(verifyEnv, homeDir, false)))
+      throw new SetupError("VERIFICATION_FAILED", "离线自检未通过。");
+    let live: Check = "skipped";
+    if (candidate && !options.skipCredentials) {
+      try {
+        const values = await (deps.load ?? loadCredentialEnv)(candidate, env);
+        if (!(await deps.doctor({ ...verifyEnv, ...values }, homeDir, true)))
+          throw new Error();
+      } catch {
+        throw new SetupError(
+          "VERIFICATION_FAILED",
+          "禅道只读连接自检未通过，请检查凭据和团队配置。",
+        );
+      }
+      live = "passed";
+    }
+    return {
+      ok: true,
+      dryRun: false,
+      status,
+      plan,
+      credentialStatus:
+        credentials.source === "initialize"
+          ? "initialized"
+          : candidate
+            ? "reused"
+            : "skipped",
+      verification: { assets: "passed", offline: "passed", live },
+      next: setupNext,
+    };
+  } catch (error) {
+    const failure =
+      error instanceof SetupError || error instanceof SkillAssetError
+        ? error
+        : new SetupError(
+            "INSTALL_FAILED",
+            "Agent 接入未完成，请检查配置和本机文件权限。",
+          );
+    return {
+      ok: false,
+      exitCode: failure instanceof SetupError ? failure.exitCode : 1,
+      code: failure.code,
+      message: failure.message,
+      ...(plan && { plan }),
+      ...(status && { status }),
+    };
+  }
+}

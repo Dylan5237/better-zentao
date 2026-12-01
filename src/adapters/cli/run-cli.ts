@@ -12,6 +12,8 @@ import { runProbeWrite } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { runServeCommand } from "../server/command.ts";
 import { runWebCommand } from "../web/command.ts";
+import { runSetupCommand } from "../setup/command.ts";
+import { resolveMcpCredentialEnvironment } from "../setup/mcp-credentials.ts";
 
 interface CliRuntime {
   readonly stdout: (text: string) => void;
@@ -21,6 +23,9 @@ interface CliRuntime {
   readonly clock: () => number;
   readonly nodeVersion: string;
   readonly nodePath?: string;
+  readonly entryPath?: string;
+  readonly execArgs?: string[];
+  readonly cwd?: string;
   readonly onShutdown?: (cleanup: () => Promise<void> | void) => void;
 }
 
@@ -35,6 +40,8 @@ const help = `用法
   bzt install-agent <codex|claude|gemini|workbuddy> [--config 路径] [--project 目录] [--dry-run] [--json]
       也接受 --agent <宿主>，--project 仅用于 Claude Code
       [--entry 绝对路径 [--node 绝对路径] [--credentials 绝对路径]]
+  bzt setup [--agent workbuddy|codex|claude|gemini] [--config 路径] [--entry 绝对路径]
+      [--skill-dir 目录] [--home 目录] [--credentials 绝对路径] [--skip-credentials] [--dry-run] [--json]
   bzt config-ui [--config 路径] [--out HTML路径]    生成配置编辑页
   bzt web [--config 团队配置路径] [--port 端口]    启动单人本地门户
   bzt serve --server-config 路径    启动集中部署多用户服务
@@ -55,6 +62,7 @@ export async function runCli(
 ): Promise<number> {
   const [first, ...rest] = args;
   if (!rest.includes("--help") && !rest.includes("-h")) {
+    if (first === "setup") return runSetupCommand(rest, runtime);
     if (first === "web") return runWebCommand(rest, runtime);
     if (first === "serve") return runServeCommand(rest, runtime);
     if (first === "digest") return runDigestCommand(rest, runtime);
@@ -67,7 +75,7 @@ export async function runCli(
       return result.exitCode;
     }
   } else if (
-    ["digest", "schedule-task", "snapshot", "web", "serve"].includes(
+    ["digest", "schedule-task", "snapshot", "web", "serve", "setup"].includes(
       first ?? "",
     )
   ) {
@@ -280,8 +288,13 @@ export async function runCli(
     values.config === undefined &&
     values.product === undefined
   ) {
+    const env = await resolveMcpCredentialEnvironment(runtime);
+    if (!env.ok) {
+      runtime.stderr(env.code + " " + env.message + "\n");
+      return 1;
+    }
     await startMcpServer({
-      env: runtime.env,
+      env: env.values,
       homeDir: runtime.homeDir,
       clock: runtime.clock,
       logSink: runtime.stderr,

@@ -17,3 +17,7 @@ npx pnpm@11.25.0 run build:agent
 - `MANIFEST.json` 记录版本、来源提交、Node 要求和按路径排序的文件字节数与 SHA-256。清单自身计入限额。清单条目覆盖其余文件。
 
 固定源码提交、Node 版本、锁文件和输入资源字节，使用两个输出目录复建并比较清单。脚本检查文件总数、5 MiB 单文件和 20 MiB 总大小限制，并拒绝禁用名称及符号链接。
+
+从已校验的稳定目录运行 `node "<包>/bzt.mjs" setup --agent workbuddy`。接入包提供通过校验的 `config/team.json`，目标地址由同目录 `config/instance.json` 的 `baseUrl` 或本机 `ZENTAO_BASE_URL` 指定。若发布流程加入实例文件，应一并纳入分发清单校验。可加 `--dry-run --json` 预览接入计划。
+
+接入提示先用 `node --version` 确认 Node 范围为 `>=24.11.0 <25`。缺少内置 SQLite 的旧版 Node 会在 CLI 加载时退出。

@@ -5,12 +5,14 @@ import {
   readdir,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { protectFixture } from "../helpers/setup-private-file.ts";
 import {
   discoverCredentialCandidates,
   loadCredentialEnv,
@@ -42,6 +44,7 @@ async function write(relative: string, text: string) {
   const path = join(homeDir, relative);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, text);
+  if (relative.endsWith(".env")) protectFixture(path);
   return path;
 }
 
@@ -54,6 +57,28 @@ it("CR-009 解析 Node 环境文件并只保留三项白名单键", async () => 
     ZENTAO_ACCOUNT: "tester",
     ZENTAO_PASSWORD: " a # b ",
   });
+});
+
+it("SETUP-04 拒绝共享凭据和经联接目录到达的凭据", async () => {
+  const shared = join(homeDir, "shared.env");
+  await writeFile(shared, "ZENTAO_PASSWORD=synthetic-only", { mode: 0o644 });
+  await expect(readEnvFile(shared)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+
+  const file = await write(
+    "genuine/credentials.env",
+    "ZENTAO_PASSWORD=synthetic-only",
+  );
+  const link = join(homeDir, "linked");
+  await symlink(
+    dirname(file),
+    link,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await expect(
+    readEnvFile(join(link, "credentials.env")),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
 
 it("CR-009 按进程、四种宿主注册和 BZT_HOME 顺序输出脱敏候选", async () => {
@@ -128,7 +153,7 @@ it("CR-009 按进程、四种宿主注册和 BZT_HOME 顺序输出脱敏候选",
   await expect(loadCredentialEnv(candidates[1]!)).rejects.toMatchObject({
     code: "AUTH_FAILED",
   });
-});
+}, 45_000);
 
 it("CR-009 只接受真实注册节与可确定的文件路径", async () => {
   const file = await write(

@@ -498,6 +498,59 @@ export default [
     },
   },
   {
+    files: ["src/services/credential-file-access.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            { name: "node:child_process", allowImportNames: ["execFile"] },
+          ],
+          patterns: [
+            networkModules,
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/adapters/setup/command.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            "process",
+            "node:process",
+            {
+              name: "node:child_process",
+              allowImportNames: ["execFile", "spawn"],
+            },
+          ],
+          patterns: [
+            networkModules,
+            {
+              ...restrictedModules[1],
+              regex:
+                "^(?!node:child_process$)(?:" +
+                restrictedModules[1].regex +
+                ")",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["src/adapters/setup/credential-init.ts"],
     rules: {
       "no-restricted-imports": [

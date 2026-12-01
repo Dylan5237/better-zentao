@@ -3,7 +3,13 @@
 > 适用对象：参与 1.0 试用的设计人员（DS）与研发/产品同事。  
 > 分工模式：**外部本地 Agent（Skill + MCP）**负责需求理解、主动澄清、草稿提报与合规任务拆解；**集中 Web 工作台**专注需求/任务进度与状态跟踪（默认只读）。
 
-## 1. 环境准备
+## 同事接入三步
+
+1. 在 AI 应用广场的禅道条目点「接入我的 Agent」，在 WorkBuddy 中执行接入提示。需要 Node 24.x（最低 24.11.0）。安装方式以公司 IT 为准，可从 nodejs.org 的 Previous Releases 获取 24.x。请勿安装 Node 26。
+2. 接入程序运行 `node "<稳定目录>/bzt.mjs" setup --agent workbuddy`。有匹配的本人凭据会自动复用，否则在弹出的本机页面输入一次。查看安装与只读自检结果。
+3. 新开一个会话说：帮我梳理本月绩效，先不要提交。可在原 Web 工作台入口查看进度。
+
+## 1. 从源码接入的环境准备
 
 - **Node.js**：`24.11.0` 及以上（24.x LTS）。
 - **获取并构建仓库**（务必先切到试用分支并核对 Issue #9 指定的目标 SHA）：
@@ -17,7 +23,7 @@
   ```
 - **获取团队配置文件**：向管理员获取只读团队配置（`team.json`），放到本机受控路径（不要放进公开 Git 仓库）。
 
-## 2. 配置本人禅道凭据（严禁写入配置文件或仓库）
+## 2. 配置本人禅道凭据
 
 本地 stdio MCP 以**本人禅道账号**身份连接禅道，所有读写权限均受禅道真实 ACL 与 `better-zentao` 规则约束。请通过本机环境变量（而非写入 JSON/TOML 文件）提供凭据：
 
@@ -25,7 +31,7 @@
 | --- | --- |
 | `ZENTAO_BASE_URL` | 内网禅道根地址（例如 `https://zentao.internal.example`） |
 | `ZENTAO_ACCOUNT` | 本人禅道账号 |
-| `ZENTAO_PASSWORD` | 本人禅道密码（仅由启动环境注入，不落盘） |
+| `ZENTAO_PASSWORD` | 本人禅道密码，通过已有受保护来源或本机初始化页向启动环境提供 |
 | `BZT_CONFIG` | 本机团队配置文件路径（例如 `C:\Users\<你>\.better-zentao\team.json`） |
 
 先运行只读自检，确认环境、版本与权限正常：
@@ -34,6 +40,8 @@ node dist/adapters/cli/bzt.js doctor --live
 ```
 
 ## 3. 一键接入主流本地 Agent
+
+从源码构建后，在启用了团队目标 `ZENTAO_BASE_URL` 的本机环境执行 `node dist/adapters/cli/bzt.js setup --agent workbuddy --config "<团队配置路径>"`。下面是只配置安装的 `install-agent` 入口。
 
 支持 WorkBuddy、Codex、Claude Code、Gemini CLI。内置命令安装完整 Skill 并合并 MCP 配置。先用 `--dry-run` 核对目标路径。
 

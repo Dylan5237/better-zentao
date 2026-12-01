@@ -1,0 +1,103 @@
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { z } from "zod";
+import { readCodexSetupRegistration } from "./install-agent-toml.ts";
+import { statIfPresent } from "./skill-assets.ts";
+
+export type SetupAgentName = "codex" | "claude" | "gemini" | "workbuddy";
+export interface SetupRegistration {
+  args?: string[];
+  config?: string;
+  cwd?: string;
+  passwordInRegistration?: boolean;
+  accountInRegistration?: boolean;
+  registeredBaseUrl?: string;
+}
+
+export interface CredentialReference {
+  path: string;
+  args: string[];
+}
+
+export function credentialReferences(
+  args: string[],
+  cwd?: string,
+  nodeOptionsOnly = false,
+): CredentialReference[] {
+  const references: CredentialReference[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (!arg?.startsWith("-") || arg === "--" || arg === "-") {
+      if (nodeOptionsOnly) continue;
+      break;
+    }
+    const flag = /^--env-file(?:-if-exists)?(?:=(.*))?$/u.exec(arg);
+    if (!flag) continue;
+    const value = flag[1] ?? args[++index];
+    if (!value || /[\p{Cc}\u2028\u2029]/u.test(value)) continue;
+    const path = isAbsolute(value)
+      ? resolve(value)
+      : cwd && isAbsolute(cwd)
+        ? resolve(cwd, value)
+        : undefined;
+    if (path)
+      references.push({
+        path,
+        args: flag[1] === undefined ? [arg, value] : [arg],
+      });
+  }
+  return references;
+}
+
+const jsonRegistration = z.object({
+  mcpServers: z
+    .object({
+      "better-zentao": z
+        .object({
+          args: z.array(z.string()).optional(),
+          cwd: z.string().optional(),
+          env: z
+            .object({
+              BZT_CONFIG: z.string().optional(),
+              ZENTAO_BASE_URL: z.string().optional(),
+              ZENTAO_ACCOUNT: z.unknown().optional(),
+              ZENTAO_PASSWORD: z.unknown().optional(),
+            })
+            .optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+export async function readSetupRegistration(
+  home: string,
+  agent: SetupAgentName,
+): Promise<SetupRegistration> {
+  const path = join(
+    home,
+    {
+      claude: ".claude.json",
+      codex: ".codex/config.toml",
+      gemini: ".gemini/settings.json",
+      workbuddy: ".workbuddy/mcp.json",
+    }[agent],
+  );
+  const info = await statIfPresent(path);
+  if (!info) return {};
+  if (!info.isFile() || info.size > 1024 * 1024)
+    throw new Error("无效的宿主配置。");
+  const text = (await readFile(path, "utf8")).replace(/^\uFEFF/u, "");
+  if (agent === "codex") return readCodexSetupRegistration(text);
+  const entry = jsonRegistration.parse(JSON.parse(text)).mcpServers?.[
+    "better-zentao"
+  ];
+  return {
+    args: entry?.args,
+    cwd: entry?.cwd,
+    config: entry?.env?.BZT_CONFIG,
+    registeredBaseUrl: entry?.env?.ZENTAO_BASE_URL,
+    passwordInRegistration: entry?.env?.ZENTAO_PASSWORD !== undefined,
+    accountInRegistration: entry?.env?.ZENTAO_ACCOUNT !== undefined,
+  };
+}

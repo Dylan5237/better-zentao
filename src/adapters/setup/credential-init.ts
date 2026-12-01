@@ -5,6 +5,7 @@ import { win32 } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  credentialInitError,
   normalizeCredentialInstance,
   prepareCredentialValidation,
   writeCredentials,
@@ -193,7 +194,7 @@ export async function runCredentialInit(
     timeoutMs < 1 ||
     timeoutMs > 2_147_483_647
   ) {
-    throw new Error("本机凭据初始化参数不合法。");
+    throw credentialInitError("本机凭据初始化参数不合法。");
   }
 
   let token = randomBytes(32).toString("hex");
@@ -279,7 +280,7 @@ export async function runCredentialInit(
     busy = true;
     try {
       const form = await readForm(req.iterator({ destroyOnReturn: false }));
-      if (!form || !req.complete) throw new Error("凭据表单不合法。");
+      if (!form || !req.complete) throw credentialInitError("凭据表单不合法。");
       active.signal.throwIfAborted();
       const input = { baseUrl, ...form };
       await options.validate(input, active.signal);
@@ -295,7 +296,7 @@ export async function runCredentialInit(
       );
       if (!result.saved) {
         aclFailed = true;
-        throw new Error("Windows 凭据权限收紧失败。");
+        throw credentialInitError("Windows 凭据权限收紧失败。", true);
       }
       await finish({ status: "saved", ...result }, 200, { ok: true });
     } catch {
@@ -326,12 +327,12 @@ export async function runCredentialInit(
       });
     });
   } catch {
-    throw new Error("无法启动本机凭据初始化页面。");
+    throw credentialInitError("无法启动本机凭据初始化页面。");
   }
   const address = server.address();
   if (!address || typeof address === "string") {
     await stop(true);
-    throw new Error("无法确定本机凭据初始化地址。");
+    throw credentialInitError("无法确定本机凭据初始化地址。");
   }
   authority = loopback + ":" + address.port;
   origin = "http://" + authority;
@@ -345,11 +346,11 @@ export async function runCredentialInit(
     token = "";
     void Promise.resolve(opening).catch(() => {
       if (!active.signal.aborted)
-        outcome.reject(new Error("无法打开本机凭据初始化页面。"));
+        outcome.reject(credentialInitError("无法打开本机凭据初始化页面。"));
     });
     return await outcome.promise;
   } catch {
-    throw new Error("无法打开本机凭据初始化页面。");
+    throw credentialInitError("无法打开本机凭据初始化页面。");
   } finally {
     clearTimeout(timer);
     await stop(true);

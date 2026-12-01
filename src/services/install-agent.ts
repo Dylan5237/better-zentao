@@ -1,22 +1,33 @@
 import {
-  lstat,
+  copyFile,
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rename,
   rm,
-  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { assertNoConfigCredentials } from "../core/config.ts";
 import type { ConfigEnv } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
 import { mergeCodexToml } from "./install-agent-toml.ts";
+import { normalizeCredentialInstance } from "./credentials.ts";
+import { credentialReferences } from "./setup-registration.ts";
+import {
+  checkRenderer,
+  materializeRenderer,
+  mergeInstalledSkill,
+  readSkill,
+  rendererPath,
+  sameSkill,
+  SkillAssetError,
+  statIfPresent,
+  type SkillTree,
+} from "./skill-assets.ts";
 
 export const agentName = z.enum(["codex", "claude", "gemini", "workbuddy"]);
 const record = z.record(z.string(), z.json());
@@ -35,6 +46,10 @@ export interface InstallAgentOptions {
   readonly node?: string;
   readonly defaultNode?: string;
   readonly envFilePath?: string;
+  readonly skillDir?: string;
+  readonly setupTarget?: string;
+  /** Setup can retain the original Node flags of the selected host. */
+  readonly existingEnvFile?: { args: string[]; cwd?: string };
   readonly homeDir?: string;
   readonly env: ConfigEnv;
 }
@@ -79,6 +94,7 @@ function assertManagedLauncher(
   command: unknown,
   rawArgs: unknown,
   launcher: Launcher,
+  setup?: { entry: string; appDir: string },
 ): void {
   if (command === undefined && rawArgs === undefined) return;
   const args = launcherArgs.safeParse(rawArgs).data;
@@ -105,11 +121,20 @@ function assertManagedLauncher(
               typeof optionOrEntry === "string" &&
               envFileOption.test(optionOrEntry)
             ? next
-            : undefined;
+            : setup !== undefined &&
+                args.length === 4 &&
+                args[3] === "mcp" &&
+                /^--env-file(?:-if-exists)?$/u.test(optionOrEntry ?? "")
+              ? args[2]
+              : undefined;
       if (
         typeof entry === "string" &&
         isAbsolute(entry) &&
-        entrySuffix.test(entry)
+        (entrySuffix.test(entry) ||
+          (setup !== undefined &&
+            (entry === setup.entry ||
+              (isBundleEntry(entry, setup.appDir) &&
+                isBundleEntry(setup.entry, setup.appDir)))))
       )
         return;
     }
@@ -117,11 +142,25 @@ function assertManagedLauncher(
   throw new BztError("INVALID_INPUT", "同名 MCP 条目未指向 better-zentao。");
 }
 
+function isBundleEntry(entry: string, appDir: string) {
+  const parts = relative(appDir, entry).split(/[/\\]/u);
+  const version = parts[0];
+  return (
+    version !== undefined &&
+    version !== ".." &&
+    /^v?[0-9][A-Za-z0-9.+-]*$/iu.test(version) &&
+    (parts.length === 2 || (parts.length === 3 && parts[1] === "agent")) &&
+    parts.at(-1) === "bzt.mjs"
+  );
+}
+
 function mergeJson(
   original: string | undefined,
   launcher: Launcher,
   workbuddy: boolean,
   config?: string,
+  setup?: { entry: string; appDir: string },
+  setupTarget?: string,
 ) {
   const bom = original?.startsWith("\uFEFF") ? "\uFEFF" : "";
   const old =
@@ -140,7 +179,15 @@ function mergeJson(
     current.url !== undefined
   )
     throw new BztError("INVALID_INPUT", "同名 MCP 条目未指向 better-zentao。");
-  assertManagedLauncher(command, args, launcher);
+  assertManagedLauncher(command, args, launcher, setup);
+  const managedEnv = {
+    ...(config !== undefined && { BZT_CONFIG: config }),
+    ...(setupTarget !== undefined && { BZT_SETUP_TARGET: setupTarget }),
+  };
+  const currentEnv =
+    config !== undefined || setupTarget !== undefined
+      ? record.parse(env === undefined ? {} : env)
+      : {};
   const existed = servers["better-zentao"] !== undefined;
   if (
     command === launcher.command &&
@@ -148,8 +195,9 @@ function mergeJson(
     args.length === launcher.args.length &&
     launcher.args.every((arg, index) => arg === args[index]) &&
     (!workbuddy || current.type === "stdio") &&
-    (config === undefined ||
-      record.parse(env === undefined ? {} : env).BZT_CONFIG === config)
+    Object.entries(managedEnv).every(
+      ([key, value]) => currentEnv[key] === value,
+    )
   ) {
     return { after: original ?? "", existed };
   }
@@ -159,15 +207,9 @@ function mergeJson(
     ...launcher,
   };
   const updated =
-    config === undefined
+    config === undefined && setupTarget === undefined
       ? entry
-      : {
-          ...entry,
-          env: {
-            ...record.parse(env === undefined ? {} : env),
-            BZT_CONFIG: config,
-          },
-        };
+      : { ...entry, env: { ...currentEnv, ...managedEnv } };
   const json = JSON.stringify(
     { ...old, mcpServers: { ...servers, "better-zentao": updated } },
     null,
@@ -225,54 +267,19 @@ interface FileUpdate {
   after: string;
 }
 
-type SkillTree = Map<string, Buffer | null>;
-
-async function readSkill(path: string): Promise<SkillTree | undefined> {
-  const info = await lstat(path).catch((error: unknown) => {
-    if (ioError.safeParse(error).data?.code !== "ENOENT") throw error;
-    return undefined;
-  });
-  if (!info) return undefined;
-  if (!info.isDirectory()) throw new Error("Skill 安装目标不是目录。");
-  const tree: SkillTree = new Map();
-  async function visit(relative: string): Promise<void> {
-    for (const item of await readdir(join(path, relative), {
-      withFileTypes: true,
-    })) {
-      const name = posix.join(relative, item.name);
-      if (item.isDirectory()) {
-        tree.set(name, null);
-        await visit(name);
-      } else if (item.isFile()) {
-        tree.set(name, await readFile(join(path, name)));
-      } else {
-        throw new Error("Skill 目录包含不支持的文件类型。");
-      }
-    }
-  }
-  await visit("");
-  return tree;
-}
-
-function sameSkill(
-  left: SkillTree | undefined,
-  right: SkillTree | undefined,
-): boolean {
-  if (!left || !right) return left === right;
-  if (left.size !== right.size) return false;
-  for (const [name, content] of left) {
-    const other = right.get(name);
-    if (content === null ? other !== null : !other || !content.equals(other))
-      return false;
-  }
-  return true;
-}
-
 interface SkillUpdate {
   path: string;
   before: SkillTree | undefined;
   after: SkillTree;
   changed: boolean;
+}
+
+class InstallInterruptedError extends Error {
+  constructor() {
+    super(
+      "安装锁仍存在。若没有其他安装进程，请先查看宿主 skills 目录下 .bzt-install-lock 的恢复记录。",
+    );
+  }
 }
 
 async function publish(
@@ -284,13 +291,28 @@ async function publish(
   const skills = dirname(skill.path);
   await mkdir(skills, { recursive: true });
   const lock = join(skills, ".bzt-install-lock");
-  await mkdir(lock);
-  const staged = [];
+  try {
+    await mkdir(lock);
+  } catch (error) {
+    if (ioError.safeParse(error).data?.code === "EEXIST")
+      throw new InstallInterruptedError();
+    throw error;
+  }
+  const staged: Array<
+    FileUpdate & { pending: string; previous: string; staging: string }
+  > = [];
+  const publishedFiles: typeof staged = [];
+  const journal = join(lock, "transaction.json");
   let skillStaging: string | undefined;
   let backedUp = false;
   let installed = false;
-  let published = false;
+  let rollbackFailed = false;
   try {
+    await writeFile(
+      journal,
+      JSON.stringify({ phase: "preparing", skill: skill.path }),
+      { mode: 0o600 },
+    );
     if (skill.changed) {
       skillStaging = await mkdtemp(join(skills, ".bzt-install-"));
       const pending = join(skillStaging, "pending");
@@ -298,28 +320,49 @@ async function publish(
       for (const [name, content] of skill.after) {
         const path = join(pending, name);
         if (content === null) await mkdir(path);
+        else if (skill.before?.get(name)?.equals(content))
+          await copyFile(join(skill.path, name), path);
         else await writeFile(path, content, { flag: "wx" });
       }
     }
-    for (const { path, before, after } of updates) {
+    for (const update of updates) {
+      const { path, before, after } = update;
       if (before === after) continue;
       const dir = dirname(path);
       await mkdir(dir, { recursive: true });
       const staging = await mkdtemp(join(dir, ".bzt-install-"));
       const pending = join(staging, "pending");
-      staged.push({ path, before, pending, staging });
+      const previous = join(staging, "previous");
+      staged.push({ ...update, pending, previous, staging });
       const mode =
         before === undefined ? 0o600 : (await stat(path)).mode & 0o777;
       await writeFile(pending, after, { encoding: "utf8", mode, flag: "wx" });
+      if (before !== undefined) await copyFile(path, previous);
     }
     for (const { path, before } of staged) {
-      if ((await readExisting(path)) !== before)
-        throw new Error("安装目标已变更。");
+      if ((await readExisting(path)) !== before) throw new Error("????????");
     }
     if (!sameSkill(skill.before, await readSkill(skill.path)))
-      throw new Error("Skill 安装目标已变更。");
+      throw new Error("Skill ????????");
+
+    // The presence of pending/previous distinguishes published files after interruption.
+    await writeFile(
+      join(lock, "prepared.json"),
+      JSON.stringify({
+        skill: skillStaging && {
+          path: skill.path,
+          staging: skillStaging,
+          existed: skill.before !== undefined,
+        },
+        files: staged.map(({ path, staging, before }) => ({
+          path,
+          staging,
+          existed: before !== undefined,
+        })),
+      }),
+      { mode: 0o600, flag: "wx" },
+    );
     if (skillStaging) {
-      // A nonempty directory cannot be replaced in a single portable rename.
       if (skill.before) {
         await rename(skill.path, join(skillStaging, "previous"));
         backedUp = true;
@@ -327,26 +370,37 @@ async function publish(
       await rename(join(skillStaging, "pending"), skill.path);
       installed = true;
     }
-    for (const { path, pending } of staged) await rename(pending, path);
-    published = true;
+    for (const file of staged) {
+      await rename(file.pending, file.path);
+      publishedFiles.push(file);
+    }
+    await writeFile(join(lock, "committed"), "", { flag: "wx", mode: 0o600 });
   } catch (error) {
+    for (const file of publishedFiles.reverse()) {
+      try {
+        if (file.before === undefined) await rm(file.path);
+        else await rename(file.previous, file.path);
+      } catch {
+        rollbackFailed = true;
+      }
+    }
     if (skillStaging) {
-      if (installed) await rename(skill.path, join(skillStaging, "pending"));
-      if (backedUp) {
-        await rename(join(skillStaging, "previous"), skill.path);
-        backedUp = false;
+      try {
+        if (installed) await rename(skill.path, join(skillStaging, "pending"));
+        if (backedUp) await rename(join(skillStaging, "previous"), skill.path);
+      } catch {
+        rollbackFailed = true;
       }
     }
     throw error;
   } finally {
-    try {
+    if (!rollbackFailed) {
       const cleanup = staged.map(({ staging }) => staging);
-      if (skillStaging && (!backedUp || published)) cleanup.push(skillStaging);
+      if (skillStaging) cleanup.push(skillStaging);
       await Promise.all(
         cleanup.map((dir) => rm(dir, { recursive: true, force: true })),
       );
-    } finally {
-      await rmdir(lock);
+      await rm(lock, { recursive: true, force: true });
     }
   }
 }
@@ -359,7 +413,12 @@ type InstallStatus = "installed" | "upgraded" | "unchanged";
 type FileAction = { path: string; action: "create" | "update" | "unchanged" };
 
 export type InstallAgentResult =
-  | { ok: false; invalidArgs: boolean; message: string }
+  | {
+      ok: false;
+      invalidArgs: boolean;
+      message: string;
+      code?: "SKILL_ASSET_INVALID" | "INSTALL_INTERRUPTED";
+    }
   | {
       ok: true;
       agent: z.infer<typeof agentName>;
@@ -389,16 +448,35 @@ export async function installAgent(
     node,
     defaultNode,
     envFilePath,
+    skillDir: inputSkillDir,
+    setupTarget,
+    existingEnvFile,
   } = options;
   const launcherNode = node ?? defaultNode;
   const parsed = agentName.safeParse(options.agent);
   if (
     !parsed.success ||
     (inputConfig !== undefined && !safePath(inputConfig, env)) ||
-    [entry, envFilePath].some(
+    [entry, envFilePath, inputSkillDir].some(
       (path) =>
         path !== undefined && (!isAbsolute(path) || !safePath(path, env)),
     ) ||
+    (existingEnvFile !== undefined &&
+      (inputSkillDir === undefined ||
+        !envFilePath ||
+        credentialReferences(existingEnvFile.args, existingEnvFile.cwd).some(
+          (ref) =>
+            ref.path === envFilePath &&
+            ref.args.length === existingEnvFile.args.length &&
+            ref.args.every((arg) =>
+              safePath(
+                /^(--env-file(?:-if-exists)?)=/u.test(arg)
+                  ? arg.slice(arg.indexOf("=") + 1)
+                  : arg,
+                env,
+              ),
+            ),
+        ) === false)) ||
     (entry === undefined &&
       (node !== undefined || envFilePath !== undefined)) ||
     (entry !== undefined &&
@@ -424,6 +502,22 @@ export async function installAgent(
           ? resolve(homeDir, ...inputConfig.slice(1).split(/[/\\]+/u))
           : resolve(inputConfig);
     if (config !== undefined) assertNoConfigCredentials(config, env);
+    if (
+      setupTarget !== undefined &&
+      (inputSkillDir === undefined ||
+        normalizeCredentialInstance(setupTarget) !== setupTarget)
+    )
+      throw new Error("??? setup ?????");
+    const setup =
+      inputSkillDir !== undefined && entry !== undefined
+        ? {
+            entry,
+            appDir: resolve(
+              env.BZT_HOME?.trim() || join(homeDir, ".better-zentao"),
+              "app",
+            ),
+          }
+        : undefined;
     let launcher: Launcher = { command: "bzt", args: ["mcp"] };
     if (entry !== undefined && launcherNode !== undefined) {
       launcher = {
@@ -431,7 +525,9 @@ export async function installAgent(
         args: [
           ...(envFilePath === undefined
             ? []
-            : ["--env-file-if-exists=" + envFilePath]),
+            : (existingEnvFile?.args ?? [
+                "--env-file-if-exists=" + envFilePath,
+              ])),
           entry,
           "mcp",
         ],
@@ -452,6 +548,10 @@ export async function installAgent(
             }[agent],
           );
     const skillDir = join(agentDir, "skills", "better-zentao");
+    if (
+      await statIfPresent(join(dirname(skillDir), ".bzt-install-lock"), false)
+    )
+      throw new InstallInterruptedError();
     const guideFile =
       agent === "codex"
         ? join(agentDir, "AGENTS.md")
@@ -461,20 +561,32 @@ export async function installAgent(
     const [before, oldSkill, skill, guide] = await Promise.all([
       readExisting(configFile),
       readSkill(skillDir),
-      readSkill(skillSource),
+      readSkill(inputSkillDir ?? skillSource),
       guideFile && readExisting(guideFile),
     ]);
     if (!skill?.get("SKILL.md")) throw new Error("安装包缺少 Skill。");
-    const changed = !sameSkill(oldSkill, skill);
+    materializeRenderer(skill);
+    if (inputSkillDir !== undefined) checkRenderer(skill.get(rendererPath));
+    const installedSkill = mergeInstalledSkill(oldSkill, skill);
+    const changed = !sameSkill(oldSkill, installedSkill);
     const mcp =
       agent === "codex"
         ? mergeCodexToml(
             before ?? "",
             launcher,
-            (command, args) => assertManagedLauncher(command, args, launcher),
+            (command, args) =>
+              assertManagedLauncher(command, args, launcher, setup),
             config,
+            setupTarget,
           )
-        : mergeJson(before, launcher, agent === "workbuddy", config);
+        : mergeJson(
+            before,
+            launcher,
+            agent === "workbuddy",
+            config,
+            setup,
+            setupTarget,
+          );
     const updates = [{ path: configFile, before, after: mcp.after }];
     if (guideFile && (agent === "codex" || agent === "gemini"))
       updates.push({
@@ -484,7 +596,7 @@ export async function installAgent(
       });
     if (!dryRun)
       await publish(
-        { path: skillDir, before: oldSkill, after: skill, changed },
+        { path: skillDir, before: oldSkill, after: installedSkill, changed },
         updates,
       );
     return {
@@ -529,7 +641,21 @@ export async function installAgent(
         })),
       ],
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof InstallInterruptedError)
+      return {
+        ok: false,
+        invalidArgs: false,
+        code: "INSTALL_INTERRUPTED",
+        message: error.message,
+      };
+    if (error instanceof SkillAssetError)
+      return {
+        ok: false,
+        invalidArgs: false,
+        code: error.code,
+        message: error.message,
+      };
     return {
       ok: false,
       invalidArgs: false,

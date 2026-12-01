@@ -70,7 +70,7 @@ corepack pnpm web
 node dist/adapters/cli/bzt.js mcp
 ```
 
-用 `bzt install-agent` 安装完整的 [better-zentao Skill](skills/better-zentao/)，包括批量提需的本地 HTML 审阅器。Skill 引导需求拟稿、业务口径、写入确认与结果表达。
+用 `bzt setup` 一次安装或升级 [better-zentao Skill](skills/better-zentao/)（含本地 HTML 审阅器）和 MCP，并检查本机凭据。接入步骤见 [Agent 试用接入](docs/pilot-agent-setup.md)。
 
 可以尝试询问 Agent：
 

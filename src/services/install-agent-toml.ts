@@ -201,7 +201,8 @@ function setAssignment(
 
 function updateInlineEnv(
   line: string,
-  config: string,
+  key: string,
+  valueText: string,
   newline: string,
 ): string {
   const entry = assignment(line);
@@ -216,12 +217,13 @@ function updateInlineEnv(
     .trimEnd();
   if (!value.endsWith("}")) throw new Error("无法合并内联 TOML 环境表。");
   const fields = statements(value.slice(1, -1), ",");
-  const index = findAssignment(fields, "BZT_CONFIG");
+  const index = findAssignment(fields, key);
   const current = fields[index];
   if (current !== undefined)
-    fields[index] = replaceAssignment(current, config, newline);
-  else if (fields.join("").trim()) fields.push(" BZT_CONFIG = " + config + " ");
-  else fields[0] = " BZT_CONFIG = " + config + " ";
+    fields[index] = replaceAssignment(current, valueText, newline);
+  else if (fields.join("").trim())
+    fields.push(" " + key + " = " + valueText + " ");
+  else fields[0] = " " + key + " = " + valueText + " ";
   return (
     entry.prefix +
     "{" +
@@ -239,12 +241,64 @@ function launcherString(value: string): string {
   return value.startsWith('"') ? decodeBasicString(text, width === 3) : text;
 }
 
+export function readCodexSetupRegistration(original: string) {
+  let section = "";
+  const values = new Map<string, string>();
+  for (const line of statements(original, "\n")) {
+    const header = table.exec(line);
+    if (header?.[2]) {
+      section = normalizeKey(header[2]);
+      continue;
+    }
+    const entry = assignment(line);
+    if (!entry || (section !== server && section !== envTable)) continue;
+    const key = section === envTable ? "env." + entry.key : entry.key;
+    if (values.has(key)) throw new Error("MCP 配置键重复。");
+    values.set(key, withoutComments(entry.value));
+  }
+  const inline = values.get("env");
+  if (inline?.startsWith("{") && inline.endsWith("}")) {
+    for (const field of statements(inline.slice(1, -1), ",")) {
+      const entry = assignment(field);
+      if (!entry) continue;
+      const key = "env." + entry.key;
+      if (values.has(key)) throw new Error("MCP 环境键重复。");
+      values.set(key, entry.value.trim());
+    }
+  }
+  const config = values.get("env.BZT_CONFIG");
+  const baseUrl = values.get("env.ZENTAO_BASE_URL");
+  const args = values.get("args");
+  return {
+    config: config === undefined ? undefined : launcherString(config),
+    registeredBaseUrl:
+      baseUrl === undefined ? undefined : launcherString(baseUrl),
+    args:
+      args?.startsWith("[") && args.endsWith("]")
+        ? statements(args.slice(1, -1), ",")
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .map(launcherString)
+        : undefined,
+    passwordInRegistration: values.has("env.ZENTAO_PASSWORD"),
+    accountInRegistration: values.has("env.ZENTAO_ACCOUNT"),
+  };
+}
+
 export function mergeCodexToml(
   original: string,
   launcher: { command: string; args: string[] },
   assertManagedLauncher: (command?: string, args?: string[]) => void,
   config?: string,
+  setupTarget?: string,
 ) {
+  const managedEnv = {
+    ...(config !== undefined && { BZT_CONFIG: config }),
+    ...(setupTarget !== undefined && { BZT_SETUP_TARGET: setupTarget }),
+  };
+  const managedEnvPaths = Object.keys(managedEnv).map(
+    (key) => envTable + "." + key,
+  );
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
   const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const lines = statements(original.slice(bom.length), "\n");
@@ -267,9 +321,9 @@ export function mergeCodexToml(
         name.startsWith(server + ".command.") ||
         name === server + ".args" ||
         name.startsWith(server + ".args.") ||
-        (config !== undefined &&
-          (name === envTable + ".BZT_CONFIG" ||
-            name.startsWith(envTable + ".BZT_CONFIG.")))
+        managedEnvPaths.some(
+          (key) => name === key || name.startsWith(key + "."),
+        )
       )
         throw new Error("MCP 配置键与 TOML 表冲突。");
       sections.push({ name, header: line, body: [] });
@@ -300,7 +354,7 @@ export function mergeCodexToml(
           full.startsWith(server + ".")) ||
         full.startsWith(server + ".command.") ||
         full.startsWith(server + ".args.") ||
-        (config !== undefined && full.startsWith(envTable + ".BZT_CONFIG."))
+        managedEnvPaths.some((key) => full.startsWith(key + "."))
       )
         throw new Error("MCP 配置与 TOML 点分键冲突。");
     }
@@ -341,21 +395,21 @@ export function mergeCodexToml(
     JSON.stringify(launcher.command),
     newline,
   );
-  if (config !== undefined) {
-    const value = JSON.stringify(config);
+  for (const [key, setting] of Object.entries(managedEnv)) {
+    const value = JSON.stringify(setting);
     const inlineIndex = findAssignment(main.body, "env");
     const inline = main.body[inlineIndex];
     if (inline !== undefined) {
       if (environment.length) throw new Error("MCP 环境表重复。");
-      main.body[inlineIndex] = updateInlineEnv(inline, value, newline);
+      main.body[inlineIndex] = updateInlineEnv(inline, key, value, newline);
     } else if (
       main.body.some((line) => assignment(line)?.key.startsWith("env."))
     ) {
-      setAssignment(main.body, "env.BZT_CONFIG", value, newline);
+      setAssignment(main.body, "env." + key, value, newline);
     } else {
       setAssignment(
-        (environment[0] ?? addSection(envTable)).body,
-        "BZT_CONFIG",
+        (sectionsNamed(envTable)[0] ?? addSection(envTable)).body,
+        key,
         value,
         newline,
       );

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { runCli } from "./run-cli.ts";
 
 const shutdownHooks: Array<() => Promise<void> | void> = [];
@@ -23,6 +24,9 @@ try {
     clock: () => Date.now(),
     nodeVersion: process.versions.node,
     nodePath: process.execPath,
+    entryPath: process.argv[1] && resolve(process.argv[1]),
+    execArgs: process.execArgv,
+    cwd: process.cwd(),
     onShutdown: (hook) => {
       shutdownHooks.push(hook);
     },

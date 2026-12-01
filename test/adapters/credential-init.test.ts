@@ -75,6 +75,24 @@ async function start(
   return { url, post, token, done, validate };
 }
 
+it("SETUP-04 浏览器启动失败返回脱敏 BztError", async () => {
+  await expect(
+    runCredentialInit({
+      baseUrl,
+      homeDir,
+      validate: vi.fn(),
+      open: async () => {
+        throw new Error(credentials.password);
+      },
+    }),
+  ).rejects.toMatchObject({
+    name: "BztError",
+    code: "INVALID_INPUT",
+    message: "无法打开本机凭据初始化页面。",
+  });
+  expect(await readdir(homeDir)).toEqual([]);
+});
+
 it("CR-009 防止 Host、Origin、令牌和内容类型绕过，成功仅保存一次", async () => {
   const session = await start({ accountHint: '"><img src=x>' });
   const page = await fetch(session.url);

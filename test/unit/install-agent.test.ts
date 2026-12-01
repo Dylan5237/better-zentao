@@ -1,16 +1,23 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCli } from "../../src/adapters/cli/run-cli.ts";
 import { installAgent } from "../../src/services/install-agent.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
+
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof fs>()),
+}));
 
 let homeDir: string;
 const secret = "example-private-value";
@@ -238,6 +245,61 @@ it("WP-21 / S01 损坏的 JSON 安全失败，技能文件也不落盘", async (
   expect(() => read(".claude/skills/better-zentao/SKILL.md")).toThrow();
 });
 
+it("SETUP-04 指南发布失败时回滚 Skill、MCP 和暂存目录", async () => {
+  const original =
+    '[mcp_servers.better-zentao]\ncommand = "bzt"\nargs = ["mcp"]\n';
+  const guide = join(homeDir, ".codex/AGENTS.md");
+  const skillDir = ".codex/skills/better-zentao";
+  put(".codex/config.toml", original);
+  put(".codex/AGENTS.md", "keep guide");
+  put(skillDir + "/SKILL.md", "keep old skill");
+  const rename = fs.rename;
+  const failure = vi
+    .spyOn(fs, "rename")
+    .mockImplementation(async (from, to) => {
+      if (to === guide) throw new Error("simulated locked guide");
+      await rename(from, to);
+    });
+  try {
+    expect(
+      (await install("codex", "--config", join(homeDir, "team.json"))).status,
+    ).toBe(1);
+  } finally {
+    failure.mockRestore();
+  }
+  expect(read(".codex/config.toml")).toBe(original);
+  expect(read(".codex/AGENTS.md")).toBe("keep guide");
+  expect(read(skillDir + "/SKILL.md")).toBe("keep old skill");
+  expect(readdirSync(join(homeDir, ".codex")).sort()).toEqual([
+    "AGENTS.md",
+    "config.toml",
+    "skills",
+  ]);
+  expect(readdirSync(join(homeDir, ".codex/skills"))).toEqual([
+    "better-zentao",
+  ]);
+});
+
+it("SETUP-04 仅清理已登记的过期受管文件，保留用户自加文件", async () => {
+  const dir = ".workbuddy/skills/better-zentao";
+  put(dir + "/.bzt-managed.json", JSON.stringify(["removed.txt"]));
+  put(dir + "/removed.txt", "old managed");
+  put(dir + "/personal/keep.txt", "user added");
+  expect((await install("workbuddy")).status).toBe(0);
+  expect(existsSync(join(homeDir, dir, "removed.txt"))).toBe(false);
+  expect(read(dir + "/personal/keep.txt")).toBe("user added");
+});
+
+it("SETUP-04 检测中断记录并保留恢复依据", async () => {
+  const record = ".workbuddy/skills/.bzt-install-lock/prepared.json";
+  put(record, '{"files":[]}');
+  const result = await install("workbuddy");
+  expect(result.status).toBe(1);
+  expect(result.stderr.mock.calls.flat().join()).toContain("恢复记录");
+  expect(read(record)).toBe('{"files":[]}');
+  expect(existsSync(join(homeDir, ".workbuddy", "mcp.json"))).toBe(false);
+});
+
 it("AC-SKILL-02 WorkBuddy 预演、升级旧 Skill、配置启动器并可重复安装", async () => {
   const dir = ".workbuddy/skills/better-zentao";
   put(dir + "/SKILL.md", "旧版 Skill");
@@ -321,7 +383,7 @@ it("AC-SKILL-02 WorkBuddy 预演、升级旧 Skill、配置启动器并可重复
       ),
     ).toBe(true);
   }
-  expect(() => read(dir + "/stale.txt")).toThrow();
+  expect(read(dir + "/stale.txt")).toBe("旧资产");
   expect(read(".workbuddy/skills/answer-me-with-html/SKILL.md")).toBe(
     "其他 Skill",
   );
