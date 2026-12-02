@@ -49,8 +49,11 @@ it.each([
 it.each(["-h", "--help"])("P2-3 显式%s仍显示帮助", async (flag) => {
   const runtime = localRuntime();
   await expect(runCli([flag], runtime)).resolves.toBe(0);
-  expect(runtime.stdout).toHaveBeenCalledExactlyOnceWith(
+  expect(runtime.stdout).toHaveBeenCalledWith(
     expect.stringContaining("bzt mcp"),
+  );
+  expect(runtime.stdout).toHaveBeenCalledWith(
+    expect.stringContaining("--relogin"),
   );
   expect(runtime.stderr).not.toHaveBeenCalled();
 });

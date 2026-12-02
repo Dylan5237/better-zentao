@@ -1,12 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error The packaged portal is a native browser module.
 import { renderWorkbench } from "../../web/workbench-page.js";
 
 class ElementStub {
   readonly children: ElementStub[] = [];
   readonly attributes = new Map<string, string>();
-  private readonly listeners = new Map<string, () => void>();
+  private readonly listeners = new Map<string, ((event: unknown) => void)[]>();
   private content = "";
+  parent?: ElementStub;
+  disabled = false;
+  hidden = false;
   className = "";
   value = "";
   style = {
@@ -16,6 +19,10 @@ class ElementStub {
   ownerDocument = { createElement: (tag: string) => new ElementStub(tag) };
 
   constructor(readonly tag: string) {}
+
+  get isConnected(): boolean {
+    return this.parent ? this.parent.isConnected : true;
+  }
 
   get textContent(): string {
     return (
@@ -33,10 +40,12 @@ class ElementStub {
   }
 
   append(...children: ElementStub[]) {
+    for (const child of children) child.parent = this;
     this.children.push(...children);
   }
 
   replaceChildren(...children: ElementStub[]) {
+    for (const child of this.children) delete child.parent;
     this.textContent = "";
     this.append(...children);
   }
@@ -45,28 +54,36 @@ class ElementStub {
     this.attributes.set(name, value);
   }
 
-  addEventListener(event: string, listener: () => void) {
-    this.listeners.set(event, listener);
+  addEventListener(event: string, listener: (event: unknown) => void) {
+    this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
   }
 
   submit() {
-    const listener = this.listeners.get("submit");
-    if (!listener) throw new Error("缺少提交入口");
-    Reflect.apply(listener, this, [{ preventDefault() {} }]);
+    const list = this.listeners.get("submit");
+    if (!list?.length) throw new Error("缺少提交入口");
+    for (const listener of list)
+      Reflect.apply(listener, this, [{ preventDefault() {} }]);
   }
 
   click() {
-    const listener = this.listeners.get("click");
-    if (!listener) throw new Error("缺少点击入口");
-    listener();
+    const list = this.listeners.get("click");
+    if (!list?.length) throw new Error("缺少点击入口");
+    for (const listener of list)
+      Reflect.apply(listener, this, [
+        { preventDefault() {}, stopPropagation() {} },
+      ]);
   }
 
   edit(value: string) {
     this.value = value;
     for (const event of ["input", "change"])
-      Reflect.apply(this.listeners.get(event) ?? (() => {}), this, [
-        { target: this },
-      ]);
+      for (const listener of this.listeners.get(event) ?? [])
+        Reflect.apply(listener, this, [{ target: this }]);
+  }
+
+  keydown(key: string) {
+    for (const listener of this.listeners.get("keydown") ?? [])
+      Reflect.apply(listener, this, [{ key, preventDefault() {} }]);
   }
 
   descendants(match: (node: ElementStub) => boolean): ElementStub[] {
@@ -125,6 +142,7 @@ function page(
   responses: Record<string, unknown>,
   options: {
     mode?: "meridian" | "hybrid" | "zentao";
+    readOnly?: boolean;
     designMaintainers?: { account: string; realname?: string; lead: boolean }[];
     displayName?: string;
     releaseCalendar?: { product: number; version: string; date: string }[];
@@ -176,6 +194,11 @@ function shows(root: ElementStub, ...labels: string[]) {
   for (const label of labels) expect(root.textContent).toContain(label);
 }
 
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 describe("WEB-03 原型角色工作台", () => {
   it("设计主管全封装档的两个面板和底部 R04 提醒使用真实工作范围", async () => {
     const teammate = { account: "teammate", realname: "同组设计" };
@@ -219,7 +242,7 @@ describe("WEB-03 原型角色工作台", () => {
     shows(
       root,
       "登录姓名（设计主管）",
-      "三档·全封装",
+      "工作台视图",
       "现在需要您处理的事项",
       "团队与我维护的需求（按维护人筛选）",
       "全部设计团队",
@@ -238,7 +261,7 @@ describe("WEB-03 原型角色工作台", () => {
     expect(root.textContent).not.toContain(personal.title);
     find(root, "button", "转发进度卡").click();
     expect(ctx.openStory).toHaveBeenCalledWith(managed.id, "card");
-    find(root, "button", "二档·融合增强").click();
+    find(root, "button", "融合视图").click();
     expect(ctx.setMode).toHaveBeenCalledWith("hybrid");
     expect(ctx.call).toHaveBeenCalledWith("scan_workflow_risks", {
       scope: { mine: true },
@@ -294,7 +317,7 @@ describe("WEB-03 原型角色工作台", () => {
     await renderWorkbench(root, ctx);
     shows(
       root,
-      "一档·禅道原生",
+      "经典表格",
       "研发需求列表",
       "用户需求池",
       "阶段进展",
@@ -751,5 +774,141 @@ describe("WEB-03 原型角色工作台", () => {
     finish(data({ raised: [story] }));
     await loading;
     expect(root.textContent).toBe("");
+  });
+
+  it("CR-013 DS 工作台支持变更中筛选、260ms 搜索防抖、筛选持久化、报错重试与只读收口", async () => {
+    vi.useFakeTimers();
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+    });
+
+    const changingStory = {
+      ...story,
+      id: 88,
+      title: "变更中的设计规范",
+      status: "changing",
+    };
+    const { root, ctx } = page(
+      "DS",
+      "设计人员",
+      ["get_my_work", "query_stories", "create_story", "get_story_progress"],
+      {},
+    );
+    ctx.call.mockImplementation(async (_tool, input) => {
+      const payload = input as {
+        type?: string;
+        status?: string[];
+        keyword?: string;
+      };
+      if (payload.type === "requirement") {
+        return data({ items: [story], countsByProgress: { 用户诉求: 1 } });
+      }
+      if (payload.keyword === "不存在") {
+        return data({ items: [], total: 0 });
+      }
+      return data({ items: [changingStory], total: 1 });
+    });
+
+    await renderWorkbench(root, ctx);
+    await vi.waitFor(() => shows(root, "变更中的设计规范"));
+    expect(ctx.call).toHaveBeenCalledWith(
+      "query_stories",
+      expect.objectContaining({
+        type: "story",
+        role: "created",
+        status: ["unclosed"],
+      }),
+    );
+
+    // 点击标题按钮直接打开详情抽屉
+    find(root, "button", "变更中的设计规范").click();
+    expect(ctx.openStory).toHaveBeenCalledWith(88, "full");
+
+    // 切换为“变更中”并验证持久化
+    find(root, "button", "变更中").click();
+    await vi.waitFor(() =>
+      expect(ctx.call).toHaveBeenCalledWith(
+        "query_stories",
+        expect.objectContaining({ type: "story", status: ["changing"] }),
+      ),
+    );
+
+    // 搜索防抖：连续输入只合并发送 1 次；Enter 立即触发；清空显示重置
+    const callsBeforeSearch = ctx.call.mock.calls.length;
+    const searchInput = find(root, "input");
+    searchInput.edit("变");
+    searchInput.edit("不存在");
+    expect(ctx.call.mock.calls.length).toBe(callsBeforeSearch);
+    await vi.advanceTimersByTimeAsync(260);
+    expect(ctx.call).toHaveBeenCalledTimes(callsBeforeSearch + 1);
+    expect(ctx.call).toHaveBeenLastCalledWith(
+      "query_stories",
+      expect.objectContaining({ keyword: "不存在", status: ["changing"] }),
+    );
+    shows(root, "重置筛选");
+    find(root, "button", "重置筛选").click();
+    await vi.waitFor(() =>
+      expect(ctx.call).toHaveBeenLastCalledWith(
+        "query_stories",
+        expect.objectContaining({ role: "created", status: ["unclosed"] }),
+      ),
+    );
+
+    // 重新挂载时应从 sessionStorage 恢复刚选筛选状态
+    find(root, "button", "变更中").click();
+    searchInput.edit("规范");
+    searchInput.keydown("Enter");
+    await vi.waitFor(() =>
+      expect(ctx.call).toHaveBeenLastCalledWith(
+        "query_stories",
+        expect.objectContaining({ status: ["changing"], keyword: "规范" }),
+      ),
+    );
+    const { root: restored, ctx: restoredCtx } = page(
+      "DS",
+      "设计人员",
+      ["get_my_work", "query_stories", "create_story", "get_story_progress"],
+      {
+        query_stories: data({ items: [changingStory], total: 1 }),
+      },
+      { readOnly: true },
+    );
+    await renderWorkbench(restored, restoredCtx);
+    expect(restoredCtx.call).toHaveBeenCalledWith(
+      "query_stories",
+      expect.objectContaining({ status: ["changing"], keyword: "规范" }),
+    );
+    // 只读模式下隐藏页头「提需求」与次级入口「一键生成研发需求」
+    expect(
+      restored.descendants(
+        (node) =>
+          node.tag === "button" &&
+          (node.textContent === "提需求" ||
+            node.textContent === "一键生成研发需求"),
+      ),
+    ).toHaveLength(0);
+
+    // 报错提供“重试”按钮
+    const failing = page(
+      "DS",
+      "设计人员",
+      ["get_my_work", "query_stories", "get_story_progress"],
+      {},
+    );
+    let fail = true;
+    failing.ctx.call.mockImplementation(async (_tool, input) => {
+      if ((input as { type?: string }).type === "requirement") {
+        return data({ items: [], countsByProgress: {} });
+      }
+      if (fail) throw new Error("网络异常");
+      return data({ items: [changingStory], total: 1 });
+    });
+    await renderWorkbench(failing.root, failing.ctx);
+    await vi.waitFor(() => shows(failing.root, "网络异常", "重试"));
+    fail = false;
+    find(failing.root, "button", "重试").click();
+    await vi.waitFor(() => shows(failing.root, "变更中的设计规范"));
   });
 });

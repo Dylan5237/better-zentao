@@ -4,8 +4,8 @@ import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
-const sectionsFor = (role) =>
-  prototypeSections(role).filter(({ id }) => id !== "review-board");
+const sectionsFor = (role, readOnly = false) =>
+  prototypeSections(role, readOnly).filter(({ id }) => id !== "review-board");
 const roleHome = {
   FB: {
     title: "我提出的需求",
@@ -273,11 +273,11 @@ const writes = {
   },
 };
 
-export function navigationFor(role) {
+export function navigationFor(role, readOnly = false) {
   return [...new Set(role.actions)].flatMap((tool) => {
     if (Object.hasOwn(reads, tool))
       return [{ tool, label: reads[tool].label, kind: "read" }];
-    if (Object.hasOwn(writes, tool))
+    if (!readOnly && Object.hasOwn(writes, tool))
       return [{ tool, label: writes[tool].label, kind: "write" }];
     return [];
   });
@@ -859,10 +859,15 @@ function mountPortal(
   const portal = byId("portal-shell");
   const accountDisplay = byId("session-account");
   const roleTabs = byId("role-tabs");
+  const toolbarDataGroup = byId("toolbar-data-group");
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
   const roleSettings = byId("role-settings-button");
+  const accountPopover = byId("account-popover");
+  const accountMenu = byId("account-menu");
+  const aboutMode = byId("about-mode");
+  const loginModeNote = byId("login-mode-note");
   const nav = byId("role-nav");
   const workspace = byId("workspace");
   const sessionStatus = byId("session-status");
@@ -904,8 +909,12 @@ function mountPortal(
   }
 
   function showPeriod() {
-    reportMonth.value = selectedMonth ?? currentMonth();
-    reportMonthReset.hidden = reportMonth.value === currentMonth();
+    const baseMonth = currentMonth();
+    const activeMonth = selectedMonth ?? baseMonth;
+    const historical = activeMonth !== baseMonth;
+    reportMonth.value = activeMonth;
+    reportPeriod.classList.toggle("is-historical", historical);
+    reportMonthReset.hidden = !historical;
   }
 
   function resetBadges() {
@@ -946,12 +955,37 @@ function mountPortal(
   reportMonth.onchange = () => changeMonth(reportMonth.value);
   reportMonthReset.onclick = () => changeMonth(currentMonth());
 
+  function syncToolbarGroup() {
+    if (toolbarDataGroup)
+      toolbarDataGroup.hidden =
+        reportPeriod.hidden && syncButton.hidden && updateLabel.hidden;
+  }
+
   function showDataStatus() {
     syncButton.hidden = !currentView?.canSync();
     const changed = activity?.changed === true;
-    updateLabel.hidden = syncButton.hidden || !changed;
-    updateLabel.dataset.changed = String(changed);
-    updateLabel.textContent = changed ? "检测到待办有更新" : "";
+    if (changed) {
+      updateLabel.hidden = false;
+      updateLabel.dataset.changed = "true";
+      updateLabel.dataset.tone = "accent";
+      updateLabel.textContent = "检测到待办有更新";
+    } else if (!syncButton.hidden && viewSavedAt) {
+      updateLabel.hidden = false;
+      updateLabel.dataset.changed = "false";
+      updateLabel.dataset.tone = "muted";
+      updateLabel.textContent =
+        "更新于 " +
+        new Date(viewSavedAt).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+    } else {
+      updateLabel.hidden = true;
+      updateLabel.dataset.changed = "false";
+      updateLabel.dataset.tone = "";
+      updateLabel.textContent = "";
+    }
+    syncToolbarGroup();
     syncButton.title = viewSavedAt
       ? "本页最早快照：" + new Date(viewSavedAt).toLocaleString("zh-CN")
       : "从禅道同步当前页面的数据";
@@ -1030,20 +1064,27 @@ function mountPortal(
     }
   }
   const sidebar = byId("sidebar");
-  const accountDialog = byId("account-dialog");
+  const closeAccountMenu = () => {
+    if (accountPopover) accountPopover.hidden = true;
+    accountMenu?.setAttribute("aria-expanded", "false");
+  };
   const shell = createMeridianShell({
     byId,
     session,
-    sectionsFor,
+    sectionsFor: (role) =>
+      sectionsFor(role, Boolean(session.identity?.readOnly)),
     openSection,
     openStory,
     openTool,
     getCurrent: () => currentSection,
-    showAccount: () => accountDialog.showModal(),
+    showAccount: () => {
+      if (accountPopover) accountPopover.hidden = false;
+      accountMenu?.setAttribute("aria-expanded", "true");
+    },
     selectRole: (id) => {
       if (session.selectRole(id)) showSession();
     },
-    toolsFor: navigationFor,
+    toolsFor: (role, readOnly) => navigationFor(role, readOnly),
     contextFor: viewContext,
   });
 
@@ -1073,11 +1114,11 @@ function mountPortal(
 
   function showRoleOptions(identity, role) {
     shell.drawRoles(identity, role);
-    byId("account-start").hidden = false;
-    byId("account-start").classList.toggle("only-compact", Boolean(role));
+    shell.drawAccount(identity, role);
     roleTabs.hidden = !role;
     roleSettings.hidden = !identity.roleSetup || !role;
     reportPeriod.hidden = !role;
+    syncToolbarGroup();
   }
 
   async function syncSession() {
@@ -1130,13 +1171,21 @@ function mountPortal(
       periodAccount = nextPeriodKey;
     }
     if (!identity) {
-      accountDialog.close();
+      closeAccountMenu();
       accountDisplay.textContent = "";
+      if (aboutMode) aboutMode.textContent = "禅道协作工作台";
       roleTabs.replaceChildren();
       openPendingLaunch();
       return;
     }
     accountDisplay.textContent = "当前账号 · " + identity.account;
+    if (aboutMode) {
+      aboutMode.textContent = identity.readOnly
+        ? "集中只读工作台"
+        : identity.instanceId
+          ? "团队集中工作台"
+          : "本机门户";
+    }
     passwordInput.value = "";
     showRoleOptions(identity, role);
     showPeriod();
@@ -1147,7 +1196,9 @@ function mountPortal(
       const saved = readSavedSection();
       const restored =
         saved?.id &&
-        sectionsFor(role).some((s) => s.id === saved.id && s.enabled)
+        sectionsFor(role, Boolean(identity.readOnly)).some(
+          (s) => s.id === saved.id && s.enabled,
+        )
           ? saved
           : { id: "workbench" };
       openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
@@ -1171,11 +1222,10 @@ function mountPortal(
     discardPage();
     editingRoles = true;
     sidebar.hidden = true;
-    byId("account-start").hidden = false;
-    byId("account-start").classList.remove("only-compact");
     nav.hidden = true;
     roleTabs.hidden = true;
     reportPeriod.hidden = true;
+    syncToolbarGroup();
     roleSettings.hidden = true;
 
     const form = make("form", undefined, "role-setup");
@@ -1357,11 +1407,27 @@ function mountPortal(
       baseUrlInput.required = canSetBaseUrl;
       launchRequired.hidden = isServer || !needsBaseUrl || canSetBaseUrl;
       loginForm.hidden = !launchRequired.hidden;
+      if (loginModeNote) {
+        if (isServer) {
+          loginModeNote.textContent = info.readOnly
+            ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
+            : "当前为团队集中工作台，请使用本人禅道账号登录。";
+          loginModeNote.hidden = false;
+        } else if (canSetBaseUrl || !needsBaseUrl) {
+          loginModeNote.textContent = "本机门户，凭据仅用于连接当前禅道实例。";
+          loginModeNote.hidden = false;
+        } else {
+          loginModeNote.hidden = true;
+        }
+      }
       if (account && !accountInput.value) accountInput.value = account;
     } catch {
+      if (loginModeNote) loginModeNote.hidden = true;
       message = "无法读取本机登录设置，请刷新页面后重试。";
     }
     showSession(message);
+    if (!loginPage.hidden && !loginForm.hidden)
+      (accountInput.value.trim() ? passwordInput : accountInput).focus?.();
   }
 
   async function restore(message, launched = false) {
@@ -1656,6 +1722,7 @@ function mountPortal(
     return {
       role,
       month,
+      readOnly: Boolean(session.identity?.readOnly),
       account: session.identity.account,
       displayName: session.identity.displayName || session.identity.account,
       releaseCalendar:
@@ -1718,7 +1785,7 @@ function mountPortal(
         if (scope.current()) setBadge(id, count);
       },
       renderRead,
-      tools: navigationFor(role),
+      tools: navigationFor(role, Boolean(session.identity?.readOnly)),
       renderWrite: (container, tool, initial, options) =>
         renderWrite(
           container,
@@ -1735,7 +1802,9 @@ function mountPortal(
   function openSection(id, initial = {}) {
     if (
       !session.role ||
-      !sectionsFor(session.role).find((section) => section.id === id)?.enabled
+      !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
+        (section) => section.id === id,
+      )?.enabled
     )
       return;
     discardPage();
@@ -1759,16 +1828,7 @@ function mountPortal(
     const ctx = viewContext(page.signal, true);
     currentView = ctx;
     showDataStatus();
-    const asOf = byId("as-of");
-    const finishDate =
-      id === "workbench" && !asOf.textContent
-        ? beginSkeleton(asOf, (doc) => skeletonBlock(doc, "short"), {
-            signal: ctx.signal,
-            current: () => ctx.current() && !asOf.textContent,
-          })
-        : undefined;
     void runView(renderer, workspace, ctx, initial).finally(() => {
-      finishDate?.();
       if (!ctx.current()) return;
       const timer = setTimeout(() => void checkActivity(), 3_000);
       ctx.signal.addEventListener("abort", () => clearTimeout(timer), {
@@ -1779,6 +1839,13 @@ function mountPortal(
 
   function openTool(tool, initial = {}, options = {}) {
     if (!session.role?.actions.includes(tool)) return;
+    if (session.identity?.readOnly && Object.hasOwn(writes, tool)) {
+      shell.toast?.(
+        "当前为集中只读模式，请在本地 Agent 或禅道执行写入操作。",
+        "warning",
+      );
+      return;
+    }
     const action = reads[tool] ?? writes[tool];
     if (!action) return;
     const fromStory = activeStory;
@@ -1869,21 +1936,8 @@ function mountPortal(
   }
 
   roleSettings.addEventListener("click", () => {
-    accountDialog.close();
+    closeAccountMenu();
     showRoleSetup();
-  });
-  byId("account-start").onclick = () => accountDialog.showModal();
-  byId("account-close").onclick = () => accountDialog.close();
-  accountDialog.addEventListener("click", (event) => {
-    if (event.target !== accountDialog) return;
-    const rect = accountDialog.getBoundingClientRect();
-    if (
-      event.clientX < rect.left ||
-      event.clientX > rect.right ||
-      event.clientY < rect.top ||
-      event.clientY > rect.bottom
-    )
-      accountDialog.close();
   });
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1924,7 +1978,7 @@ function mountPortal(
     }
   });
   byId("logout-button").addEventListener("click", async () => {
-    accountDialog.close();
+    closeAccountMenu();
     discardPage();
     portal.hidden = true;
     startup.hidden = false;

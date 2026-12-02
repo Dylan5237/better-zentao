@@ -24,7 +24,7 @@ import { z } from "zod";
 import { assertNoConfigCredentials } from "../core/config.ts";
 import type { ConfigEnv } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
-import { mergeCodexToml } from "./install-agent-toml.ts";
+import { hasCodexLegacyServer, mergeCodexToml } from "./install-agent-toml.ts";
 import { normalizeCredentialInstance } from "./credentials.ts";
 import {
   checkInstallTargetPaths,
@@ -512,6 +512,32 @@ export async function hasClaudeProjectRegistration(
   } catch (error) {
     if (error instanceof SecurityCheckError) throw error;
     return false;
+  }
+}
+
+export async function hasLegacyZentaoMcp(
+  home: string,
+  agent: z.infer<typeof agentName>,
+  project?: string,
+  windowsRoot?: string,
+): Promise<string | undefined> {
+  const { config } = installTargets(home, agent, project);
+  try {
+    await checkInstallTargetPaths([config], windowsRoot);
+    const raw = await readExisting(config);
+    if (raw === undefined) return undefined;
+    if (agent === "codex") {
+      return hasCodexLegacyServer(raw, "zentao-mcp") ? config : undefined;
+    }
+    const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const parsed = record.safeParse(JSON.parse(raw.slice(bom.length))).data;
+    const servers = parsed
+      ? record.safeParse(parsed.mcpServers).data
+      : undefined;
+    return servers && Object.hasOwn(servers, "zentao-mcp") ? config : undefined;
+  } catch (error) {
+    if (error instanceof SecurityCheckError) throw error;
+    return undefined;
   }
 }
 

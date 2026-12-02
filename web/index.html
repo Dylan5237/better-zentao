@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>脉序 × better-zentao · 禅道协作工作台 v3.1</title>
+    <title>better-zentao · 禅道协作工作台</title>
     <link rel="stylesheet" href="/portal.css" />
     <link rel="stylesheet" href="/meridian.css" />
     <link rel="stylesheet" href="/meridian-shell.css" />
@@ -17,7 +17,7 @@
     <div id="startup" class="startup" role="status" aria-label="本机会话">
       <div class="login-card sk-startup sk-delayed" aria-hidden="true">
         <div class="login-panel">
-          <strong class="bzt-brand">脉序 × better-zentao</strong>
+          <strong class="bzt-brand">better-zentao</strong>
           <div class="sk-lines">
             <span class="sk-block sk-title"></span>
             <span class="sk-block sk-field"></span>
@@ -69,9 +69,10 @@
                 fill="currentColor"
                 fill-opacity=".65"
               /></svg
-            ><strong>脉序 × better-zentao</strong>
+            ><strong>better-zentao</strong>
           </div>
           <h1 class="page-title">登录禅道</h1>
+          <p id="login-mode-note" class="login-mode-note" hidden></p>
           <p id="launch-required" class="notice" role="status" hidden>
             请从本机启动器打开工作台，再填写禅道地址并登录。
           </p>
@@ -168,10 +169,9 @@
           </svg>
           <div class="bzt-brand-text">
             <div class="bzt-brand-title">
-              <span>脉序 × better-zentao</span
-              ><span class="bzt-version-pill mono">v3.1</span>
+              <span>better-zentao</span>
             </div>
-            <div class="bzt-brand-sub">禅道 22.6 协作工作台 · 本机门户</div>
+            <div id="brand-sub" class="bzt-brand-sub">禅道协作工作台</div>
           </div>
         </div>
         <nav
@@ -180,40 +180,34 @@
           aria-label="当前账号的角色视角"
         ></nav>
         <div class="bzt-topbar-actions">
-          <div id="report-period" class="report-period" hidden>
-            <label for="report-month">时间范围</label>
-            <input type="month" id="report-month" class="bzt-input" />
+          <div id="toolbar-data-group" class="toolbar-data-group" hidden>
+            <div id="report-period" class="report-period" hidden>
+              <label for="report-month">工作月份</label>
+              <input type="month" id="report-month" class="bzt-input" />
+              <button
+                type="button"
+                id="report-month-reset"
+                class="btn-secondary btn-sm"
+                hidden
+              >
+                本月
+              </button>
+            </div>
             <button
               type="button"
-              id="report-month-reset"
+              id="sync-data"
               class="btn-secondary btn-sm"
               hidden
             >
-              本月
+              同步本页
             </button>
+            <span
+              id="data-update"
+              class="data-update"
+              role="status"
+              hidden
+            ></span>
           </div>
-          <button
-            type="button"
-            id="sync-data"
-            class="btn-secondary btn-sm"
-            hidden
-          >
-            同步本页
-          </button>
-          <span
-            id="data-update"
-            class="data-update"
-            role="status"
-            hidden
-          ></span>
-          <button
-            type="button"
-            id="account-start"
-            class="btn-secondary btn-sm"
-            hidden
-          >
-            我的账号
-          </button>
           <button
             type="button"
             id="theme-button"
@@ -221,13 +215,74 @@
             aria-label="切换深浅主题"
             title="切换深浅主题 (T)"
           ></button>
-          <button
-            type="button"
-            id="reset-view"
-            class="icon-btn-subtle"
-            aria-label="重置界面偏好"
-            title="恢复当前职责默认界面"
-          ></button>
+          <div id="account-menu-wrap" class="account-menu-wrap">
+            <button
+              type="button"
+              id="account-menu"
+              class="account-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-label="账号与职责"
+              title="账号与职责"
+            >
+              <span
+                id="account-avatar"
+                class="account-avatar"
+                aria-hidden="true"
+              ></span>
+              <span id="account-label" class="account-label truncate"></span>
+              <span id="account-role-tag" class="role-chip"></span>
+            </button>
+            <div
+              id="account-popover"
+              class="account-popover"
+              role="menu"
+              hidden
+            >
+              <div class="account-pop-head">
+                <div class="account-pop-identity">
+                  <strong id="session-account"></strong>
+                  <span id="role-group" class="role-chip"></span>
+                </div>
+                <p id="role-focus" class="account-pop-focus"></p>
+              </div>
+              <div class="account-pop-actions">
+                <button
+                  id="role-settings-button"
+                  class="account-pop-item"
+                  type="button"
+                  role="menuitem"
+                >
+                  我的职责
+                </button>
+                <button
+                  id="about-button"
+                  class="account-pop-item"
+                  type="button"
+                  role="menuitem"
+                >
+                  关于工作台
+                </button>
+                <button
+                  id="reset-view"
+                  class="account-pop-item"
+                  type="button"
+                  role="menuitem"
+                >
+                  恢复默认界面
+                </button>
+                <div class="account-pop-sep" role="separator"></div>
+                <button
+                  id="logout-button"
+                  class="account-pop-item is-danger"
+                  type="button"
+                  role="menuitem"
+                >
+                  退出登录
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
       <div class="bzt-body">
@@ -257,20 +312,6 @@
             <div id="fb-perm-note" class="sidebar-perm-note" hidden>
               已按业务反馈者权限隐藏内部研发与管理菜单
             </div>
-            <section class="sidebar-role-card">
-              <div class="sidebar-role-card-head">
-                <span id="role-group" class="role-chip"></span
-                ><span id="as-of" class="mono sidebar-asof"></span>
-              </div>
-              <button
-                type="button"
-                id="account-menu"
-                class="sidebar-role-title"
-                aria-label="账号与职责"
-                title="账号与职责"
-              ></button>
-              <p id="role-focus" class="sidebar-role-focus"></p>
-            </section>
           </div>
           <div class="sidebar-footer">
             <span class="sidebar-footer-note">权限按角色与禅道账号收口</span
@@ -289,27 +330,38 @@
         </main>
       </div>
       <dialog
-        id="account-dialog"
+        id="about-dialog"
         class="portal-dialog write-modal"
-        aria-label="账号与职责"
+        aria-label="关于 better-zentao"
       >
         <div class="modal-head modal-header">
-          <strong>账号与职责</strong
+          <strong>关于 better-zentao</strong
           ><button
             class="icon-btn-subtle"
-            id="account-close"
+            id="about-close"
             type="button"
             aria-label="关闭"
           ></button>
         </div>
         <div class="modal-body">
-          <p id="session-account"></p>
-          <button id="role-settings-button" class="btn-secondary" type="button">
-            我的职责
-          </button>
-          <button id="logout-button" class="btn-secondary" type="button">
-            退出
-          </button>
+          <dl class="about-meta-list">
+            <div class="about-meta-row">
+              <dt>工作台版本</dt>
+              <dd class="mono">1.0 · 禅道 22.6 协作工作台</dd>
+            </div>
+            <div class="about-meta-row">
+              <dt>当前模式</dt>
+              <dd id="about-mode">禅道协作工作台</dd>
+            </div>
+            <div class="about-meta-row">
+              <dt>数据基准</dt>
+              <dd id="as-of" class="mono">未读取</dd>
+            </div>
+            <div class="about-meta-row">
+              <dt>权限与写入</dt>
+              <dd>严格遵循禅道 ACL；提需与拆解由本地 Agent 预览确认执行</dd>
+            </div>
+          </dl>
         </div>
       </dialog>
     </div>

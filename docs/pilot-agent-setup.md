@@ -6,8 +6,9 @@
 ## 同事接入三步
 
 1. 在 AI 应用广场的禅道条目点「接入我的 Agent」，在 WorkBuddy 中执行接入提示。需要 Node 24.x（最低 24.11.0）。安装方式以公司 IT 为准，可从 nodejs.org 的 Previous Releases 获取 24.x。请勿安装 Node 26。
-2. 接入程序运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy`。它会复用当前环境、WorkBuddy 已有接入或本机保存的匹配凭据。需要初始化时，在「登录 better-zentao」页面输入禅道登录名和密码，保存后回到 WorkBuddy，查看安装与只读自检结果。
-3. 新开一个会话说：帮我梳理本月绩效，先不要提交。可在原 Web 工作台入口查看进度。
+2. Agent 先运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy --dry-run --json` 预检接入计划（确认目标配置、是否需要初始化凭据以及是否存在旧版 `zentao-mcp` 共存提醒）；若返回需要打开登录页，应先提醒用户浏览器将打开本机页面并将等待超时期适当延长，再正式运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy`。在「登录 better-zentao」页面输入禅道登录名和密码，保存后回到 WorkBuddy 查看安装与只读自检结果。
+3. 若日后修改了禅道登录密码，可运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy --relogin` 重新打开本机登录页更新凭据；若接入报告返回 `LEGACY_MCP_DETECTED` 警告，请按提示路径核对宿主配置并移除旧版 `zentao-mcp` 条目，避免工具重名冲突。
+4. 新开一个会话说：帮我梳理本月绩效，先不要提交。可在原 Web 工作台入口查看进度。
 
 ## 1. 从源码接入的环境准备
 

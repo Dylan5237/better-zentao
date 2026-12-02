@@ -83,19 +83,127 @@ function page(baseUrl: string, accountHint = ""): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>登录 better-zentao</title>
 <style>
-  body { font: 16px system-ui, sans-serif; max-width: 32rem; margin: 8vh auto; padding: 0 1rem; }
-  label, input { display: block; width: 100%; box-sizing: border-box; }
-  label { margin: 1rem 0; } input, button { font: inherit; padding: .5rem; }
+  :root {
+    --bg: #f4f6fb;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --border: #d8e0ec;
+    --field: #ffffff;
+    --readonly: #f8fafc;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ring: rgba(37, 99, 235, 0.22);
+    --ok-bg: #ecfdf5;
+    --ok-fg: #047857;
+    --err-bg: #fef2f2;
+    --err-fg: #b91c1c;
+    --info-bg: #eff6ff;
+    --info-fg: #1d4ed8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1220;
+      --card: #111827;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #263244;
+      --field: #0f172a;
+      --readonly: #162033;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ring: rgba(59, 130, 246, 0.32);
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --ok-fg: #6ee7b7;
+      --err-bg: rgba(239, 68, 68, 0.14);
+      --err-fg: #fca5a5;
+      --info-bg: rgba(59, 130, 246, 0.14);
+      --info-fg: #93c5fd;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+    padding: 24px 16px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .card {
+    width: min(100%, 440px);
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px 26px;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--info-bg);
+    color: var(--info-fg);
+    margin-bottom: 10px;
+  }
+  h1 { margin: 0 0 8px; font-size: 22px; line-height: 1.3; }
+  .lead { margin: 0 0 18px; font-size: 13.5px; color: var(--muted); }
+  form { display: grid; gap: 14px; }
+  label { display: grid; gap: 6px; font-size: 13.5px; font-weight: 500; }
+  input, button { font: inherit; border-radius: 8px; }
+  input {
+    width: 100%;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    background: var(--field);
+    color: var(--ink);
+  }
+  input[readonly] { background: var(--readonly); color: var(--muted); }
+  input:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .hint { font-size: 12px; font-weight: 400; color: var(--muted); }
+  button {
+    margin-top: 4px;
+    padding: 10px 14px;
+    border: 0;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: 0.65; cursor: wait; }
+  #status {
+    margin: 14px 0 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13.5px;
+    display: none;
+  }
+  #status[data-state] { display: block; }
+  #status[data-state="loading"] { background: var(--info-bg); color: var(--info-fg); }
+  #status[data-state="ok"] { background: var(--ok-bg); color: var(--ok-fg); }
+  #status[data-state="error"] { background: var(--err-bg); color: var(--err-fg); }
 </style>
-<h1>登录 better-zentao</h1>
-<p>better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里</p>
-<form autocomplete="off">
-  <label>禅道实例<input value="${escapeAttribute(baseUrl)}" readonly></label>
-  <label>禅道登录名（不是姓名）<input id="account" value="${escapeAttribute(accountHint)}" autocomplete="off" required maxlength="256"></label>
-  <label>密码<input id="password" type="password" autocomplete="off" required maxlength="4096"></label>
-  <button id="save" type="submit">验证并保存</button>
-</form>
-<p id="status" role="status"></p>
+<main class="card">
+  <span class="badge">本机凭据初始化 · 仅本地使用</span>
+  <h1>登录 better-zentao</h1>
+  <p class="lead">better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里</p>
+  <form autocomplete="off">
+    <label>禅道实例<input value="${escapeAttribute(baseUrl)}" readonly></label>
+    <label>禅道登录名（不是姓名）<input id="account" value="${escapeAttribute(accountHint)}" autocomplete="off" required maxlength="256"><span class="hint">请填写用于登录禅道的英文或工号账号；密码验证通过后才会写入本机。</span></label>
+    <label>密码<input id="password" type="password" autocomplete="off" required maxlength="4096"></label>
+    <button id="save" type="submit">验证并保存</button>
+  </form>
+  <p id="status" role="status"></p>
+</main>
 <script>
   const token = new URLSearchParams(location.hash.slice(1)).get("init");
   history.replaceState(null, "", "/");
@@ -103,15 +211,26 @@ function page(baseUrl: string, accountHint = ""): string {
   const password = document.getElementById("password");
   const save = document.getElementById("save");
   const status = document.getElementById("status");
+  function setStatus(state, text) {
+    status.dataset.state = state;
+    status.textContent = text;
+  }
   if (!token) {
-    status.textContent = "请通过本机接入入口打开此页面。";
+    setStatus("error", "请通过本机接入入口打开此页面。");
     save.disabled = true;
+  } else {
+    (account.value.trim() ? password : account).focus();
   }
   document.querySelector("form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!token || save.disabled) return;
+    if (!account.value.trim()) {
+      setStatus("error", "请输入禅道登录名。");
+      account.focus();
+      return;
+    }
     save.disabled = true;
-    status.textContent = "正在验证…";
+    setStatus("loading", "正在验证…");
     const body = JSON.stringify({ account: account.value, password: password.value });
     password.value = "";
     try {
@@ -121,19 +240,20 @@ function page(baseUrl: string, accountHint = ""): string {
         body,
       });
       if (response.ok) {
-        status.textContent = "已保存，可以关闭此页，回到 WorkBuddy 继续";
+        setStatus("ok", "已保存，可以关闭此页，回到 WorkBuddy 继续");
         return;
       }
       if (response.status === 503) {
         const failure = await response.json();
-        status.textContent = failure.message;
+        setStatus("error", failure.message);
         return;
       }
-      status.textContent = "无法验证或保存凭据，请检查后重试。";
+      setStatus("error", "无法验证或保存凭据，请检查账号或密码后重试。");
     } catch {
-      status.textContent = "初始化页面已关闭，请重新打开本机接入入口。";
+      setStatus("error", "初始化页面已关闭，请重新打开本机接入入口。");
     }
     save.disabled = false;
+    password.focus();
   });
 </script>
 </html>`;

@@ -121,24 +121,14 @@ const profiles = {
 };
 
 const modes = [
-  [
-    "zentao",
-    "一档·禅道原生",
-    "一档 · 禅道原生风格",
-    "高密度表格台账与多维条件检索",
-  ],
+  ["zentao", "经典表格", "经典表格视图", "高密度表格台账与多维条件检索"],
   [
     "hybrid",
-    "二档·融合增强",
-    "二档 · 工作台+禅道融合",
+    "融合视图",
+    "工作台+禅道融合视图",
     "工作台卡片、可视化进度与多维筛选",
   ],
-  [
-    "meridian",
-    "三档·全封装",
-    "三档 · 完全封装工作台",
-    "业务分组与可视化进度卡片",
-  ],
+  ["meridian", "工作台视图", "1.0 封装工作台视图", "业务分组与可视化进度卡片"],
 ];
 
 const percent = new Intl.NumberFormat("zh-CN", {
@@ -527,13 +517,50 @@ function renderDesignMember(parent, ctx, { unlinked }) {
     unlinked.data && !limited(unlinkedScope) ? unlinkedTotal : undefined,
   );
 
-  let relation = "created";
-  let statusFilter = "unclosed";
-  let keyword = "";
+  const filterKey = `bzt.portal.ds.filters/${ctx.account ?? ""}`;
+  const validRelations = new Set(["created", "assigned", "maintainer", ""]);
+  const validStatuses = new Set([
+    "unclosed",
+    "all",
+    "reviewing",
+    "draft",
+    "active",
+    "changing",
+    "closed",
+  ]);
+  let savedFilter = {};
+  try {
+    savedFilter = JSON.parse(sessionStorage.getItem(filterKey) || "{}") || {};
+  } catch {
+    savedFilter = {};
+  }
+  let relation = validRelations.has(savedFilter.relation)
+    ? savedFilter.relation
+    : "created";
+  let statusFilter = validStatuses.has(savedFilter.statusFilter)
+    ? savedFilter.statusFilter
+    : "unclosed";
+  let keyword =
+    typeof savedFilter.keyword === "string" ? savedFilter.keyword : "";
   let page = 1;
   const pageSize = 20;
   let seq = 0;
   let expandedReq = false;
+  let searchTimer;
+  ctx.signal?.addEventListener("abort", () => clearTimeout(searchTimer), {
+    once: true,
+  });
+
+  function persistFilters() {
+    try {
+      sessionStorage.setItem(
+        filterKey,
+        JSON.stringify({ relation, statusFilter, keyword }),
+      );
+    } catch {
+      /* Storage may be disabled. */
+    }
+  }
 
   const { panel, header } = card(parent, "我的研发需求", {
     subtitle: "研发需求优先视图 · 组合筛选直查服务端并分页",
@@ -558,6 +585,7 @@ function renderDesignMember(parent, ctx, { unlinked }) {
         if (relation === key) return;
         relation = key;
         page = 1;
+        persistFilters();
         syncChips();
         void loadStories();
       },
@@ -575,6 +603,7 @@ function renderDesignMember(parent, ctx, { unlinked }) {
     ["reviewing", "待审核"],
     ["draft", "草稿"],
     ["active", "激活"],
+    ["changing", "变更中"],
     ["closed", "已关闭"],
   ]) {
     const btn = button(
@@ -584,6 +613,7 @@ function renderDesignMember(parent, ctx, { unlinked }) {
         if (statusFilter === key) return;
         statusFilter = key;
         page = 1;
+        persistFilters();
         syncChips();
         void loadStories();
       },
@@ -597,28 +627,58 @@ function renderDesignMember(parent, ctx, { unlinked }) {
   searchInput.type = "search";
   searchInput.placeholder = "跨页搜 #编号、标题、模块或反馈方…";
   searchInput.setAttribute("aria-label", "检索研发需求");
+  searchInput.value = keyword;
   const clearBtn = button(
     searchWrap,
     "清空",
     () => {
+      clearTimeout(searchTimer);
       searchInput.value = "";
+      clearBtn.hidden = true;
       if (!keyword) return;
       keyword = "";
       page = 1;
-      clearBtn.hidden = true;
+      persistFilters();
       void loadStories();
     },
     "btn-sm",
   );
-  clearBtn.hidden = true;
-  searchInput.addEventListener("input", () => {
+  clearBtn.hidden = !keyword;
+  function commitSearch(immediate = false) {
+    clearTimeout(searchTimer);
     const next = searchInput.value.trim();
     clearBtn.hidden = !searchInput.value;
-    if (next === keyword) return;
-    keyword = next;
-    page = 1;
-    void loadStories();
+    const run = () => {
+      if (!ctx.current() || !panel.isConnected) return;
+      if (next === keyword) return;
+      keyword = next;
+      page = 1;
+      persistFilters();
+      void loadStories();
+    };
+    if (immediate) run();
+    else searchTimer = setTimeout(run, 260);
+  }
+  searchInput.addEventListener("input", () => commitSearch(false));
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault?.();
+      commitSearch(true);
+    }
   });
+
+  function resetFilters() {
+    clearTimeout(searchTimer);
+    relation = "created";
+    statusFilter = "unclosed";
+    keyword = "";
+    searchInput.value = "";
+    clearBtn.hidden = true;
+    page = 1;
+    persistFilters();
+    syncChips();
+    void loadStories();
+  }
 
   const noticeHost = add(panel, "div", undefined, "ds-status-host");
   const tableWrap = add(
@@ -668,6 +728,14 @@ function renderDesignMember(parent, ctx, { unlinked }) {
           result?.message || "读取研发需求失败，请稍后重试。",
           "notice",
         );
+        button(
+          noticeHost,
+          "重试",
+          () => {
+            void loadStories();
+          },
+          "btn-secondary btn-sm",
+        );
         return;
       }
       const items = result.data?.items ?? [];
@@ -697,7 +765,11 @@ function renderDesignMember(parent, ctx, { unlinked }) {
       }
       tableWrap.replaceChildren();
       if (!items.length) {
-        add(tableWrap, "p", "当前筛选条件下暂无研发需求。", "empty-inline");
+        const emptyBox = add(tableWrap, "div", undefined, "ds-empty-box");
+        add(emptyBox, "p", "当前筛选条件下暂无研发需求。", "empty-inline");
+        if (relation !== "created" || statusFilter !== "unclosed" || keyword) {
+          button(emptyBox, "重置筛选", resetFilters, "btn-secondary btn-sm");
+        }
       } else {
         const table = add(tableWrap, "table", undefined, "ds-story-table");
         const thead = add(table, "thead");
@@ -719,7 +791,15 @@ function renderDesignMember(parent, ctx, { unlinked }) {
           const tr = add(tbody, "tr");
           add(tr, "td", `#${story.id}`, "ds-id-cell");
           const tdTitle = add(tr, "td");
-          add(tdTitle, "span", story.title, "ds-title-main");
+          const openTitle = storyAction(ctx, story.id);
+          if (openTitle)
+            button(
+              tdTitle,
+              story.title,
+              openTitle,
+              "ds-title-btn title-link-btn",
+            );
+          else add(tdTitle, "span", story.title, "ds-title-main");
           add(
             tdTitle,
             "span",
@@ -742,7 +822,12 @@ function renderDesignMember(parent, ctx, { unlinked }) {
                 ? "研发类"
                 : "其他",
           );
-          add(tr, "td", nativeStatusLabels[story.status] ?? story.status);
+          add(
+            add(tr, "td"),
+            "span",
+            nativeStatusLabels[story.status] ?? story.status,
+            `ds-status-pill is-${story.status || "other"}`,
+          );
           add(tr, "td", story.progress?.value ?? "—");
           add(
             tr,
@@ -809,6 +894,14 @@ function renderDesignMember(parent, ctx, { unlinked }) {
         "p",
         error?.message || "读取研发需求失败，请稍后重试。",
         "notice",
+      );
+      button(
+        noticeHost,
+        "重试",
+        () => {
+          void loadStories();
+        },
+        "btn-secondary btn-sm",
       );
     }
   }

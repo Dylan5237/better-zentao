@@ -60,9 +60,9 @@ const taskStates = {
 const recordStates = {
   draft: "草稿",
   active: "激活",
-  reviewing: "评审中",
+  reviewing: "待审核",
   closed: "已关闭",
-  changed: "已变更",
+  changing: "变更中",
 };
 const bizLabels = ["已受理", "设计方案", "研发测试", "验收上线"];
 const bizStage = {
@@ -105,7 +105,18 @@ const filterNames = {
   format: "结果形式",
   unlinked: "仅待关联",
 };
-const can = (ctx, tool) => ctx.role.actions.includes(tool);
+const writeTools = new Set([
+  "create_story",
+  "import_stories",
+  "assign_story",
+  "decompose_stories",
+  "handoff_story",
+  "reschedule_story",
+  "close_stories",
+  "set_story_meta",
+]);
+const can = (ctx, tool) =>
+  !(ctx.readOnly && writeTools.has(tool)) && ctx.role.actions.includes(tool);
 const person = (value) => value?.realname || value?.account;
 const total = (result) =>
   Object.values(result.data.countsByProgress).reduce(
@@ -481,7 +492,9 @@ export async function renderIntake(container, ctx, initial = {}) {
     put(
       box,
       "p",
-      "当前职责没有提需求权限，可前往「需求流转」查看需求进度或联系设计侧登记。",
+      ctx.readOnly
+        ? "当前工作台为集中只读模式，提需求与草稿落库请通过本地 Agent（Skill + MCP）或禅道原生页面完成。"
+        : "当前职责没有提需求权限，可前往「需求流转」查看需求进度或联系设计侧登记。",
       "empty-inline",
     );
     button(
@@ -1134,7 +1147,13 @@ export async function renderStories(container, ctx, initial = {}) {
     try {
       sessionStorage.setItem(
         stateKey,
-        JSON.stringify({ tab: active, progress: filter }),
+        JSON.stringify({
+          tab: active,
+          progress: filter,
+          role: roleFilter,
+          status: statusFilter,
+          keyword,
+        }),
       );
     } catch {
       /* ignore */
@@ -1150,7 +1169,24 @@ export async function renderStories(container, ctx, initial = {}) {
       ? initial.progress
       : (initial.progress?.[0] ??
         (typeof saved.progress === "string" ? saved.progress : ""));
-  let keyword = typeof initial.keyword === "string" ? initial.keyword : "";
+  let roleFilter =
+    typeof initial.role === "string"
+      ? initial.role
+      : typeof saved.role === "string"
+        ? saved.role
+        : "";
+  let statusFilter =
+    typeof initial.status === "string"
+      ? initial.status
+      : typeof saved.status === "string"
+        ? saved.status
+        : "all";
+  let keyword =
+    typeof initial.keyword === "string"
+      ? initial.keyword
+      : typeof saved.keyword === "string"
+        ? saved.keyword
+        : "";
   let request = 0;
   const choose = tabs(head, "需求流转视图", entries, active, (value) => {
     if (value === active) return;
@@ -1163,7 +1199,13 @@ export async function renderStories(container, ctx, initial = {}) {
     const banner = put(page, "div", undefined, "perm-mode-banner");
     const message = put(banner, "div", undefined, "perm-mode-banner-left");
     svg(message, "ShieldCheck");
-    put(message, "span", "当前职责可以查看需求进度、研发范围及业务进度卡。");
+    put(
+      message,
+      "span",
+      ctx.readOnly
+        ? "当前为集中只读模式，可以查看需求进度、研发范围及业务进度卡；流转与拆解请在本地 Agent 或禅道执行。"
+        : "当前职责可以查看需求进度、研发范围及业务进度卡。",
+    );
     put(banner, "span", "只读查看", "perm-badge-ro");
   }
   const body = put(page, "div", undefined, "daily-story-results");
@@ -1205,8 +1247,9 @@ export async function renderStories(container, ctx, initial = {}) {
     searchWrap,
     "",
     () => {
+      clearTimeout(searchTimer);
       search.value = "";
-      setKeyword();
+      commitKeyword(true);
       search.focus?.();
     },
     "ledger-clear-btn",
@@ -1222,10 +1265,52 @@ export async function renderStories(container, ctx, initial = {}) {
   const known = new Set([...progressOptions, ...(filter ? [filter] : [])]);
   for (const name of known) put(select, "option", name).value = name;
   select.value = filter;
+  const roleLabel = put(toolbar, "label", undefined, "ledger-filter-right");
+  put(roleLabel, "span", "归属关系：", "filter-label");
+  const roleSelect = put(roleLabel, "select", undefined, "bzt-select");
+  roleSelect.setAttribute("aria-label", "按归属关系筛选");
+  for (const [val, text] of [
+    ["", "全部可见"],
+    ["created", "我创建的"],
+    ["assigned", "指派给我"],
+    ["maintainer", "我维护的"],
+    ["raised", "我提出的"],
+  ]) {
+    put(roleSelect, "option", text).value = val;
+  }
+  roleSelect.value = roleFilter;
+  const statusLabel = put(toolbar, "label", undefined, "ledger-filter-right");
+  put(statusLabel, "span", "原生状态：", "filter-label");
+  const statusSelect = put(statusLabel, "select", undefined, "bzt-select");
+  statusSelect.setAttribute("aria-label", "按原生状态筛选");
+  for (const [val, text] of [
+    ["all", "全部状态"],
+    ["unclosed", "未关闭"],
+    ["reviewing", "待审核"],
+    ["draft", "草稿"],
+    ["active", "激活"],
+    ["changing", "变更中"],
+    ["closed", "已关闭"],
+  ]) {
+    put(statusSelect, "option", text).value = val;
+  }
+  statusSelect.value = statusFilter;
   let ledgerPage = 1;
   const ledgerPageSize = 20;
   select.addEventListener("change", () => {
     filter = select.value;
+    ledgerPage = 1;
+    saveState();
+    return load();
+  });
+  roleSelect.addEventListener("change", () => {
+    roleFilter = roleSelect.value;
+    ledgerPage = 1;
+    saveState();
+    return load();
+  });
+  statusSelect.addEventListener("change", () => {
+    statusFilter = statusSelect.value || "all";
     ledgerPage = 1;
     saveState();
     return load();
@@ -1248,16 +1333,32 @@ export async function renderStories(container, ctx, initial = {}) {
   flowChart(workflow, ctx);
   let ledgerResult;
   let finishPending;
+  let searchTimer;
+  ctx.signal?.addEventListener("abort", () => clearTimeout(searchTimer), {
+    once: true,
+  });
 
-  function setKeyword() {
+  function commitKeyword(immediate = false) {
+    clearTimeout(searchTimer);
     const nextKeyword = search.value.trim();
     clear.hidden = !search.value;
-    if (nextKeyword === keyword) return;
-    keyword = nextKeyword;
-    ledgerPage = 1;
-    if (active === "all-stories") void load();
+    const run = () => {
+      if (nextKeyword === keyword) return;
+      keyword = nextKeyword;
+      ledgerPage = 1;
+      saveState();
+      if (active === "all-stories") void load();
+    };
+    if (immediate) run();
+    else searchTimer = setTimeout(run, 260);
   }
-  search.addEventListener("input", setKeyword);
+  search.addEventListener("input", () => commitKeyword(false));
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault?.();
+      commitKeyword(true);
+    }
+  });
 
   function showLedger() {
     const { items } = ledgerResult.data;
@@ -1267,13 +1368,18 @@ export async function renderStories(container, ctx, initial = {}) {
       ctx,
       items,
       ledgerResult.completeness !== "partial" && !ledgerResult.truncated,
-      keyword || filter
+      keyword || filter || roleFilter || statusFilter !== "all"
         ? () => {
+            clearTimeout(searchTimer);
             search.value = "";
             keyword = "";
             clear.hidden = true;
             filter = "";
             select.value = "";
+            roleFilter = "";
+            roleSelect.value = "";
+            statusFilter = "all";
+            statusSelect.value = "all";
             ledgerPage = 1;
             saveState();
             void load();
@@ -1346,11 +1452,12 @@ export async function renderStories(container, ctx, initial = {}) {
     try {
       const result = accepted(
         await ctx.call("query_stories", {
-          status: ["all"],
+          status: [board ? "all" : statusFilter || "all"],
           ...(board
             ? { category: "design", limit: 100 }
             : {
                 ...(filter && { progress: [filter] }),
+                ...(roleFilter && { role: roleFilter }),
                 ...(keyword && { keyword }),
                 page: ledgerPage,
                 limit: ledgerPageSize,
@@ -1381,7 +1488,7 @@ export async function renderStories(container, ctx, initial = {}) {
           result.completeness !== "partial" && !result.truncated,
         );
       } else {
-        if (!filter && !keyword) {
+        if (!filter && !keyword && !roleFilter && statusFilter === "all") {
           const allCount =
             result.completeness === "partial" ? undefined : total(result);
           choose.controls.get("all-stories").textContent =
@@ -1645,19 +1752,46 @@ function overview(parent, ctx, data, result) {
   if (stages.length) stagePipeline(phase, stages);
   if (items.length) tasks(phase, items);
   else put(phase, "p", "当前可读阶段内暂无关联任务。", "empty-inline");
-  const reference = (name, ids) => [
-    name,
-    [...new Set(ids.filter(Boolean))].map((id) => `#${id}`).join("、"),
+  const referenceIds = (ids = []) => [
+    ...new Set(
+      ids
+        .filter(
+          (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0,
+        )
+        .map(Number),
+    ),
   ];
-  const links = [
-    reference("关联用户需求", related.requirements ?? [related.requirement]),
-    reference("配对需求", related.pairs ?? [related.pair]),
-    reference("派生来源", [related.derivesFrom]),
-  ];
-  if (links.some(([, ids]) => ids) || related.bugs.length || risks.length) {
+  const reqIds = referenceIds(related.requirements ?? [related.requirement]);
+  const pairIds = referenceIds(related.pairs ?? [related.pair]);
+  const derivesIds = referenceIds([related.derivesFrom]);
+  if (
+    reqIds.length ||
+    pairIds.length ||
+    derivesIds.length ||
+    related.bugs.length ||
+    risks.length
+  ) {
     const more = scopeCard(parent, "关联与风险");
-    for (const [label, ids] of links)
-      if (ids) put(more, "p", `${label} ${ids}`);
+    if (reqIds.length)
+      put(more, "p", `关联用户需求 ${reqIds.map((id) => `#${id}`).join("、")}`);
+    for (const [label, ids] of [
+      ["配对需求", pairIds],
+      ["派生来源", derivesIds],
+    ]) {
+      if (!ids.length) continue;
+      const line = put(more, "p", undefined, "drawer-link-row");
+      put(line, "span", `${label} `);
+      ids.forEach((relatedId, index) => {
+        if (index > 0) put(line, "span", "、");
+        openStoryButton(
+          line,
+          ctx,
+          relatedId,
+          `#${relatedId}`,
+          "title-link-btn mono",
+        );
+      });
+    }
     for (const bug of related.bugs)
       safeLink(put(more, "p"), `缺陷 #${bug.id} ${bug.title}`, bug.url);
     for (const { rule, reason, suggestion, level, waived } of risks) {
@@ -1844,6 +1978,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
     },
     true,
   );
+  const syncStatus = put(container, "div", undefined, "drawer-sync-status");
   const content = put(
     container,
     "div",
@@ -1852,6 +1987,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
   );
   const requests = new Map();
   let request = 0;
+  let hasLoaded = false;
 
   function get(view, fresh) {
     if (fresh || !requests.has(view)) {
@@ -1880,6 +2016,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
     const current = () =>
       ctx.current() && content.isConnected && pending === request;
     if (!current()) return;
+    if (!fresh) syncStatus.replaceChildren();
     const finish = fresh
       ? () => {}
       : beginSkeleton(content, (doc) => drawerSkeleton(doc, panel), {
@@ -1889,6 +2026,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
     try {
       const result = await get(panel === "dev" ? "dev" : "full", fresh);
       if (!current()) return;
+      syncStatus.replaceChildren();
       content.replaceChildren();
       if (result.snapshot?.retained)
         notice(content, "同步失败，仍显示上次保存的详情。", "warn");
@@ -1901,7 +2039,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
           story.product?.name,
           story.module?.path,
           story.feedbackBy && `来源：${story.feedbackBy}`,
-          !fb && recordStates[story.status],
+          !fb && (recordStates[story.status] ?? story.status),
         ]
           .filter(Boolean)
           .join(" · ");
@@ -1923,12 +2061,30 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
       else if (panel === "card") businessCard(content, result, current, ctx);
       else overview(content, ctx, data, result);
       if (!fb) evidence(content, result);
+      hasLoaded = true;
     } catch (error) {
       if (current()) {
-        content.replaceChildren();
-        outcome(content, error.message || "无法读取需求详情。", () =>
-          show(true),
-        );
+        if (fresh && hasLoaded) {
+          syncStatus.replaceChildren();
+          const alert = put(
+            syncStatus,
+            "div",
+            undefined,
+            "bzt-alert tone-danger drawer-sync-alert",
+          );
+          alert.setAttribute("role", "alert");
+          put(
+            alert,
+            "span",
+            `同步失败，仍显示上次已加载的详情（${error?.message || "请稍后重试"}）。`,
+          );
+          button(alert, "重试", () => show(true), "btn-secondary btn-xs");
+        } else {
+          content.replaceChildren();
+          outcome(content, error.message || "无法读取需求详情。", () =>
+            show(true),
+          );
+        }
       }
     } finally {
       finish();

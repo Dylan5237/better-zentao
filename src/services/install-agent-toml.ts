@@ -430,3 +430,28 @@ export function mergeCodexToml(
     existed: managed.length > 0,
   };
 }
+
+export function hasCodexLegacyServer(
+  original: string,
+  name = "zentao-mcp",
+): boolean {
+  const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const target = `mcp_servers.${name}`;
+  let section = "";
+  try {
+    for (const line of statements(original.slice(bom.length), "\n")) {
+      const header = table.exec(line);
+      if (header?.[2]) {
+        section = normalizeKey(header[2]);
+        if (section === target || section.startsWith(target + ".")) return true;
+        continue;
+      }
+      if (section === "mcp_servers" && assignment(line)?.key === name) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}

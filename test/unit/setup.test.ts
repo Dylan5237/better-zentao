@@ -5,7 +5,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { discoverCredentialCandidates } from "../../src/services/credentials.ts";
-import { installAgent } from "../../src/services/install-agent.ts";
+import { hasCodexLegacyServer } from "../../src/services/install-agent-toml.ts";
+import {
+  hasLegacyZentaoMcp,
+  installAgent,
+} from "../../src/services/install-agent.ts";
 import { setupAgent } from "../../src/services/setup.ts";
 import { rendererSha256 } from "../../src/services/skill-assets.ts";
 import { protectFixture } from "../helpers/setup-private-file.ts";
@@ -165,4 +169,241 @@ it.skipIf(process.platform !== "win32")(
 it("SETUP-03 uses the exact repository renderer digest", async () => {
   const bytes = await readFile(join(skillDir, "scripts", "am.mjs"));
   expect(createHash("sha256").update(bytes).digest("hex")).toBe(rendererSha256);
+});
+
+it("CR-013 relogin 忽略已有匹配的凭据候选并重新打开登录页初始化", async () => {
+  const existingPath = join(homeDir, ".better-zentao", "credentials.env");
+  await mkdir(dirname(existingPath), { recursive: true });
+  await writeFile(
+    existingPath,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=alice\nZENTAO_PASSWORD=${secret}\n`,
+  );
+  protectFixture(existingPath);
+  const deps = {
+    ...dependencies(),
+    discover: vi.fn(async () => [
+      {
+        kind: "credentials-file" as const,
+        path: existingPath,
+        hasAll: true,
+        matchesTarget: true,
+        baseUrl,
+      },
+      { kind: "ambient-env" as const, hasAll: true, matchesTarget: true },
+    ]),
+  };
+  const result = await setupAgent({ ...options(), relogin: true }, deps);
+  expect(result).toMatchObject({
+    ok: true,
+    credentialStatus: "initialized",
+    plan: { credentialSource: "initialize" },
+    verification: { assets: "passed", offline: "passed", live: "passed" },
+  });
+  expect(deps.initialize).toHaveBeenCalledWith(baseUrl, expect.anything());
+  expect(JSON.stringify(result)).not.toContain(secret);
+});
+
+it("CR-013 relogin 与 skipCredentials、credentials 或缺失目标实例组合时拒绝", async () => {
+  const deps = dependencies();
+  const withSkip = await setupAgent(
+    { ...options(), relogin: true, skipCredentials: true },
+    deps,
+  );
+  expect(withSkip).toMatchObject({
+    ok: false,
+    exitCode: 2,
+    code: "INVALID_INPUT",
+  });
+  const withExplicit = await setupAgent(
+    {
+      ...options(),
+      relogin: true,
+      credentials: join(homeDir, "credentials.env"),
+    },
+    deps,
+  );
+  expect(withExplicit).toMatchObject({
+    ok: false,
+    exitCode: 2,
+    code: "INVALID_INPUT",
+  });
+  const withoutTarget = await setupAgent(
+    {
+      ...options(),
+      config: undefined,
+      env: {},
+      relogin: true,
+    },
+    deps,
+  );
+  expect(withoutTarget).toMatchObject({
+    ok: false,
+    exitCode: 1,
+    code: "CONFIG_REQUIRED",
+  });
+  expect(deps.initialize).not.toHaveBeenCalled();
+});
+
+it("CR-013 联机自检失败按凭据来源给出自助恢复提示且不泄露敏感路径", async () => {
+  const filePath = join(homeDir, ".better-zentao", "credentials.env");
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(
+    filePath,
+    `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=alice\nZENTAO_PASSWORD=${secret}\n`,
+  );
+  protectFixture(filePath);
+  const fromFile = await setupAgent(options(), {
+    ...dependencies(),
+    discover: vi.fn(async () => [
+      {
+        kind: "credentials-file" as const,
+        path: filePath,
+        hasAll: true,
+        matchesTarget: true,
+        baseUrl,
+      },
+    ]),
+    doctor: vi.fn(async (_env, _home, live) => !live),
+  });
+  expect(fromFile).toMatchObject({
+    ok: false,
+    code: "VERIFICATION_FAILED",
+  });
+  if (fromFile.ok) throw new Error("预期失败");
+  expect(fromFile.message).toContain("--relogin");
+  expect(fromFile.message).not.toContain(filePath);
+  expect(fromFile.message).not.toContain(secret);
+
+  const fromAmbient = await setupAgent(options(), {
+    ...dependencies(),
+    discover: vi.fn(async () => [
+      { kind: "ambient-env" as const, hasAll: true, matchesTarget: true },
+    ]),
+    doctor: vi.fn(async (_env, _home, live) => !live),
+  });
+  expect(fromAmbient).toMatchObject({
+    ok: false,
+    code: "VERIFICATION_FAILED",
+  });
+  if (fromAmbient.ok) throw new Error("预期失败");
+  expect(fromAmbient.message).toContain("环境变量");
+  expect(fromAmbient.message).not.toContain("--relogin");
+});
+
+it.each([
+  [
+    "workbuddy" as const,
+    undefined,
+    ".workbuddy/mcp.json",
+    JSON.stringify({
+      mcpServers: {
+        "zentao-mcp": { command: "node", args: ["legacy.js"] },
+      },
+    }),
+  ],
+  [
+    "claude" as const,
+    undefined,
+    ".claude.json",
+    JSON.stringify({
+      mcpServers: {
+        "zentao-mcp": { command: "node", args: ["legacy.js"] },
+      },
+    }),
+  ],
+  [
+    "claude" as const,
+    "project-dir",
+    "project-dir/.mcp.json",
+    JSON.stringify({
+      mcpServers: {
+        "zentao-mcp": { command: "node", args: ["legacy.js"] },
+      },
+    }),
+  ],
+  [
+    "gemini" as const,
+    undefined,
+    ".gemini/settings.json",
+    JSON.stringify({
+      mcpServers: {
+        "zentao-mcp": { command: "node", args: ["legacy.js"] },
+      },
+    }),
+  ],
+  [
+    "codex" as const,
+    undefined,
+    ".codex/config.toml",
+    '[mcp_servers.zentao-mcp]\ncommand = "node"\nargs = ["legacy.js"]\n',
+  ],
+])(
+  "CR-013 %s 检测到旧版 zentao-mcp 时输出 LEGACY_MCP_DETECTED 警告且保留原条目",
+  async (agent, projectSubdir, configRel, initialContent) => {
+    const project = projectSubdir ? join(homeDir, projectSubdir) : undefined;
+    const configPath = join(homeDir, configRel);
+    await mkdir(dirname(configPath), { recursive: true });
+    await writeFile(configPath, initialContent);
+
+    const preview = await setupAgent(
+      {
+        ...options(),
+        agent,
+        project,
+        skipCredentials: true,
+        dryRun: true,
+      },
+      dependencies(),
+    );
+    expect(preview).toMatchObject({
+      ok: true,
+      dryRun: true,
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: "LEGACY_MCP_DETECTED",
+          path: configPath,
+          message: expect.stringContaining("zentao-mcp"),
+        }),
+      ]),
+      plan: {
+        warnings: expect.arrayContaining([
+          expect.objectContaining({ code: "LEGACY_MCP_DETECTED" }),
+        ]),
+      },
+    });
+
+    const applied = await setupAgent(
+      { ...options(), agent, project, skipCredentials: true },
+      dependencies(),
+    );
+    expect(applied).toMatchObject({
+      ok: true,
+      warnings: expect.arrayContaining([
+        expect.objectContaining({
+          code: "LEGACY_MCP_DETECTED",
+          path: configPath,
+        }),
+      ]),
+    });
+    const finalContent = await readFile(configPath, "utf8");
+    expect(finalContent).toContain("zentao-mcp");
+  },
+);
+
+it("CR-013 旧版 zentao-mcp 检测遇到损坏或缺失配置文件时安全返回且不阻塞接入", async () => {
+  const broken = join(homeDir, ".workbuddy", "mcp.json");
+  await mkdir(dirname(broken), { recursive: true });
+  await writeFile(broken, "{not-valid-json");
+  await expect(
+    hasLegacyZentaoMcp(homeDir, "workbuddy"),
+  ).resolves.toBeUndefined();
+  expect(hasCodexLegacyServer("[unclosed")).toBe(false);
+
+  await writeFile(broken, JSON.stringify({ mcpServers: {} }));
+  const result = await setupAgent(
+    { ...options(), dryRun: true, skipCredentials: true },
+    dependencies(),
+  );
+  expect(result).toMatchObject({ ok: true, dryRun: true });
+  if (result.ok) expect(result.warnings).toBeUndefined();
 });

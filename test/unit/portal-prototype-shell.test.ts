@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 // @ts-expect-error Native browser module.
 import * as guide from "../../web/review-page.js";
 
-it("按原型保留五个业务入口与独立的评审入口，操作受当前职责限制", () => {
+it("按原型保留五个业务入口与独立的评审入口，操作受当前职责与集中只读限制", () => {
   const nav = guide.sectionsFor({
     id: "FB",
     actions: ["get_my_work", "query_stories", "create_story"],
@@ -16,6 +16,33 @@ it("按原型保留五个业务入口与独立的评审入口，操作受当前�
   expect(
     nav.find((entry: { id: string }) => entry.id === "intake").recommended,
   ).toBe(true);
+
+  const readonlyNav = guide.sectionsFor(
+    {
+      id: "DM",
+      actions: [
+        "get_my_work",
+        "query_stories",
+        "create_story",
+        "handoff_story",
+      ],
+    },
+    true,
+  );
+  expect(
+    readonlyNav.find((entry: { id: string }) => entry.id === "workbench"),
+  ).toMatchObject({ readOnly: false, access: "edit" });
+  for (const id of [
+    "intake",
+    "stories",
+    "schedule",
+    "release-risks",
+    "review-board",
+  ]) {
+    expect(
+      readonlyNav.find((entry: { id: string }) => entry.id === id),
+    ).toMatchObject({ readOnly: true, access: "readonly" });
+  }
 });
 
 it("真实入口使用原型角色标签、侧栏与原型样式，加载业务页面", async () => {
@@ -36,13 +63,20 @@ it("导出的结果区分待讨论和用户在本次会议记录的意见", () =
   expect(minutes).toContain("D-16");
 });
 
-it("固定伏羲 v11 应用入口、命令检索、折叠及深浅主题", async () => {
+it("固定 1.0 产品化外壳、账号浮层、关于弹窗、命令检索、折叠及深浅主题", async () => {
   const html = await readFile("web/index.html", "utf8");
+  expect(html).not.toContain("脉序 × better-zentao");
+  expect(html).not.toContain("v3.1");
+  expect(html).not.toContain("sidebar-role-card");
   for (const value of [
-    "脉序 × better-zentao",
-    "bzt-version-pill mono",
+    "better-zentao",
+    "brand-sub",
+    "toolbar-data-group",
+    "account-menu-wrap",
+    "account-popover",
+    "about-dialog",
+    "login-mode-note",
     "sidebar-scroll",
-    "sidebar-role-card",
     "theme-button",
     "command-button",
   ])

@@ -25,6 +25,6 @@ npx pnpm@11.25.0 run build:agent --source-sha "$(git rev-parse HEAD)" --version 
 
 固定源码提交、Node 版本、锁文件和输入资源字节，使用两个输出目录复建并比较清单。脚本检查文件总数、5 MiB 单文件和 20 MiB 总大小限制，并拒绝禁用名称及符号链接。
 
-按分发清单核对文件后运行 `node "<包>/agent/bzt.mjs" setup --agent <宿主>`。例如 `--agent workbuddy`。接入完成后，MCP 注册指向同一个 `bzt.mjs`。可加 `--dry-run --json` 预览接入计划。`install-agent workbuddy --dry-run` 也会定位同级的 `skills/better-zentao/`。显式 `--skill-dir` 优先。
+按分发清单核对文件后，可先运行 `node "<包>/agent/bzt.mjs" setup --agent <宿主> --dry-run --json` 预览接入计划与兼容性提醒，再执行 `node "<包>/agent/bzt.mjs" setup --agent <宿主>`（例如 `--agent workbuddy`）。接入完成后，MCP 注册指向同一个 `bzt.mjs`。后续如改密需要更新本机凭据，运行同命令加 `--relogin` 即可重新弹出本机登录页；若提示 `LEGACY_MCP_DETECTED`，请确认后从宿主 MCP 配置移除旧版 `zentao-mcp` 条目。`install-agent workbuddy --dry-run` 也会定位同级的 `skills/better-zentao/`。显式 `--skill-dir` 优先。
 
 接入提示先用 `node --version` 确认 Node 范围为 `>=24.11.0 <25`。单文件入口在加载 SQLite 前检查版本。旧 Node 会在人读或 JSON 输出中报告 `NODE_UNSUPPORTED` 并退出 2。安装方式以公司 IT 为准，可从 nodejs.org 的 Previous Releases 获取 24.x。请勿安装 Node 26。

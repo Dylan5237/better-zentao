@@ -1000,3 +1000,34 @@ it("FX1-F9 installs from plain bzt.mjs and registers the same entry", () => {
     },
   });
 }, 60_000);
+
+it("CR-013 --relogin 在 CLI 中进入初始化计划并拒绝与 --skip-credentials 混用", () => {
+  const plan = run([
+    "--agent",
+    "workbuddy",
+    "--config",
+    config,
+    "--relogin",
+    "--dry-run",
+  ]);
+  expect(plan.status, plan.stdout + plan.stderr).toBe(0);
+  expect(JSON.parse(plan.stdout)).toMatchObject({
+    ok: true,
+    dryRun: true,
+    plan: { credentialSource: "initialize" },
+  });
+
+  const conflict = run([
+    "--agent",
+    "workbuddy",
+    "--config",
+    config,
+    "--relogin",
+    "--skip-credentials",
+  ]);
+  expect(conflict.status).toBe(2);
+  expect(JSON.parse(conflict.stdout)).toMatchObject({
+    ok: false,
+    code: "INVALID_INPUT",
+  });
+});
