@@ -142,6 +142,10 @@ function button(root: ElementStub, text: string) {
   );
 }
 
+function keydown(node: ElementStub, key: string) {
+  return node.emit("keydown", Object.assign(new Event("keydown"), { key }));
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -440,7 +444,8 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
       limit: 20,
     });
 
-    // P1-2：关键词检索透传后端 query_stories.keyword 并重置到第 1 页（跨页命中）
+    // P1-2：关键词检索 260ms 防抖透传后端 query_stories.keyword 并重置到第 1 页（跨页命中）
+    vi.useFakeTimers();
     const searchInput = root.find(
       (node) =>
         node.tagName === "input" &&
@@ -458,6 +463,7 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     );
     searchInput.value = "#99";
     await searchInput.emit("input");
+    await vi.advanceTimersByTimeAsync(260);
     expect(call).toHaveBeenLastCalledWith("query_stories", {
       status: ["all"],
       keyword: "#99",
@@ -466,7 +472,7 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     });
     expect(root.textContent).toContain("第2页目标需求");
 
-    // 无结果空态与清空恢复
+    // 无结果空态与 Enter 立即检索、清空恢复
     call.mockResolvedValueOnce(
       result({
         items: [],
@@ -479,6 +485,7 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     );
     searchInput.value = "不存在的关键词";
     await searchInput.emit("input");
+    await keydown(searchInput, "Enter");
     expect(call).toHaveBeenLastCalledWith("query_stories", {
       status: ["all"],
       keyword: "不存在的关键词",
@@ -574,5 +581,125 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
       storyId: 72,
       format: "card",
     });
+  });
+
+  it("CR-013 全部需求台账支持关系与原生状态组合筛选、持久化和全维度重置", async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+    });
+    const call = vi.fn<Call>().mockResolvedValue(
+      result({
+        items: [{ ...story, status: "reviewing" }],
+        countsByProgress: { 待评审: 1 },
+        total: 1,
+      }),
+    );
+    const root = new ElementStub("main");
+    await renderStories(root, context(call, ["query_stories"]), {
+      tab: "all-stories",
+    });
+
+    const roleSelect = root.find(
+      (node) =>
+        node.tagName === "select" &&
+        node.attributes.get("aria-label") === "按归属关系筛选",
+    );
+    const statusSelect = root.find(
+      (node) =>
+        node.tagName === "select" &&
+        node.attributes.get("aria-label") === "按原生状态筛选",
+    );
+    roleSelect.value = "assigned";
+    await roleSelect.emit("change");
+    statusSelect.value = "changing";
+    await statusSelect.emit("change");
+
+    expect(call).toHaveBeenLastCalledWith("query_stories", {
+      role: "assigned",
+      status: ["changing"],
+      page: 1,
+      limit: 20,
+    });
+    for (const [, input] of call.mock.calls)
+      expect(allTools.query_stories.input.safeParse(input).success).toBe(true);
+
+    // 清空筛选应还原所有筛选维度
+    call.mockResolvedValueOnce(
+      result({ items: [], countsByProgress: {}, total: 0 }),
+    );
+    const stageSelect = root.find((node) => node.tagName === "select");
+    stageSelect.value = "未就绪";
+    await stageSelect.emit("change");
+    await button(root, "清空筛选").emit("click");
+    expect(call).toHaveBeenLastCalledWith("query_stories", {
+      status: ["all"],
+      page: 1,
+      limit: 20,
+    });
+  });
+
+  it("CR-013 详情抽屉同步失败保留已有内容、显示待审核/变更中状态且关联需求可点击跳转", async () => {
+    const call = vi
+      .fn<Call>()
+      .mockResolvedValueOnce(
+        result({
+          story: { ...story, status: "reviewing" },
+          progress: { value: "待评审", level: "recorded" },
+          people: { raisedBy: "pm" },
+          stages: [],
+          related: { bugs: [], pair: 88, derivesFrom: 55 },
+          risks: [],
+          card: "卡片",
+        }),
+      )
+      .mockRejectedValueOnce(new Error("同步超时"));
+    const ctx = context(call, ["get_story_progress"]);
+    const root = new ElementStub("main");
+    await renderStoryDrawer(root, ctx, 72);
+    expect(root.textContent).toContain("待审核");
+
+    // 关联区配对与派生编号可点击跳转
+    await button(root, "#88").emit("click");
+    await button(root, "#55").emit("click");
+    expect(ctx.openStory).toHaveBeenCalledWith(88);
+    expect(ctx.openStory).toHaveBeenCalledWith(55);
+
+    // 手动刷新失败保留已渲染详情并在顶部提醒
+    await button(root, "同步详情").emit("click");
+    expect(root.textContent).toContain("同步失败，仍显示上次已加载的详情");
+    expect(root.textContent).toContain("#88");
+  });
+
+  it("CR-013 集中只读模式下禁用提需求写入并隐藏流转写操作按钮", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(
+      result({
+        items: [{ ...story, status: "draft", progress: { value: "未就绪" } }],
+        countsByProgress: { 未就绪: 1 },
+      }),
+    );
+    const intakeCtx = {
+      ...context(call, ["query_stories", "create_story"]),
+      readOnly: true,
+    };
+    const intakeRoot = new ElementStub("main");
+    await renderIntake(intakeRoot, intakeCtx);
+    expect(intakeCtx.renderWrite).not.toHaveBeenCalled();
+    expect(intakeRoot.textContent).toContain("集中只读模式");
+
+    const storiesCtx = {
+      ...context(call, [
+        "query_stories",
+        "get_story_progress",
+        "decompose_stories",
+        "handoff_story",
+      ]),
+      readOnly: true,
+    };
+    const storiesRoot = new ElementStub("main");
+    await renderStories(storiesRoot, storiesCtx);
+    expect(storiesRoot.textContent).toContain("只读查看");
+    expect(() => button(storiesRoot, "生成三段任务")).toThrow();
   });
 });

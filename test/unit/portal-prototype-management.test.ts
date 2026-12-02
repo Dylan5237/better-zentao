@@ -627,4 +627,67 @@ describe("v11 评审与说明抽屉", () => {
     expect(ctx.call).not.toHaveBeenCalled();
     expect(ctx.openTool).not.toHaveBeenCalled();
   });
+
+  it("CR-013 集中只读模式隐藏排期与发布页面中的写操作按钮并强制只读横幅", async () => {
+    const scheduleCtx = {
+      ...context(
+        "RM",
+        ["get_monthly_dev_queue", "decompose_stories", "reschedule_story"],
+        () =>
+          query({
+            counts: { toReceive: 1, mainPool: 1 },
+            buckets: {
+              toReceive: [toReceive],
+              inDev: [],
+              carriedOver: [],
+              planNoIteration: [],
+              iterationNoPlan: [],
+            },
+          }),
+      ),
+      readOnly: true,
+    };
+    const scheduleRoot = new ElementStub("main");
+    renderSchedule(scheduleRoot, scheduleCtx);
+    await vi.waitFor(() =>
+      expect(scheduleRoot.textContent).toContain("排期优化"),
+    );
+    expect(() => scheduleRoot.button("一键建齐阶段任务")).toThrow();
+    expect(() => scheduleRoot.button("挪至下月")).toThrow();
+
+    const releaseCtx = {
+      ...context("PM", ["get_plan_progress", "set_story_meta"], () =>
+        query({
+          view: "release",
+          version: "V7.1.0",
+          productId: 29,
+          releaseDate: "2026-12-08",
+          workdaysUntilRelease: 2,
+          gate: "blocked",
+          storyIds: [72],
+          progressGroups: [{ progress: "测试中", storyIds: [72] }],
+          testCompletionRate: { numerator: 0, denominator: 1, rate: 0 },
+          testIncompleteStoryIds: [72],
+          testEvidenceMissingStoryIds: [],
+          openSeriousBugs: [
+            { id: 21, story: 72, severity: 1, title: "阻断下载" },
+          ],
+          waivers: [],
+        }),
+      ),
+      readOnly: true,
+    };
+    const releaseRoot = new ElementStub("main");
+    renderReleaseRisks(releaseRoot, releaseCtx, {
+      tab: "release",
+      version: "V7.1.0",
+      product: "29",
+    });
+    await vi.waitFor(() =>
+      expect(releaseRoot.textContent).toContain("红灯阻断"),
+    );
+    expect(releaseRoot.textContent).toContain("只读查看");
+    expect(() => releaseRoot.button("批准例外放行")).toThrow();
+    expect(() => releaseRoot.button("仅产品管理可批准例外")).toThrow();
+  });
 });

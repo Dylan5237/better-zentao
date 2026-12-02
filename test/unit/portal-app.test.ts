@@ -67,6 +67,24 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
         ],
       }).map((item: { tool: string }) => item.tool),
     ).toEqual(["get_my_work"]);
+    expect(
+      navigationFor(
+        {
+          actions: [
+            "get_my_work",
+            "query_stories",
+            "create_story",
+            "assign_story",
+            "decompose_stories",
+            "handoff_story",
+            "reschedule_story",
+            "close_stories",
+            "set_story_meta",
+          ],
+        },
+        true,
+      ).map((item: { tool: string }) => item.tool),
+    ).toEqual(["get_my_work", "query_stories"]);
   });
 
   it("按现有查询契约转换筛选值，分开需求和来源编号", () => {

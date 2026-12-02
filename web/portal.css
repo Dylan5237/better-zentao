@@ -30,14 +30,25 @@
   width: min(100%, 420px);
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: white;
+  background: var(--bg-surface, #ffffff);
+  color: var(--ink-primary);
   box-shadow: var(--shadow-card);
 }
 .login-panel {
   padding: 28px;
 }
 .login-panel h1 {
-  margin: 22px 0 16px;
+  margin: 22px 0 10px;
+}
+.login-mode-note:not([hidden]) {
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle, #f1f5f9);
+  border: 1px solid var(--border-hairline, var(--line));
+  color: var(--ink-secondary, var(--muted));
+  font-size: 13px;
+  line-height: 1.5;
 }
 .login-panel form {
   display: grid;

@@ -3,7 +3,18 @@ import { skeletonBlock } from "./skeleton.js";
 
 export const go = (ctx, view, tab) => () =>
   tab ? ctx.navigate(view, { tab }) : ctx.navigate(view);
-export const allowed = (ctx, tool) => ctx.role.actions.includes(tool);
+const writeTools = new Set([
+  "create_story",
+  "import_stories",
+  "assign_story",
+  "decompose_stories",
+  "handoff_story",
+  "reschedule_story",
+  "close_stories",
+  "set_story_meta",
+]);
+export const allowed = (ctx, tool) =>
+  !(ctx.readOnly && writeTools.has(tool)) && ctx.role.actions.includes(tool);
 export const toolAction = (ctx, tool, input) =>
   allowed(ctx, tool) ? () => ctx.openTool(tool, input) : undefined;
 export const storyAction = (ctx, id, tab = "full") =>

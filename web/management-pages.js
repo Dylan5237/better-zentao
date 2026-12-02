@@ -47,7 +47,18 @@ const objectNames = {
   bug: "Bug",
   requirement: "来源需求",
 };
-const allowed = (ctx, tool) => ctx.role.actions.includes(tool);
+const writeTools = new Set([
+  "create_story",
+  "import_stories",
+  "assign_story",
+  "decompose_stories",
+  "handoff_story",
+  "reschedule_story",
+  "close_stories",
+  "set_story_meta",
+]);
+const allowed = (ctx, tool) =>
+  !(ctx.readOnly && writeTools.has(tool)) && ctx.role.actions.includes(tool);
 const personalScope = (ctx) => ["RD", "QA"].includes(ctx.role.id);
 const mineRisks = (ctx) => ["DM", "DS", "RD", "QA"].includes(ctx.role.id);
 const canPlan = (ctx) => ["PM", "PJ"].includes(ctx.role.id);
@@ -1345,32 +1356,34 @@ function showGate(output, ctx, report, mount) {
     (id) => releaseStories.has(id) && !waived.has(id) && !cancelled.has(id),
   );
   const exceptions = add(output, "div", undefined, "management-config");
-  const waiver = button(
-    hero,
-    "批准例外放行",
-    () => {
-      exceptions.replaceChildren();
-      reviewReleaseException(exceptions, ctx, candidates, () =>
-        exceptions.replaceChildren(),
-      );
-    },
-    canWaive ? "btn-warn" : "btn-secondary",
-  );
-  if (!canWaive) {
-    waiver.textContent = "仅产品管理可批准例外";
-    waiver.setAttribute("aria-label", "批准例外放行（仅产品管理可操作）");
+  if (!ctx.readOnly) {
+    const waiver = button(
+      hero,
+      "批准例外放行",
+      () => {
+        exceptions.replaceChildren();
+        reviewReleaseException(exceptions, ctx, candidates, () =>
+          exceptions.replaceChildren(),
+        );
+      },
+      canWaive ? "btn-warn" : "btn-secondary",
+    );
+    if (!canWaive) {
+      waiver.textContent = "仅产品管理可批准例外";
+      waiver.setAttribute("aria-label", "批准例外放行（仅产品管理可操作）");
+    }
+    waiver.disabled =
+      !canWaive || actual !== "blocked" || candidates.length === 0;
+    if (waiver.disabled) {
+      waiver.title = !canWaive
+        ? "仅产品管理可批准发布例外"
+        : actual !== "blocked"
+          ? "当前版本门禁未阻断，无需登记例外"
+          : "当前证据未定位到可登记例外的需求";
+    }
+    if (canWaive && actual === "blocked" && !candidates.length)
+      add(intro, "p", "当前证据未定位到可登记例外的需求。", "page-sub");
   }
-  waiver.disabled =
-    !canWaive || actual !== "blocked" || candidates.length === 0;
-  if (waiver.disabled) {
-    waiver.title = !canWaive
-      ? "仅产品管理可批准发布例外"
-      : actual !== "blocked"
-        ? "当前版本门禁未阻断，无需登记例外"
-        : "当前证据未定位到可登记例外的需求";
-  }
-  if (canWaive && actual === "blocked" && !candidates.length)
-    add(intro, "p", "当前证据未定位到可登记例外的需求。", "page-sub");
 
   const grid = add(output, "div", undefined, "gate-cards-grid");
   const tests = card(grid, "未完成测试的需求", "vp-card");
@@ -2313,7 +2326,12 @@ export function renderReleaseRisks(container, ctx, initial = {}) {
     DM: ["只读 / 可处理设计收尾卡点", true],
     RM: ["只读 / 可处理研发拆解与挪月", true],
   };
-  const [access, readOnly] = attributes[ctx.role.id] ?? ["只读查看", true];
+  const [roleAccess, roleReadOnly] = attributes[ctx.role.id] ?? [
+    "只读查看",
+    true,
+  ];
+  const readOnly = Boolean(ctx.readOnly) || roleReadOnly;
+  const access = ctx.readOnly ? "只读查看" : roleAccess;
   const tabs = [
     ["release", "版本发布门禁", release],
     ["risks", "风险与卡点", risks],
@@ -2330,7 +2348,9 @@ export function renderReleaseRisks(container, ctx, initial = {}) {
       readOnly,
       banner:
         readOnly &&
-        "当前角色以只读核验为主，版本发布例外由产品管理审批并留痕。",
+        (ctx.readOnly
+          ? "当前为集中只读工作台，仅保留查看与核对能力；登记例外或拆解收尾请在本地 Agent 或禅道执行。"
+          : "当前角色以只读核验为主，版本发布例外由产品管理审批并留痕。"),
     },
     tabs,
     initial.tab === "gate" ? { ...initial, tab: "release" } : initial,

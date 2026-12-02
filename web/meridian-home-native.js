@@ -25,7 +25,7 @@ import {
 
 const storyStatus = {
   draft: "草稿",
-  reviewing: "评审中",
+  reviewing: "待审核",
   active: "激活",
   closed: "已关闭",
   changing: "变更中",

@@ -10,9 +10,9 @@ const groups = [
   ["mgmt", "管理", "管理侧", ["PM", "PJ"]],
 ];
 const modes = [
-  ["zentao", "一·原生"],
-  ["hybrid", "二·融合"],
-  ["meridian", "三·封装"],
+  ["zentao", "经典表格"],
+  ["hybrid", "融合视图"],
+  ["meridian", "工作台视图"],
 ];
 const navIcons = {
   workbench: "LayoutDashboard",
@@ -131,11 +131,25 @@ export function createMeridianShell({
     }
   }
   let closeRoleMenu;
+  let baseBrandSub = "禅道协作工作台";
   function drawRoles(identity, role) {
     closeRoleMenu?.();
     closeRoleMenu = undefined;
     tabs.replaceChildren();
-    const compact = (identity.roles?.length ?? 0) > 3;
+    const roleList = identity.roles ?? [];
+    if (roleList.length <= 1) {
+      tabs.classList.remove("is-compact");
+      if (role) {
+        const group = groups.find((g) => g[3].includes(role.id));
+        const single = el("span", "role-single-badge");
+        if (group)
+          single.append(el("span", "role-chip grp-" + group[0], group[1]));
+        single.append(el("span", "role-single-label", role.label));
+        tabs.append(single);
+      }
+      return;
+    }
+    const compact = roleList.length > 3;
     tabs.classList.toggle("is-compact", compact);
     if (!compact) {
       for (const [key, label, , order] of groups) {
@@ -234,24 +248,46 @@ export function createMeridianShell({
     };
     tabs.append(trigger, menu);
   }
+  function drawAccount(identity, role) {
+    const name = identity?.displayName || identity?.account || "";
+    const avatar = byId("account-avatar");
+    if (avatar)
+      avatar.textContent = name ? name.trim().slice(0, 1).toUpperCase() : "?";
+    const label = byId("account-label");
+    if (label) label.textContent = name;
+    const roleTag = byId("account-role-tag");
+    const match = role ? groups.find((g) => g[3].includes(role.id)) : undefined;
+    if (roleTag) {
+      roleTag.hidden = !role;
+      roleTag.textContent = role?.label ?? "";
+      roleTag.className = match ? "role-chip grp-" + match[0] : "role-chip";
+    }
+    const chip = byId("role-group");
+    if (chip) {
+      chip.hidden = !match;
+      chip.className = match ? "role-chip grp-" + match[0] : "role-chip";
+      chip.textContent = match ? match[2] : "";
+    }
+    const focusEl = byId("role-focus");
+    const focusText = role ? roleGuide[role.id]?.focus || "" : "";
+    if (focusEl) {
+      focusEl.textContent = focusText;
+      focusEl.hidden = !focusText;
+    }
+    baseBrandSub = identity?.readOnly
+      ? "禅道协作工作台 · 只读视图"
+      : "禅道协作工作台";
+    const brandSub = byId("brand-sub");
+    if (brandSub) brandSub.textContent = baseBrandSub;
+  }
   function drawSidebar(identity, role) {
     nav.replaceChildren();
+    drawAccount(identity, role);
     byId("nav-heading").textContent =
       role.id === "FB" ? "业务反馈入口" : "工作导航";
     byId("fb-perm-note").hidden = role.id !== "FB";
-    const [key, , groupLabel] = groups.find((g) => g[3].includes(role.id));
-    const chip = byId("role-group");
-    chip.className = "role-chip grp-" + key;
-    chip.textContent = groupLabel;
-    const roleCode = byId("role-code");
-    if (roleCode) roleCode.textContent = role.id;
-    byId("account-menu").textContent =
-      (identity.displayName || identity.account) + "（" + role.label + "）";
-    const focusText = roleGuide[role.id]?.focus || "";
-    const focusEl = byId("role-focus");
-    focusEl.textContent = focusText;
-    focusEl.title = focusText;
-    byId("as-of").textContent = "";
+    const asOf = byId("as-of");
+    if (asOf) asOf.textContent = "未读取";
     drawModes();
     for (const [i, section] of sectionsFor(role).entries()) {
       if (section.id === "review-board") nav.append(el("div", "nav-divider"));
@@ -279,9 +315,12 @@ export function createMeridianShell({
   }
   function date(asOf) {
     if (/^\d{4}-\d\d-\d\d/.test(asOf ?? "")) {
-      byId("as-of").textContent = "基准 " + asOf.slice(5, 10);
-      document.querySelector(".bzt-topbar .bzt-brand-sub").textContent =
-        "禅道 22.6 协作工作台 · " + asOf.slice(0, 7) + " 业务数据（本机门户）";
+      const asOfNode = byId("as-of");
+      if (asOfNode) asOfNode.textContent = asOf.slice(0, 10);
+      const brandSub = byId("brand-sub");
+      if (brandSub)
+        brandSub.textContent =
+          baseBrandSub + " · " + asOf.slice(0, 7) + " 数据";
     }
   }
   function setTheme(theme) {
@@ -362,7 +401,7 @@ export function createMeridianShell({
           sym: navIcons[s.id],
           run: () => openSection(s.id),
         })),
-      ...toolsFor(session.role)
+      ...toolsFor(session.role, Boolean(session.identity?.readOnly))
         .filter((t) => t.tool !== "create_story")
         .map((t) => ({
           name: t.label,
@@ -396,6 +435,7 @@ export function createMeridianShell({
         run: toggleTheme,
       },
       { name: "账号与职责", group: "账号", sym: "Users", run: showAccount },
+      { name: "关于工作台", group: "账号", sym: "Info", run: showAbout },
     ];
     function paint(target, rows, { showEmpty, notice, offset = 0 } = {}) {
       target.replaceChildren();
@@ -408,7 +448,8 @@ export function createMeridianShell({
         const b = btn(
           "cmd-item" + (i + offset === focus ? " is-active" : ""),
           null,
-          () => {
+          (e) => {
+            e?.stopPropagation?.();
             dialog.close();
             item.run();
           },
@@ -525,12 +566,62 @@ export function createMeridianShell({
   }
   for (const [id, symbol, size] of [
     ["command-button", "Search", 13],
-    ["reset-view", "RotateCcw", 14],
     ["key-guide", "Keyboard", 15],
-    ["account-close", "X", 16],
+    ["about-close", "X", 16],
+    ["role-settings-button", "Users", 14],
+    ["about-button", "Info", 14],
+    ["reset-view", "RotateCcw", 14],
   ])
-    byId(id).prepend(icon(symbol, size));
-  byId("account-menu").onclick = showAccount;
+    byId(id)?.prepend(icon(symbol, size));
+  const accountBtn = byId("account-menu");
+  const accountWrap = byId("account-menu-wrap");
+  const accountPopover = byId("account-popover");
+  const aboutDialog = byId("about-dialog");
+  accountBtn?.append(icon("ChevronDown", 13));
+  function setPopover(open) {
+    if (!accountPopover || !accountBtn) return;
+    accountPopover.hidden = !open;
+    accountBtn.setAttribute("aria-expanded", String(open));
+  }
+  function showAbout() {
+    setPopover(false);
+    aboutDialog?.showModal();
+  }
+  if (accountBtn) {
+    accountBtn.onclick = (e) => {
+      e?.stopPropagation?.();
+      setPopover(Boolean(accountPopover?.hidden));
+    };
+  }
+  const aboutBtn = byId("about-button");
+  if (aboutBtn) aboutBtn.onclick = showAbout;
+  const aboutClose = byId("about-close");
+  if (aboutClose) aboutClose.onclick = () => aboutDialog?.close();
+  aboutDialog?.addEventListener("click", (e) => {
+    if (e.target !== aboutDialog) return;
+    const r = aboutDialog.getBoundingClientRect();
+    if (
+      e.clientX < r.left ||
+      e.clientX > r.right ||
+      e.clientY < r.top ||
+      e.clientY > r.bottom
+    )
+      aboutDialog.close();
+  });
+  document.addEventListener("click", (e) => {
+    if (
+      accountPopover &&
+      !accountPopover.hidden &&
+      !accountWrap?.contains(e.target)
+    )
+      setPopover(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && accountPopover && !accountPopover.hidden) {
+      setPopover(false);
+      accountBtn?.focus();
+    }
+  });
   byId("key-guide").onclick = keys;
   byId("command-button").onclick = commands;
   byId("theme-button").onclick = toggleTheme;
@@ -539,6 +630,7 @@ export function createMeridianShell({
     setPreference("bzt.portal.collapsed", collapsed ? "yes" : "no");
   };
   byId("reset-view").onclick = () => {
+    setPopover(false);
     collapse(false);
     setPreference("bzt.portal.collapsed", "no");
     setTheme("light");
@@ -590,6 +682,7 @@ export function createMeridianShell({
   });
   return {
     drawRoles,
+    drawAccount,
     drawSidebar,
     date,
     mode,
@@ -597,6 +690,8 @@ export function createMeridianShell({
     toast,
     clear: () => {
       closeRoleMenu?.();
+      setPopover(false);
+      aboutDialog?.close();
       activePopup?.close();
     },
   };

@@ -17,6 +17,7 @@ import {
 import {
   agentName,
   hasClaudeProjectRegistration,
+  hasLegacyZentaoMcp,
   installAgent,
   readInstalledSetupRegistration,
   resolveSkillSource,
@@ -70,7 +71,10 @@ type CredentialSource =
   CredentialCandidate["kind"] | "explicit" | "initialize" | "skipped";
 type Check = "passed" | "skipped";
 type SetupWarning = {
-  code: "CREDENTIAL_FILE_INSECURE" | "CLAUDE_PROJECT_AVAILABLE";
+  code:
+    | "CREDENTIAL_FILE_INSECURE"
+    | "CLAUDE_PROJECT_AVAILABLE"
+    | "LEGACY_MCP_DETECTED";
   message: string;
   path?: string;
 };
@@ -101,6 +105,7 @@ export interface SetupOptions {
   homeDir?: string;
   credentials?: string;
   skipCredentials?: boolean;
+  relogin?: boolean;
   dryRun?: boolean;
   env: ConfigEnv;
   node?: string;
@@ -310,6 +315,10 @@ async function prepareCredentials(
   )
     throw instanceMismatch();
   if (!target) {
+    if (options.relogin)
+      throw invalidInput(
+        "重新登录需要明确的禅道实例，请提供 --config 或使用分发包。",
+      );
     if (refs.length > 1)
       throw invalidInput("旧注册含多个凭据文件，请明确目标实例后再升级。");
     const reference = refs[0];
@@ -350,33 +359,40 @@ async function prepareCredentials(
       throw unusableCredentialPath();
     throw error;
   });
-  const inaccessible = refs.find(({ path }) =>
-    candidates.some(
-      (file) =>
-        file.kind === "mcp-env-file" && file.path === path && file.accessDenied,
-    ),
-  );
-  if (inaccessible) {
-    if (refs.length > 1)
-      throw invalidInput(
-        "旧注册含多个凭据文件，请用 --credentials 指定受保护的凭据文件。",
-      );
-    return retainInsecureReference(inaccessible);
-  }
-  const candidate = candidates.find(
-    ({ hasAll, matchesTarget }) => hasAll && matchesTarget,
-  );
-  if (candidate) {
-    if (candidate.kind === "ambient-env" && registration.accountInRegistration)
-      throw new SetupError(
-        "INSTALL_FAILED",
-        "旧 MCP 注册含独立账号，请移除旧账号或指定受保护的凭据文件。",
-      );
-    return {
-      source: candidate.kind,
-      candidate,
-      reference: refs.find(({ path }) => path === candidate.path),
-    };
+  if (!options.relogin) {
+    const inaccessible = refs.find(({ path }) =>
+      candidates.some(
+        (file) =>
+          file.kind === "mcp-env-file" &&
+          file.path === path &&
+          file.accessDenied,
+      ),
+    );
+    if (inaccessible) {
+      if (refs.length > 1)
+        throw invalidInput(
+          "旧注册含多个凭据文件，请用 --credentials 指定受保护的凭据文件。",
+        );
+      return retainInsecureReference(inaccessible);
+    }
+    const candidate = candidates.find(
+      ({ hasAll, matchesTarget }) => hasAll && matchesTarget,
+    );
+    if (candidate) {
+      if (
+        candidate.kind === "ambient-env" &&
+        registration.accountInRegistration
+      )
+        throw new SetupError(
+          "INSTALL_FAILED",
+          "旧 MCP 注册含独立账号，请移除旧账号或指定受保护的凭据文件。",
+        );
+      return {
+        source: candidate.kind,
+        candidate,
+        reference: refs.find(({ path }) => path === candidate.path),
+      };
+    }
   }
   if (
     candidates.some(
@@ -453,6 +469,13 @@ export async function setupAgent(
     }
     if (options.credentials !== undefined && options.skipCredentials)
       throw invalidInput("--credentials 和 --skip-credentials 不能同时使用。");
+    if (
+      options.relogin &&
+      (options.skipCredentials || options.credentials !== undefined)
+    )
+      throw invalidInput(
+        "--relogin 不能与 --skip-credentials 或 --credentials 同时使用。",
+      );
     const { env: inputEnv, homeDir, node, entry } = options;
     if (
       !homeDir?.trim() ||
@@ -488,6 +511,23 @@ export async function setupAgent(
           code: "CLAUDE_PROJECT_AVAILABLE",
           message:
             "当前目录已有 Claude 项目接入。可用 --project . 升级项目中的 .mcp.json。",
+        },
+      ];
+    }
+    const legacyMcpPath = await hasLegacyZentaoMcp(
+      homeDir,
+      agent,
+      project,
+      inputEnv.SystemRoot ?? inputEnv.SYSTEMROOT,
+    );
+    if (legacyMcpPath) {
+      warnings = [
+        ...(warnings ?? []),
+        {
+          code: "LEGACY_MCP_DETECTED",
+          path: legacyMcpPath,
+          message:
+            "检测到宿主配置中同时存在旧版 zentao-mcp，可能与 better-zentao 工具重名冲突；建议确认后移除旧版 zentao-mcp 条目。",
         },
       ];
     }
@@ -689,12 +729,13 @@ export async function setupAgent(
         if (!(await deps.doctor({ ...verifyEnv, ...values }, homeDir, true)))
           throw new Error();
       } catch (error) {
+        const message =
+          candidate.kind === "ambient-env"
+            ? "禅道只读连接自检未通过，请检查当前环境变量中的凭据和团队配置。"
+            : "禅道只读连接自检未通过，请检查凭据和团队配置；若已修改禅道密码，可运行 bzt setup --relogin 重新登录更新本机凭据。";
         throw (
           unfinishedCheck(error) ??
-          new SetupError(
-            "VERIFICATION_FAILED",
-            "禅道只读连接自检未通过，请检查凭据和团队配置。",
-          )
+          new SetupError("VERIFICATION_FAILED", message)
         );
       }
       live = "passed";

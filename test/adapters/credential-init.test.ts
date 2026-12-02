@@ -142,6 +142,8 @@ it("CR-009 / FX2-G8 本机登录文案、请求校验和一次保存", async () 
   expect(headers["content-security-policy"]).toContain("connect-src 'self'");
   expect(html).toContain('type="password"');
   expect(html).toContain('autocomplete="off"');
+  expect(html).toContain("prefers-color-scheme: dark");
+  expect(html).toContain("password : account).focus()");
   expect(html).toContain("<title>登录 better-zentao</title>");
   expect(html).toContain("<h1>登录 better-zentao</h1>");
   expect(html).toContain(
