@@ -86,14 +86,22 @@ export async function getDepartments(
   );
 }
 
+export interface UserDirectoryReadBoundary {
+  readonly signal?: AbortSignal;
+  readonly isAuthorized?: () => boolean;
+  readonly roundDeadline?: number;
+}
+
 export async function listUsers(
   client: ZentaoReadClient,
+  boundary: UserDirectoryReadBoundary = {},
 ): Promise<{ items: User[]; truncated: boolean }> {
   return paginate(
     getReadClient(client).http,
     {
       pathTemplate: "/api.php/v2/users",
       schemaFields: ["users", "total", "pager"],
+      ...boundary,
     },
     {
       mode: "v2",

@@ -76,7 +76,7 @@ const serverNotifySchema = z.strictObject({
     .refine(isIanaTimezone, "业务时区不合法。")
     .default("Asia/Shanghai"),
   taskDeadlineNotify: taskDeadlineNotifySchema.optional(),
-  bugLifecycleNotify: bugLifecycleNotifySchema.optional(),
+  bugLifecycleNotify: bugLifecycleNotifySchema.prefault({ mode: "off" }),
 });
 
 const managerAuthorizationSchema = z.strictObject({

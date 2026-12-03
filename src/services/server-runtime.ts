@@ -29,6 +29,11 @@ import { taskNotificationControl } from "../core/store/task-notification-control
 import type { TaskDeadlineAdjustInput } from "../core/task-deadline.ts";
 import { createWecomIdentityResolver } from "../core/wecom-identity.ts";
 import { validateTaskPolicyConfig } from "../domain/task-notify-policy.ts";
+import {
+  createBugLifecycleNotifier,
+  type BugLifecycleNotifier,
+  type BugLifecycleScanResult,
+} from "./bug-lifecycle-notify.ts";
 import { createNotificationHub } from "./notification-hub.ts";
 import {
   createTaskDeadlineAdjustService,
@@ -233,6 +238,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const userContexts = new Map<string, UserContext>();
   let closed = false;
   let scheduling: Promise<void> | undefined;
+  let bugScheduling: Promise<BugLifecycleScanResult[]> | undefined;
+  let activeBugNotifier: BugLifecycleNotifier | undefined;
   const setting = config.notify.taskDeadlineNotify;
   const taskPolicy = config.taskNotifyPolicy;
   if (
@@ -249,6 +256,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       ? setting
       : undefined;
   const mode = taskRiskSettings?.mode ?? "off";
+  const bugSettings = config.notify.bugLifecycleNotify;
   const channel = createWecomApplicationChannel({
     env: baseEnv,
     clock,
@@ -259,7 +267,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   );
   const lockDb = acquireDataDirLock(config.dataDir);
   const notification = (() => {
-    if (!taskRiskSettings && !config.taskDeadlineAdjust.enabled)
+    if (
+      !taskRiskSettings &&
+      !config.taskDeadlineAdjust.enabled &&
+      !(config.notify.enabled && bugSettings.mode !== "off")
+    )
       return undefined;
     let hub: ReturnType<typeof createNotificationHub> | undefined;
     try {
@@ -702,6 +714,68 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (!closed) notification.control.reconcile();
   }
 
+  async function scheduleBugRound(): Promise<BugLifecycleScanResult[]> {
+    const results: BugLifecycleScanResult[] = [];
+    if (
+      !notification ||
+      !config.notify.enabled ||
+      bugSettings.mode === "off" ||
+      closed
+    )
+      return results;
+    pruneExpiredSessions();
+    const roundDeadline = clock() + 30_000;
+    const roundTimer = AbortSignal.timeout(30_000);
+    const online = [...sessions.values()].sort(
+      (first, second) => second.lastUsedAt - first.lastUsedAt,
+    );
+    const seen = new Set<string>();
+    for (const session of online) {
+      if (closed || roundTimer.aborted || clock() >= roundDeadline) break;
+      if (seen.has(session.instanceId)) continue;
+      const reader = sessionReadScope(session);
+      if (!reader.isAuthorized()) continue;
+      seen.add(session.instanceId);
+      const boundary = {
+        roundDeadline,
+        isAuthorized: reader.isAuthorized,
+        signal: AbortSignal.any([reader.signal, roundTimer]),
+      };
+      const notifier = createBugLifecycleNotifier({
+        instanceId: session.instanceId,
+        client: reader.client,
+        hub: notification.hub,
+        dataDir: config.dataDir,
+        config: bugSettings,
+        clock,
+        timezone: config.notify.timezone,
+        recipientScope: (account) => {
+          for (const candidate of online) {
+            if (
+              candidate.instanceId !== session.instanceId ||
+              candidate.account !== account
+            )
+              continue;
+            const scope = sessionReadScope(candidate);
+            if (scope.isAuthorized()) return scope;
+          }
+          return undefined;
+        },
+      });
+      activeBugNotifier = notifier;
+      try {
+        const result = await notifier.scan(boundary);
+        results.push(result);
+        if (result.completeness === "complete" && !closed)
+          await notifier.flushPending(boundary);
+      } finally {
+        notifier.close();
+        activeBugNotifier = undefined;
+      }
+    }
+    return results;
+  }
+
   function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
     const roles = portalRoles(teamConfig.roles, session.account);
     const granted = new Set<string>(roles.map(({ id }) => id));
@@ -977,6 +1051,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         scheduling = undefined;
       });
       return scheduling;
+    },
+
+    runBugLifecycleScheduler(): Promise<BugLifecycleScanResult[]> {
+      bugScheduling ??= scheduleBugRound().finally(() => {
+        bugScheduling = undefined;
+      });
+      return bugScheduling;
     },
 
     async readIdentity(sessionId: string) {
@@ -1295,6 +1376,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         userContexts.delete(context.key);
         context.store.close();
       }
+      activeBugNotifier?.close();
       notification?.hub.close();
       notification?.control.close();
       try {

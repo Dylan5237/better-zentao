@@ -78,6 +78,8 @@ export interface NotificationDeliveryOptions {
 export interface FlushPendingOptions extends NotificationDeliveryOptions {
   readonly limit?: number;
   readonly scenarios?: readonly NotificationScenario[];
+  readonly instanceId?: string;
+  readonly mode?: NotificationRequest["mode"];
 }
 
 export interface NotificationHub {
@@ -547,10 +549,16 @@ export function createNotificationHub(
     revalidate,
     limit = 50,
     scenarios,
+    instanceId,
+    mode,
   }: FlushPendingOptions): Promise<NotificationDeliveryResult[]> {
     return run(signal, async (signal) => {
       const results: NotificationDeliveryResult[] = [];
-      for (const row of store.listDue(clock(), limit, { scenarios })) {
+      for (const row of store.listDue(clock(), limit, {
+        scenarios,
+        instanceId,
+        mode,
+      })) {
         if (signal.aborted) break;
         results.push(await deliver(row, signal, revalidate));
       }

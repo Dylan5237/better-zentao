@@ -15,3 +15,5 @@
 - **历史标题提示**：`extractHistoricalFeedbackHint` 只解析 `【反馈人：张三】`、`[反馈:张三]`、`反馈人: 张三` 等历史标题约定，输出 `needs_manual_confirm` 候选文本。它是离线提示，**永不触发通知**；需要人工核对后，把确认身份写入对应 Bug 的 `feedbackBy`（或按人工结论补录），再交给后续扫描。
 
 [业务规则](../specs/wecom-notification-and-collaboration.md) · [技术契约](../specs/wecom-application-channel.md)
+
+服务端的启用条件、会话复核和默认关闭配置见 [配置说明 §7](../08-配置说明.md#7-server-10-企微应用配置)。发布日期与既有就绪视图的口径见 [风险登记 O-12](../12-决策与待确认.md#5-未决问题与风险登记)。

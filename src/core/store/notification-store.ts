@@ -279,6 +279,8 @@ function decodeOutbox(input: unknown): OutboxRow {
 interface ClaimFilter {
   readonly id?: number;
   readonly scenarios?: readonly z.infer<typeof notificationScenarioSchema>[];
+  readonly instanceId?: string;
+  readonly mode?: z.infer<typeof notificationModeSchema>;
 }
 
 export function openNotificationStore(config: {
@@ -387,6 +389,14 @@ export function openNotificationStore(config: {
           ")";
         args.push(...filter.scenarios);
       }
+    }
+    if (filter.instanceId !== undefined) {
+      where += " AND instance_id = ?";
+      args.push(filter.instanceId);
+    }
+    if (filter.mode !== undefined) {
+      where += " AND json_extract(payload_json, '$.mode') = ?";
+      args.push(filter.mode);
     }
     args.push(validate(z.int().min(1).max(1000), limit));
     return { where: where + " ORDER BY next_attempt_at, id LIMIT ?", args };

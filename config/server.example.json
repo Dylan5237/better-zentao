@@ -25,6 +25,7 @@
     "enabled": false,
     "timezone": "Asia/Shanghai",
     "quietHours": ["22:00", "08:00"],
+    "wecomApp": {},
     "identities": [],
     "taskDeadlineNotify": { "mode": "off" },
     "bugLifecycleNotify": { "mode": "off" }

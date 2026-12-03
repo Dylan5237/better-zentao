@@ -476,6 +476,7 @@ export async function startServer(options: StartServerOptions) {
   const timer = setInterval(() => {
     runtime.pruneExpiredSessions();
     void runtime.runTaskDeadlineScheduler().catch(() => {});
+    void runtime.runBugLifecycleScheduler().catch(() => {});
   }, 60_000);
   timer.unref();
 

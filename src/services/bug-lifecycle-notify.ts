@@ -1,7 +1,9 @@
 import { getBugDetail, listProductBugsForLifecycle } from "../api/bug.ts";
+import type { BugReadBoundary } from "../api/bug.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { listUsers } from "../api/org.ts";
 import { getReleaseDetail, listProductReleases } from "../api/release.ts";
+import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import type { Bug, BugDetail } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
@@ -61,12 +63,19 @@ export interface BugLifecycleNotifierOptions {
   readonly dataDir: string;
   readonly config: BugLifecycleNotifyConfig;
   readonly clock: Clock;
+  readonly timezone?: string;
   readonly maxPages?: number;
   readonly maxDetails?: number;
+  readonly recipientScope?: (
+    account: string,
+  ) => (BugReadBoundary & { readonly client: ZentaoReadClient }) | undefined;
 }
 
 export interface BugLifecycleNotifier {
   scan(boundary?: BugLifecycleScanBoundary): Promise<BugLifecycleScanResult>;
+  flushPending(
+    boundary?: BugLifecycleScanBoundary,
+  ): Promise<NotificationDeliveryResult[]>;
   close(): void;
 }
 
@@ -100,14 +109,6 @@ interface TerminalCancel {
 interface AcceptancePlan {
   readonly bug: Bug;
   readonly account: string;
-  readonly revalidate: RevalidateDelivery;
-}
-
-interface ReleasePlan {
-  readonly bugId: number;
-  readonly account: string;
-  readonly verdict: Extract<BugReleaseAcceptance, { eligible: true }>;
-  readonly revalidate: RevalidateDelivery;
 }
 
 interface ProductOutcome {
@@ -144,8 +145,21 @@ export function createBugLifecycleNotifier(
     return `${instanceId}:product:${productId}`;
   }
 
+  function releaseAcceptance(
+    bug: BugDetail,
+    releases: readonly ReleaseDetail[],
+  ) {
+    return evaluateBugReleaseAcceptance(
+      bug,
+      releases,
+      formatLocalDate(clock(), options.timezone ?? "Asia/Shanghai"),
+    );
+  }
+
   function ensureReadable(context: ScanContext): void {
     context.signal?.throwIfAborted();
+    if (closed)
+      throw new BztError("INVALID_INPUT", "Bug 生命周期通知器已关闭。");
     if (context.isAuthorized?.() === false)
       throw new BztError("AUTH_FAILED", "当前会话无权继续读取。");
     if (context.roundDeadline !== undefined && clock() >= context.roundDeadline)
@@ -163,11 +177,17 @@ export function createBugLifecycleNotifier(
       });
     context.budget.remaining -= 1;
     ensureReadable(context);
-    return getBugDetail(client, bugId, {
+    const detail = await getBugDetail(client, bugId, {
       signal: context.signal,
       isAuthorized: context.isAuthorized,
       roundDeadline: context.roundDeadline,
     });
+    if (detail.id !== bugId)
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "Bug 详情编号与请求不一致。",
+      );
+    return detail;
   }
 
   async function loadReleases(
@@ -211,7 +231,11 @@ export function createBugLifecycleNotifier(
     state.loaded = true;
     ensureReadable(context);
     try {
-      const result = await listUsers(client);
+      const result = await listUsers(client, {
+        signal: context.signal,
+        isAuthorized: context.isAuthorized,
+        roundDeadline: context.roundDeadline,
+      });
       if (result.truncated)
         throw new ProductGap({
           source: "users",
@@ -231,56 +255,66 @@ export function createBugLifecycleNotifier(
     }
   }
 
-  function acceptancePlan(
+  function revalidateDelivery(
     context: ScanContext,
-    productId: number,
-    bug: Bug,
-    account: string,
-  ): AcceptancePlan {
-    const revalidate: RevalidateDelivery = async (record, deliverySignal) => {
+    expectedProduct?: number,
+  ): RevalidateDelivery {
+    return async (record, deliverySignal) => {
+      ensureReadable(context);
+      const recipient = options.recipientScope
+        ? options.recipientScope(record.recipientAccount)
+        : { client, isAuthorized: context.isAuthorized };
+      if (!recipient)
+        throw new BztError("AUTH_FAILED", "等待反馈人的有效会话复核。");
+      const signal = recipient.signal
+        ? AbortSignal.any([deliverySignal, recipient.signal])
+        : deliverySignal;
       try {
-        const detail = await getBugDetail(client, bug.id, {
-          signal: deliverySignal,
+        const detail = await getBugDetail(recipient.client, record.objectId, {
+          signal,
+          isAuthorized: recipient.isAuthorized,
+          roundDeadline: context.roundDeadline,
+        });
+        if (
+          detail.id !== record.objectId ||
+          config.mode === "off" ||
+          !config.products.includes(detail.product) ||
+          (expectedProduct !== undefined && detail.product !== expectedProduct)
+        )
+          return { valid: false, reasonCode: "bug_product_mismatch" };
+        if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
+        const reporter = resolveBugFeedbackReporter(
+          detail.feedbackBy,
+          await directoryEntries(context),
+        );
+        signal.throwIfAborted();
+        if (
+          reporter.status !== "resolved" ||
+          reporter.account !== record.recipientAccount
+        )
+          return { valid: false, reasonCode: "bug_reporter_changed" };
+        if (record.scenario === "bug_accepted")
+          return detail.status === "closed" && detail.resolution !== "fixed"
+            ? { valid: false, reasonCode: "bug_closed" }
+            : { valid: true };
+
+        const version = /^released:build=([1-9]\d*):rel=([1-9]\d*)$/u.exec(
+          record.eventVersion,
+        );
+        const releaseId = Number(version?.[2]);
+        if (
+          !Number.isSafeInteger(releaseId) ||
+          detail.resolvedBuildId !== Number(version?.[1])
+        )
+          return { valid: false, reasonCode: "bug_release_changed" };
+        const release = await getReleaseDetail(client, releaseId, {
+          signal,
           isAuthorized: context.isAuthorized,
           roundDeadline: context.roundDeadline,
         });
-        if (detail.product !== productId)
-          return { valid: false, reasonCode: "bug_product_mismatch" };
-        if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
-        return { valid: true };
-      } catch (error) {
-        if (error instanceof BztError && error.code === "NOT_FOUND")
-          return { valid: false, reasonCode: "bug_not_found" };
-        throw error;
-      }
-    };
-    return { bug, account, revalidate };
-  }
-
-  function releasePlan(
-    context: ScanContext,
-    bugId: number,
-    account: string,
-    verdict: Extract<BugReleaseAcceptance, { eligible: true }>,
-  ): ReleasePlan {
-    const revalidate: RevalidateDelivery = async (record, deliverySignal) => {
-      try {
-        const [detail, release] = await Promise.all([
-          getBugDetail(client, bugId, {
-            signal: deliverySignal,
-            isAuthorized: context.isAuthorized,
-            roundDeadline: context.roundDeadline,
-          }),
-          getReleaseDetail(client, verdict.releaseId, {
-            signal: deliverySignal,
-            isAuthorized: context.isAuthorized,
-            roundDeadline: context.roundDeadline,
-          }),
-        ]);
-        if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
-        if (release.deleted || release.id !== verdict.releaseId)
+        if (release.id !== releaseId)
           return { valid: false, reasonCode: "release_gone" };
-        const checked = evaluateBugReleaseAcceptance(detail, [release]);
+        const checked = releaseAcceptance(detail, [release]);
         return checked.eligible
           ? { valid: true }
           : { valid: false, reasonCode: checked.reason };
@@ -290,7 +324,6 @@ export function createBugLifecycleNotifier(
         throw error;
       }
     };
-    return { bugId, account, verdict, revalidate };
   }
 
   async function seedBaseline(
@@ -332,9 +365,7 @@ export function createBugLifecycleNotifier(
     const updates: BugLifecycleTrackUpdate[] = [];
     for (const bug of items) {
       const detail = details.get(bug.id);
-      const verdict = detail
-        ? evaluateBugReleaseAcceptance(detail, releases)
-        : undefined;
+      const verdict = detail ? releaseAcceptance(detail, releases) : undefined;
       const terminal =
         bug.deleted === true ||
         (detail !== undefined &&
@@ -358,7 +389,8 @@ export function createBugLifecycleNotifier(
         terminalClosed: terminal,
       });
     }
-    for (const update of updates) store.upsert(update);
+    ensureReadable(context);
+    for (const update of updates) store.upsert({ ...update, feedbackBy: null });
     store.markBaseline(scopeKey);
   }
 
@@ -471,7 +503,7 @@ export function createBugLifecycleNotifier(
       )
         continue;
       releases ??= await loadReleases(context, productId);
-      const verdict = evaluateBugReleaseAcceptance(detail, releases);
+      const verdict = releaseAcceptance(detail, releases);
       if (verdict.eligible) releaseCandidates.push({ bugId, verdict });
     }
 
@@ -533,14 +565,13 @@ export function createBugLifecycleNotifier(
       if (text === undefined) continue;
       const reporter = resolveBugFeedbackReporter(text, entries);
       if (reporter.status !== "resolved") continue;
-      acceptancePlans.push(
-        acceptancePlan(context, productId, bug, reporter.account),
-      );
+      acceptancePlans.push({ bug, account: reporter.account });
     }
 
     let accepted = 0;
     let released = 0;
     let undeliverable = 0;
+    ensureReadable(context);
     for (const cancel of terminalCancels)
       hub.cancelPendingForObject(
         instanceId,
@@ -561,7 +592,7 @@ export function createBugLifecycleNotifier(
           message: buildBugAcceptedMessage(plan.bug.id),
           mode,
         },
-        plan.revalidate,
+        revalidateDelivery(context, productId),
         context,
       );
       accepted += 1;
@@ -574,34 +605,30 @@ export function createBugLifecycleNotifier(
       if (text === null) continue;
       const reporter = resolveBugFeedbackReporter(text, entries);
       if (reporter.status !== "resolved") continue;
-      const plan = releasePlan(
-        context,
-        candidate.bugId,
-        reporter.account,
-        candidate.verdict,
-      );
+      const { bugId, verdict } = candidate;
+      const version = `released:build=${verdict.resolvedBuildId}:rel=${verdict.releaseId}`;
       const result = await notify(
         {
           scenario: "bug_released",
           instanceId,
-          recipientAccount: plan.account,
+          recipientAccount: reporter.account,
           objectType: "bug",
-          objectId: plan.bugId,
-          eventVersion: `released:build=${plan.verdict.resolvedBuildId}:rel=${plan.verdict.releaseId}`,
-          dedupeKey: `${instanceId}:bug:${plan.bugId}:${plan.account}:released:build=${plan.verdict.resolvedBuildId}:rel=${plan.verdict.releaseId}`,
-          message: buildBugReleasedMessage(
-            plan.bugId,
-            plan.verdict.releaseName,
-          ),
+          objectId: bugId,
+          eventVersion: version,
+          dedupeKey: `${instanceId}:bug:${bugId}:${reporter.account}:${version}`,
+          message: buildBugReleasedMessage(bugId, verdict.releaseName),
           mode,
         },
-        plan.revalidate,
+        revalidateDelivery(context, productId),
         context,
       );
       released += 1;
       if (resultUndeliverable(result)) undeliverable += 1;
     }
-    for (const update of updates.values()) store.upsert(update);
+    ensureReadable(context);
+    // feedbackBy 是任意自由文本，只有本轮在内存中使用，不能进入 SQLite。
+    for (const update of updates.values())
+      store.upsert({ ...update, feedbackBy: null });
     return { accepted, released, undeliverable };
   }
 
@@ -610,10 +637,36 @@ export function createBugLifecycleNotifier(
     revalidate: RevalidateDelivery,
     context: ScanContext,
   ): Promise<NotificationDeliveryResult> {
+    ensureReadable(context);
     return hub.enqueueAndDeliver(request, {
       signal: context.signal,
       revalidate,
     });
+  }
+
+  function scanContext(boundary: BugLifecycleScanBoundary): ScanContext {
+    const { roundDeadline, isAuthorized } = boundary;
+    if (roundDeadline !== undefined && !Number.isSafeInteger(roundDeadline))
+      throw new BztError("INVALID_INPUT", "Bug 生命周期轮次截止时间不合法。");
+    const limit =
+      roundDeadline === undefined ? undefined : roundDeadline - clock();
+    const timer =
+      limit === undefined
+        ? undefined
+        : limit <= 0
+          ? AbortSignal.abort()
+          : AbortSignal.timeout(Math.min(limit, 2_147_483_647));
+    return {
+      signal:
+        timer && boundary.signal
+          ? AbortSignal.any([timer, boundary.signal])
+          : (timer ?? boundary.signal),
+      isAuthorized,
+      roundDeadline,
+      maxPages: boundary.maxPages ?? maxPagesOption,
+      budget: { remaining: boundary.maxDetails ?? maxDetailsOption },
+      directory: { loaded: false },
+    };
   }
 
   return {
@@ -635,26 +688,21 @@ export function createBugLifecycleNotifier(
         };
       const mode = config.mode;
       const gaps: BugLifecycleGap[] = [];
-      const context: ScanContext = {
-        signal: boundary.signal,
-        isAuthorized: boundary.isAuthorized,
-        roundDeadline: boundary.roundDeadline,
-        maxPages: boundary.maxPages ?? maxPagesOption,
-        budget: { remaining: boundary.maxDetails ?? maxDetailsOption },
-        directory: { loaded: false },
-      };
+      const context = scanContext(boundary);
       let baselineEstablished = false;
       let acceptedNotified = 0;
       let releasedNotified = 0;
       let undeliverable = 0;
       for (const productId of config.products) {
         try {
+          ensureReadable(context);
           const listed = await listProductBugsForLifecycle(client, productId, {
             maxPages: context.maxPages,
             signal: context.signal,
             isAuthorized: context.isAuthorized,
             roundDeadline: context.roundDeadline,
           });
+          ensureReadable(context);
           if (listed.truncated)
             throw new ProductGap({
               source: `bugs:${productId}`,
@@ -682,6 +730,10 @@ export function createBugLifecycleNotifier(
             undeliverable += outcome.undeliverable;
           }
         } catch (error) {
+          if (context.signal?.aborted || closed) {
+            gaps.push({ source: "bugs", reason: "本轮读取已中止。" });
+            break;
+          }
           if (error instanceof ProductGap) {
             gaps.push(error.gap);
             continue;
@@ -692,10 +744,6 @@ export function createBugLifecycleNotifier(
               reason: describeFailure("读取产品 Bug 生命周期", error),
             });
             continue;
-          }
-          if (boundary.signal?.aborted) {
-            gaps.push({ source: "bugs", reason: "本轮读取已中止。" });
-            break;
           }
           throw error;
         }
@@ -710,6 +758,20 @@ export function createBugLifecycleNotifier(
         releasedNotified,
         undeliverable,
       };
+    },
+
+    async flushPending(boundary = {}) {
+      if (closed || config.mode === "off") return [];
+      const context = scanContext(boundary);
+      if (context.signal?.aborted || context.isAuthorized?.() === false)
+        return [];
+      return hub.flushPending({
+        instanceId,
+        mode: config.mode,
+        scenarios: ["bug_accepted", "bug_released"],
+        signal: context.signal,
+        revalidate: revalidateDelivery(context),
+      });
     },
 
     close(): void {

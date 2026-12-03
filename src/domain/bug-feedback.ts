@@ -67,7 +67,7 @@ export type AcceptanceBug = Pick<
 export type AcceptanceRelease = Pick<
   ReleaseDetail,
   "id" | "name" | "product" | "status" | "deleted" | "buildIds"
->;
+> & { readonly releasedDate?: string | null };
 
 export type BugReleaseAcceptance =
   | {
@@ -85,6 +85,7 @@ export type BugReleaseAcceptance =
 export function evaluateBugReleaseAcceptance(
   bug: AcceptanceBug,
   releases: readonly AcceptanceRelease[],
+  today?: string,
 ): BugReleaseAcceptance {
   if (bug.deleted === true) return { eligible: false, reason: "bug_deleted" };
   if (bug.resolution !== "fixed")
@@ -102,7 +103,13 @@ export function evaluateBugReleaseAcceptance(
     return { eligible: false, reason: "release_not_found" };
   let chosen: AcceptanceRelease | undefined;
   for (const release of matches) {
-    if (release.status !== "normal") continue;
+    if (
+      release.status !== "normal" ||
+      (today !== undefined &&
+        release.releasedDate &&
+        release.releasedDate > today)
+    )
+      continue;
     if (chosen === undefined || release.id < chosen.id) chosen = release;
   }
   if (chosen === undefined)

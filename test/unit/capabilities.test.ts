@@ -34,6 +34,9 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "bug.create": "disabled",
       "story.delete": "cli-only",
     });
+    expect(() => getCapability("build.read")).toThrow(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
     const verified = listCapabilities().filter(
       ({ state }) => state === "verified",
     );
