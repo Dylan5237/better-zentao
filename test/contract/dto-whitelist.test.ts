@@ -1,7 +1,11 @@
 import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { listProductBugs, listProjectBugs } from "../../src/api/bug.ts";
+import {
+  getBugDetail,
+  listProductBugs,
+  listProjectBugs,
+} from "../../src/api/bug.ts";
 import type { ZentaoReadClient } from "../../src/api/client.ts";
 import {
   listExecutions,
@@ -19,7 +23,7 @@ import {
 } from "../../src/api/org.ts";
 import { getPlanDetail, listProductPlans } from "../../src/api/plan.ts";
 import { getProductModules, listProducts } from "../../src/api/product.ts";
-import { listReleases } from "../../src/api/release.ts";
+import { listProductReleases, listReleases } from "../../src/api/release.ts";
 import {
   getRequirementDetail,
   listProductRequirements,
@@ -196,6 +200,18 @@ const endpoints: Readonly<Record<string, Endpoint>> = {
     schemaField: "bugs",
     call: (client) => listProjectBugs(client, 20),
   },
+  "bug-detail": {
+    path: "/api.php/v1/bugs/7001",
+    objectId: 7001,
+    schemaField: "id",
+    call: (client) => getBugDetail(client, 7001),
+  },
+  "releases-expanded": {
+    path: "/api.php/v1/products/42/releases",
+    objectId: 42,
+    schemaField: "releases",
+    call: (client) => listProductReleases(client, 42),
+  },
   releases: {
     path: "/api.php/v1/products/42/releases",
     objectId: 42,
@@ -268,10 +284,10 @@ function malformedField(body: unknown, field: string): unknown {
 }
 
 describe("Q1/S01 WP-04 真实夹具门面白名单", () => {
-  it("登记 26 个端点并使用全部 40 份真实夹具", () => {
-    expect(Object.keys(endpoints)).toHaveLength(26);
-    expect(idEndpoints).toHaveLength(15);
-    expect(fixtureNames).toHaveLength(40);
+  it("登记 28 个端点并使用全部 42 份真实夹具", () => {
+    expect(Object.keys(endpoints)).toHaveLength(28);
+    expect(idEndpoints).toHaveLength(17);
+    expect(fixtureNames).toHaveLength(42);
     expect(
       new Set(fixtureNames.map((name) => readFixture(name).endpoint)),
     ).toEqual(new Set(Object.keys(endpoints)));
