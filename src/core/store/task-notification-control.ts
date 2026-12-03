@@ -131,6 +131,7 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
       riskMode: string,
       adjustMode: string,
       unifiedPolicy = false,
+      bugMode = "off",
     ) {
       db.prepare(
         "UPDATE notification_outbox SET state = 'cancelled', reason_code = 'notification_mode_changed', updated_at = ? " +
@@ -140,7 +141,8 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
           " (scenario = 'task_due_soon' AND ?) OR " +
           " (scenario IN ('task_due_today', 'task_overdue') AND (instr(dedupe_key, ':task-policy:') > 0) <> ?) OR " +
           " (scenario IN ('task_daily_digest', 'task_assigned') AND NOT ?))) " +
-          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?))",
+          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?) " +
+          "OR (scenario IN ('bug_accepted', 'bug_released') AND json_extract(payload_json, '$.mode') <> ?))",
       ).run(
         clock(),
         riskMode,
@@ -148,6 +150,7 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
         Number(unifiedPolicy),
         Number(unifiedPolicy),
         adjustMode,
+        bugMode,
       );
     },
     reconcile() {

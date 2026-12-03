@@ -13,6 +13,7 @@ import {
   notificationScenarioSchema,
   notificationStateSchema,
   taskRiskGapSchema,
+  bugLifecycleGapSchema,
 } from "./notification-contract.ts";
 
 const routeSegment = /^(?:[A-Za-z][A-Za-z0-9_-]*|\{[A-Za-z][A-Za-z0-9_]*\})$/u;
@@ -155,13 +156,22 @@ const serverEventSchema = z.discriminatedUnion("event", [
     state: notificationStateSchema,
     reasonCode: notificationReasonCodeSchema.optional(),
   }),
-  z.object({
-    event: z.literal("notification_scan"),
-    scenario: z.literal("task_deadline"),
-    instanceId: notificationInstanceSchema,
-    completeness: z.enum(["complete", "partial"]),
-    gaps: z.array(taskRiskGapSchema).min(1),
-  }),
+  z.discriminatedUnion("scenario", [
+    z.object({
+      event: z.literal("notification_scan"),
+      scenario: z.literal("task_deadline"),
+      instanceId: notificationInstanceSchema,
+      completeness: z.enum(["complete", "partial"]),
+      gaps: z.array(taskRiskGapSchema).min(1),
+    }),
+    z.object({
+      event: z.literal("notification_scan"),
+      scenario: z.literal("bug_lifecycle"),
+      instanceId: notificationInstanceSchema,
+      completeness: z.literal("partial"),
+      gaps: z.array(bugLifecycleGapSchema).min(1),
+    }),
+  ]),
   z.object({
     event: z.literal("notification_rejected"),
     status: z.literal("invalid_request"),

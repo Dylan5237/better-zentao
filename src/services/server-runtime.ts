@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -257,6 +257,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       : undefined;
   const mode = taskRiskSettings?.mode ?? "off";
   const bugSettings = config.notify.bugLifecycleNotify;
+  const bugMode = config.notify.enabled ? bugSettings.mode : "off";
   const channel = createWecomApplicationChannel({
     env: baseEnv,
     clock,
@@ -270,7 +271,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (
       !taskRiskSettings &&
       !config.taskDeadlineAdjust.enabled &&
-      !(config.notify.enabled && bugSettings.mode !== "off")
+      bugMode === "off" &&
+      !existsSync(join(config.dataDir, "notifications.db"))
     )
       return undefined;
     let hub: ReturnType<typeof createNotificationHub> | undefined;
@@ -291,6 +293,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           mode,
           config.taskDeadlineAdjust.enabled ? mode : "off",
           taskPolicy.enabled,
+          bugMode,
         );
         control.reconcile();
         return {
@@ -766,8 +769,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       try {
         const result = await notifier.scan(boundary);
         results.push(result);
-        if (result.completeness === "complete" && !closed)
-          await notifier.flushPending(boundary);
+        if (result.gaps.length > 0)
+          emitServerEvent({
+            event: "notification_scan",
+            instanceId: session.instanceId,
+            scenario: "bug_lifecycle",
+            completeness: "partial",
+            gaps: result.gaps.map(({ source, reasonCode }) => ({
+              source,
+              reasonCode,
+            })),
+          });
+        if (!closed) await notifier.flushPending(boundary, result.gaps);
       } finally {
         notifier.close();
         activeBugNotifier = undefined;

@@ -121,6 +121,8 @@ async function setup(
     resolvedBuild: null as { id: string; title: string } | null,
   };
   let showBug = false;
+  const extraBugs = new Map<number, typeof bug>();
+  const detailOverrides = new Map<number, Partial<typeof bug>>();
   let bugListGate: Promise<void> | undefined;
   const releases = new Map<number, ReturnType<typeof release>>();
   const requests: { path: string; method: string; account: string | null }[] =
@@ -179,13 +181,18 @@ async function setup(
       else if (path === bugListPath && method === "GET") {
         expect(url.searchParams.get("status")).toBe("all");
         await bugListGate;
-        reply = Response.json({
-          bugs: showBug ? [bug] : [],
-          total: Number(showBug),
-        });
-      } else if (path === bugDetailPath && method === "GET")
-        reply = Response.json(bug);
-      else if (path === releaseListPath && method === "GET")
+        const bugs = [...(showBug ? [bug] : []), ...extraBugs.values()];
+        reply = Response.json({ bugs, total: bugs.length });
+      } else if (
+        /^\/api\.php\/v1\/bugs\/\d+$/u.test(path) &&
+        method === "GET"
+      ) {
+        const id = Number(path.split("/").at(-1));
+        const record = id === bug.id ? bug : extraBugs.get(id);
+        reply = record
+          ? Response.json({ ...record, ...detailOverrides.get(id) })
+          : new Response(null, { status: 404 });
+      } else if (path === releaseListPath && method === "GET")
         reply = Response.json({
           releases: [...releases.values()],
           total: releases.size,
@@ -307,10 +314,22 @@ async function setup(
       },
     },
   });
-  function createRuntime() {
+  function createRuntime(bugMode?: "send" | "dry-run" | "off") {
     return createServerRuntime({
       clock,
-      config,
+      config:
+        bugMode === undefined
+          ? config
+          : {
+              ...config,
+              notify: {
+                ...config.notify,
+                bugLifecycleNotify:
+                  bugMode === "off"
+                    ? { mode: "off" }
+                    : { mode: bugMode, products: [29] },
+              },
+            },
       logSink: (line) => logs.push(line),
       env: {
         BZT_WECOM_APP_SECRET: "offline-fixture-key",
@@ -355,6 +374,9 @@ async function setup(
   };
   return {
     bug,
+    extraBugs,
+    detailOverrides,
+    logs,
     releases,
     requests,
     taskApi,
@@ -388,9 +410,9 @@ async function setup(
     get runtime() {
       return runtime;
     },
-    restart: () => {
+    restart: (bugMode?: "send" | "dry-run" | "off") => {
       runtime.close();
-      runtime = createRuntime();
+      runtime = createRuntime(bugMode);
     },
     contents: () => sent.map(({ text }) => text.content),
   };
@@ -564,6 +586,7 @@ it("07 禅道拒绝读取时暂停相应范围，恢复后才投递", async () =
   expect(JSON.stringify(paused)).not.toContain("SYNTHETIC_PATIENT");
   expect(f.sent).toEqual([]);
   f.faults.clear();
+  f.advance(15 * 60_000 + 1);
   expect(await f.tick()).toMatchObject([
     { completeness: "complete", baselineEstablished: true },
   ]);
@@ -759,6 +782,121 @@ it("14 Bug 静默时段入账，恢复时使用收件人权限重新读取后发
   });
   expect(f.contents()).toEqual(["Bug #101 已受理。"]);
 });
+
+it.each([
+  ["M27 已删除", { deleted: true }, "bug_deleted"],
+  ["M28 已换反馈人", { feedbackBy: "bob" }, "bug_reporter_changed"],
+  ["M28 无匹配反馈人", { feedbackBy: "unmatched" }, "bug_reporter_changed"],
+  ["M29 产品越界", { product: 30 }, "bug_product_mismatch"],
+] as const)(
+  "%s 时派发复核取消既有待发送通知",
+  async (_case, change, reasonCode) => {
+    const f = await setup({ quiet: true, taskMode: "off", adjustment: false });
+    await f.login();
+    await f.tick();
+    f.showBug();
+    await f.tick();
+    expect(f.readOutbox()).toMatchObject([
+      { scenario: "bug_accepted", state: "pending" },
+    ]);
+    f.detailOverrides.set(f.bug.id, change);
+    f.advance(hour);
+    await f.tick();
+    expect(f.sent).toEqual([]);
+    expect(f.readOutbox()).toMatchObject([{ state: "cancelled", reasonCode }]);
+  },
+);
+
+it("M30 / P1-1 404 隔离故障 Bug，partial 轮次仍通知同产品健康 Bug 和到期队列", async () => {
+  const f = await setup({ quiet: true, taskMode: "off", adjustment: false });
+  await f.login();
+  await f.tick();
+  f.showBug();
+  f.extraBugs.set(303, { ...f.bug, id: 303 });
+  await f.tick();
+  expect(f.readOutbox()).toMatchObject([
+    { objectId: 101, state: "pending" },
+    { objectId: 303, state: "pending" },
+  ]);
+  f.hideBug();
+  f.faults.set(bugDetailPath, 404);
+  f.extraBugs.set(404, { ...f.bug, id: 404 });
+  f.advance(hour);
+  expect(await f.tick()).toMatchObject([
+    {
+      completeness: "partial",
+      acceptedNotified: 1,
+      gaps: [{ source: "bug:101", reasonCode: "not_found" }],
+    },
+  ]);
+  expect(f.contents().sort()).toEqual([
+    "Bug #303 已受理。",
+    "Bug #404 已受理。",
+  ]);
+  expect(f.readOutbox()).toMatchObject([
+    { objectId: 101, state: "cancelled", reasonCode: "bug_not_found" },
+    { objectId: 303, state: "accepted" },
+    { objectId: 404, state: "accepted" },
+  ]);
+  expect(
+    f.logs
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.event === "notification_scan"),
+  ).toEqual([
+    expect.objectContaining({
+      instanceId: "instanceA",
+      scenario: "bug_lifecycle",
+      completeness: "partial",
+      gaps: [{ source: "bug:101", reasonCode: "not_found" }],
+    }),
+  ]);
+  const store = openBugLifecycleStore({ dataDir: f.dataDir, clock: f.clock });
+  try {
+    expect(store.get(scope, 101)).toMatchObject({
+      terminalClosed: true,
+      terminalReason: "bug_not_found",
+      detailFailCount: 1,
+    });
+  } finally {
+    store.close();
+  }
+  const offset = f.requests.length;
+  expect(await f.tick()).toMatchObject([{ completeness: "complete" }]);
+  expect(
+    f.requests.slice(offset).some(({ path }) => path === bugDetailPath),
+  ).toBe(false);
+});
+
+it.each(["dry-run", "off"] as const)(
+  "P2-11 send → %s → send 永久取消旧模式的待发送通知",
+  async (otherMode) => {
+    const f = await setup({ quiet: true, taskMode: "off", adjustment: false });
+    await f.login();
+    await f.tick();
+    f.showBug();
+    await f.tick();
+    f.fixBug();
+    f.releases.set(91, release(91, "normal", 501));
+    await f.tick();
+    expect(f.readOutbox()).toMatchObject([
+      { scenario: "bug_accepted", state: "pending" },
+      { scenario: "bug_released", state: "pending" },
+    ]);
+    f.restart(otherMode);
+    expect(
+      f.readOutbox().map(({ state, reasonCode }) => [state, reasonCode]),
+    ).toEqual(Array(2).fill(["cancelled", "notification_mode_changed"]));
+    f.restart("send");
+    await f.login();
+    f.advance(hour);
+    await f.tick();
+    expect(f.readOutbox().map(({ state }) => state)).toEqual([
+      "cancelled",
+      "cancelled",
+    ]);
+    expect(f.sent).toEqual([]);
+  },
+);
 
 it.each([
   [429, "pending"],

@@ -53,6 +53,25 @@ export const taskRiskGapSchema = z.object({
 });
 export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;
 
+export const bugLifecycleGapSchema = z.strictObject({
+  source: z
+    .string()
+    .regex(/^(?:(?:bug|bugs|releases|product):[1-9]\d{0,15}|bugs)$/u),
+  reasonCode: z.enum([
+    "not_found",
+    "permission_denied",
+    "schema_mismatch",
+    "read_timeout",
+    "read_failed",
+    "page_truncated",
+    "product_mismatch",
+    "round_aborted",
+    "detail_budget",
+  ]),
+});
+
+export type BugLifecycleGapAudit = z.infer<typeof bugLifecycleGapSchema>;
+
 export const notificationByteLimits = {
   text: 2048,
   cardTitle: 128,

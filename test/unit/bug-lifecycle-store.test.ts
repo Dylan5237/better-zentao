@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
 import { BztError } from "../../src/core/errors.ts";
 import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
@@ -109,4 +110,50 @@ it("拒绝非法作用域与字段，关闭后读取给出明确错误", () => {
   ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
   store.close();
   expect(() => store.list("primary:product:42")).toThrow(BztError);
+});
+
+it("P1-1 旧跟踪库原地迁移，P2-1 批量中途失败时整批回滚", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-bug-legacy-"));
+  dirs.push(dataDir);
+  const db = new DatabaseSync(join(dataDir, "bug-lifecycle.db"));
+  db.exec(`CREATE TABLE bug_lifecycle_tracks (
+    scope_key TEXT NOT NULL, bug_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+    feedback_by TEXT, status TEXT NOT NULL, resolution TEXT, resolved_build_id TEXT,
+    accepted_notified INTEGER NOT NULL, released_notified INTEGER NOT NULL, release_id INTEGER,
+    terminal_closed INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (scope_key, bug_id)
+  ) STRICT;
+  INSERT INTO bug_lifecycle_tracks VALUES ('primary:product:42', 1, 42, NULL, 'active', NULL, NULL, 1, 0, NULL, 0, 1000);
+  CREATE TRIGGER reject_second_insert BEFORE INSERT ON bug_lifecycle_tracks WHEN NEW.bug_id = 3
+  BEGIN SELECT RAISE(ABORT, 'offline fixture'); END;`);
+  db.close();
+  const store = openBugLifecycleStore({ dataDir, clock: () => 2000 });
+  const scopeKey = "primary:product:42";
+  const pending = {
+    scopeKey,
+    productId: 42,
+    feedbackBy: null,
+    status: "active",
+    resolution: null,
+    resolvedBuildId: null,
+    acceptedNotified: true,
+    releasedNotified: false,
+    releaseId: null,
+    terminalClosed: false,
+  };
+  try {
+    expect(store.get(scopeKey, 1)).toMatchObject({
+      detailFailCount: 0,
+      terminalReason: null,
+      updatedAt: 1000,
+    });
+    expect(() =>
+      store.upsertTracks([
+        { ...pending, bugId: 2 },
+        { ...pending, bugId: 3 },
+      ]),
+    ).toThrow(BztError);
+    expect(store.list(scopeKey).map(({ bugId }) => bugId)).toEqual([1]);
+  } finally {
+    store.close();
+  }
 });

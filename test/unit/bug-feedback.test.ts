@@ -131,6 +131,29 @@ function release(
 }
 
 describe("evaluateBugReleaseAcceptance（四道门）", () => {
+  it.each([0, -1])("M19 非正构建 ID %i 即使有发布也不可验收", (id) => {
+    expect(
+      evaluateBugReleaseAcceptance(
+        {
+          product: 42,
+          status: "resolved",
+          resolution: "fixed",
+          resolvedBuildId: id,
+          deleted: false,
+        },
+        [
+          {
+            id: 1,
+            name: "离线版本",
+            product: 42,
+            status: "normal",
+            buildIds: [id],
+            deleted: false,
+          },
+        ],
+      ),
+    ).toEqual({ eligible: false, reason: "missing_resolved_build" });
+  });
   it("四道门全部成立时给出发布编号、名称与构建", () => {
     expect(evaluateBugReleaseAcceptance(resolvedBug, [release()])).toEqual({
       eligible: true,

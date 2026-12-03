@@ -12,33 +12,55 @@ import {
 
 const bugBrand: unique symbol = Symbol("Bug");
 
-export function bugDtoFor(timezone: string) {
+function bugFieldsFor(timezone: string) {
   const datetime = dateTimeSchema(timezone);
-  return z
-    .object({
-      id: zId,
-      product: zId,
-      project: zNullableId.optional(),
-      module: zNullableId.optional(),
-      execution: zNullableId.optional(),
-      story: zNullableId.optional(),
-      task: zNullableId.optional(),
-      title: z.string().min(1),
-      status: z.string().min(1),
-      severity: zCount,
-      pri: zNullableId.optional(),
-      feedbackBy: z.string().nullable().optional(),
-      openedBy: zAccount.optional(),
-      assignedTo: zAccount.optional(),
-      openedDate: datetime.optional(),
-      assignedDate: datetime.optional(),
-      deadline: zDate.optional(),
-      resolvedDate: datetime.optional(),
-      closedDate: datetime.optional(),
-      deleted: zBool.optional(),
-    })
-    .transform((bug) => brandDto(bug, bugBrand));
+  return z.object({
+    id: zId,
+    product: zId,
+    project: zNullableId.optional(),
+    module: zNullableId.optional(),
+    execution: zNullableId.optional(),
+    story: zNullableId.optional(),
+    task: zNullableId.optional(),
+    title: z.string().min(1),
+    status: z.string().min(1),
+    severity: zCount,
+    pri: zNullableId.optional(),
+    feedbackBy: z.string().nullable().optional(),
+    openedBy: zAccount.optional(),
+    assignedTo: zAccount.optional(),
+    openedDate: datetime.optional(),
+    assignedDate: datetime.optional(),
+    deadline: zDate.optional(),
+    resolvedDate: datetime.optional(),
+    closedDate: datetime.optional(),
+    deleted: zBool.optional(),
+  });
 }
+
+export function bugDtoFor(timezone: string) {
+  return bugFieldsFor(timezone).transform((bug) => brandDto(bug, bugBrand));
+}
+
+export function bugLifecycleDtoFor(timezone: string) {
+  return bugFieldsFor(timezone)
+    .pick({
+      id: true,
+      product: true,
+      status: true,
+      feedbackBy: true,
+      deleted: true,
+      resolvedDate: true,
+      closedDate: true,
+    })
+    .extend({
+      // 列表中的构建名称只用于判定是否需要刷新详情，不能用于发布关联。
+      resolvedBuild: z.string().nullish().catch(undefined),
+      lastEditedDate: dateTimeSchema(timezone).optional(),
+    });
+}
+
+export type BugLifecycleRow = z.output<ReturnType<typeof bugLifecycleDtoFor>>;
 
 export type Bug = z.output<ReturnType<typeof bugDtoFor>>;
 

@@ -4,7 +4,13 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Clock } from "../clock.ts";
 import { BztError } from "../errors.ts";
-import { execSql, execute, queryAll, queryOne } from "./sqlite-support.ts";
+import {
+  execSql,
+  execute,
+  queryAll,
+  queryOne,
+  toStoreError,
+} from "./sqlite-support.ts";
 
 const scopeKeySchema = z
   .string()
@@ -23,6 +29,19 @@ const buildRefSchema = z.union([
 ]);
 const timestampSchema = z.int().nonnegative();
 const flagSchema = z.union([z.literal(0), z.literal(1)]);
+const fingerprint = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/u)
+  .nullable();
+const terminalReason = z
+  .enum(["bug_deleted", "bug_closed", "bug_not_found", "bug_detail_unreadable"])
+  .nullable();
+const stateFields = {
+  detailFailCount: z.int().nonnegative(),
+  terminalReason,
+  listFingerprint: fingerprint,
+  releaseFingerprint: fingerprint,
+};
 
 const updateSchema = z.strictObject({
   scopeKey: scopeKeySchema,
@@ -36,6 +55,10 @@ const updateSchema = z.strictObject({
   releasedNotified: z.boolean(),
   releaseId: bugIdSchema.nullable(),
   terminalClosed: z.boolean(),
+  detailFailCount: stateFields.detailFailCount.default(0),
+  terminalReason: terminalReason.default(null),
+  listFingerprint: fingerprint.default(null),
+  releaseFingerprint: fingerprint.default(null),
 });
 
 const storedSchema = z
@@ -52,24 +75,18 @@ const storedSchema = z
     releaseId: bugIdSchema.nullable(),
     terminalClosed: flagSchema,
     updatedAt: timestampSchema,
+    ...stateFields,
   })
   .transform((row) => ({
-    scopeKey: row.scopeKey,
-    bugId: row.bugId,
-    productId: row.productId,
-    feedbackBy: row.feedbackBy,
-    status: row.status,
-    resolution: row.resolution,
+    ...row,
     resolvedBuildId: decodeBuildRef(row.resolvedBuildId),
     acceptedNotified: row.acceptedNotified === 1,
     releasedNotified: row.releasedNotified === 1,
-    releaseId: row.releaseId,
     terminalClosed: row.terminalClosed === 1,
-    updatedAt: row.updatedAt,
   }));
 
 export type BugLifecycleTrack = z.output<typeof storedSchema>;
-export type BugLifecycleTrackUpdate = z.output<typeof updateSchema>;
+export type BugLifecycleTrackUpdate = z.input<typeof updateSchema>;
 
 function decodeBuildRef(value: string | null): number | "trunk" | null {
   if (value === null || value === "trunk") return value;
@@ -82,6 +99,17 @@ function validate<T>(schema: z.ZodType<T>, input: unknown): T {
     throw new BztError("INVALID_INPUT", "Bug 生命周期存储字段不合法。");
   return result.data;
 }
+
+const trackMigrations = {
+  detail_fail_count:
+    "INTEGER NOT NULL DEFAULT 0 CHECK (detail_fail_count >= 0)",
+  terminal_reason: "TEXT",
+  list_fingerprint: "TEXT",
+  release_fingerprint: "TEXT",
+};
+const trackMigrationColumns = Object.entries(trackMigrations).map(
+  ([name, type]) => `${name} ${type}`,
+);
 
 const schemaSql = `
 CREATE TABLE IF NOT EXISTS bug_lifecycle_tracks (
@@ -97,6 +125,7 @@ CREATE TABLE IF NOT EXISTS bug_lifecycle_tracks (
   release_id INTEGER,
   terminal_closed INTEGER NOT NULL CHECK (terminal_closed IN (0,1)),
   updated_at INTEGER NOT NULL,
+  ${trackMigrationColumns.join(",\n  ")},
   PRIMARY KEY (scope_key, bug_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS bug_lifecycle_baselines (
@@ -108,7 +137,9 @@ CREATE TABLE IF NOT EXISTS bug_lifecycle_baselines (
 const trackColumns = `scope_key AS scopeKey, bug_id AS bugId, product_id AS productId,
   feedback_by AS feedbackBy, status, resolution, resolved_build_id AS resolvedBuildId,
   accepted_notified AS acceptedNotified, released_notified AS releasedNotified,
-  release_id AS releaseId, terminal_closed AS terminalClosed, updated_at AS updatedAt`;
+  release_id AS releaseId, terminal_closed AS terminalClosed, updated_at AS updatedAt,
+  detail_fail_count AS detailFailCount, terminal_reason AS terminalReason,
+  list_fingerprint AS listFingerprint, release_fingerprint AS releaseFingerprint`;
 
 export function openBugLifecycleStore(config: {
   readonly dataDir: string;
@@ -121,6 +152,24 @@ export function openBugLifecycleStore(config: {
   });
   try {
     execSql(db, schemaSql, "建立 Bug 生命周期表");
+    const missingColumns = () => {
+      const columns = queryAll(
+        db,
+        "PRAGMA table_info(bug_lifecycle_tracks)",
+        [],
+        z.object({ name: z.string() }),
+        "读取 Bug 生命周期列",
+      );
+      return trackMigrationColumns.filter(
+        (definition) =>
+          !columns.some(({ name }) => definition.startsWith(name + " ")),
+      );
+    };
+    if (missingColumns().length > 0)
+      transaction(() => {
+        for (const definition of missingColumns())
+          db.exec(`ALTER TABLE bug_lifecycle_tracks ADD COLUMN ${definition}`);
+      });
   } catch (error) {
     db.close();
     throw error;
@@ -150,14 +199,30 @@ export function openBugLifecycleStore(config: {
     );
   }
 
-  function upsert(input: BugLifecycleTrackUpdate): BugLifecycleTrack {
-    const track = validate(updateSchema, input);
-    execute(
-      db,
-      `INSERT INTO bug_lifecycle_tracks (scope_key, bug_id, product_id, feedback_by, status,
+  function transaction(write: () => void): void {
+    execSql(db, "BEGIN IMMEDIATE", "开始 Bug 生命周期事务");
+    try {
+      write();
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw toStoreError("写入 Bug 生命周期", error);
+    }
+  }
+
+  function upsertTracks(
+    inputs: readonly BugLifecycleTrackUpdate[],
+    baselineScope?: string,
+  ): void {
+    if (inputs.length === 0 && baselineScope === undefined) return;
+    const tracks = inputs.map((input) => validate(updateSchema, input));
+    const now = clock();
+    transaction(() => {
+      const save = db.prepare(
+        `INSERT INTO bug_lifecycle_tracks (scope_key, bug_id, product_id, feedback_by, status,
         resolution, resolved_build_id, accepted_notified, released_notified, release_id,
-        terminal_closed, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        terminal_closed, updated_at, detail_fail_count, terminal_reason, list_fingerprint, release_fingerprint)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(scope_key, bug_id) DO UPDATE SET
         product_id = excluded.product_id, feedback_by = excluded.feedback_by,
         status = excluded.status, resolution = excluded.resolution,
@@ -165,24 +230,36 @@ export function openBugLifecycleStore(config: {
         accepted_notified = excluded.accepted_notified,
         released_notified = excluded.released_notified,
         release_id = excluded.release_id, terminal_closed = excluded.terminal_closed,
-        updated_at = excluded.updated_at`,
-      [
-        track.scopeKey,
-        track.bugId,
-        track.productId,
-        track.feedbackBy,
-        track.status,
-        track.resolution,
-        track.resolvedBuildId === null ? null : String(track.resolvedBuildId),
-        track.acceptedNotified ? 1 : 0,
-        track.releasedNotified ? 1 : 0,
-        track.releaseId,
-        track.terminalClosed ? 1 : 0,
-        clock(),
-      ],
-      "写入 Bug 生命周期",
-    );
-    const saved = get(track.scopeKey, track.bugId);
+        updated_at = excluded.updated_at, detail_fail_count = excluded.detail_fail_count,
+        terminal_reason = excluded.terminal_reason, list_fingerprint = excluded.list_fingerprint,
+        release_fingerprint = excluded.release_fingerprint`,
+      );
+      for (const track of tracks)
+        save.run(
+          track.scopeKey,
+          track.bugId,
+          track.productId,
+          track.feedbackBy,
+          track.status,
+          track.resolution,
+          track.resolvedBuildId === null ? null : String(track.resolvedBuildId),
+          track.acceptedNotified ? 1 : 0,
+          track.releasedNotified ? 1 : 0,
+          track.releaseId,
+          track.terminalClosed ? 1 : 0,
+          now,
+          track.detailFailCount,
+          track.terminalReason,
+          track.listFingerprint,
+          track.releaseFingerprint,
+        );
+      if (baselineScope !== undefined) markBaseline(baselineScope);
+    });
+  }
+
+  function upsert(input: BugLifecycleTrackUpdate): BugLifecycleTrack {
+    upsertTracks([input]);
+    const saved = get(input.scopeKey, input.bugId);
     if (!saved) throw new BztError("NOT_FOUND", "无法读取 Bug 生命周期记录。");
     return saved;
   }
@@ -213,6 +290,7 @@ export function openBugLifecycleStore(config: {
     get,
     list,
     upsert,
+    upsertTracks,
     hasBaseline,
     markBaseline,
     close: (): void => db.close(),

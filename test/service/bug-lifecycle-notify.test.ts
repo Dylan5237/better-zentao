@@ -34,6 +34,7 @@ interface FakeBug {
   readonly title: string;
   readonly feedbackBy?: string | null;
   readonly deleted?: boolean;
+  readonly listBuild?: string;
   readonly detail?: FakeDetail;
 }
 
@@ -185,6 +186,7 @@ function router(state: FakeState) {
               severity: 3,
               feedbackBy: entry.feedbackBy ?? "",
               deleted: entry.deleted ?? false,
+              resolvedBuild: entry.listBuild,
             })),
         },
         { status: 200 },
@@ -621,6 +623,108 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).toHaveBeenCalledTimes(1);
   });
 
+  it("P1-1 持久化连续失败次数，成功清零，三次失败后停止读取", async () => {
+    const fx = setup({ bugs: [bug(1, "active", "alice")] });
+    await fx.scan();
+    fx.state.bugs = [];
+    fx.state.details = [bug(1, "resolved", "alice")];
+    fx.state.detailFaultIds = new Set([1]);
+    const read = () => {
+      const db = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"), {
+        readOnly: true,
+      });
+      try {
+        return db
+          .prepare(
+            "SELECT detail_fail_count AS failures, terminal_closed AS closed, terminal_reason AS reason FROM bug_lifecycle_tracks WHERE bug_id = 1",
+          )
+          .get();
+      } finally {
+        db.close();
+      }
+    };
+    for (let failures = 1; failures <= 2; failures++) {
+      expect(await fx.scan()).toMatchObject({
+        completeness: "partial",
+        gaps: [{ source: "bug:1" }],
+      });
+      expect(read()).toEqual({ failures, closed: 0, reason: null });
+      fx.restart();
+    }
+    fx.state.detailFaultIds.clear();
+    expect(await fx.scan()).toMatchObject({ completeness: "complete" });
+    expect(read()).toEqual({ failures: 0, closed: 0, reason: null });
+    fx.state.detailFaultIds.add(1);
+    for (let round = 0; round < 3; round++)
+      expect(await fx.scan()).toMatchObject({ completeness: "partial" });
+    expect(read()).toEqual({
+      failures: 3,
+      closed: 1,
+      reason: "bug_detail_unreadable",
+    });
+    fx.fetch.mockClear();
+    expect(await fx.scan()).toMatchObject({ completeness: "complete" });
+    expect(
+      fx.fetch.mock.calls.some(([url]) => String(url).endsWith("/bugs/1")),
+    ).toBe(false);
+  });
+
+  it("P2-1 320 条轨道单事务建基线，稳定轮次零重写，发布与列表变化触发复核", async () => {
+    const entries = Array.from({ length: 320 }, (_, i) =>
+      bug(
+        i + 1,
+        "resolved",
+        "alice",
+        {
+          resolution: "fixed",
+          resolvedBuild: { id: String(3001 + i) },
+        },
+        { listBuild: `构建-${i}` },
+      ),
+    );
+    const fx = setup({ bugs: entries });
+    const writes = vi.spyOn(DatabaseSync.prototype, "exec");
+    const detailReads = () =>
+      fx.fetch.mock.calls.filter(([url]) => /\/bugs\/\d+$/u.test(String(url)))
+        .length;
+    const transactions = () =>
+      writes.mock.calls.filter(([sql]) => sql === "BEGIN IMMEDIATE").length;
+    try {
+      expect(await fx.scan()).toMatchObject({
+        baselineEstablished: true,
+        completeness: "complete",
+      });
+      expect(detailReads()).toBe(320);
+      expect(transactions()).toBe(1);
+      fx.restart();
+      fx.fetch.mockClear();
+      writes.mockClear();
+      fx.advance(1000);
+      await fx.scan();
+      expect(detailReads()).toBe(0);
+      expect(transactions()).toBe(0);
+      const first = entries[0];
+      if (!first) throw new Error("missing scale fixture row");
+      fx.state.bugs[0] = {
+        ...first,
+        listBuild: "替换构建",
+        detail: { resolution: "fixed", resolvedBuild: { id: "9999" } },
+      };
+      await fx.scan();
+      expect(detailReads()).toBe(1);
+      expect(transactions()).toBe(1);
+      fx.fetch.mockClear();
+      writes.mockClear();
+      fx.state.releases = [release(501, "normal", [9999])];
+      expect(await fx.scan()).toMatchObject({ releasedNotified: 1 });
+      expect(detailReads()).toBe(321);
+      expect(transactions()).toBe(1);
+      expect(fx.send).toHaveBeenCalledTimes(1);
+    } finally {
+      writes.mockRestore();
+    }
+  });
+
   it("列表截断时不建立基线、不发送，恢复完整后才建立", async () => {
     const fx = setup({ bugs: [bug(9, "active", "爱丽丝")], bugTotal: 2 });
     const paused = await fx.scan();
@@ -644,6 +748,7 @@ describe("Bug 生命周期通知服务", () => {
     expect(scan.gaps).toEqual([
       {
         source: "bugs:42",
+        reasonCode: "product_mismatch",
         reason: "Bug 列表包含其他产品的记录，按不完整处理。",
       },
     ]);

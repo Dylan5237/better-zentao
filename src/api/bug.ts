@@ -1,8 +1,10 @@
 import {
   bugDetailDtoFor,
   bugDtoFor,
+  bugLifecycleDtoFor,
   type Bug,
   type BugDetail,
+  type BugLifecycleRow,
 } from "../core/dto/bug.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
@@ -55,7 +57,11 @@ export async function listProductBugsForLifecycle(
   client: ZentaoReadClient,
   productId: number,
   options: BugLifecycleListOptions = {},
-): Promise<{ items: Bug[]; truncated: boolean; productMismatch: boolean }> {
+): Promise<{
+  items: BugLifecycleRow[];
+  truncated: boolean;
+  productMismatch: boolean;
+}> {
   const { http, timezone } = getReadClient(client);
   const { maxPages = 50, signal, isAuthorized, roundDeadline } = options;
   const result = await paginate(
@@ -73,7 +79,7 @@ export async function listProductBugsForLifecycle(
     {
       mode: "v1",
       pageSize: 100,
-      schema: pageSchema("bugs", bugDtoFor(timezone), false, true),
+      schema: pageSchema("bugs", bugLifecycleDtoFor(timezone), false, true),
       stableScope: { maxPages, identity: (bug) => bug.id },
     },
   );
