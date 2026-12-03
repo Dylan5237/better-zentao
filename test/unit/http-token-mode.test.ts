@@ -4,11 +4,22 @@ import {
   createZentaoHttp,
   exchangeZentaoToken,
 } from "../../src/api/internal/http.ts";
-import { createPartitionedReadPool } from "../../src/core/http-policy.ts";
+import { BztError } from "../../src/core/errors.ts";
+import {
+  createPartitionedReadPool,
+  type PartitionedReadPool,
+} from "../../src/core/http-policy.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
 const baseUrl = "https://instance-a.example.test/zentao";
 const account = "acct_fixture";
+const profile = {
+  id: 1,
+  account,
+  realname: "Fixture",
+  dept: null,
+  role: null,
+};
 const password = "synthetic-login-example";
 const token = "synthetic-opaque-token-example";
 const clock = () => 1_700_000_000_000;
@@ -127,22 +138,301 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     ]);
   });
 
-  it("读请求的 401 立即撤销 Token，不重登或再次使用该 Token", async () => {
+  it("读取 401 但 /user 复核仍有效时按单对象拒绝，不撤销 Token", async () => {
+    const onAuthFailed = vi.fn();
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(unauthorized())
+      .mockResolvedValueOnce(Response.json({ profile }))
+      .mockResolvedValueOnce(Response.json({ id: 101 }));
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      onAuthFailed,
+    });
+
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    expect(onAuthFailed).not.toHaveBeenCalled();
+    await expect(http.read(story, storyDto)).resolves.toEqual({ id: 101 });
+    expect(
+      send.mock.calls.map(([url, init]) => [
+        String(url),
+        init?.method,
+        new Headers(init?.headers).get("Token"),
+      ]),
+    ).toEqual([
+      [`${baseUrl}/api.php/v1/stories/101`, "GET", token],
+      [`${baseUrl}/api.php/v1/user`, "GET", token],
+      [`${baseUrl}/api.php/v1/stories/101`, "GET", token],
+    ]);
+  });
+
+  it("读取 401 且 /user 复核也 401 时撤销 Token，不重登或再次使用该 Token", async () => {
+    const onAuthFailed = vi.fn();
+    const send = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => unauthorized());
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      onAuthFailed,
+    });
+
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "AUTH_FAILED",
+    });
+    expect(onAuthFailed).toHaveBeenCalledTimes(1);
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "AUTH_FAILED",
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(String(send.mock.calls[1]?.[0])).toBe(`${baseUrl}/api.php/v1/user`);
+  });
+
+  it("读取 401 后复核得到他人身份时撤销 Token", async () => {
+    const onAuthFailed = vi.fn();
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(unauthorized())
+      .mockResolvedValueOnce(
+        Response.json({ profile: { ...profile, account: "acct_other" } }),
+      );
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      onAuthFailed,
+    });
+
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "AUTH_FAILED",
+    });
+    expect(onAuthFailed).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["空正文", () => new Response(null, { status: 204 }), "ZENTAO_UNAVAILABLE"],
+    [
+      "业务失败",
+      () => Response.json({ result: "fail", message: "denied", profile }),
+      "ZENTAO_UNAVAILABLE",
+    ],
+    [
+      "端点拒绝访问",
+      () => new Response(null, { status: 403 }),
+      "ZENTAO_UNAVAILABLE",
+    ],
+    ["HTTP 超时", () => new Response(null, { status: 408 }), "ZENTAO_TIMEOUT"],
+  ] as const)(
+    "读取 401 后复核遇到%s时拒绝读取并保留 Token",
+    async (_name, response, code) => {
+      const onAuthFailed = vi.fn();
+      const send = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(unauthorized())
+        .mockResolvedValueOnce(response())
+        .mockResolvedValueOnce(Response.json({ id: 101 }));
+      const http = createZentaoHttp({
+        baseUrl,
+        account,
+        token,
+        clock,
+        fetch: send,
+        onAuthFailed,
+      });
+
+      await expect(http.read(story, storyDto)).rejects.toMatchObject({
+        code,
+        retryable: true,
+      });
+      expect(onAuthFailed).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(2);
+      await expect(http.read(story, storyDto)).resolves.toEqual({ id: 101 });
+    },
+  );
+
+  it("复核因认证队列满未派发时拒绝读取但保留会话", async () => {
+    const onAuthFailed = vi.fn();
+    let viewerCalls = 0;
+    const send = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/api.php/v1/user")) viewerCalls += 1;
+      return unauthorized();
+    });
+    const pool = {
+      withReadSlot: async (
+        request: { priority?: "auth" },
+        work: () => Promise<unknown>,
+      ) => {
+        if (request.priority === "auth")
+          throw new BztError("ZENTAO_UNAVAILABLE", "认证队列已满。");
+        return work();
+      },
+    } as unknown as PartitionedReadPool;
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      readPool: pool,
+      instanceHash: "a".repeat(64),
+      onAuthFailed,
+    });
+
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "ZENTAO_UNAVAILABLE",
+    });
+    expect(viewerCalls).toBe(0);
+    expect(onAuthFailed).not.toHaveBeenCalled();
+  });
+
+  it("复核超时保留 Token", async () => {
+    const onAuthFailed = vi.fn();
+    const pending = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/api.php/v1/user")) return pending.promise;
+      return unauthorized();
+    });
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      env: { ZENTAO_TIMEOUT_MS: "5" },
+      onAuthFailed,
+    });
+
+    await expect(http.read(story, storyDto)).rejects.toMatchObject({
+      code: "ZENTAO_TIMEOUT",
+      retryable: true,
+    });
+    expect(onAuthFailed).not.toHaveBeenCalled();
+  });
+
+  it("并发 401 共用一次 /user 复核并走认证保留通道", async () => {
+    const probe = Promise.withResolvers<Response>();
+    let viewerCalls = 0;
+    let storyCalls = 0;
+    const send = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/api.php/v1/user")) {
+        viewerCalls += 1;
+        return probe.promise;
+      }
+      storyCalls += 1;
+      return unauthorized();
+    });
+    const pool = createPartitionedReadPool({
+      perInstanceLimit: 4,
+      perUserLimit: 4,
+      authReserve: 1,
+    });
+    const withReadSlot = vi.spyOn(pool, "withReadSlot");
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      readPool: pool,
+      instanceHash: "a".repeat(64),
+    });
+
+    const pending = [0, 1, 2, 3].map((index) =>
+      http
+        .read({ ...story, params: { id: 101 + index } }, storyDto)
+        .catch((error: unknown) => error),
+    );
+    await vi.waitFor(() => {
+      expect(storyCalls).toBe(4);
+      expect(viewerCalls).toBe(1);
+    });
+    probe.resolve(Response.json({ profile }));
+    const results = await Promise.all(pending);
+    expect(viewerCalls).toBe(1);
+    expect(
+      withReadSlot.mock.calls.filter(
+        ([request]) => request.priority === "auth",
+      ),
+    ).toHaveLength(1);
+    expect(
+      results.every(
+        (result) =>
+          typeof result === "object" &&
+          result !== null &&
+          "code" in result &&
+          result.code === "PERMISSION_DENIED",
+      ),
+    ).toBe(true);
+  });
+
+  it("复核排队期间会话撤销后不再发送 /user", async () => {
+    const gate = Promise.withResolvers<void>();
+    const authQueued = Promise.withResolvers<void>();
+    let revoked = false;
+    let viewerCalls = 0;
+    const send = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/api.php/v1/user")) {
+        viewerCalls += 1;
+        return Response.json({ profile });
+      }
+      return unauthorized();
+    });
+    const onAuthFailed = vi.fn();
+    const pool = {
+      withReadSlot: async (
+        request: { priority?: "auth" },
+        work: () => Promise<unknown>,
+      ) => {
+        if (request.priority === "auth") {
+          authQueued.resolve();
+          await gate.promise;
+        }
+        return work();
+      },
+    } as unknown as PartitionedReadPool;
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      readPool: pool,
+      instanceHash: "a".repeat(64),
+      isRevoked: () => revoked,
+      onAuthFailed,
+    });
+
+    const pending = http.read(story, storyDto).catch((error: unknown) => error);
+    await authQueued.promise;
+    revoked = true;
+    gate.resolve();
+    await expect(pending).resolves.toMatchObject({ code: "AUTH_FAILED" });
+    expect(viewerCalls).toBe(0);
+    expect(onAuthFailed).not.toHaveBeenCalled();
+  });
+
+  it("身份复核请求自身 401 时不再次复核，直接撤销 Token", async () => {
     const send = vi
       .fn<typeof fetch>()
       .mockImplementation(async () => unauthorized());
     const http = tokenClient(send);
 
-    await expect(http.read(story, storyDto)).rejects.toMatchObject({
-      code: "AUTH_FAILED",
-    });
-    await expect(http.read(story, storyDto)).rejects.toMatchObject({
-      code: "AUTH_FAILED",
-    });
+    await expect(
+      http.read({ pathTemplate: "/api.php/v1/user" }, storyDto),
+    ).rejects.toMatchObject({ code: "AUTH_FAILED" });
     expect(send).toHaveBeenCalledTimes(1);
-    expect(String(send.mock.calls[0]?.[0])).toBe(
-      `${baseUrl}/api.php/v1/stories/101`,
-    );
   });
 
   it("已失效 Token 的写请求在派发前返回 pre_send", async () => {
@@ -159,8 +449,9 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
       code: "AUTH_FAILED",
       details: { phase: "pre_send" },
     });
-    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.calls[0]?.[1]?.method).toBe("GET");
+    expect(send.mock.calls[1]?.[1]?.method).toBe("GET");
   });
 
   it("业务写请求收到 401 返回 post_send，且只派发一次", async () => {

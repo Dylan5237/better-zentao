@@ -1,7 +1,7 @@
 import { stderr } from "node:process";
 import { z } from "zod";
 import { resolveLogLevel } from "./config.ts";
-import { BztError } from "./errors.ts";
+import { BztError, errorCodes } from "./errors.ts";
 
 const routeSegment = /^(?:[A-Za-z][A-Za-z0-9_-]*|\{[A-Za-z][A-Za-z0-9_]*\})$/u;
 const credentialWords =
@@ -61,4 +61,113 @@ export function writeHttpLog(
   else if (status >= 300) severity = logLevels.warn;
 
   if (severity >= minimum) sink(JSON.stringify(event.data) + "\n");
+}
+
+const logText = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value));
+
+const logInstanceId = logText(64);
+const logAccount = logText(256);
+const logRole = logText(16);
+const logTool = logText(64);
+const logErrorCode = z.enum(errorCodes);
+const logInstanceHash = z.string().regex(/^[a-f0-9]{64}$/u);
+const sessionTraceId = z.string().regex(/^st_[A-Za-z0-9_-]{22}$/u);
+const httpStatusCode = z.int().min(100).max(599);
+
+const sessionEndReason = z.enum([
+  "logout",
+  "relogin",
+  "idle_timeout",
+  "absolute_timeout",
+  "auth_rejected",
+  "session_limit",
+  "shutdown",
+]);
+
+/** ADR-24：服务端审计事件。只接受白名单字段，未知字段被丢弃。 */
+const serverEventSchema = z.discriminatedUnion("event", [
+  z.object({
+    event: z.literal("login"),
+    sessionTraceId,
+    instanceId: logInstanceId,
+    account: logAccount,
+    outcome: z.enum(["ok", "failed"]),
+    statusCode: httpStatusCode,
+    code: logErrorCode.optional(),
+    durationMs: z.number().min(0),
+  }),
+  z.object({
+    event: z.literal("session_end"),
+    sessionTraceId,
+    instanceId: logInstanceId,
+    account: logAccount,
+    reason: sessionEndReason,
+    statusCode: z.literal(200).optional(),
+  }),
+  z.object({
+    event: z.literal("tool_call"),
+    sessionTraceId,
+    instanceId: logInstanceId,
+    account: logAccount,
+    role: logRole,
+    tool: logTool,
+    outcome: z.enum(["ok", "failed"]),
+    statusCode: httpStatusCode,
+    code: logErrorCode.optional(),
+    durationMs: z.number().min(0),
+  }),
+  z.object({
+    event: z.literal("auth_recheck"),
+    sessionTraceId,
+    account: logAccount,
+    instanceHash: logInstanceHash.optional(),
+    pathTemplate: httpPathTemplate,
+    objectId: z.int().positive().optional(),
+    probeDispatched: z.boolean(),
+    probeStatus: z.union([z.literal(0), httpStatusCode]),
+    outcome: z.enum(["valid", "invalid", "unavailable", "not_dispatched"]),
+    tokenUsable: z.boolean(),
+    durationMs: z.number().min(0),
+  }),
+]);
+
+export type ServerEvent = z.infer<typeof serverEventSchema>;
+
+function serverEventSeverity(event: ServerEvent): number {
+  switch (event.event) {
+    case "login":
+      return event.outcome === "failed" ? logLevels.warn : logLevels.info;
+    case "session_end":
+      return [
+        "auth_rejected",
+        "idle_timeout",
+        "absolute_timeout",
+        "session_limit",
+      ].includes(event.reason)
+        ? logLevels.warn
+        : logLevels.info;
+    case "tool_call":
+      return event.outcome === "failed" ? logLevels.warn : logLevels.info;
+    case "auth_recheck":
+      return event.tokenUsable ? logLevels.info : logLevels.warn;
+  }
+}
+
+export function writeServerEvent(
+  input: unknown,
+  sink: (line: string) => void = (line) => stderr.write(line),
+  env?: Readonly<{ BZT_LOG_LEVEL?: string }>,
+): void {
+  const event = serverEventSchema.safeParse(input);
+  if (!event.success) {
+    throw new BztError("INVALID_INPUT", "日志字段不合法。");
+  }
+  const minimum = logLevels[resolveLogLevel(env)];
+  if (serverEventSeverity(event.data) >= minimum)
+    sink(JSON.stringify(event.data) + "\n");
 }

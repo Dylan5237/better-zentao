@@ -92,10 +92,12 @@ function fakeZentao() {
     token: string | null;
     account: Account;
   }[] = [];
-  const faults = new Map<string, number>();
+  const faults = new Map<string, number | "network" | "timeout">();
   const unexpected: string[] = [];
   let wrongViewer = false;
   let redirectViewer = false;
+  let malformedToken = false;
+  let rejectAssignment = false;
   let serial = 0;
   let nextPause:
     | {
@@ -141,6 +143,12 @@ function fakeZentao() {
         return Response.json({ message: password }, { status: 401 });
       const issued = `synthetic-srv-token-${instanceId}-${person.account}-${++serial}`;
       sessions.set(issued, { instanceId, account: person.account });
+      // 模拟无法放入 HTTP 头的上游 Token（原生 TypeError，而非 BztError）。
+      if (malformedToken)
+        return Response.json(
+          { token: `${issued}\r${issued}` },
+          { status: 201 },
+        );
       return Response.json({ token: issued }, { status: 201 });
     }
 
@@ -164,6 +172,17 @@ function fakeZentao() {
       });
     }
     const fault = faults.get(`${instanceId}:${account}:${path}`);
+    if (fault === "network") throw new TypeError("Fixture network failure");
+    if (fault === "timeout") {
+      const { signal } = init ?? {};
+      return new Promise<Response>((_, reject) => {
+        if (signal?.aborted) reject(signal.reason);
+        else
+          signal?.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+      });
+    }
     if (fault !== undefined)
       return Response.json(
         { message: `${password} ${token}` },
@@ -179,6 +198,11 @@ function fakeZentao() {
         (body.assignedTo !== "alice" && body.assignedTo !== "bob")
       )
         return rejectRequest(path);
+      if (rejectAssignment)
+        return Response.json(
+          { result: "fail", message: "没有创建需求的权限" },
+          { status: 200 },
+        );
       instance.story.assignedTo = body.assignedTo;
       return Response.json({ id: 101 }, { status: 200 });
     }
@@ -211,11 +235,19 @@ function fakeZentao() {
           ],
           total: 1,
         });
-      case reportPath:
-        return Response.json(
+      case reportPath: {
+        const result = Response.json(
           { stories: [instance.story], total: 1 },
           { status: 201 },
         );
+        const pause = nextPause;
+        if (pause?.path === path) {
+          nextPause = undefined;
+          pause.started();
+          await pause.release;
+        }
+        return result;
+      }
       case storyPath: {
         const result = Response.json(instance.story);
         const pause = nextPause;
@@ -254,11 +286,17 @@ function fakeZentao() {
     redirectViewer: () => {
       redirectViewer = true;
     },
+    malformedToken: () => {
+      malformedToken = true;
+    },
+    rejectAssignment: () => {
+      rejectAssignment = true;
+    },
     fail(
       instanceId: InstanceId,
       account: Account,
       path: string,
-      status?: number,
+      status?: number | "network" | "timeout",
     ) {
       const key = `${instanceId}:${account}:${path}`;
       if (status === undefined) faults.delete(key);
@@ -325,7 +363,7 @@ export function useServerFixture() {
       now += ms;
     },
     logs,
-    async start(overrides: Partial<ServerConfig> = {}) {
+    async start(overrides: Partial<ServerConfig> = {}, timeoutMs?: string) {
       const { startServer } = await import("../../src/adapters/server/http.ts");
       const { serverConfigSchema } =
         await import("../../src/core/server-config.ts");
@@ -364,7 +402,11 @@ export function useServerFixture() {
       const server = await startServer({
         config,
         clock: () => now,
-        env: { BZT_HOME: root, BZT_LOG_LEVEL: "debug" },
+        env: {
+          BZT_HOME: root,
+          BZT_LOG_LEVEL: "debug",
+          ZENTAO_TIMEOUT_MS: timeoutMs,
+        },
         fetch: upstream.fetcher,
         logSink: (line: string) => {
           logs.push(line);

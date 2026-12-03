@@ -20,18 +20,13 @@ import {
   type TeamConfig,
 } from "../core/config.ts";
 import { instanceWebRouteDto } from "../core/dto/org.ts";
-import { BztError } from "../core/errors.ts";
+import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
+import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 
 export { loadServerConfig, type Clock, type ConfigEnv, type ServerConfig };
 
-export function isServerConflictError(error: unknown): boolean {
-  return (
-    error instanceof BztError &&
-    (error.code === "PLAN_STALE" || error.details?.conflict === true)
-  );
-}
 import {
   canonicalAccountDir,
   instanceHashOf,
@@ -51,6 +46,22 @@ import {
 } from "./portal.ts";
 import { createServerWorkbench, projectToolError } from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
+
+export function projectServerError(
+  error: unknown,
+  env?: ConfigEnv,
+  toolCall = false,
+) {
+  const body = projectToolError(error, env);
+  if (
+    body.code === "PLAN_STALE" ||
+    (toolCall && error instanceof BztError && error.details?.conflict === true)
+  )
+    return { body, statusCode: 409 };
+  if (body.code === "AUTH_FAILED") return { body, statusCode: 401 };
+  if (body.code === "PERMISSION_DENIED") return { body, statusCode: 403 };
+  return { body, statusCode: body.retryable ? 503 : 400 };
+}
 
 /** CR-008 §4.1：面向 Web 与未来内置 AI 助手复用的不可伪造主体边界。 */
 export interface Principal {
@@ -81,8 +92,18 @@ interface PreviewGrant {
   readonly configVersion: string;
 }
 
+type SessionEndReason =
+  | "logout"
+  | "relogin"
+  | "idle_timeout"
+  | "absolute_timeout"
+  | "auth_rejected"
+  | "session_limit"
+  | "shutdown";
+
 interface ServerSession {
   readonly sessionId: string;
+  readonly sessionTraceId: string;
   readonly csrfToken: string;
   readonly instanceId: string;
   readonly instanceHash: string;
@@ -179,6 +200,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const userContexts = new Map<string, UserContext>();
   let closed = false;
 
+  function emitServerEvent(event: ServerEvent): void {
+    try {
+      writeServerEvent(event, logSink, baseEnv);
+    } catch {
+      // 审计日志失败不掩盖业务结果。
+    }
+  }
+
+  /** 未经 /user 核对的账号输入一律只记短哈希，避免错填的凭据明文入日志。 */
+  function auditUnverifiedAccount(value: string): string {
+    return `sha256:${hashText(value).slice(0, 16)}`;
+  }
+
   function userKeyOf(instanceHash: string, account: string): string {
     return `${instanceHash}\n${account}`;
   }
@@ -232,8 +266,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
   }
 
-  function revokeSession(session: ServerSession): void {
+  function revokeSession(
+    session: ServerSession,
+    reason: SessionEndReason,
+  ): void {
     if (session.revoked) return;
+    emitServerEvent({
+      event: "session_end",
+      sessionTraceId: session.sessionTraceId,
+      instanceId: session.instanceId,
+      account: session.account,
+      reason,
+      ...(reason === "logout" ? { statusCode: 200 as const } : {}),
+    });
     session.revoked = true;
     revokeZentaoReadClient(session.client);
     session.previews.clear();
@@ -245,15 +290,22 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
   }
 
+  function sessionExpiryReason(
+    session: ServerSession,
+    now: number,
+  ): SessionEndReason | undefined {
+    const absoluteAt = session.createdAt + absoluteTimeoutMs;
+    const idleAt = session.lastUsedAt + idleTimeoutMs;
+    if (now < absoluteAt && now < idleAt) return undefined;
+    // 两个期限都已过时记录先到的那个，便于试用日志准确归因。
+    return idleAt <= absoluteAt ? "idle_timeout" : "absolute_timeout";
+  }
+
   function pruneExpiredSessions(): void {
     const now = clock();
     for (const session of [...sessions.values()]) {
-      if (
-        now - session.createdAt >= absoluteTimeoutMs ||
-        now - session.lastUsedAt >= idleTimeoutMs
-      ) {
-        revokeSession(session);
-      }
+      const reason = sessionExpiryReason(session, now);
+      if (reason) revokeSession(session, reason);
     }
   }
 
@@ -266,11 +318,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (!session || session.revoked)
       throw new BztError("AUTH_FAILED", "请先登录。");
     const now = clock();
-    if (
-      now - session.createdAt >= absoluteTimeoutMs ||
-      now - session.lastUsedAt >= idleTimeoutMs
-    ) {
-      revokeSession(session);
+    const expiry = sessionExpiryReason(session, now);
+    if (expiry) {
+      revokeSession(session, expiry);
       throw new BztError("AUTH_FAILED", "本次会话已过期，请重新登录。");
     }
     if (touchLastUsed) session.lastUsedAt = now;
@@ -394,100 +444,133 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       readonly password: string;
       readonly previousSessionId?: string;
     }) {
-      if (closed) throw new BztError("ZENTAO_UNAVAILABLE", "服务正在关闭。");
-      pruneExpiredSessions();
-      if (input.previousSessionId) {
-        const previous = sessions.get(input.previousSessionId);
-        if (previous) revokeSession(previous);
-      }
-      const instance = config.instances[input.instanceId];
-      if (!instance || instance.enabled === false)
-        throw new BztError("PERMISSION_DENIED", "所选禅道实例未登记或已停用。");
-
+      const started = clock();
+      const sessionTraceId = `st_${randomBytes(16).toString("base64url")}`;
+      const instanceId = input.instanceId;
       const account = input.account.trim();
-      const instanceHash = instanceHashOf(instance.baseUrl);
-      const { token } = await exchangeZentaoSessionToken({
-        baseUrl: instance.baseUrl,
-        account,
-        password: input.password,
-        clock,
-        env: baseEnv,
-        logSink,
-        readPool,
-        instanceHash,
-      });
+      const auditInstanceId = Object.hasOwn(config.instances, instanceId)
+        ? instanceId
+        : "[unregistered]";
+      let verifiedAccount: string | undefined;
+      let failureCode: ErrorCode | undefined;
+      let statusCode = 200;
+      try {
+        if (closed) throw new BztError("ZENTAO_UNAVAILABLE", "服务正在关闭。");
+        pruneExpiredSessions();
+        if (input.previousSessionId) {
+          const previous = sessions.get(input.previousSessionId);
+          if (previous) revokeSession(previous, "relogin");
+        }
+        const instance = config.instances[input.instanceId];
+        if (!instance || instance.enabled === false)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "所选禅道实例未登记或已停用。",
+          );
 
-      const team = await loadInstanceTeamConfig(input.instanceId);
-      const bound: { session?: ServerSession } = {};
-      const client = createZentaoReadClient({
-        baseUrl: instance.baseUrl,
-        account,
-        token,
-        clock,
-        timezone: team.config.timezone,
-        env: baseEnv,
-        logSink,
-        readPool,
-        instanceHash,
-        onAuthFailed: () => {
-          if (bound.session) {
-            bound.session.userContext.snapshots.invalidate();
-            revokeSession(bound.session);
-          }
-        },
-        isRevoked: () => bound.session?.revoked === true,
-      });
-      // 登录必须先回读并核对禅道身份，核对通过前不创建会话也不打开 state.db。
-      const viewer = await getCurrentUser(client);
-      if (viewer.account !== account)
-        throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
+        const instanceHash = instanceHashOf(instance.baseUrl);
+        const { token } = await exchangeZentaoSessionToken({
+          baseUrl: instance.baseUrl,
+          account,
+          password: input.password,
+          clock,
+          env: baseEnv,
+          logSink,
+          readPool,
+          instanceHash,
+        });
 
-      const userKey = userKeyOf(instanceHash, account);
-      const userSessions = [...sessions.values()]
-        .filter(
-          (entry) =>
-            !entry.revoked &&
-            userKeyOf(entry.instanceHash, entry.account) === userKey,
-        )
-        .sort((left, right) => left.lastUsedAt - right.lastUsedAt);
-      while (userSessions.length >= config.session.maxSessionsPerUser) {
-        const oldest = userSessions.shift();
-        if (oldest) revokeSession(oldest);
+        const team = await loadInstanceTeamConfig(input.instanceId);
+        const bound: { session?: ServerSession } = {};
+        const client = createZentaoReadClient({
+          baseUrl: instance.baseUrl,
+          account,
+          token,
+          clock,
+          timezone: team.config.timezone,
+          env: baseEnv,
+          logSink,
+          readPool,
+          instanceHash,
+          sessionTraceId,
+          onAuthFailed: () => {
+            if (bound.session) {
+              bound.session.userContext.snapshots.invalidate();
+              revokeSession(bound.session, "auth_rejected");
+            }
+          },
+          isRevoked: () => bound.session?.revoked === true,
+        });
+        // 登录必须先回读并核对禅道身份，核对通过前不创建会话也不打开 state.db。
+        const viewer = await getCurrentUser(client);
+        if (viewer.account !== account)
+          throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
+        verifiedAccount = viewer.account;
+
+        const userKey = userKeyOf(instanceHash, account);
+        const userSessions = [...sessions.values()]
+          .filter(
+            (entry) =>
+              !entry.revoked &&
+              userKeyOf(entry.instanceHash, entry.account) === userKey,
+          )
+          .sort((left, right) => left.lastUsedAt - right.lastUsedAt);
+        while (userSessions.length >= config.session.maxSessionsPerUser) {
+          const oldest = userSessions.shift();
+          if (oldest) revokeSession(oldest, "session_limit");
+        }
+        if (sessions.size >= config.session.maxSessions)
+          throw new BztError("ZENTAO_UNAVAILABLE", "当前在线会话数已达上限。");
+
+        const userContext = acquireUserContext(
+          instance.baseUrl,
+          instanceHash,
+          account,
+        );
+        const sessionId = randomBytes(32).toString("hex");
+        const csrfToken = randomBytes(32).toString("hex");
+        const now = clock();
+        const session: ServerSession = {
+          sessionId,
+          sessionTraceId,
+          csrfToken,
+          instanceId,
+          instanceHash,
+          baseUrl: instance.baseUrl,
+          account,
+          displayName: viewer.realname || account,
+          viewer,
+          client,
+          userContext,
+          createdAt: now,
+          lastUsedAt: now,
+          revoked: false,
+          busy: 0,
+          previews: new Map(),
+        };
+        bound.session = session;
+        sessions.set(sessionId, session);
+        return {
+          sessionId,
+          identity: buildIdentity(session, team.config),
+        };
+      } catch (error) {
+        const projected = projectServerError(error, baseEnv);
+        failureCode = projected.body.code;
+        statusCode = projected.statusCode;
+        throw error;
+      } finally {
+        emitServerEvent({
+          event: "login",
+          sessionTraceId,
+          instanceId: auditInstanceId,
+          account: verifiedAccount ?? auditUnverifiedAccount(account),
+          outcome: failureCode === undefined ? "ok" : "failed",
+          statusCode,
+          ...(failureCode === undefined ? {} : { code: failureCode }),
+          durationMs: Math.max(0, clock() - started),
+        });
       }
-      if (sessions.size >= config.session.maxSessions)
-        throw new BztError("ZENTAO_UNAVAILABLE", "当前在线会话数已达上限。");
-
-      const userContext = acquireUserContext(
-        instance.baseUrl,
-        instanceHash,
-        account,
-      );
-      const sessionId = randomBytes(32).toString("hex");
-      const csrfToken = randomBytes(32).toString("hex");
-      const now = clock();
-      const session: ServerSession = {
-        sessionId,
-        csrfToken,
-        instanceId: input.instanceId,
-        instanceHash,
-        baseUrl: instance.baseUrl,
-        account,
-        displayName: viewer.realname || account,
-        viewer,
-        client,
-        userContext,
-        createdAt: now,
-        lastUsedAt: now,
-        revoked: false,
-        busy: 0,
-        previews: new Map(),
-      };
-      bound.session = session;
-      sessions.set(sessionId, session);
-      return {
-        sessionId,
-        identity: buildIdentity(session, team.config),
-      };
     },
 
     verifyCsrf(sessionId: string, provided: string | undefined): void {
@@ -523,10 +606,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       },
     ) {
       const session = getActiveSession(sessionId, true);
+      const started = clock();
+      let failureCode: ErrorCode | undefined;
+      let statusCode = 200;
+      let auditRole = "[unknown]";
+      const auditTool = Object.hasOwn(allTools, request.tool)
+        ? request.tool
+        : "[unknown]";
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
         const roles = portalRoles(team.config.roles, session.account);
+        auditRole = roles.some(({ id }) => id === request.role)
+          ? request.role
+          : "[unknown]";
         const granted = new Set<string>(roles.map(({ id }) => id));
         for (const [opId, grant] of session.previews) {
           if (!granted.has(grant.role)) session.previews.delete(opId);
@@ -635,15 +728,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             await wb.confirmOperation(parsed.data),
           );
           session.previews.delete(parsed.data.opId);
-          if (
-            ["confirmed", "partial", "unknown"].includes(
-              z.object({ status: z.string() }).parse(result).status,
-            )
-          )
+          const receiptStatus = z
+            .object({ status: z.string() })
+            .parse(result).status;
+          if (["confirmed", "partial", "unknown"].includes(receiptStatus))
             session.userContext.snapshots.invalidate();
           const projected = await projectLinks(session, result);
           if (session.revoked)
             throw new BztError("AUTH_FAILED", "本次会话已结束。");
+          if (receiptStatus === "failed") {
+            // 明确的失败回执不是工具调用成功；HTTP 仍返回 200 与原始回执。
+            failureCode = "ZENTAO_BUSINESS_ERROR";
+          }
           return projected;
         }
 
@@ -718,11 +814,26 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         }
         return projected;
       } catch (error) {
-        if (session.revoked) {
-          throw new BztError("AUTH_FAILED", "本次会话已结束。");
-        }
-        throw error;
+        const finalError = session.revoked
+          ? new BztError("AUTH_FAILED", "本次会话已结束。")
+          : error;
+        const projected = projectServerError(finalError, baseEnv, true);
+        failureCode = projected.body.code;
+        statusCode = projected.statusCode;
+        throw finalError;
       } finally {
+        emitServerEvent({
+          event: "tool_call",
+          sessionTraceId: session.sessionTraceId,
+          instanceId: session.instanceId,
+          account: session.account,
+          role: auditRole,
+          tool: auditTool,
+          outcome: failureCode === undefined ? "ok" : "failed",
+          statusCode,
+          ...(failureCode === undefined ? {} : { code: failureCode }),
+          durationMs: Math.max(0, clock() - started),
+        });
         session.busy -= 1;
         if (session.busy === 0 && session.revoked) {
           releaseUserContext(session.userContext);
@@ -765,11 +876,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
     logout(sessionId: string): void {
       const session = getActiveSession(sessionId, false);
-      revokeSession(session);
+      revokeSession(session, "logout");
     },
 
-    projectError(error: unknown) {
-      return projectToolError(error, baseEnv);
+    projectError(error: unknown, toolCall = false) {
+      return projectServerError(error, baseEnv, toolCall);
     },
 
     pruneExpiredSessions,
@@ -778,7 +889,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       if (closed) return;
       closed = true;
       for (const session of [...sessions.values()]) {
-        revokeSession(session);
+        revokeSession(session, "shutdown");
       }
       for (const context of [...userContexts.values()]) {
         userContexts.delete(context.key);

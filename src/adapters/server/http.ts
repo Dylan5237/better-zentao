@@ -8,12 +8,11 @@ import { z } from "zod";
 import { portalMonthSchema } from "../../services/portal.ts";
 import {
   createServerRuntime,
-  isServerConflictError,
+  projectServerError,
   type Clock,
   type ConfigEnv,
   type ServerConfig,
 } from "../../services/server-runtime.ts";
-import { projectToolError } from "../../services/workbench.ts";
 
 export interface StartServerOptions {
   readonly config: ServerConfig;
@@ -109,19 +108,9 @@ function failure(
 
 function businessError(
   res: ServerResponse,
-  error: ReturnType<typeof projectToolError>,
+  error: ReturnType<typeof projectServerError>,
 ): void {
-  const status =
-    error.code === "AUTH_FAILED"
-      ? 401
-      : error.code === "PERMISSION_DENIED"
-        ? 403
-        : error.code === "PLAN_STALE"
-          ? 409
-          : error.retryable
-            ? 503
-            : 400;
-  reply(res, status, error);
+  reply(res, error.statusCode, error.body);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -372,14 +361,9 @@ export async function startServer(options: StartServerOptions) {
     try {
       return reply(res, 200, await runtime.invokeTool(sessionId, fields.data));
     } catch (error) {
-      const projected = runtime.projectError(error);
-      if (projected.code === "AUTH_FAILED") {
-        clearSessionCookie(res);
-      }
-      if (isServerConflictError(error)) {
-        return reply(res, 409, projected);
-      }
-      return businessError(res, projected);
+      // 不在工具请求上清 Cookie：旧请求可能在新标签页重新登录后才返回 401，
+      // 它对同名 Cookie 的 Max-Age=0 会覆盖浏览器里刚签发的新会话。
+      return businessError(res, runtime.projectError(error, true));
     }
   }
 
@@ -387,7 +371,7 @@ export async function startServer(options: StartServerOptions) {
     { maxHeaderSize: 8192, requestTimeout: 30_000 },
     (req, res) => {
       void handle(req, res).catch((err: unknown) =>
-        businessError(res, projectToolError(err)),
+        businessError(res, projectServerError(err)),
       );
     },
   );

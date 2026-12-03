@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Clock } from "../../core/clock.ts";
 import { resolveZentaoTimeout } from "../../core/config.ts";
+import { currentUserDto } from "../../core/dto/org.ts";
 import { BztError } from "../../core/errors.ts";
 import {
   readRetryDelaysMs,
@@ -12,6 +13,7 @@ import {
   httpLogIds,
   httpPathTemplate,
   writeHttpLog,
+  writeServerEvent,
 } from "../../core/logger.ts";
 import type { HttpLogIds } from "../../core/logger.ts";
 import { authFailed, createZentaoAuth } from "./auth.ts";
@@ -19,6 +21,7 @@ import { normalizeZentaoBaseUrl } from "./base-url.ts";
 import { assertNoBusinessError } from "./business-error.ts";
 
 const tokenPath = "/api.php/v1/tokens";
+const viewerPath = "/api.php/v1/user";
 const writeMethod = z.enum(["POST", "PUT", "PATCH", "DELETE"]);
 const objectId = z.int().positive();
 const nonBlankCredential = z.string().refine((value) => value.trim() !== "");
@@ -42,10 +45,10 @@ export interface ZentaoHttpOptions {
   readonly logSink?: (line: string) => void;
   /**
    * ADR-22 Token-only 模式：持有静态 Token 而非密码。
-   * 401 时不自动重登，直接失效 Token 并上抛 AUTH_FAILED。
+   * 读取 401 先按 ADR-24 复核身份；确认失效才清除 Token 并上抛 AUTH_FAILED。
    */
   readonly token?: string;
-  /** Token-only 模式下遇上游 401 时触发，供服务端立即撤销会话。 */
+  /** Token-only 模式下复核确认 Token 失效时触发，供服务端立即撤销会话。 */
   readonly onAuthFailed?: () => void;
   /** 发送前最终撤销检查（在取得写锁与异步等待之后、实际 fetch 之前调用）。 */
   readonly isRevoked?: () => boolean;
@@ -53,6 +56,8 @@ export interface ZentaoHttpOptions {
   readonly readPool?: PartitionedReadPool;
   /** 分区并发池所需的实例哈希键。 */
   readonly instanceHash?: string;
+  /** 服务端生成的审计关联标识，独立于凭据与浏览器会话 ID。 */
+  readonly sessionTraceId?: string;
 }
 
 /** ADR-22：一次性换取禅道 Token，不保留密码。 */
@@ -319,6 +324,36 @@ function requestError(result: FailedAttempt): BztError {
   return new BztError("ZENTAO_UNAVAILABLE", "禅道返回异常状态。", { status });
 }
 
+type AuthRecheck =
+  | { outcome: "valid" | "invalid" | "not_dispatched" }
+  | { outcome: "unavailable"; error: BztError };
+
+function classifyAuthRecheck(
+  probe: Attempt | undefined,
+  account: string,
+): AuthRecheck {
+  if (probe === undefined) return { outcome: "not_dispatched" };
+  if (probe.kind === "success") {
+    try {
+      const viewer = decodeJson(probe.text, currentUserDto);
+      return { outcome: viewer.account === account ? "valid" : "invalid" };
+    } catch {
+      // 无法解码的响应无法证明 Token 已失效。
+    }
+  } else if (probe.kind === "http-error" && probe.status === 401) {
+    return { outcome: "invalid" };
+  } else if (isTransient(probe)) {
+    return { outcome: "unavailable", error: requestError(probe) };
+  }
+  return {
+    outcome: "unavailable",
+    error: new BztError(
+      "ZENTAO_UNAVAILABLE",
+      "无法确认禅道登录状态，请稍后重试。",
+    ),
+  };
+}
+
 const executionAccessDenied = z.object({
   status: z.literal("fail"),
   message: z.enum(["您无权访问该迭代！", "您无权访问该迭代!"]),
@@ -528,6 +563,78 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     auth.seedSession(options.token);
   }
 
+  const viewerRequest = prepareRequest(baseUrl, "GET", {
+    pathTemplate: viewerPath,
+  });
+
+  let authRecheck: Promise<AuthRecheck> | undefined;
+
+  /**
+   * ADR-24：读取收到 401 后先用同一 Token 复核身份。
+   * 只有 /user 返回 401 或已核对的账号不匹配才撤销会话。
+   * 并发 401 共用一次复核并走认证保留通道。
+   */
+  async function confirmTokenUsable(
+    sessionToken: string,
+    failed: Pick<PreparedRequest, "pathTemplate" | "objectId">,
+  ): Promise<AuthRecheck> {
+    if (authRecheck) return authRecheck;
+    const pending = (async () => {
+      const started = clock();
+      // 排队取得认证槽位后再次检查撤销：等待期间用户可能已退出或重新登录，
+      // 不能再用旧 Token 发出复核请求。
+      let dispatched = false;
+      const runProbe = () => {
+        if (isRevoked?.()) throw authFailed();
+        dispatched = true;
+        return send(viewerRequest, sessionToken);
+      };
+      let probe: Attempt | undefined;
+      try {
+        probe =
+          readPool && instanceHash
+            ? await readPool.withReadSlot(
+                { instanceHash, account, priority: "auth" },
+                runProbe,
+              )
+            : await withReadSlot(runProbe);
+      } catch {
+        probe = undefined;
+      }
+      const result = classifyAuthRecheck(probe, account);
+      if (options.sessionTraceId !== undefined) {
+        try {
+          writeServerEvent(
+            {
+              event: "auth_recheck",
+              sessionTraceId: options.sessionTraceId,
+              account,
+              ...(instanceHash === undefined ? {} : { instanceHash }),
+              pathTemplate: failed.pathTemplate,
+              ...(failed.objectId === undefined
+                ? {}
+                : { objectId: failed.objectId }),
+              probeDispatched: dispatched,
+              probeStatus: probe && "status" in probe ? probe.status : 0,
+              outcome: result.outcome,
+              tokenUsable: result.outcome === "valid",
+              durationMs: Math.max(0, clock() - started),
+            },
+            logSink,
+            env,
+          );
+        } catch {
+          // 日志输出失败不改变鉴权结论。
+        }
+      }
+      return result;
+    })();
+    authRecheck = pending.finally(() => {
+      authRecheck = undefined;
+    });
+    return authRecheck;
+  }
+
   async function getProbeSender(
     request: Pick<PreparedRequest, "method" | "pathTemplate" | "objectId">,
   ): Promise<{ send: typeof fetch; sessionToken: string }> {
@@ -606,9 +713,38 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         return capture ? { status: result.status, body } : body;
       }
       if (result.kind === "http-error" && result.status === 401) {
+        if (tokenOnly) {
+          // ADR-24：禅道可能对单个产品/需求返回 401，而 Token 仍然有效。
+          if (isRevoked?.()) throw authFailed();
+          const recheck: AuthRecheck =
+            prepared.pathTemplate === viewerPath
+              ? { outcome: "invalid" }
+              : await confirmTokenUsable(session.token, prepared);
+          if (isRevoked?.()) throw authFailed();
+          if (
+            recheck.outcome === "unavailable" ||
+            recheck.outcome === "not_dispatched"
+          ) {
+            const error =
+              recheck.outcome === "unavailable" ? recheck.error : undefined;
+            throw new BztError(
+              error?.code ?? "ZENTAO_UNAVAILABLE",
+              error?.message ?? "无法确认禅道登录状态，请稍后重试。",
+              { ...error?.details, phase: "auth_recheck" },
+            );
+          }
+          if (recheck.outcome === "invalid") {
+            auth.invalidate(session);
+            onAuthFailed?.();
+            throw authFailed();
+          }
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "禅道拒绝了该次读取，但登录仍然有效。",
+          );
+        }
         auth.invalidate(session);
-        if (tokenOnly) onAuthFailed?.();
-        if (tokenOnly || replayed) throw authFailed();
+        if (replayed) throw authFailed();
         replayed = true;
         continue;
       }

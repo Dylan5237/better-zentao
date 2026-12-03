@@ -28,6 +28,7 @@ export type ZentaoReadConfig = ZentaoReadCredentials & {
   readonly isRevoked?: () => boolean;
   readonly readPool?: PartitionedReadPool;
   readonly instanceHash?: string;
+  readonly sessionTraceId?: string;
 };
 
 export interface ZentaoTokenExchangeConfig {

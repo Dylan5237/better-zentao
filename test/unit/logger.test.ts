@@ -1,6 +1,6 @@
 import { stderr } from "node:process";
 import { expect, it, vi } from "vitest";
-import { writeHttpLog } from "../../src/core/logger.ts";
+import { writeHttpLog, writeServerEvent } from "../../src/core/logger.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
 it("S01 日志只序列化白名单字段并写到指定的 stderr sink", () => {
@@ -40,6 +40,86 @@ it("S01 拒绝把含凭据的 URL 当成路径模板", () => {
 });
 
 const baseEvent = { method: "GET", status: 200, durationMs: 1 };
+const sessionTraceId = "st_0123456789AbcdefGHIJKQ";
+
+it("SRV-OBS-01 服务端审计事件只序列化白名单字段并忽略正文与凭据", () => {
+  const sink = vi.fn<(line: string) => void>();
+  writeServerEvent(
+    {
+      event: "tool_call",
+      sessionTraceId,
+      instanceId: "instanceA",
+      account: "alice",
+      role: "RD",
+      tool: "get_my_work",
+      outcome: "ok",
+      statusCode: 200,
+      durationMs: 2,
+      input: { password: "offline-password-example" },
+      response: { token: "offline-opaque-credential" },
+    },
+    sink,
+  );
+  expect(sink).toHaveBeenCalledExactlyOnceWith(
+    '{"event":"tool_call","sessionTraceId":"st_0123456789AbcdefGHIJKQ","instanceId":"instanceA","account":"alice","role":"RD","tool":"get_my_work","outcome":"ok","statusCode":200,"durationMs":2}\n',
+  );
+  assertNoSensitiveData(sink.mock.calls[0]?.[0], [
+    "offline-password-example",
+    "offline-opaque-credential",
+  ]);
+});
+
+it("SRV-OBS-01 拒绝含控制字符或超长的账号、工具与错误码", () => {
+  const sink = vi.fn();
+  const valid = {
+    event: "tool_call" as const,
+    sessionTraceId,
+    instanceId: "instanceA",
+    account: "alice",
+    role: "RD",
+    tool: "get_my_work",
+    outcome: "ok" as const,
+    statusCode: 200,
+    durationMs: 1,
+  };
+  for (const invalid of [
+    { ...valid, account: "alice\nforged" },
+    { ...valid, tool: "x".repeat(65) },
+    { ...valid, role: "x".repeat(17) },
+    { ...valid, instanceId: "instanceA\nforged" },
+    { ...valid, sessionTraceId: "a".repeat(64) },
+    { ...valid, statusCode: 0 },
+    { ...valid, outcome: "failed", code: "AUTH_FAILED\n" },
+    { ...valid, outcome: "failed", code: "UNREGISTERED_TEST_CODE" },
+  ])
+    expect(() => writeServerEvent(invalid, sink)).toThrow("日志字段不合法");
+  expect(sink).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["info", "logout", true],
+  ["warn", "logout", false],
+  ["warn", "auth_rejected", true],
+  ["error", "auth_rejected", false],
+  ["error", "absolute_timeout", false],
+] as const)(
+  "%s 级别处理会话结束原因 %s（输出 %s）",
+  (level, reason, visible) => {
+    const sink = vi.fn();
+    writeServerEvent(
+      {
+        event: "session_end",
+        sessionTraceId,
+        instanceId: "instanceA",
+        account: "alice",
+        reason,
+      },
+      sink,
+      { BZT_LOG_LEVEL: level },
+    );
+    expect(sink).toHaveBeenCalledTimes(visible ? 1 : 0);
+  },
+);
 
 it("默认将结构化日志输出到 stderr", () => {
   const write = vi.spyOn(stderr, "write").mockReturnValue(true);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { BztError } from "../core/errors.ts";
 import type { CacheRepository } from "../core/store/repositories.ts";
+import { authRecheckGapCode } from "./read-gap.ts";
 
 const ttlMs = 7 * 24 * 60 * 60 * 1000;
 const checkIntervalMs = 5 * 60 * 1000;
@@ -46,12 +47,10 @@ function response(entry: Snapshot, fromCache: boolean, retained = false) {
 }
 
 function accessGapCode(
-  result: unknown,
+  gaps: readonly { reason: string }[],
 ): "PERMISSION_DENIED" | "NOT_FOUND" | undefined {
-  const parsed = gapList.safeParse(result);
-  if (!parsed.success || !parsed.data.gaps) return undefined;
   if (
-    parsed.data.gaps.some(
+    gaps.some(
       ({ reason }) =>
         reason.includes("PERMISSION_DENIED") ||
         reason.includes("没有该迭代的查看权限"),
@@ -59,7 +58,7 @@ function accessGapCode(
   ) {
     return "PERMISSION_DENIED";
   }
-  if (parsed.data.gaps.some(({ reason }) => reason.includes("NOT_FOUND"))) {
+  if (gaps.some(({ reason }) => reason.includes("NOT_FOUND"))) {
     return "NOT_FOUND";
   }
   return undefined;
@@ -137,7 +136,8 @@ export function createPortalSnapshots(
         if (parsed.success && parsed.data.completeness === "partial") {
           invalidate();
           if (disableReportCache) {
-            const gapCode = accessGapCode(result);
+            const gaps = gapList.safeParse(result).data?.gaps ?? [];
+            const gapCode = accessGapCode(gaps);
             if (gapCode === "PERMISSION_DENIED") {
               aclGeneration++;
               throw new BztError(
@@ -151,6 +151,11 @@ export function createPortalSnapshots(
                 "NOT_FOUND",
                 "所请求的对象不存在或当前账号无权查看。",
               );
+            }
+            // 聚合读取可能将复核失败记为数据缺口。门户保留相同的可重试错误语义。
+            for (const { reason } of gaps) {
+              const code = authRecheckGapCode(reason);
+              if (code) throw new BztError(code, reason);
             }
           }
         }
