@@ -15,8 +15,17 @@ import type { Clock } from "../core/clock.ts";
 import type { ConfigEnv, TeamConfig } from "../core/config.ts";
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  notificationByteLimits,
+  truncateNotificationText,
+  type TaskRiskGap,
+} from "../core/notification-contract.ts";
 import { assertSafeNotificationData } from "../core/notification-privacy.ts";
 import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
+import {
+  taskRiskBaselineKey,
+  type TaskRiskControl,
+} from "../core/store/task-notification-control.ts";
 import {
   isTaskFinished,
   selectLeafTasks,
@@ -52,9 +61,10 @@ export interface TaskDeadlineScope {
   readonly timezone: string;
   readonly settings?: Exclude<TaskDeadlineNotifyConfig, { mode: "off" }>;
   readonly env?: ConfigEnv;
+  readonly riskControl?: TaskRiskControl;
 }
 
-type Gap = { source: string; reason: string };
+type Gap = TaskRiskGap & { reason: string };
 type TaskScan = {
   tasks: TaskDetail[];
   gaps: Gap[];
@@ -101,13 +111,28 @@ export function isResponsibleForTask(
   return task.assignedTo === account;
 }
 
-function gapReason(error: unknown): string {
+const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
+  execution_list_truncated: "执行列表已截断。",
+  task_list_truncated: "任务列表已截断。",
+  acl_denied: "无法确认读取权限或对象可见性。",
+  schema_mismatch: "读取字段不完整。",
+  read_unavailable: "读取失败或超过轮次时限。",
+  ambiguous_scope: "多执行归属无法确认。",
+  round_ended: "本次扫描轮次结束。",
+  pre_delivery_acl_denied: "派发前无法确认任务读取权限。",
+};
+
+function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
+  return { source, reasonCode, reason: riskGapLabels[reasonCode] };
+}
+
+function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
   if (error instanceof BztError) {
     if (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
-      return "无法确认读取权限或对象可见性。";
-    if (error.code === "ZENTAO_SCHEMA_MISMATCH") return "读取字段不完整。";
+      return "acl_denied";
+    if (error.code === "ZENTAO_SCHEMA_MISMATCH") return "schema_mismatch";
   }
-  return "读取失败或超过轮次时限。";
+  return "read_unavailable";
 }
 
 export async function scanResponsibleTasks(
@@ -120,13 +145,18 @@ export async function scanResponsibleTasks(
     if (executions.truncated)
       return {
         tasks: [],
-        gaps: [{ source: "执行", reason: "执行列表已截断。" }],
+        gaps: [
+          describeGap({
+            source: "执行",
+            reasonCode: "execution_list_truncated",
+          }),
+        ],
         completeness: "partial",
       };
   } catch (error) {
     return {
       tasks: [],
-      gaps: [{ source: "执行", reason: gapReason(error) }],
+      gaps: [describeGap({ source: "执行", reasonCode: gapReasonCode(error) })],
       completeness: "partial",
     };
   }
@@ -156,7 +186,12 @@ export async function scanResponsibleTasks(
       boundary,
     );
     if (page.truncated) {
-      gaps.push({ source: "执行 #" + executionId, reason: "任务列表已截断。" });
+      gaps.push(
+        describeGap({
+          source: "执行 #" + executionId,
+          reasonCode: "task_list_truncated",
+        }),
+      );
       return [];
     }
     const fromExecution = page.items.filter(
@@ -191,7 +226,12 @@ export async function scanResponsibleTasks(
           throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
         tasks.push(...(await readExecution(id)));
       } catch (error) {
-        gaps.push({ source: "执行 #" + id, reason: gapReason(error) });
+        gaps.push(
+          describeGap({
+            source: "执行 #" + id,
+            reasonCode: gapReasonCode(error),
+          }),
+        );
       }
     }
   }
@@ -199,7 +239,10 @@ export async function scanResponsibleTasks(
   if (boundary.signal.aborted || !scope.isAuthorized())
     return {
       tasks: [],
-      gaps: [...gaps, { source: "轮次", reason: "本次扫描轮次结束。" }],
+      gaps: [
+        ...gaps,
+        describeGap({ source: "轮次", reasonCode: "round_ended" }),
+      ],
       completeness: "partial",
     };
   const byId = new Map<number, TaskDetail>();
@@ -210,7 +253,9 @@ export async function scanResponsibleTasks(
   }
   for (const id of ambiguous) {
     byId.delete(id);
-    gaps.push({ source: "任务 #" + id, reason: "多执行归属无法确认。" });
+    gaps.push(
+      describeGap({ source: "任务 #" + id, reasonCode: "ambiguous_scope" }),
+    );
   }
   return {
     tasks: [...byId.values()],
@@ -331,23 +376,28 @@ function reminder(
   workbenchUrl?: string,
 ): NotificationMessage {
   const title = riskTitle[risk];
-  const description =
-    "任务 #" +
-    task.id +
-    " " +
-    safeTaskNotificationText(task.name, scope.env) +
-    "\n截止日期 " +
-    task.deadline +
-    "\n进入工作台查看任务。";
+  const prefix = (workbenchUrl ? "" : title + "\n") + "任务 #" + task.id + " ";
+  const suffix = "\n截止日期 " + task.deadline + "\n进入工作台查看任务。";
+  const maxBytes = workbenchUrl
+    ? notificationByteLimits.cardDescription
+    : notificationByteLimits.text;
+  const name = truncateNotificationText(
+    safeTaskNotificationText(task.name, scope.env),
+    maxBytes - Buffer.byteLength(prefix + suffix),
+  );
+  const content = prefix + name + suffix;
   return workbenchUrl
     ? {
         type: "textcard",
-        title,
-        description,
+        title: truncateNotificationText(
+          title,
+          notificationByteLimits.cardTitle,
+        ),
+        description: content,
         url: workbenchUrl,
         btntxt: "打开工作台",
       }
-    : { type: "text", content: title + "\n" + description };
+    : { type: "text", content };
 }
 
 export async function runTaskDeadlineNotifications(
@@ -377,13 +427,19 @@ export async function runTaskDeadlineNotifications(
       !isWorkday(today, createWorkCalendar(scope.team.calendar)))
   )
     return empty;
-  const baseline = [
-    "cr015a",
+  const baseline = taskRiskBaselineKey(
     scope.instanceId,
     scope.account,
     settings.mode,
-  ].join(":");
+  );
+  const round = scope.riskControl?.getRiskRound(baseline, today);
   if (hub.getBaseline(baseline, lastRound)?.day === today) return empty;
+  if (round?.nextRetryAfterMs != null && now < round.nextRetryAfterMs)
+    return {
+      completeness: "partial",
+      gaps: round.gaps.map(describeGap),
+      results,
+    };
   const boundary = readBoundary(scope);
   const scan = await scanResponsibleTasks(scope, boundary);
   const revalidate = revalidateTaskRisk(scope);
@@ -406,8 +462,8 @@ export async function runTaskDeadlineNotifications(
       ":dl=" +
       task.deadline +
       (risk === "task_due_soon" ? ":enter" : ":day=" + today);
-    const trackReadGap = (reason: string) => {
-      gaps.push({ source: "执行 #" + task.execution, reason });
+    const trackReadGap = (reasonCode: TaskRiskGap["reasonCode"]) => {
+      gaps.push(describeGap({ source: "执行 #" + task.execution, reasonCode }));
       blockedExecutions.add(task.execution);
     };
     results.push(
@@ -435,10 +491,10 @@ export async function runTaskDeadlineNotifications(
             try {
               const verdict = await revalidate(record, signal);
               if (!verdict.valid && verdict.reasonCode === "acl_denied")
-                trackReadGap("派发前无法确认任务读取权限。");
+                trackReadGap("pre_delivery_acl_denied");
               return verdict;
             } catch (error) {
-              trackReadGap(gapReason(error));
+              trackReadGap(gapReasonCode(error));
               throw error;
             }
           },
@@ -447,8 +503,22 @@ export async function runTaskDeadlineNotifications(
     );
   }
   if (boundary.signal.aborted || !scope.isAuthorized())
-    gaps.push({ source: "轮次", reason: "扫描到派发期间轮次结束。" });
+    gaps.push(describeGap({ source: "轮次", reasonCode: "round_ended" }));
   const completeness = gaps.length ? "partial" : "complete";
-  if (completeness === "complete") hub.saveBaseline(baseline, { day: today });
+  if (completeness === "complete") {
+    // 同步核对版本与写基线，调期失效不能插入这两个步骤之间。
+    if (
+      !round ||
+      scope.riskControl?.completeRiskRound(baseline, today, round.revision)
+    )
+      hub.saveBaseline(baseline, { day: today });
+  } else if (round) {
+    scope.riskControl?.recordPartialRiskRound(
+      baseline,
+      today,
+      round.revision,
+      gaps,
+    );
+  }
   return { completeness, gaps, results };
 }

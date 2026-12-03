@@ -3,6 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
+import {
+  taskNotificationControl,
+  taskRiskBaselineKey,
+} from "../../src/core/store/task-notification-control.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
   runTaskDeadlineNotifications,
@@ -28,29 +32,43 @@ function fixture() {
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-risk-"));
   const setting = activeNotification.taskDeadlineNotify;
   if (!setting || setting.mode === "off") throw new Error("invalid fixture");
-  const scope: TaskDeadlineScope = {
-    client: fake.client(),
-    account: "alice",
-    instanceId: "instanceA",
-    team: fake.team,
-    clock: () => taskNow,
-    timezone: "Asia/Shanghai",
-    settings: setting,
-    isAuthorized: () => true,
-  };
+  let now = taskNow;
+  const clock = () => now;
   const hub = createNotificationHub({
     dataDir,
-    clock: scope.clock,
+    clock,
     identityResolver: createWecomIdentityResolver(
       activeNotification.identities ?? [],
     ),
     logSink: () => {},
   });
+  const riskControl = taskNotificationControl(dataDir, clock);
+  const scope: TaskDeadlineScope = {
+    client: fake.client(),
+    account: "alice",
+    instanceId: "instanceA",
+    team: fake.team,
+    clock,
+    timezone: "Asia/Shanghai",
+    settings: setting,
+    isAuthorized: () => true,
+    riskControl,
+  };
   cleanups.push(() => {
+    riskControl.close();
     hub.close();
     rmSync(dataDir, { recursive: true, force: true });
   });
-  return { ...fake, scope, hub };
+  return {
+    ...fake,
+    scope,
+    hub,
+    dataDir,
+    riskControl,
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
 }
 
 it("跨产品和执行通知单人、当前线性成员及未完成的并行成员", async () => {
@@ -93,11 +111,95 @@ it("一个执行拒绝访问时只发送其他已核对范围，不推进基线"
     results: [expect.objectContaining({ state: "simulated" })],
   });
   fx.fall.clear();
+  fx.advance(15 * 60_000 + 1);
   expect(await runTaskDeadlineNotifications(fx.scope, fx.hub)).toMatchObject({
     completeness: "complete",
     results: [expect.anything(), expect.anything()],
   });
   expect(fx.hub.summary().simulated).toBe(2);
+});
+
+it("四次分钟 tick 只扫描一次，冷却到期后重新读取并恢复", async () => {
+  const fx = fixture();
+  fx.fall.set("/api.php/v1/executions/8/tasks", 403);
+  const first = await runTaskDeadlineNotifications(fx.scope, fx.hub);
+  expect(first).toMatchObject({
+    completeness: "partial",
+    gaps: [{ source: "执行 #8" }],
+  });
+  const callsAfterScan = fx.handler.mock.calls.length;
+  for (let index = 0; index < 3; index++) {
+    fx.advance(60_000);
+    expect(await runTaskDeadlineNotifications(fx.scope, fx.hub)).toMatchObject({
+      completeness: "partial",
+      gaps: first.gaps,
+      results: [],
+    });
+    expect(fx.handler).toHaveBeenCalledTimes(callsAfterScan);
+  }
+  fx.advance(12 * 60_000 + 1);
+  fx.fall.clear();
+  expect(await runTaskDeadlineNotifications(fx.scope, fx.hub)).toMatchObject({
+    completeness: "complete",
+  });
+  expect(
+    fx.paths.filter((path) => path === "/api.php/v2/executions"),
+  ).toHaveLength(2);
+});
+
+it("退避跨连接保存，15、30、60 分钟递增封顶，新日及基线失效清除退避", () => {
+  const fx = fixture();
+  const key = taskRiskBaselineKey("instanceA", "alice", "dry-run");
+  const day = "2026-12-03";
+  const control = taskNotificationControl(fx.dataDir, fx.scope.clock);
+  try {
+    const { revision } = control.getRiskRound(key, day);
+    const gap = { source: "执行 #8", reasonCode: "acl_denied" as const };
+    for (const minutes of [15, 30, 60, 60]) {
+      fx.riskControl.recordPartialRiskRound(key, day, revision, [gap]);
+      expect(control.getRiskRound(key, day)).toEqual({
+        revision,
+        nextRetryAfterMs: fx.scope.clock() + minutes * 60_000,
+        gaps: [gap],
+      });
+      fx.advance(minutes * 60_000);
+    }
+    control.invalidateRiskBaseline("instanceA", "alice");
+    expect(control.completeRiskRound(key, day, revision)).toBe(false);
+    expect(control.getRiskRound(key, day)).toEqual({
+      revision: revision + 1,
+      nextRetryAfterMs: null,
+      gaps: [],
+    });
+    control.recordPartialRiskRound(key, day, revision + 1, [gap]);
+    expect(control.getRiskRound(key, "2026-12-04")).toMatchObject({
+      nextRetryAfterMs: null,
+      gaps: [],
+    });
+  } finally {
+    control.close();
+  }
+});
+
+it("120 个 emoji 的卡片保留截止日期与操作说明并正常投递", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31);
+  if (task) task.name = "😀".repeat(120);
+  const delivery = vi.spyOn(fx.hub, "enqueueAndDeliver");
+  const result = await runTaskDeadlineNotifications(
+    fx.scope,
+    fx.hub,
+    "https://workbench.invalid",
+  );
+  expect(result.results).toHaveLength(2);
+  expect(result.results.every(({ state }) => state === "simulated")).toBe(true);
+  const card = delivery.mock.calls[0]?.[0].message;
+  if (card?.type !== "textcard") throw new Error("缺少卡片");
+  expect(Buffer.byteLength(card.title)).toBeLessThanOrEqual(128);
+  expect(Buffer.byteLength(card.description)).toBeLessThanOrEqual(512);
+  expect(card.description).toContain("截止日期 2026-12-03");
+  expect(card.description).toContain("进入工作台");
+  expect(Buffer.from(card.description).toString()).toBe(card.description);
 });
 
 it("派发前的权限变化阻止执行内余下提醒，保留部分读取结果", async () => {

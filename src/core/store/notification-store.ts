@@ -92,7 +92,12 @@ const deadlineInput = z.strictObject({
   managerAccount: account,
   oldDeadline: dateOrUnset,
   newDeadline: z.iso.date(),
-  reason: z.string().trim().min(1).max(512),
+  // 账本保留原原因，继续兼容已有的短原因记录。
+  reason: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => [...value].length <= 512),
   changedAt: timestamp,
   writeState: deadlineWrite,
   notifyState: deadlineNotify,
@@ -510,12 +515,15 @@ export function openNotificationStore(config: {
     instanceId: string,
     operatorAccount: string,
     limit = 100,
+    writeState?: "unknown",
   ): DeadlineChange[] {
     return db
       .prepare(
         "SELECT " +
           deadlineColumns +
-          " FROM task_deadline_changes WHERE instance_id = ? AND operator_account = ? ORDER BY changed_at DESC, id DESC LIMIT ?",
+          " FROM task_deadline_changes WHERE instance_id = ? AND operator_account = ?" +
+          (writeState === "unknown" ? " AND write_state = 'unknown'" : "") +
+          " ORDER BY changed_at DESC, id DESC LIMIT ?",
       )
       .all(
         instanceId,

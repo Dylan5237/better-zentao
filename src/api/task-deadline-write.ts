@@ -128,10 +128,12 @@ export async function updateTaskDeadline(
       "left",
       "consumed",
       "status",
+      "deleted",
     ] as const;
     if (
       before &&
       task.id === taskId &&
+      task.deleted === false &&
       task.deadline === newDeadline &&
       comparable.every((field) => before?.[field] === task[field])
     )

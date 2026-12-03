@@ -109,6 +109,7 @@ export interface NotificationHub {
     instanceId: string,
     operatorAccount: string,
     limit?: number,
+    writeState?: "unknown",
   ): DeadlineChange[];
   summary(): Record<NotificationState, number>;
   close(): void;
@@ -226,6 +227,29 @@ export function createNotificationHub(
     } catch {
       return fallback;
     }
+  }
+
+  function rejectRequest(
+    request: NotificationRequest,
+    reasonCode: "invalid_fields" | "unsafe_content",
+  ): NotificationDeliveryResult {
+    try {
+      writeServerEvent(
+        {
+          event: "notification_rejected",
+          status: "invalid_request",
+          reasonCode,
+          scenario: notificationScenarioSchema.safeParse(request?.scenario)
+            .data,
+          objectId: z.int().positive().safeParse(request?.objectId).data,
+        },
+        logSink,
+        env,
+      );
+    } catch {
+      // 拒绝通知不依赖审计输出是否可用。
+    }
+    return { state: "failed", reasonCode: "invalid_request" };
   }
 
   function quietEnd(
@@ -417,12 +441,11 @@ export function createNotificationHub(
   ): Promise<NotificationDeliveryResult> {
     return run(signal, async (signal) => {
       const parsed = requestSchema.safeParse(request);
-      if (!parsed.success)
-        return { state: "failed", reasonCode: "invalid_request" };
+      if (!parsed.success) return rejectRequest(request, "invalid_fields");
       try {
         assertSafeNotificationData(parsed.data, env);
       } catch {
-        return { state: "failed", reasonCode: "invalid_request" };
+        return rejectRequest(request, "unsafe_content");
       }
       if (signal.aborted) return { state: "cancelled", reasonCode: "aborted" };
       const record = deliveryFields(parsed.data);

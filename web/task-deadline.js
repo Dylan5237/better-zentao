@@ -15,6 +15,10 @@ const managerWarnings = {
   invalid_user: "主管的企微成员状态不可用。",
 };
 
+const terminalHttpStatuses = new Set([400, 403, 404, 409, 422]);
+const terminalWriteState = (state) =>
+  state === "failed" || state === "confirmed";
+
 function add(parent, tag, text, className) {
   const node = document.createElement(tag);
   if (text) node.textContent = text;
@@ -39,7 +43,10 @@ function newRequestId() {
 
 export function deadlineReceiptMessage(receipt) {
   if (receipt.writeState === "unknown" || receipt.writeState === "pending")
-    return "禅道结果待核对。请保留本次提交编号并核对结果，避免重复改期。";
+    return (
+      "禅道结果待核对。请保留本次提交编号并核对结果，避免重复改期。" +
+      (receipt.requestId ? " 提交编号 " + receipt.requestId : "")
+    );
   if (receipt.writeState === "failed") return "禅道拒绝了本次修改。";
   const notification =
     {
@@ -73,9 +80,75 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
     status.hidden = !message;
   }
 
+  async function showReceipt(receipt, requestId) {
+    const message = deadlineReceiptMessage({
+      ...receipt,
+      requestId: receipt.requestId ?? requestId,
+    });
+    if (!terminalWriteState(receipt.writeState)) {
+      announce(message, "warning");
+      return;
+    }
+    if (submitted?.requestId === requestId) submitted = undefined;
+    await load().catch(() => {});
+    if (scope.current())
+      announce(
+        message,
+        receipt.writeState === "confirmed" ? "success" : "danger",
+      );
+  }
+
+  function showSubmitError(error, requestId) {
+    const terminal = terminalHttpStatuses.has(error.status);
+    if (terminal && submitted?.requestId === requestId) submitted = undefined;
+    const message =
+      error.code === "PLAN_STALE"
+        ? "任务已变化，请刷新后重新提交。"
+        : error.status
+          ? error.message
+          : "本次请求结果待核对，请使用同一次提交重试核对。";
+    announce(message + (terminal ? "" : " 提交编号 " + requestId), "danger");
+  }
+
+  function addStatusCheck(line, row) {
+    const check = add(line, "button", "核对状态", "btn-secondary");
+    check.type = "button";
+    check.addEventListener("click", () => {
+      if (check.disabled || !scope.current()) return;
+      check.disabled = true;
+      announce("正在反查禅道… 提交编号 " + row.requestId);
+      void scope
+        .submit({
+          requestId: row.requestId,
+          taskId: row.taskId,
+          expectedOldDeadline: row.oldDeadline || null,
+          newDeadline: row.newDeadline,
+          reason: row.reason,
+        })
+        .then((receipt) => {
+          if (scope.current()) return showReceipt(receipt, row.requestId);
+        })
+        .catch((error) => {
+          if (scope.current()) showSubmitError(error, row.requestId);
+        })
+        .finally(() => {
+          if (scope.current()) check.disabled = false;
+        });
+    });
+  }
+
   async function load() {
     const data = await scope.candidates();
     if (!scope.current()) return;
+    if (
+      submitted &&
+      data.recent.some(
+        (row) =>
+          row.requestId === submitted.requestId &&
+          terminalWriteState(row.writeState),
+      )
+    )
+      submitted = undefined;
     content.replaceChildren();
     announce(
       data.completeness === "partial"
@@ -105,6 +178,8 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
         );
         add(line, "div", deadlineReceiptMessage(row), "task-deadline-muted");
         add(line, "div", row.reason, "task-deadline-muted");
+        if (row.writeState === "unknown" && row.requestId)
+          addStatusCheck(line, row);
       }
     }
   }
@@ -127,8 +202,7 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
     date.required = true;
     const reason = add(add(form, "label", "调整原因"), "textarea");
     reason.rows = 3;
-    reason.minLength = 2;
-    reason.maxLength = 500;
+    reason.maxLength = 1000;
     reason.required = true;
     const actions = add(form, "div", undefined, "task-deadline-actions");
     const submit = add(actions, "button", "提交调整", "btn-primary");
@@ -163,6 +237,7 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
                 ? "将通知主管 " + task.managerAccount
                 : "";
       date.value = task.deadline ?? "";
+      date.min = task.estStarted || "";
       submit.disabled = Boolean(
         task.blockedReason || task.managerReasonCode || !data.writeAvailable,
       );
@@ -187,8 +262,10 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
         newDeadline: date.value,
         reason: reason.value.trim(),
       };
+      const reasonLength = [...fields.reason].length;
       if (
         fields.reason.length < 2 ||
+        reasonLength > 500 ||
         /[\p{Cc}\p{Cf}]/u.test(fields.reason) ||
         fields.newDeadline === fields.expectedOldDeadline
       ) {
@@ -198,6 +275,7 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
       const fingerprint = JSON.stringify(fields);
       if (submitted?.fingerprint !== fingerprint)
         submitted = { fingerprint, requestId: newRequestId() };
+      const { requestId } = submitted;
       submit.disabled = true;
       picker.disabled = true;
       date.disabled = true;
@@ -205,36 +283,19 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
       refresh.disabled = true;
       announce("正在提交并回读禅道…");
       void scope
-        .submit({ ...fields, requestId: submitted.requestId })
+        .submit({ ...fields, requestId })
         .then(async (receipt) => {
           if (!scope.current()) return;
-          const message = deadlineReceiptMessage(receipt);
-          if (
-            receipt.writeState === "confirmed" ||
-            receipt.writeState === "failed"
-          ) {
-            await load().catch(() => {});
-            if (scope.current())
-              announce(
-                message,
-                receipt.writeState === "confirmed" ? "success" : "danger",
-              );
-          } else {
-            announce(message, "warning");
+          await showReceipt(receipt, requestId);
+          if (scope.current() && !terminalWriteState(receipt.writeState))
             submit.textContent = "核对本次提交";
-          }
         })
         .catch((error) => {
           if (!scope.current()) return;
-          announce(
-            error.code === "PLAN_STALE"
-              ? "任务已变化，请刷新后重新提交。"
-              : error.status
-                ? error.message
-                : "本次请求结果待核对，请使用同一次提交重试核对。",
-            "danger",
-          );
-          if (!error.status) submit.textContent = "核对本次提交";
+          showSubmitError(error, requestId);
+          submit.textContent = terminalHttpStatuses.has(error.status)
+            ? "提交调整"
+            : "核对本次提交";
         })
         .finally(() => {
           if (!scope.current()) return;

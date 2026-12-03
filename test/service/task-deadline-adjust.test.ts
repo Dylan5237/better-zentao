@@ -175,3 +175,25 @@ it("拒绝将患者资料落入改期账本", async () => {
     fx.hub.findDeadlineChangeByRequestId(changeRequest.requestId),
   ).toBeUndefined();
 });
+
+it("保留 500 个 emoji 原因，通知按 UTF-8 截断并正常投递", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31);
+  if (task) task.name = "🐱".repeat(120);
+  const reason = "😀".repeat(500);
+  expect(
+    await fx.service.change(fx.scope, { ...changeRequest, reason }),
+  ).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "accepted",
+    reason,
+  });
+  const message = fx.send.mock.calls[0]?.[1];
+  expect(message?.type).toBe("text");
+  if (message?.type !== "text") throw new Error("缺少测试消息");
+  expect(Buffer.byteLength(message.content)).toBeLessThanOrEqual(2048);
+  expect(message.content).toContain("😀");
+  expect(message.content).toContain("变更时间");
+  expect(message.content).not.toContain("\uFFFD");
+  expect(Buffer.from(message.content).toString()).toBe(message.content);
+});

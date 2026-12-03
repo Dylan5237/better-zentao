@@ -30,6 +30,43 @@ export const notificationTimeSchema = z
   .string()
   .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 
+export const taskRiskGapSchema = z.object({
+  source: z.string().regex(/^(?:执行|轮次|(?:执行|任务) #[1-9]\d{0,15})$/u),
+  reasonCode: z.enum([
+    "execution_list_truncated",
+    "task_list_truncated",
+    "acl_denied",
+    "schema_mismatch",
+    "read_unavailable",
+    "ambiguous_scope",
+    "round_ended",
+    "pre_delivery_acl_denied",
+  ]),
+});
+export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;
+
+export const notificationByteLimits = {
+  text: 2048,
+  cardTitle: 128,
+  cardDescription: 512,
+} as const;
+
+/** 按完整 Unicode 码点计算字节，保留代理对。 */
+export function truncateNotificationText(
+  value: string,
+  maxBytes: number,
+): string {
+  if (Buffer.byteLength(value) <= maxBytes) return value;
+  let bytes = 0;
+  let end = 0;
+  for (const point of value) {
+    bytes += Buffer.byteLength(point);
+    if (bytes > maxBytes) break;
+    end += point.length;
+  }
+  return value.slice(0, end);
+}
+
 const messageText = (maxBytes: number) =>
   z
     .string()
@@ -42,12 +79,18 @@ const messageText = (maxBytes: number) =>
     );
 
 export const notificationMessageSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("text"), content: messageText(2048) }),
-  z.strictObject({ type: z.literal("markdown"), content: messageText(2048) }),
+  z.strictObject({
+    type: z.literal("text"),
+    content: messageText(notificationByteLimits.text),
+  }),
+  z.strictObject({
+    type: z.literal("markdown"),
+    content: messageText(notificationByteLimits.text),
+  }),
   z.strictObject({
     type: z.literal("textcard"),
-    title: messageText(128),
-    description: messageText(512),
+    title: messageText(notificationByteLimits.cardTitle),
+    description: messageText(notificationByteLimits.cardDescription),
     url: z.string().max(2048),
     btntxt: messageText(16).optional(),
   }),

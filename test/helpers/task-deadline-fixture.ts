@@ -65,6 +65,7 @@ export function fakeDeadlineApi() {
   const paths: string[] = [];
   let putStatus = 200;
   let applyPut = true;
+  let afterPutReadFailure: number | undefined;
   const handler = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     paths.push(url.pathname);
@@ -113,6 +114,7 @@ export function fakeDeadlineApi() {
       )
         return new Response(null, { status: 400 });
       if (applyPut) task.deadline = body.deadline;
+      if (afterPutReadFailure) fall.set(url.pathname, afterPutReadFailure);
       return Response.json({ id: task.id }, { status: putStatus });
     }
     return Response.json(task);
@@ -131,6 +133,9 @@ export function fakeDeadlineApi() {
     setPut: (status: number, apply: boolean) => {
       putStatus = status;
       applyPut = apply;
+    },
+    failReadback: (status: number) => {
+      afterPutReadFailure = status;
     },
     client: (account = "alice") =>
       createZentaoReadClient({

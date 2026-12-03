@@ -455,7 +455,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       timezone: config.notify.timezone,
       settings: taskRiskSettings,
       env: baseEnv,
-      invalidate: () => session.userContext.snapshots.invalidate(),
+      riskControl: notification?.control,
+      invalidate: () => {
+        notification?.control.invalidateRiskBaseline(
+          session.instanceId,
+          session.account,
+        );
+        session.userContext.snapshots.invalidate();
+      },
     };
   }
 
@@ -517,6 +524,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           config.notify.wecomApp?.verifiedWorkbenchUrl,
         );
         if (result.completeness === "partial") blocked.add(scopeKey);
+        if (result.gaps.length > 0)
+          emitServerEvent({
+            event: "notification_scan",
+            scenario: "task_deadline",
+            instanceId: scope.instanceId,
+            completeness: result.completeness,
+            gaps: result.gaps.map(({ source, reasonCode }) => ({
+              source,
+              reasonCode,
+            })),
+          });
       } catch {
         blocked.add(scopeKey);
       }

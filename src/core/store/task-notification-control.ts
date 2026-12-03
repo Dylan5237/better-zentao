@@ -1,14 +1,119 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import {
+  taskRiskGapSchema,
+  type TaskRiskGap,
+} from "../notification-contract.ts";
 
 const riskScenarios = "('task_due_soon','task_due_today','task_overdue')";
+const initialCooldown = 15 * 60 * 1000;
+const maximumCooldown = 60 * 60 * 1000;
+const gapsSchema = z.array(taskRiskGapSchema);
+const roundRow = z.object({
+  revision: z.int().nonnegative(),
+  nextRetryAfterMs: z.int().nullable(),
+  gapsJson: z.string(),
+});
+
+export function taskRiskBaselineKey(
+  instanceId: string,
+  account: string,
+  mode: "dry-run" | "send",
+): string {
+  return ["cr015a", instanceId, account, mode].join(":");
+}
 
 /** 与通知账本共用数据库，启动恢复仍只由 NotificationHub 所有者执行。 */
 export function taskNotificationControl(dataDir: string, clock: () => number) {
   const db = new DatabaseSync(join(dataDir, "notifications.db"), {
     timeout: 5000,
   });
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS task_risk_rounds (
+      scope_key TEXT PRIMARY KEY,
+      work_day TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL DEFAULT 0,
+      partial_count INTEGER NOT NULL DEFAULT 0,
+      next_retry_after_ms INTEGER,
+      gaps_json TEXT NOT NULL DEFAULT '[]'
+    ) STRICT`);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return {
+    getRiskRound(key: string, day: string) {
+      db.prepare(
+        `INSERT INTO task_risk_rounds(scope_key, work_day) VALUES (?, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET work_day = excluded.work_day, partial_count = 0,
+          next_retry_after_ms = NULL, gaps_json = '[]'
+        WHERE task_risk_rounds.work_day <> excluded.work_day`,
+      ).run(key, day);
+      const row = roundRow.parse(
+        db
+          .prepare(
+            `SELECT revision, next_retry_after_ms AS nextRetryAfterMs,
+        gaps_json AS gapsJson FROM task_risk_rounds WHERE scope_key = ?`,
+          )
+          .get(key),
+      );
+      return {
+        revision: row.revision,
+        nextRetryAfterMs: row.nextRetryAfterMs,
+        gaps: gapsSchema.parse(JSON.parse(row.gapsJson)),
+      };
+    },
+    recordPartialRiskRound(
+      key: string,
+      day: string,
+      revision: number,
+      gaps: readonly TaskRiskGap[],
+    ) {
+      db.prepare(
+        `UPDATE task_risk_rounds SET partial_count = min(partial_count + 1, 3),
+        next_retry_after_ms = ? + min(?, ? * (1 << partial_count)), gaps_json = ?
+        WHERE scope_key = ? AND work_day = ? AND revision = ?`,
+      ).run(
+        clock(),
+        maximumCooldown,
+        initialCooldown,
+        JSON.stringify(gapsSchema.parse(gaps)),
+        key,
+        day,
+        revision,
+      );
+    },
+    completeRiskRound(key: string, day: string, revision: number): boolean {
+      return (
+        db
+          .prepare(
+            `UPDATE task_risk_rounds SET partial_count = 0,
+        next_retry_after_ms = NULL, gaps_json = '[]'
+        WHERE scope_key = ? AND work_day = ? AND revision = ?`,
+          )
+          .run(key, day, revision).changes !== 0
+      );
+    },
+    invalidateRiskBaseline(instanceId: string, account: string) {
+      const dryRun = taskRiskBaselineKey(instanceId, account, "dry-run");
+      const send = taskRiskBaselineKey(instanceId, account, "send");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        // 递增版本后，旧扫描不能补写已经失效的当日基线或退避。
+        db.prepare(
+          `UPDATE task_risk_rounds SET revision = revision + 1, partial_count = 0,
+          next_retry_after_ms = NULL, gaps_json = '[]' WHERE scope_key IN (?, ?)`,
+        ).run(dryRun, send);
+        db.prepare(
+          "DELETE FROM notification_baselines WHERE scope_key IN (?, ?)",
+        ).run(dryRun, send);
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     cancelObsolete(instanceId: string, taskId: number, oldDeadline: string) {
       db.prepare(
         "UPDATE notification_outbox SET state = 'cancelled', reason_code = 'task_deadline_changed', updated_at = ? " +
@@ -35,3 +140,8 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
     close: () => db.close(),
   };
 }
+
+export type TaskRiskControl = Pick<
+  ReturnType<typeof taskNotificationControl>,
+  "getRiskRound" | "recordPartialRiskRound" | "completeRiskRound"
+>;

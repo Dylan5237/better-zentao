@@ -12,6 +12,7 @@ import {
   notificationReasonCodeSchema,
   notificationScenarioSchema,
   notificationStateSchema,
+  taskRiskGapSchema,
 } from "./notification-contract.ts";
 
 const routeSegment = /^(?:[A-Za-z][A-Za-z0-9_-]*|\{[A-Za-z][A-Za-z0-9_]*\})$/u;
@@ -154,6 +155,20 @@ const serverEventSchema = z.discriminatedUnion("event", [
     state: notificationStateSchema,
     reasonCode: notificationReasonCodeSchema.optional(),
   }),
+  z.object({
+    event: z.literal("notification_scan"),
+    scenario: z.literal("task_deadline"),
+    instanceId: notificationInstanceSchema,
+    completeness: z.enum(["complete", "partial"]),
+    gaps: z.array(taskRiskGapSchema).min(1),
+  }),
+  z.object({
+    event: z.literal("notification_rejected"),
+    status: z.literal("invalid_request"),
+    reasonCode: z.enum(["invalid_fields", "unsafe_content"]),
+    scenario: notificationScenarioSchema.optional(),
+    objectId: z.int().positive().optional(),
+  }),
 ]);
 
 export type ServerEvent = z.infer<typeof serverEventSchema>;
@@ -179,6 +194,10 @@ function serverEventSeverity(event: ServerEvent): number {
       return event.state === "failed" || event.state === "unknown"
         ? logLevels.warn
         : logLevels.info;
+    case "notification_scan":
+      return logLevels.warn;
+    case "notification_rejected":
+      return logLevels.error;
   }
 }
 
@@ -191,7 +210,10 @@ export function writeServerEvent(
   if (!event.success) {
     throw new BztError("INVALID_INPUT", "日志字段不合法。");
   }
-  if (event.data.event === "notification")
+  if (
+    event.data.event === "notification" ||
+    event.data.event === "notification_scan"
+  )
     assertNoConfigCredentials(event.data, env);
   const minimum = logLevels[resolveLogLevel(env)];
   if (serverEventSeverity(event.data) >= minimum)

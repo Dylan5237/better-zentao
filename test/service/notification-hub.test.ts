@@ -43,7 +43,7 @@ afterEach(() => {
   expect(blockedFetch).not.toHaveBeenCalled();
 });
 
-function setup(quiet = false) {
+function setup(quiet = false, logLevel?: string) {
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-notify-"));
   dirs.push(dataDir);
   let now = Date.parse("2026-12-03T15:01:22Z");
@@ -79,6 +79,7 @@ function setup(quiet = false) {
       env: {
         BZT_WECOM_WEBHOOK: "https://example.invalid/?key=fixture-robot-key",
         BZT_WECOM_APP_SECRET: "fixture-app-secret",
+        BZT_LOG_LEVEL: logLevel,
       },
     });
     return hub;
@@ -99,6 +100,27 @@ function setup(quiet = false) {
 }
 
 describe("通知中台离线验收", () => {
+  it("直接传入超长或含凭据正文时，仅审计安全的拒绝信息", async () => {
+    const fx = setup(false, "error");
+    for (const content of ["😀".repeat(513), "fixture-app-secret"]) {
+      expect(
+        await fx.hub.enqueueAndDeliver({
+          ...request,
+          message: { type: "text", content },
+        }),
+      ).toMatchObject({ state: "failed", reasonCode: "invalid_request" });
+    }
+    expect(fx.audit.map((line) => JSON.parse(line))).toEqual(
+      ["invalid_fields", "unsafe_content"].map((reasonCode) => ({
+        event: "notification_rejected",
+        status: "invalid_request",
+        reasonCode,
+        scenario: "task_due_today",
+        objectId: 31,
+      })),
+    );
+    expect(fx.send).not.toHaveBeenCalled();
+  });
   it("不同收件人分别发送，重启后去重，审计仅含白名单字段", async () => {
     const fx = setup();
     await Promise.all([

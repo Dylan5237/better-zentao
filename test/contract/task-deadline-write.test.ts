@@ -78,6 +78,18 @@ it("仅发送 deadline 并立刻回读核对", async () => {
   expect(fx.fetcher.mock.calls[1]?.[1]?.body).toBe('{"deadline":"2026-12-09"}');
 });
 
+it("PUT 后回读显示任务已删除时保留未知结果", async () => {
+  const fx = client(task, 200, { deleted: true });
+  await expect(
+    updateTaskDeadline(fx.client, input, { capabilityGuard: allow }),
+  ).resolves.toEqual({ state: "unknown" });
+  expect(fx.fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
+    "GET",
+    "PUT",
+    "GET",
+  ]);
+});
+
 it.each([
   { mode: "multi" },
   { mode: "linear" },

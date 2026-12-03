@@ -8,6 +8,10 @@ import {
 import type { WecomApplicationWithVisibility } from "../api/wecom-application.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  notificationByteLimits,
+  truncateNotificationText,
+} from "../core/notification-contract.ts";
 import { assertSafeNotificationData } from "../core/notification-privacy.ts";
 import {
   taskDeadlineAdjustInput,
@@ -112,6 +116,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
   async function candidates(scope: TaskDeadlineAdjustScope) {
     const scan = await scanResponsibleTasks(scope);
     assertActive(scope);
+    await reconcileUnknown(scope, scan.tasks);
+    assertActive(scope);
     const visibility = new Map<string, ReturnType<typeof visibleManager>>();
     const visibilityDeadline = AbortSignal.timeout(15_000);
     const tasks = [];
@@ -146,6 +152,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         module: task.module ?? null,
         status: task.status,
         deadline: task.deadline,
+        estStarted: task.estStarted,
         lastEditedDate: task.lastEditedDate ?? undefined,
         managerAccount,
         managerReasonCode,
@@ -164,11 +171,41 @@ export function createTaskDeadlineAdjustService(options: Options) {
       completeness: scan.completeness,
       gaps: scan.gaps,
       writeAvailable,
-      recent: hub.listDeadlineChangesForOperator(
-        scope.instanceId,
-        scope.account,
-        20,
-      ),
+      recent: hub
+        .listDeadlineChangesForOperator(scope.instanceId, scope.account, 20)
+        .map(
+          ({
+            requestId,
+            taskId,
+            oldDeadline,
+            newDeadline,
+            reason,
+            writeState,
+            notifyState,
+            changedAt,
+          }) => {
+            let safeId: string | undefined;
+            try {
+              assertSafeNotificationData(requestId, scope.env);
+              safeId =
+                taskDeadlineAdjustInput.shape.requestId.safeParse(
+                  requestId,
+                ).data;
+            } catch {
+              // 历史记录中不符合客户端编号规则的内容不回传。
+            }
+            return {
+              requestId: safeId,
+              taskId,
+              oldDeadline,
+              newDeadline,
+              reason,
+              writeState,
+              notifyState,
+              changedAt,
+            };
+          },
+        ),
     };
   }
 
@@ -236,7 +273,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
           notifyState: "skipped",
         }) ?? confirmed
       );
-    const content = [
+    const prefix = [
       "任务截止日期已调整",
       "任务 #" + task.id + " " + safeTaskNotificationText(task.name, scope.env),
       "产品 #" +
@@ -248,19 +285,28 @@ export function createTaskDeadlineAdjustService(options: Options) {
         (receipt.oldDeadline || "未设置") +
         " → " +
         receipt.newDeadline,
-      "原因 " +
-        (safeTaskNotificationText(receipt.reason, scope.env) ===
-        "详情请在工作台查看"
-          ? "详情请在工作台查看"
-          : receipt.reason),
-      "变更时间 " +
-        new Intl.DateTimeFormat("zh-CN", {
-          timeZone: scope.timezone,
-          dateStyle: "short",
-          timeStyle: "medium",
-          hourCycle: "h23",
-        }).format(receipt.changedAt),
+      "原因 ",
     ].join("\n");
+    const suffix =
+      "\n变更时间 " +
+      new Intl.DateTimeFormat("zh-CN", {
+        timeZone: scope.timezone,
+        dateStyle: "short",
+        timeStyle: "medium",
+        hourCycle: "h23",
+      }).format(receipt.changedAt);
+    const reason =
+      safeTaskNotificationText(receipt.reason, scope.env) ===
+      "详情请在工作台查看"
+        ? "详情请在工作台查看"
+        : receipt.reason;
+    const content =
+      prefix +
+      truncateNotificationText(
+        reason,
+        notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
+      ) +
+      suffix;
     const dispatched = await hub.enqueueAndDeliver(
       {
         instanceId: scope.instanceId,
@@ -292,6 +338,76 @@ export function createTaskDeadlineAdjustService(options: Options) {
         outboxId: dispatched.outboxId,
       }) ?? confirmed
     );
+  }
+
+  async function confirmReadback(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+    {
+      signal,
+      knownTask,
+      requireAssignee = false,
+    }: {
+      signal?: AbortSignal;
+      knownTask?: TaskDetail;
+      requireAssignee?: boolean;
+    },
+  ): Promise<DeadlineChange | undefined> {
+    let task: TaskDetail;
+    try {
+      task =
+        knownTask ??
+        (await getTaskDetail(scope.client, receipt.taskId, {
+          signal,
+          isAuthorized: scope.isAuthorized,
+        }));
+    } catch {
+      // 禅道未能提供确证，留待后续对账。
+      return;
+    }
+    if (
+      signal?.aborted ||
+      !scope.isAuthorized() ||
+      task.id !== receipt.taskId ||
+      task.deleted !== false ||
+      task.deadline !== receipt.newDeadline ||
+      (requireAssignee && task.assignedTo !== scope.account)
+    )
+      return;
+    return finish(scope, receipt, task);
+  }
+
+  async function reconcileUnknown(
+    scope: TaskDeadlineAdjustScope,
+    tasks: readonly TaskDetail[],
+  ): Promise<void> {
+    const indexed = new Map(tasks.map((task) => [task.id, task]));
+    const deadline = AbortSignal.timeout(15_000);
+    const signal = scope.signal
+      ? AbortSignal.any([deadline, scope.signal])
+      : deadline;
+    for (const row of hub.listDeadlineChangesForOperator(
+      scope.instanceId,
+      scope.account,
+      1000,
+      "unknown",
+    )) {
+      if (signal.aborted || !scope.isAuthorized()) break;
+      await options.coordinator.withTargets(
+        scope.instanceHash,
+        [{ type: "task", id: row.taskId }],
+        async () => {
+          if (signal.aborted || !scope.isAuthorized()) return;
+          // 与按提交编号复查走同一把任务锁，只有第一个确认者收尾。
+          const latest = hub.findDeadlineChangeByRequestId(row.requestId);
+          if (latest?.writeState === "unknown")
+            await confirmReadback(scope, latest, {
+              signal,
+              knownTask: indexed.get(latest.taskId),
+            });
+        },
+      );
+    }
   }
 
   async function change(
@@ -329,23 +445,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
             existing.writeState === "failed"
           )
             return existing;
-          try {
-            const task = await getTaskDetail(
-              scope.client,
-              request.taskId,
-              boundary,
-            );
-            assertActive(scope);
-            if (
-              task.id === request.taskId &&
-              task.deadline === existing.newDeadline &&
-              task.deleted === false &&
-              task.assignedTo === scope.account
-            )
-              return finish(scope, existing, task);
-          } catch {
-            // 之前的请求可能已提交。只做确认回读。
-          }
+          const confirmed = await confirmReadback(scope, existing, {
+            signal: scope.signal,
+            requireAssignee: true,
+          });
+          if (confirmed) return confirmed;
+          assertActive(scope);
           return (
             hub.updateDeadlineChange(request.requestId, {
               writeState: "unknown",
