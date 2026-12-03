@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Clock } from "../../core/clock.ts";
 import { resolveZentaoTimeout } from "../../core/config.ts";
+import { untilAbort } from "../../core/abort.ts";
 import { BztError } from "../../core/errors.ts";
 import {
   readRetryDelaysMs,
@@ -175,6 +176,8 @@ export async function exchangeZentaoToken(options: {
 }
 
 export interface ReadRequest extends HttpLogIds {
+  readonly signal?: AbortSignal;
+  readonly isAuthorized?: () => boolean;
   readonly pathTemplate: string;
   readonly params?: Readonly<Record<string, number>>;
   readonly query?: Readonly<Record<string, string | number>>;
@@ -453,6 +456,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
   async function send(
     request: PreparedRequest,
     token?: string,
+    roundSignal?: AbortSignal,
   ): Promise<Attempt> {
     const { url, method, body } = request;
     const headers: Record<string, string> = {};
@@ -468,14 +472,17 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
 
     async function exchange(): Promise<Attempt> {
       try {
+        roundSignal?.throwIfAborted();
         const response = await fetcher(url, {
           method,
           headers,
           body,
           redirect: "error",
-          signal: controller.signal,
+          signal: roundSignal
+            ? AbortSignal.any([controller.signal, roundSignal])
+            : controller.signal,
         });
-        if (!response.ok || controller.signal.aborted) {
+        if (!response.ok || controller.signal.aborted || roundSignal?.aborted) {
           // 失败正文不会参与重试、错误摘要或日志。
           void response.body?.cancel().catch(() => {});
           return { kind: "http-error", status: response.status };
@@ -575,26 +582,27 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     capture?: ReadCapture,
   ): Promise<T | ReadResponse<T>> {
     const prepared = prepareRequest(baseUrl, "GET", request);
+    const { signal, isAuthorized } = request;
+    const ensureReadable = () => {
+      signal?.throwIfAborted();
+      if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
+    };
     let replayed = false;
     let retries = 0;
     for (;;) {
-      if (isRevoked?.()) throw authFailed();
-      const session = await auth.getSession();
+      ensureReadable();
+      const session = await untilAbort(auth.getSession(), signal);
       capture?.observeSession(session.token);
       const runRead = () => {
-        if (isRevoked?.()) throw authFailed();
-        return send(prepared, session.token);
+        ensureReadable();
+        return send(prepared, session.token, signal);
       };
-      const result =
+      const queued =
         readPool && instanceHash
-          ? await readPool.withReadSlot(
-              {
-                instanceHash,
-                account,
-              },
-              runRead,
-            )
-          : await withReadSlot(runRead);
+          ? readPool.withReadSlot({ instanceHash, account, signal }, runRead)
+          : withReadSlot(runRead);
+      const result = await untilAbort(queued, signal);
+      signal?.throwIfAborted();
       if (result.kind === "success") {
         const body = decodeJson(
           result.text,
@@ -616,7 +624,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       if (!isTransient(result) || delay === undefined)
         throw requestError(result);
       retries++;
-      await sleep(delay);
+      await untilAbort(sleep(delay), signal);
     }
   }
 

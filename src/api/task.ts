@@ -21,10 +21,16 @@ const executionTaskFilter = z.enum([
 
 export type ExecutionTaskFilter = z.infer<typeof executionTaskFilter>;
 
+interface TaskReadBoundary {
+  readonly signal: AbortSignal;
+  readonly isAuthorized: () => boolean;
+}
+
 export async function listExecutionTasks(
   client: ZentaoReadClient,
   executionId: number,
   status: ExecutionTaskFilter = "all",
+  scope?: TaskReadBoundary & { readonly maxPages: number },
 ): Promise<{ items: Task[]; truncated: boolean }> {
   if (!executionTaskFilter.safeParse(status).success) {
     throw new BztError("INVALID_INPUT", "执行任务查询状态不合法。");
@@ -37,12 +43,24 @@ export async function listExecutionTasks(
       params: { id: executionId },
       objectId: executionId,
       query: { status },
-      schemaFields: ["tasks", "total", "pager"],
+      signal: scope?.signal,
+      isAuthorized: scope?.isAuthorized,
+      schemaFields: scope
+        ? ["tasks", "total", "pager", "page", "limit"]
+        : ["tasks", "total", "pager"],
     },
     {
       mode: "v1",
       pageSize: 100,
-      schema: pageSchema("tasks", taskDtoFor(timezone)),
+      schema: pageSchema("tasks", taskDtoFor(timezone), false, Boolean(scope)),
+      ...(scope
+        ? {
+            stableScope: {
+              maxPages: scope.maxPages,
+              identity: (task: Task) => task.id,
+            },
+          }
+        : {}),
     },
   );
 }
@@ -50,6 +68,7 @@ export async function listExecutionTasks(
 export async function getTaskDetail(
   client: ZentaoReadClient,
   taskId: number,
+  boundary?: TaskReadBoundary,
 ): Promise<TaskDetail> {
   const { http, timezone } = getReadClient(client);
   const schema = taskDetailDtoFor(timezone);
@@ -58,6 +77,7 @@ export async function getTaskDetail(
       pathTemplate: "/api.php/v1/tasks/{id}",
       params: { id: taskId },
       objectId: taskId,
+      ...boundary,
       schemaFields: Object.keys(schema.in.shape),
     },
     schema,

@@ -10,10 +10,12 @@ import {
   type ZentaoReadClient,
 } from "../api/client.ts";
 import { sampleMyActivity } from "../api/my.ts";
+import { createWecomApplicationSender } from "../api/wecom-application.ts";
 import { getCurrentUser, getInstanceWebRoute } from "../api/org.ts";
 import { allTools } from "../contracts/tools/index.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
+import { writeHttpLog } from "../core/logger.ts";
 import {
   loadFileConfig,
   type ConfigEnv,
@@ -51,6 +53,10 @@ import {
 } from "./portal.ts";
 import { createServerWorkbench, projectToolError } from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
+import {
+  createTaskAssignmentPilot,
+  taskPilotResult,
+} from "./task-assignment-pilot.ts";
 
 /** CR-008 §4.1：面向 Web 与未来内置 AI 助手复用的不可伪造主体边界。 */
 export interface Principal {
@@ -163,8 +169,55 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     // ADR-23 / S-D05：Server 1.0 默认关闭企微群推。
     ...(config.notify.enabled ? {} : { BZT_WECOM_WEBHOOK: undefined }),
     ZENTAO_PASSWORD: undefined,
+    BZT_WECOM_APP_SECRET: undefined,
   };
   const lockDb = acquireDataDirLock(config.dataDir);
+  const pilotConfig =
+    config.notify.taskAssignmentPilot?.mode === "off"
+      ? undefined
+      : config.notify.taskAssignmentPilot;
+  const pilotInstance = pilotConfig
+    ? config.instances[pilotConfig.instanceId]
+    : undefined;
+  const taskPilot =
+    pilotConfig &&
+    pilotInstance &&
+    pilotInstance.enabled !== false &&
+    config.readOnly
+      ? createTaskAssignmentPilot({
+          mode: pilotConfig.mode,
+          dbPath: join(config.dataDir, "task-notification-pilot.db"),
+          scope: hashText(
+            JSON.stringify([
+              pilotConfig.mode,
+              instanceHashOf(pilotInstance.baseUrl),
+              pilotConfig.executionId,
+              pilotConfig.account,
+              pilotConfig.corpId,
+              pilotConfig.agentId,
+              pilotConfig.wecomUserId,
+            ]),
+          ),
+          account: pilotConfig.account,
+          executionId: pilotConfig.executionId,
+          clock,
+          ...(pilotConfig.mode === "send"
+            ? {
+                prepare: createWecomApplicationSender(
+                  {
+                    corpId: pilotConfig.corpId,
+                    agentId: pilotConfig.agentId,
+                    recipient: pilotConfig.wecomUserId,
+                    secret: options.env?.BZT_WECOM_APP_SECRET ?? "",
+                  },
+                  new URL("/", config.externalOrigin).href,
+                  clock,
+                ),
+              }
+            : {}),
+        })
+      : undefined;
+  let activePilot: { sessionId: string; cancel: AbortController } | undefined;
   const readPool = createPartitionedReadPool({
     perInstanceLimit: config.http.perInstanceConcurrency,
     perUserLimit: config.http.perUserConcurrency,
@@ -235,6 +288,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   function revokeSession(session: ServerSession): void {
     if (session.revoked) return;
     session.revoked = true;
+    if (activePilot?.sessionId === session.sessionId)
+      activePilot.cancel.abort();
     revokeZentaoReadClient(session.client);
     session.previews.clear();
     if (sessions.get(session.sessionId) === session) {
@@ -375,6 +430,67 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     })();
     return (await session.linkProjector)(value);
+  }
+
+  async function pollTaskAssignmentPilot() {
+    if (!taskPilot || !pilotConfig) return taskPilotResult("disabled");
+    if (closed) return taskPilotResult("paused", "session");
+    if (activePilot) return taskPilotResult("busy");
+    pruneExpiredSessions();
+    const session = [...sessions.values()]
+      .reverse()
+      .find(
+        (entry) =>
+          entry.instanceId === pilotConfig.instanceId &&
+          entry.account === pilotConfig.account,
+      );
+    if (!session) return taskPilotResult("paused", "session");
+
+    const cancel = new AbortController();
+    const expiresAt = Math.min(
+      session.createdAt + absoluteTimeoutMs,
+      session.lastUsedAt + idleTimeoutMs,
+    );
+    const remainingMs = Math.max(0, Math.ceil(expiresAt - clock()));
+    const signal = AbortSignal.any([
+      cancel.signal,
+      AbortSignal.timeout(Math.min(remainingMs, 2_147_483_647)),
+    ]);
+    activePilot = { sessionId: session.sessionId, cancel };
+    const valid = () => {
+      if (closed || session.revoked) return false;
+      const now = clock();
+      if (
+        now - session.createdAt >= absoluteTimeoutMs ||
+        now - session.lastUsedAt >= idleTimeoutMs
+      ) {
+        revokeSession(session);
+        return false;
+      }
+      return true;
+    };
+    try {
+      return await taskPilot.poll({
+        client: session.client,
+        valid,
+        signal,
+        async schedule() {
+          const { config: team } = await loadInstanceTeamConfig(
+            session.instanceId,
+          );
+          return {
+            timezone: team.timezone,
+            quietHours: team.notify.quietHours,
+          };
+        },
+      });
+    } catch {
+      return valid()
+        ? taskPilotResult("partial", "scope")
+        : taskPilotResult("paused", "session");
+    } finally {
+      activePilot = undefined;
+    }
   }
 
   return {
@@ -774,9 +890,52 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
     pruneExpiredSessions,
 
+    pollTaskAssignmentPilot,
+
+    tickTaskAssignmentPilot() {
+      pruneExpiredSessions();
+      const started = clock();
+      const record = (state: string, status: number) => {
+        if (!logSink) return;
+        try {
+          writeHttpLog(
+            {
+              method: "POST",
+              pathTemplate: "/internal/task-notification-pilot/" + state,
+              status,
+              durationMs: Math.max(0, clock() - started),
+            },
+            logSink,
+            options.env,
+          );
+        } catch {
+          // 日志输出故障不影响轮询或服务可用性。
+        }
+      };
+      void pollTaskAssignmentPilot().then(
+        (result) => {
+          if (
+            result.state === "disabled" ||
+            result.state === "busy" ||
+            result.state === "paused"
+          )
+            return;
+          const status =
+            result.completeness === "partial"
+              ? 206
+              : result.failed || result.unknown
+                ? 502
+                : 200;
+          record(result.state, status);
+        },
+        () => record("error", 503),
+      );
+    },
+
     close(): void {
       if (closed) return;
       closed = true;
+      taskPilot?.close();
       for (const session of [...sessions.values()]) {
         revokeSession(session);
       }

@@ -14,6 +14,7 @@ import {
   createWorkCalendar,
   formatLocalDate,
   isWorkday,
+  isInQuietHours,
 } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import {
@@ -147,19 +148,6 @@ function targetsFor(item: Item): (Target | null)[] {
     : [null];
 }
 
-function isQuiet(clockTime: number, config: NotifyOptions["config"]): boolean {
-  const [start, end] = config.notify.quietHours;
-  const current = new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.timezone,
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(clockTime);
-  return start <= end
-    ? current >= start && current < end
-    : current >= start || current < end;
-}
-
 interface Delivery {
   readonly item: Item;
   readonly label: string;
@@ -179,7 +167,7 @@ export class NotifyService {
     if (!parsed.success)
       throw new BztError("INVALID_INPUT", "事件通知字段不合法。");
     const now = clock();
-    if (isQuiet(now, config))
+    if (isInQuietHours(now, config.timezone, config.notify.quietHours))
       return report(
         targetsFor(parsed.data).map((target) => notice(target, "queued")),
       );
@@ -206,7 +194,10 @@ export class NotifyService {
         !isWorkday(day, createWorkCalendar(config.calendar)))
     )
       return digestReport(report());
-    if (!dryRun && isQuiet(now, config))
+    if (
+      !dryRun &&
+      isInQuietHours(now, config.timezone, config.notify.quietHours)
+    )
       return digestReport(report([notice(null, "queued")]));
     if (!loadDigest)
       throw new BztError("CONFIG_MISSING", "缺少摘要数据读取服务。");

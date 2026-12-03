@@ -345,3 +345,20 @@ export function deadlineEndOfDayMs(
   // docs/04 §4.1 日期型截止日为业务时区 23:59:59。
   return interpretLocalTime(requireDay(date), 86_399, timezone, "later");
 }
+
+export function isInQuietHours(
+  clockTime: number,
+  timezone: string,
+  quietHours: readonly [string, string],
+): boolean {
+  const [start, end] = quietHours;
+  const current = new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(clockTime);
+  return start <= end
+    ? current >= start && current < end
+    : current >= start || current < end;
+}

@@ -35,9 +35,17 @@ export const httpLogIds = z.object({
 });
 export type HttpLogIds = Readonly<z.infer<typeof httpLogIds>>;
 
+const taskPilotLogPath = z.enum([
+  "/internal/task-notification-pilot/baseline",
+  "/internal/task-notification-pilot/quiet",
+  "/internal/task-notification-pilot/complete",
+  "/internal/task-notification-pilot/partial",
+  "/internal/task-notification-pilot/channel_unavailable",
+  "/internal/task-notification-pilot/error",
+]);
 const httpLogFields = z.object({
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
-  pathTemplate: httpPathTemplate,
+  pathTemplate: z.union([httpPathTemplate, taskPilotLogPath]),
   status: z.union([z.literal(0), z.int().min(100).max(599)]),
   durationMs: z.number().min(0),
   ...httpLogIds.shape,
