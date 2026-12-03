@@ -13,7 +13,7 @@
 - **默认只读与最小权限**：
   - 模板配置默认 `readOnly: true`、`notify.enabled: false`。建议先以只读模式完成多用户登录、角色视图与数据隔离验收，再由管理员显式改为 `readOnly: false` 开启两段式受控写入。
   - 集中端永久禁用 `/api/roles` 自助改表、W3 破坏性操作与 `#29` 写能力探查。
-  - **授权优先于缓存**：集中端默认禁用未经上游鉴权的历史聚合报表快照复用（`default`/`sync` 实时向上游校验，`cached` 不返回未校验旧业务报表）；一旦上游撤销 Token（401）或产品/需求 ACL（403），即刻阻断并返回拒绝结果。
+  - **授权优先于缓存**：集中端默认禁用未经上游鉴权的历史聚合报表快照复用（`default`/`sync` 实时向上游校验，`cached` 不返回未校验旧业务报表）；产品或需求访问被拒绝时阻断当前读取。读取 401 先复核身份。复核暂不可用时返回可重试的 503，浏览器会话保留。
   - 进程级 `TargetWriteCoordinator` 仅约束经由该 Server 的并发写入，**不是禅道全局锁**；原生禅道或并行 CLI/MCP 的外部修改仍由目标指纹校验（`PLAN_STALE`）、写后回读与 `unknown` 语义兜底。
 
 ## 2. 准备配置
@@ -56,18 +56,18 @@ docker compose -f docker/compose.example.yml up -d --build
 
 ### 3.4 审计事件（journald）
 
-服务端在 stderr/journald 输出两类 JSON 行：上游请求日志（`method` / `pathTemplate` / `status` / `durationMs` / `objectId`）与 ADR-24 审计事件（`event`）。审计事件包括：
+服务端在 stderr/journald 输出两类 JSON 行：上游请求日志（`method` / `pathTemplate` / `status` / `durationMs` / `objectId`）与 ADR-24 审计事件（`event`）。每次进入登录处理生成独立的随机 `sessionTraceId`，四类事件借此关联同一次登录和后续会话。
 
-- `login`：实例键、账号、结果、错误码、耗时；
-- `session_end`：实例键、账号、结束原因（`logout` / `relogin` / `idle_timeout` / `absolute_timeout` / `auth_rejected` / `session_limit` / `shutdown`）；
-- `tool_call`：实例键、账号、职责、工具、结果、错误码、耗时；
-- `auth_recheck`：401 后复核 `/user` 的账号、失败路径模板、对象 ID、是否实际派发（`probeDispatched`）、复核状态与 Token 是否仍有效。
+- `login` 记录实例键、账号、结果、门户 HTTP `statusCode`、错误码和耗时。
+- `session_end` 记录实例键、账号和结束原因。主动登出记录 `statusCode: 200`，其余原因省略此字段。
+- `tool_call` 记录实例键、账号、职责、工具、结果、门户 HTTP `statusCode`、错误码和耗时。业务失败回执可记为 `failed` 并随 HTTP 200 返回。
+- `auth_recheck` 记录实例哈希、账号、失败路径模板、对象 ID、是否派发（`probeDispatched`）、复核结论和耗时。`probeStatus` 指禅道 `/user` 的 HTTP 状态码，无状态码时为 `0`。`tokenUsable` 为真表示复核确认本人身份，未确认时由 `outcome` 区分失效、不可用或未派发。
 
 ```sh
 journalctl -u better-zentao.service --since today | grep '"event"'
 ```
 
-事件只记录上述白名单字段，不记录密码、Token、Cookie、CSRF 令牌、请求或响应正文。`BZT_LOG_LEVEL` 控制输出级别：失败类事件为 `warn`，正常事件为 `info`。
+事件只记录上述白名单字段，不记录密码、Token、Cookie、CSRF 令牌、原始 Session ID、请求或响应正文。`BZT_LOG_LEVEL` 控制输出级别：失败类事件为 `warn`，正常事件为 `info`。
 
 ## 4. 备份、升级与回滚
 

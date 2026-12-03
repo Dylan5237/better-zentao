@@ -197,32 +197,14 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(String(send.mock.calls[1]?.[0])).toBe(`${baseUrl}/api.php/v1/user`);
   });
 
-  it.each([
-    ["网络异常", () => Promise.reject(new TypeError("offline"))],
-    ["复核 5xx", () => Promise.resolve(new Response(null, { status: 500 }))],
-    ["复核空正文", () => Promise.resolve(new Response(null, { status: 204 }))],
-    [
-      "复核他人身份",
-      () =>
-        Promise.resolve(
-          Response.json({
-            profile: { ...profile, account: "acct_other" },
-          }),
-        ),
-    ],
-    [
-      "复核业务失败",
-      () =>
-        Promise.resolve(
-          Response.json({ result: "fail", message: "denied", profile }),
-        ),
-    ],
-  ])("读取 401 后复核%s按 Token 失效处理", async (_name, probe) => {
+  it("读取 401 后复核得到他人身份时撤销 Token", async () => {
     const onAuthFailed = vi.fn();
     const send = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(unauthorized())
-      .mockImplementationOnce(probe);
+      .mockResolvedValueOnce(
+        Response.json({ profile: { ...profile, account: "acct_other" } }),
+      );
     const http = createZentaoHttp({
       baseUrl,
       account,
@@ -238,6 +220,47 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(onAuthFailed).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    ["空正文", () => new Response(null, { status: 204 }), "ZENTAO_UNAVAILABLE"],
+    [
+      "业务失败",
+      () => Response.json({ result: "fail", message: "denied", profile }),
+      "ZENTAO_UNAVAILABLE",
+    ],
+    [
+      "端点拒绝访问",
+      () => new Response(null, { status: 403 }),
+      "ZENTAO_UNAVAILABLE",
+    ],
+    ["HTTP 超时", () => new Response(null, { status: 408 }), "ZENTAO_TIMEOUT"],
+  ] as const)(
+    "读取 401 后复核遇到%s时拒绝读取并保留 Token",
+    async (_name, response, code) => {
+      const onAuthFailed = vi.fn();
+      const send = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(unauthorized())
+        .mockResolvedValueOnce(response())
+        .mockResolvedValueOnce(Response.json({ id: 101 }));
+      const http = createZentaoHttp({
+        baseUrl,
+        account,
+        token,
+        clock,
+        fetch: send,
+        onAuthFailed,
+      });
+
+      await expect(http.read(story, storyDto)).rejects.toMatchObject({
+        code,
+        retryable: true,
+      });
+      expect(onAuthFailed).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(2);
+      await expect(http.read(story, storyDto)).resolves.toEqual({ id: 101 });
+    },
+  );
 
   it("复核因认证队列满未派发时拒绝读取但保留会话", async () => {
     const onAuthFailed = vi.fn();
@@ -274,7 +297,7 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(onAuthFailed).not.toHaveBeenCalled();
   });
 
-  it("复核超时按 Token 失效处理", async () => {
+  it("复核超时保留 Token", async () => {
     const onAuthFailed = vi.fn();
     const pending = Promise.withResolvers<Response>();
     const send = vi.fn<typeof fetch>(async (input) => {
@@ -292,9 +315,10 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     });
 
     await expect(http.read(story, storyDto)).rejects.toMatchObject({
-      code: "AUTH_FAILED",
+      code: "ZENTAO_TIMEOUT",
+      retryable: true,
     });
-    expect(onAuthFailed).toHaveBeenCalledTimes(1);
+    expect(onAuthFailed).not.toHaveBeenCalled();
   });
 
   it("并发 401 共用一次 /user 复核并走认证保留通道", async () => {

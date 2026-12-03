@@ -103,7 +103,7 @@ flowchart TD
    - 输入严格校验 `{ instanceId, account, password }`（禁止 `baseUrl`、`launch`、`saved`）。
    - 核对 `instanceId` 存在于管理员登记的 `instances` 白名单中（否则直接 `400/403`，零出站请求）。
    - 使用一次性凭据调用禅道 `POST /api.php/v1/tokens` 换取 `token`，立即调用 `getCurrentUser` 核对 `viewer.account === account.trim()`（不匹配则拒绝，不建会话、不开库）。
-   - **零密码留存（提议 ADR-22）**：登录验证通过后，**立即丢弃明文密码**，不写入闭包、不写入内存会话对象、不写入磁盘或日志。`createZentaoHttp` 新增 `token` 静态凭据模式（不自动重登）。读取遇 401 时先以同一 Token 复核 `GET /api.php/v1/user`（ADR-24）：复核成功解码出本人身份（`profile.account` 与登录账号一致）时仅拒绝该次读取并按 fail-closed 不返回旧报表快照，不撤销会话；复核未取得 2xx、空正文/业务失败体、身份不一致或超时/网络异常时才清 Token、撤销会话并上抛 `AUTH_FAILED`；复核因认证队列满未能派发时返回 `ZENTAO_UNAVAILABLE` 并保留会话，审计记录 `probeDispatched:false`。写入的派发后 401 仍按 §4.4 保留 `unknown`。
+   - **零密码留存（提议 ADR-22）**：登录验证通过后，**立即丢弃明文密码**，不写入闭包、不写入内存会话对象、不写入磁盘或日志。`createZentaoHttp` 新增 `token` 静态凭据模式（不自动重登）。读取遇 401 时先以同一 Token 复核 `GET /api.php/v1/user`（ADR-24）：复核成功解码出本人身份（`profile.account` 与登录账号一致）时仅拒绝该次读取并按 fail-closed 不返回旧报表快照，不撤销会话；复核返回 401 或解码出其他账号时清 Token、撤销会话并返回 `AUTH_FAILED`。复核暂不可用时，保留会话、返回可重试错误并拒绝交付旧快照。写入的派发后 401 仍按 §4.4 保留 `unknown`。
    - 签发 256-bit 随机 `sessionId`（登录与重新认证均强制生成新 ID，防会话固定），同时生成 256-bit 会话绑定 `csrfToken`。
    - 返回身份信息（`instanceId`、`account`、`displayName`、`roles`、`csrfToken`、`dataMonth` 等，不含 `roleSetup`）；通过 `Set-Cookie` 下发会话 Cookie。
 2. **会话期限与容量限制**：
@@ -111,7 +111,7 @@ flowchart TD
    - **绝对超时（`absoluteTimeoutMinutes`）**：默认 1440 分钟（24 小时），到期强制注销。
    - **容量上限**：`maxSessions`（默认 500）、`maxSessionsPerUser`（默认 5，超出时淘汰该用户最旧空闲会话或拒绝），防止内存耗尽。
 3. **撤销与退出流程**：
-   - 触发条件：用户主动 `POST /api/logout`、空闲/绝对超时、读取的 401 经同 Token 复核仍失败（无法证明 Token 有效或身份不一致）、写入派发后收到 401、服务优雅关闭/重启。
+   - 触发条件：用户主动 `POST /api/logout`、空闲/绝对超时、读取的 401 经同 Token 复核后收到明确 401 或解码出其他账号、写入派发后收到 401、服务优雅关闭/重启。
    - 行为：立即从 `SessionStore` 删除会话并标记 `revoked = true`、清空内存中的 `zentaoToken`；显式登出的响应清除客户端 Cookie，其余撤销原因不在工具请求上清除 Cookie（避免旧请求覆盖重新登录后的新会话）；**在途读取请求**完成后丢弃响应并返回 `401`；**在途写入请求**若尚在预检阶段则中止派发，若已派发则允许完成检查点落盘与回读以保账务一致，但不再向已撤销会话交付响应，用户重登后可通过 `get_operation` 查阅回执。
    - 服务重启：内存会话表清空，旧 Cookie 一律返回 `401`，用户重新登录；无密码或会话令牌落盘风险。
 
@@ -139,7 +139,7 @@ flowchart TD
      - 打开时启用 `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`，将 `busy_timeout` 收敛为 1000ms（避免单次同步等待阻塞事件循环 5 秒）。
   3. **授权优先于缓存 + 进程级缓存失效协调 + 原子过期清理（关闭 F-06、F-14，满足 Gate A 边界 1）**：
      - **授权优先于缓存**：Server 模式下每次读请求必须先通过会话有效性、不可变团队配置角色/工具/范围校验，才允许读取任何缓存或复用 `inFlight`。
-     - **新鲜度与 fail-closed 策略**：Server 模式将门户报表缓存 TTL 收紧为有界短周期（默认 60 秒，可配置，严禁 7 天盲命中）；直接对象详情（`get_story_progress`）在 Server 模式默认不走盲缓存命中（须实时向禅道验证本人可读性）；禁止跨不同 `configVersion` 或不同 `role` 共享 `inFlight`；当上游返回 `401 AUTH_FAILED`、`403 PERMISSION_DENIED` 或 `404 NOT_FOUND` 时**严格 fail-closed**——立即淘汰对应缓存键，禁止回退旧完整快照；`401` 先按 ADR-24 复核 Token，复核成功仅拒绝该次读取（`PERMISSION_DENIED`），复核失败才撤销当前 Server 会话；若响应为 `partial` 且含权限/认证类缺口（`gaps`），同样禁止回退旧完整快照。
+     - **新鲜度与 fail-closed 策略**：Server 模式将门户报表缓存 TTL 收紧为有界短周期（默认 60 秒，可配置，严禁 7 天盲命中）；直接对象详情（`get_story_progress`）在 Server 模式默认不走盲缓存命中（须实时向禅道验证本人可读性）；禁止跨不同 `configVersion` 或不同 `role` 共享 `inFlight`；当上游返回 `401 AUTH_FAILED`、`403 PERMISSION_DENIED` 或 `404 NOT_FOUND` 时**严格 fail-closed**——立即淘汰对应缓存键，禁止回退旧完整快照；`401` 先按 ADR-24 复核 Token，本人身份有效时仅拒绝该次读取（`PERMISSION_DENIED`），明确失效或账号不匹配时撤销会话，复核不可用时返回可重试错误并保留会话；若响应为 `partial` 且含权限/认证类缺口（`gaps`），同样禁止回退旧完整快照。
      - `PortalSnapshots` 的 `generation`、`inFlight` 与 `activity` 探测提升至按 `(instanceHash, account)` 共享的 `UserContext`，任一会话触发写入失效都会递增共享 `generation`，阻止并发旧读取回写脏快照。
      - `CacheRepository.get` 清理过期条目改为 `DELETE FROM cache_kv WHERE instance_hash = ? AND account = ? AND "key" = ? AND expires_at <= ?`。
   4. **操作执行器原子化与跨账号目标写协调（关闭 F-07、F-08、F-09，满足 Gate A 边界 2）**：
@@ -162,7 +162,7 @@ flowchart TD
 | CSRF 防护 | 除 `SameSite=Strict` + `Origin` + `Content-Type: application/json` 外，所有认证后的 `POST`（`/api/call`、`/api/updates`、`/api/logout`）必须携带服务端签发的会话绑定 `X-Bzt-Csrf` 头（内存保存，不落 `localStorage`）。 |
 | 安全响应头 | 全量响应保留 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、严格 CSP（`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`）；HTTPS 模式加 `Strict-Transport-Security`。 |
 | 出站 SSRF 防护 | 仅允许访问 `server.json` 预登记实例的归一化 `baseUrl`；禅道 `fetch` 继续保持 `redirect: "error"`，不随重定向转发凭据。 |
-| 日志与错误脱敏 | 严格沿用 `src/core/logger.ts` 与 `projectToolError` 白名单脱敏；新增登录、会话结束、工具调用与 401 复核审计事件，仅记录事件名、实例配置键或哈希、账号（经 `/user` 核对的明文账号；未验证输入只记短哈希）、职责、工具、状态码、耗时与错误码，严禁记录密码、禅道 Token、Cookie、CSRF 令牌、请求或响应正文；越权拒绝（跨账号/跨实例/无权对象）统一返回 `403` 且不泄露对象是否存在。 |
+| 日志与错误脱敏 | 严格沿用 `src/core/logger.ts` 与 `projectToolError` 白名单脱敏；新增登录、会话结束、工具调用与 401 复核审计事件，仅记录事件名、实例配置键或哈希、账号（经 `/user` 核对的明文账号；未验证输入只记短哈希）、职责、工具、适用的状态码、耗时、错误码和独立的随机 `sessionTraceId`，严禁记录密码、禅道 Token、Cookie、CSRF 令牌、原始 Session ID、请求或响应正文；越权拒绝（跨账号/跨实例/无权对象）统一返回 `403` 且不泄露对象是否存在。 |
 
 ---
 
@@ -195,7 +195,7 @@ better-zentao Server 单进程 (Node 24 LTS, bzt serve)
 | 服务配置 `server.json` | 运维配置目录（只读挂载） | 仅管理员可写，禁止含密码/Token/Webhook 密钥 | 纳入配置仓库/运维备份 |
 | 实例团队配置 `team.<id>.json` | 运维配置目录（只读挂载） | 仅管理员经受控流程发布（可用 `bzt config-ui` 离线编辑后发布） | 纳入配置仓库/运维备份 |
 | 账号状态库 `state.db` | `<dataDir>/users/<instanceHash>/<accountKey>/state.db` | 仅服务进程用户 `0700/0600` 可读写；含操作回执、来源关系、快照、缓存、个人偏好 | 定时在线备份（SQLite `.backup` / WAL checkpoint 后拷贝） |
-| 浏览器会话与禅道 Token | 仅进程内存 | 不落盘；登出/超时/读取 401 复核失败/派发后写入 401/重启立即清空 | 无需备份 |
+| 浏览器会话与禅道 Token | 仅进程内存 | 不落盘；登出/会话到期/读取 401 复核确认失效或账号不匹配/派发后写入 401/重启立即清空 | 无需备份 |
 
 ---
 
@@ -292,8 +292,8 @@ Codex 在独立 worktree 对基准 `99aab9a` 完成了全量只读审查，共�
 | `SRV-SEC-01` | 代理信任、Cookie 与 CSRF | 经本地测试反代模拟 HTTPS 正常链路；注入非法 `Host`、非法 `Origin`、非可信 `X-Forwarded-*`、错误 `Content-Type`、缺失/错误 `X-Bzt-Csrf`。 | 非法请求全部在业务前被拒；合法反代链路签发 `__Host-` `Secure`/`HttpOnly`/`SameSite=Strict` Cookie，登出清除，全响应 `no-store`，无开放带凭据 CORS。 | `test/adapters/server-security.test.ts` |
 | `SRV-SEC-02` | 上游白名单、重定向与全链路脱敏 | 注入合成密码、Token、原始人员字典、未登记实例及 302 重定向；全量扫描响应、日志、错误、SQLite 与临时文件。 | 仅访问已登记上游，重定向不转发凭据；密码不留存内存与磁盘；Token/哈希/原始字典零泄露。 | `test/adapters/server-security.test.ts`、`test/unit/http.test.ts`、`test/contract/dto-whitelist.test.ts` |
 | `SRV-LIFE-01` | 退出、双超时与在途收尾 | 注入空闲与绝对期限边界；在读取、写入预检、已派发写入期间触发退出，同时保持另一用户活跃。 | 撤销后新请求 `401`，旧读不交付，预检写入中止，已派发写入保回执；另一会话不受影响，资源回收无泄漏。 | `test/adapters/server-lifecycle.test.ts` |
-| `SRV-LIFE-02` | 上游 401 复核与撤销 | 两主体并发工作，令主体 A 的单对象读取返回 401 但 `GET /user` 仍返回本人身份；再令 `/user` 返回 401、空正文、他人身份、超时或网络异常；另令认证队列满导致复核未派发。 | 第一种情况仅拒绝该次读取（`403 PERMISSION_DENIED`，不返回旧缓存），会话保留、同 Token 可继续读取；第二种情况（含复核超时/网络异常/身份不一致）撤销主体 A 会话并返回 `401`（零密码留存模式下停止探测与旧缓存交付）；队列满时返回 `503 ZENTAO_UNAVAILABLE` 并保留会话；主体 B 不受影响；写请求不自动重放。 | `test/adapters/server-isolation-lifecycle.test.ts`、`test/unit/http.test.ts`、`test/unit/http-token-mode.test.ts` |
-| `SRV-OBS-01` | 服务端审计事件与脱敏 | 登录成功/失败、工具调用成功/失败、确认操作的失败回执、401 复核（含未派发）、主动登出/超时/撤销。 | 事件含事件名、实例配置键、账号、职责、工具、状态码、耗时与错误码；确认失败回执记 `failed`；不含密码、Token、Cookie、CSRF、请求或响应正文；级别过滤生效。 | `test/adapters/server-audit-log.test.ts`、`test/unit/logger.test.ts` |
+| `SRV-LIFE-02` | 上游 401 复核与撤销 | 两主体并发工作，令主体 A 的单对象读取返回 401 但 `GET /user` 仍返回本人身份；再令 `/user` 返回 401、他人身份、空正文、限流、5xx、超时或网络异常，并覆盖复核未派发。 | 本人身份有效时拒绝该次读取（`403 PERMISSION_DENIED`）并保留会话。`/user` 返回 401 或他人身份时只撤销主体 A 会话并返回 `401`。其余复核失败返回可重试的 `503`（超时为 `ZENTAO_TIMEOUT`，其他为 `ZENTAO_UNAVAILABLE`），原 Token 可在恢复后继续读取。各类失败均不返回旧缓存，主体 B 不受影响，写请求不自动重放。 | `test/adapters/server-isolation-lifecycle.test.ts`、`test/unit/http.test.ts`、`test/unit/http-token-mode.test.ts` |
+| `SRV-OBS-01` | 服务端审计事件与脱敏 | 登录成功/失败、工具调用成功/失败、确认操作的失败回执、401 复核（含未派发）、主动登出/超时/撤销及同账号的独立会话。 | 四类事件通过独立的随机 `sessionTraceId` 关联。登录、工具调用及主动登出记录门户 `statusCode`，后台结束事件省略此字段；`probeStatus` 记录上游复核状态。确认失败回执记 `failed` 并保留 HTTP `200`。凭据、原始 Session ID 和原始正文保留在白名单之外，级别过滤生效。 | `test/adapters/server-audit-log.test.ts`、`test/unit/logger.test.ts` |
 | `SRV-LIFE-03` | 进程重启与崩溃恢复 | 子进程在 `prepare` 事务、预发送检查点、派发后未落回执等时点退出，用同一 `dataDir` 重启。 | 旧 Cookie 全部 `401`；无残缺半条计划；原主体重登可查已派发回执，不确定步骤仅核对不重建；库锁与进程锁正常释放。 | `test/adapters/server-lifecycle.test.ts`、`test/service/operation.test.ts` |
 | `SRV-REG-01` | 本机 `bzt web` 回归 | 隔离目录运行已配置与空配置 `bzt web`，覆盖启动器、同源、登录、本人职责保存、换号、切月与关闭。 | 仍仅监听回环，保留本机启动凭证、单会话替换与自助职责，无 Server 策略串入。 | `test/adapters/portal.test.ts`、`test/adapters/portal-startup.test.ts`、`test/adapters/portal-onboarding.test.ts` |
 | `SRV-REG-02` | CLI 与 stdio MCP 回归 | 运行编译产物离线 `--help`、`doctor`、`config-ui`、MCP `initialize`/工具清单、W2 护栏与 W3 删除拒绝。 | 退出码、19 个 MCP 工具清单、W2/W3 护栏与配置优先级完全一致。 | `test/adapters/entrypoints.test.ts`、`test/adapters/mcp.test.ts`、`test/adapters/delete-story.test.ts` |

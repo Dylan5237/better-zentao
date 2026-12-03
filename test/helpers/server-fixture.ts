@@ -92,7 +92,7 @@ function fakeZentao() {
     token: string | null;
     account: Account;
   }[] = [];
-  const faults = new Map<string, number>();
+  const faults = new Map<string, number | "network" | "timeout">();
   const unexpected: string[] = [];
   let wrongViewer = false;
   let redirectViewer = false;
@@ -172,6 +172,17 @@ function fakeZentao() {
       });
     }
     const fault = faults.get(`${instanceId}:${account}:${path}`);
+    if (fault === "network") throw new TypeError("Fixture network failure");
+    if (fault === "timeout") {
+      const { signal } = init ?? {};
+      return new Promise<Response>((_, reject) => {
+        if (signal?.aborted) reject(signal.reason);
+        else
+          signal?.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+      });
+    }
     if (fault !== undefined)
       return Response.json(
         { message: `${password} ${token}` },
@@ -285,7 +296,7 @@ function fakeZentao() {
       instanceId: InstanceId,
       account: Account,
       path: string,
-      status?: number,
+      status?: number | "network" | "timeout",
     ) {
       const key = `${instanceId}:${account}:${path}`;
       if (status === undefined) faults.delete(key);
@@ -352,7 +363,7 @@ export function useServerFixture() {
       now += ms;
     },
     logs,
-    async start(overrides: Partial<ServerConfig> = {}) {
+    async start(overrides: Partial<ServerConfig> = {}, timeoutMs?: string) {
       const { startServer } = await import("../../src/adapters/server/http.ts");
       const { serverConfigSchema } =
         await import("../../src/core/server-config.ts");
@@ -391,7 +402,11 @@ export function useServerFixture() {
       const server = await startServer({
         config,
         clock: () => now,
-        env: { BZT_HOME: root, BZT_LOG_LEVEL: "debug" },
+        env: {
+          BZT_HOME: root,
+          BZT_LOG_LEVEL: "debug",
+          ZENTAO_TIMEOUT_MS: timeoutMs,
+        },
         fetch: upstream.fetcher,
         logSink: (line: string) => {
           logs.push(line);

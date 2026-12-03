@@ -518,6 +518,39 @@ it("SRV-ISO-03 / SRV-LIFE-02 单对象 401 经复核 Token 有效时拒绝该次
   ).toHaveLength(2);
 });
 
+it.each([
+  [503, "ZENTAO_UNAVAILABLE"],
+  [429, "ZENTAO_UNAVAILABLE"],
+  ["network", "ZENTAO_UNAVAILABLE"],
+  ["timeout", "ZENTAO_TIMEOUT"],
+] as const)(
+  "SRV-LIFE-02 /user 复核 %s 时拒绝当前读取但保留会话",
+  async (fault, code) => {
+    const client = browser(await fixture.start({}, "1000"));
+    await login(client);
+    const upstream = fixture.upstream();
+    const { initialTitle, story } = upstream.instances.instanceA;
+    expectReport(await client.call(report), initialTitle);
+    expect((await client.call(detail)).status).toBe(200);
+
+    upstream.fail("instanceA", "alice", storyPath, 401);
+    upstream.fail("instanceA", "alice", viewerPath, fault);
+    const rejected = await client.call(detail);
+    expect(rejected.status).toBe(503);
+    expect(rejected.body).toMatchObject({ code, retryable: true });
+    expect(JSON.stringify(rejected.body)).not.toContain(initialTitle);
+    expect((await client.send("/api/session")).status).toBe(200);
+
+    upstream.fail("instanceA", "alice", storyPath);
+    upstream.fail("instanceA", "alice", viewerPath);
+    story.title = "fixture-story-after-probe-outage";
+    expectReport(await client.call(report), story.title);
+    expect(
+      upstream.requests.filter(({ path }) => path === tokenPath),
+    ).toHaveLength(1);
+  },
+);
+
 it("SRV-LIFE-02 复核 /user 也 401 时撤销受影响会话，不自动重登", async () => {
   const server = await fixture.start();
   const alice = browser(server);

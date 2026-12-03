@@ -76,6 +76,8 @@ const logRole = logText(16);
 const logTool = logText(64);
 const logErrorCode = z.enum(errorCodes);
 const logInstanceHash = z.string().regex(/^[a-f0-9]{64}$/u);
+const sessionTraceId = z.string().regex(/^st_[A-Za-z0-9_-]{22}$/u);
+const httpStatusCode = z.int().min(100).max(599);
 
 const sessionEndReason = z.enum([
   "logout",
@@ -91,36 +93,44 @@ const sessionEndReason = z.enum([
 const serverEventSchema = z.discriminatedUnion("event", [
   z.object({
     event: z.literal("login"),
+    sessionTraceId,
     instanceId: logInstanceId,
     account: logAccount,
     outcome: z.enum(["ok", "failed"]),
+    statusCode: httpStatusCode,
     code: logErrorCode.optional(),
     durationMs: z.number().min(0),
   }),
   z.object({
     event: z.literal("session_end"),
+    sessionTraceId,
     instanceId: logInstanceId,
     account: logAccount,
     reason: sessionEndReason,
+    statusCode: z.literal(200).optional(),
   }),
   z.object({
     event: z.literal("tool_call"),
+    sessionTraceId,
     instanceId: logInstanceId,
     account: logAccount,
     role: logRole,
     tool: logTool,
     outcome: z.enum(["ok", "failed"]),
+    statusCode: httpStatusCode,
     code: logErrorCode.optional(),
     durationMs: z.number().min(0),
   }),
   z.object({
     event: z.literal("auth_recheck"),
+    sessionTraceId,
     account: logAccount,
     instanceHash: logInstanceHash.optional(),
     pathTemplate: httpPathTemplate,
     objectId: z.int().positive().optional(),
     probeDispatched: z.boolean(),
-    probeStatus: z.union([z.literal(0), z.int().min(100).max(599)]),
+    probeStatus: z.union([z.literal(0), httpStatusCode]),
+    outcome: z.enum(["valid", "invalid", "unavailable", "not_dispatched"]),
     tokenUsable: z.boolean(),
     durationMs: z.number().min(0),
   }),

@@ -27,12 +27,6 @@ import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 
 export { loadServerConfig, type Clock, type ConfigEnv, type ServerConfig };
 
-export function isServerConflictError(error: unknown): boolean {
-  return (
-    error instanceof BztError &&
-    (error.code === "PLAN_STALE" || error.details?.conflict === true)
-  );
-}
 import {
   canonicalAccountDir,
   instanceHashOf,
@@ -52,6 +46,22 @@ import {
 } from "./portal.ts";
 import { createServerWorkbench, projectToolError } from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
+
+export function projectServerError(
+  error: unknown,
+  env?: ConfigEnv,
+  toolCall = false,
+) {
+  const body = projectToolError(error, env);
+  if (
+    body.code === "PLAN_STALE" ||
+    (toolCall && error instanceof BztError && error.details?.conflict === true)
+  )
+    return { body, statusCode: 409 };
+  if (body.code === "AUTH_FAILED") return { body, statusCode: 401 };
+  if (body.code === "PERMISSION_DENIED") return { body, statusCode: 403 };
+  return { body, statusCode: body.retryable ? 503 : 400 };
+}
 
 /** CR-008 §4.1：面向 Web 与未来内置 AI 助手复用的不可伪造主体边界。 */
 export interface Principal {
@@ -93,6 +103,7 @@ type SessionEndReason =
 
 interface ServerSession {
   readonly sessionId: string;
+  readonly sessionTraceId: string;
   readonly csrfToken: string;
   readonly instanceId: string;
   readonly instanceHash: string;
@@ -202,12 +213,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return `sha256:${hashText(value).slice(0, 16)}`;
   }
 
-  function auditErrorCode(error: unknown): ErrorCode {
-    return error instanceof BztError
-      ? error.code
-      : projectToolError(error, baseEnv).code;
-  }
-
   function userKeyOf(instanceHash: string, account: string): string {
     return `${instanceHash}\n${account}`;
   }
@@ -268,9 +273,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (session.revoked) return;
     emitServerEvent({
       event: "session_end",
+      sessionTraceId: session.sessionTraceId,
       instanceId: session.instanceId,
       account: session.account,
       reason,
+      ...(reason === "logout" ? { statusCode: 200 as const } : {}),
     });
     session.revoked = true;
     revokeZentaoReadClient(session.client);
@@ -438,14 +445,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       readonly previousSessionId?: string;
     }) {
       const started = clock();
+      const sessionTraceId = `st_${randomBytes(16).toString("base64url")}`;
       const instanceId = input.instanceId;
       const account = input.account.trim();
       const auditInstanceId = Object.hasOwn(config.instances, instanceId)
         ? instanceId
         : "[unregistered]";
       let verifiedAccount: string | undefined;
-      let succeeded = false;
       let failureCode: ErrorCode | undefined;
+      let statusCode = 200;
       try {
         if (closed) throw new BztError("ZENTAO_UNAVAILABLE", "服务正在关闭。");
         pruneExpiredSessions();
@@ -484,6 +492,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           logSink,
           readPool,
           instanceHash,
+          sessionTraceId,
           onAuthFailed: () => {
             if (bound.session) {
               bound.session.userContext.snapshots.invalidate();
@@ -523,6 +532,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const now = clock();
         const session: ServerSession = {
           sessionId,
+          sessionTraceId,
           csrfToken,
           instanceId,
           instanceHash,
@@ -540,20 +550,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         };
         bound.session = session;
         sessions.set(sessionId, session);
-        succeeded = true;
         return {
           sessionId,
           identity: buildIdentity(session, team.config),
         };
       } catch (error) {
-        failureCode = auditErrorCode(error);
+        const projected = projectServerError(error, baseEnv);
+        failureCode = projected.body.code;
+        statusCode = projected.statusCode;
         throw error;
       } finally {
         emitServerEvent({
           event: "login",
+          sessionTraceId,
           instanceId: auditInstanceId,
           account: verifiedAccount ?? auditUnverifiedAccount(account),
-          outcome: succeeded && failureCode === undefined ? "ok" : "failed",
+          outcome: failureCode === undefined ? "ok" : "failed",
+          statusCode,
           ...(failureCode === undefined ? {} : { code: failureCode }),
           durationMs: Math.max(0, clock() - started),
         });
@@ -595,7 +608,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const session = getActiveSession(sessionId, true);
       const started = clock();
       let failureCode: ErrorCode | undefined;
-      let succeeded = false;
+      let statusCode = 200;
       let auditRole = "[unknown]";
       const auditTool = Object.hasOwn(allTools, request.tool)
         ? request.tool
@@ -689,7 +702,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           const projected = await projectLinks(session, receipt);
           if (session.revoked)
             throw new BztError("AUTH_FAILED", "本次会话已结束。");
-          succeeded = true;
           return projected;
         }
 
@@ -725,8 +737,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           if (receiptStatus === "failed") {
             // 明确的失败回执不是工具调用成功；HTTP 仍返回 200 与原始回执。
             failureCode = "ZENTAO_BUSINESS_ERROR";
-          } else {
-            succeeded = true;
           }
           return projected;
         }
@@ -800,22 +810,25 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             "上游权限已变更，请重新读取。",
           );
         }
-        succeeded = true;
         return projected;
       } catch (error) {
         const finalError = session.revoked
           ? new BztError("AUTH_FAILED", "本次会话已结束。")
           : error;
-        failureCode = auditErrorCode(finalError);
+        const projected = projectServerError(finalError, baseEnv, true);
+        failureCode = projected.body.code;
+        statusCode = projected.statusCode;
         throw finalError;
       } finally {
         emitServerEvent({
           event: "tool_call",
+          sessionTraceId: session.sessionTraceId,
           instanceId: session.instanceId,
           account: session.account,
           role: auditRole,
           tool: auditTool,
-          outcome: succeeded && failureCode === undefined ? "ok" : "failed",
+          outcome: failureCode === undefined ? "ok" : "failed",
+          statusCode,
           ...(failureCode === undefined ? {} : { code: failureCode }),
           durationMs: Math.max(0, clock() - started),
         });
@@ -864,8 +877,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       revokeSession(session, "logout");
     },
 
-    projectError(error: unknown) {
-      return projectToolError(error, baseEnv);
+    projectError(error: unknown, toolCall = false) {
+      return projectServerError(error, baseEnv, toolCall);
     },
 
     pruneExpiredSessions,

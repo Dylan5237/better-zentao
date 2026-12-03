@@ -8,6 +8,7 @@ import {
   report,
   reportPath,
   useServerFixture,
+  viewerPath,
 } from "../helpers/server-fixture.ts";
 
 const fixture = useServerFixture();
@@ -39,7 +40,7 @@ function auditEvents(): AuditEvent[] {
 it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审计事件", async () => {
   const server = await fixture.start();
   const client = browser(server);
-  await login(client);
+  const loggedIn = await login(client);
   const csrf = client.csrf();
   const cookie = client.cookie();
   const read = await client.call(work);
@@ -88,6 +89,7 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         instanceId: "instanceA",
         account: "alice",
         outcome: "ok",
+        statusCode: loggedIn.status,
       }),
       expect.objectContaining({
         event: "login",
@@ -95,6 +97,7 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         account: expect.stringMatching(/^sha256:[a-f0-9]{16}$/u),
         outcome: "failed",
         code: "AUTH_FAILED",
+        statusCode: failed.status,
       }),
       expect.objectContaining({
         event: "login",
@@ -102,6 +105,7 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         account: expect.stringMatching(/^sha256:[a-f0-9]{16}$/u),
         outcome: "failed",
         code: "PERMISSION_DENIED",
+        statusCode: unknownInstance.status,
       }),
       expect.objectContaining({
         event: "tool_call",
@@ -110,6 +114,7 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         role: "RD",
         tool: "get_my_work",
         outcome: "ok",
+        statusCode: read.status,
       }),
       expect.objectContaining({
         event: "tool_call",
@@ -119,6 +124,7 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         tool: "get_my_work",
         outcome: "failed",
         code: "PERMISSION_DENIED",
+        statusCode: deniedRole.status,
       }),
       expect.objectContaining({
         event: "tool_call",
@@ -128,12 +134,14 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         tool: "[unknown]",
         outcome: "failed",
         code: "PERMISSION_DENIED",
+        statusCode: deniedTool.status,
       }),
       expect.objectContaining({
         event: "auth_recheck",
         account: "alice",
         pathTemplate: "/api.php/v1/products/{id}/stories",
         probeStatus: 200,
+        outcome: "valid",
         tokenUsable: true,
       }),
       expect.objectContaining({
@@ -141,9 +149,28 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
         instanceId: "instanceA",
         account: "alice",
         reason: "logout",
+        statusCode: logout.status,
       }),
     ]),
   );
+
+  const traceId = events.find(
+    ({ event, outcome }) => event === "login" && outcome === "ok",
+  )?.sessionTraceId;
+  expect(traceId).toMatch(/^st_[A-Za-z0-9_-]{22}$/u);
+  for (const event of events.filter(({ event }) => event !== "login")) {
+    expect(event.sessionTraceId).toBe(traceId);
+  }
+  const loginTraceIds = events
+    .filter(({ event }) => event === "login")
+    .map((event) => event.sessionTraceId);
+  expect(loginTraceIds).toHaveLength(3);
+  expect(
+    loginTraceIds.every(
+      (id) => typeof id === "string" && /^st_[A-Za-z0-9_-]{22}$/u.test(id),
+    ),
+  ).toBe(true);
+  expect(new Set(loginTraceIds).size).toBe(3);
 
   expect(
     events
@@ -161,6 +188,69 @@ it("SRV-OBS-01 登录、工具调用、401 复核与会话结束写入脱敏审�
   ])
     if (secret !== "") expect(captured).not.toContain(secret);
   expect(events.some((event) => Object.hasOwn(event, "input"))).toBe(false);
+});
+
+it("SRV-OBS-01 同账号独立会话的复核、工具调用和结束原因可分别追踪", async () => {
+  const server = await fixture.start();
+  const left = browser(server);
+  const right = browser(server);
+  await login(left);
+  await login(right);
+  const [leftTrace, rightTrace] = auditEvents()
+    .filter(({ event }) => event === "login")
+    .map((event) => event.sessionTraceId);
+  expect(leftTrace).toMatch(/^st_[A-Za-z0-9_-]{22}$/u);
+  expect(rightTrace).toMatch(/^st_[A-Za-z0-9_-]{22}$/u);
+  expect(leftTrace).not.toBe(rightTrace);
+
+  const upstream = fixture.upstream();
+  upstream.fail("instanceA", "alice", reportPath, 401);
+  upstream.fail("instanceA", "alice", viewerPath, 503);
+  const unavailable = await left.call(report);
+  expect(unavailable.status).toBe(503);
+  upstream.fail("instanceA", "alice", viewerPath, 401);
+  const expired = await left.call(report);
+  expect(expired.status).toBe(401);
+  expect((await right.send("/api/session")).status).toBe(200);
+  expect((await right.send("/api/logout", {})).status).toBe(200);
+
+  expect(auditEvents().filter(({ event }) => event !== "login")).toEqual([
+    expect.objectContaining({
+      event: "auth_recheck",
+      sessionTraceId: leftTrace,
+      outcome: "unavailable",
+      probeStatus: 503,
+    }),
+    expect.objectContaining({
+      event: "tool_call",
+      sessionTraceId: leftTrace,
+      statusCode: 503,
+      code: "ZENTAO_UNAVAILABLE",
+    }),
+    expect.objectContaining({
+      event: "auth_recheck",
+      sessionTraceId: leftTrace,
+      outcome: "invalid",
+      probeStatus: 401,
+    }),
+    expect.objectContaining({
+      event: "session_end",
+      sessionTraceId: leftTrace,
+      reason: "auth_rejected",
+    }),
+    expect.objectContaining({
+      event: "tool_call",
+      sessionTraceId: leftTrace,
+      statusCode: 401,
+      code: "AUTH_FAILED",
+    }),
+    expect.objectContaining({
+      event: "session_end",
+      sessionTraceId: rightTrace,
+      reason: "logout",
+      statusCode: 200,
+    }),
+  ]);
 });
 
 it("SRV-OBS-01 非 BztError 的登录异常仍记为 failed，不误记成功", async () => {
@@ -182,6 +272,7 @@ it("SRV-OBS-01 非 BztError 的登录异常仍记为 failed，不误记成功", 
         account: expect.stringMatching(/^sha256:[a-f0-9]{16}$/u),
         outcome: "failed",
         code: "ZENTAO_SCHEMA_MISMATCH",
+        statusCode: result.status,
       }),
     ]),
   );
@@ -214,7 +305,11 @@ it("SRV-OBS-01 确认操作的明确失败回执记为 failed", async () => {
       (event) =>
         event.event === "tool_call" && event.tool === "confirm_operation",
     ),
-  ).toMatchObject({ outcome: "failed", code: "ZENTAO_BUSINESS_ERROR" });
+  ).toMatchObject({
+    outcome: "failed",
+    code: "ZENTAO_BUSINESS_ERROR",
+    statusCode: confirmed.status,
+  });
 });
 
 it("SRV-OBS-01 空闲与绝对期限都过时记录先到的原因", async () => {
@@ -224,7 +319,7 @@ it("SRV-OBS-01 空闲与绝对期限都过时记录先到的原因", async () =>
   fixture.advance(25 * hour);
   const expired = await client.send("/api/session");
   expect(expired.status).toBe(401);
-  expect(
-    auditEvents().find((event) => event.event === "session_end"),
-  ).toMatchObject({ reason: "idle_timeout" });
+  const ended = auditEvents().find((event) => event.event === "session_end");
+  expect(ended).toMatchObject({ reason: "idle_timeout" });
+  expect(ended).not.toHaveProperty("statusCode");
 });
