@@ -487,9 +487,13 @@ function knownCredentials(env: ConfigEnv): string[] {
       if (name.toLowerCase() === "key") keys.push(value);
     }
   }
-  return [env.ZENTAO_PASSWORD, webhook, ...keys].filter(
-    (value): value is string => Boolean(value?.trim()),
-  );
+  return [
+    env.ZENTAO_PASSWORD,
+    env.BZT_WECOM_APP_SECRET?.trim(),
+    env.WECOM_APP_SECRET?.trim(),
+    webhook,
+    ...keys,
+  ].filter((value): value is string => Boolean(value?.trim()));
 }
 
 function hasCredentialValue(value: string, known: readonly string[]): boolean {

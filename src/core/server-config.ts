@@ -1,16 +1,97 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { hasAbsoluteHttpSyntax, normalizeZentaoBaseUrl } from "./base-url.ts";
+import { isIanaTimezone } from "./calendar.ts";
 import {
   assertNoConfigCredentials,
   rejectDuplicateKeys,
   type ConfigEnv,
 } from "./config.ts";
 import { BztError } from "./errors.ts";
+import {
+  isVerifiedWorkbenchBase,
+  notificationTimeSchema,
+} from "./notification-contract.ts";
+import { wecomIdentityMappingsSchema } from "./wecom-identity.ts";
 
 const text = z.string().trim().min(1);
 const positiveInt = z.int().positive();
 const instanceIdKey = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
+
+const wecomAppSchema = z
+  .strictObject({
+    corpId: text.optional(),
+    agentId: positiveInt.optional(),
+    verifiedWorkbenchUrl: text.optional(),
+    allowInsecureWorkbenchHttp: z.boolean().optional(),
+  })
+  .superRefine((app, ctx) => {
+    if (
+      app.verifiedWorkbenchUrl !== undefined &&
+      !isVerifiedWorkbenchBase(
+        app.verifiedWorkbenchUrl,
+        app.allowInsecureWorkbenchHttp === true,
+      )
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["verifiedWorkbenchUrl"],
+        message: "工作台地址不合法或未显式允许内网 HTTP。",
+      });
+    }
+  });
+
+const running = z.enum(["dry-run", "send"]);
+const off = z.strictObject({ mode: z.literal("off") });
+const taskDeadlineNotifySchema = z.discriminatedUnion("mode", [
+  off,
+  z.strictObject({
+    mode: running,
+    dueSoonWorkdays: positiveInt.default(3),
+    runAt: notificationTimeSchema.default("09:00"),
+    workdaysOnly: z.boolean().default(true),
+    overdueMaxPerWorkday: positiveInt.default(1),
+    maxPagesPerExecution: positiveInt.max(50).optional(),
+    maxConcurrency: positiveInt.optional(),
+    roundBudgetMs: positiveInt.optional(),
+  }),
+]);
+const bugLifecycleNotifySchema = z.discriminatedUnion("mode", [
+  off,
+  z.strictObject({ mode: running, products: z.array(positiveInt).min(1) }),
+]);
+
+const serverNotifySchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  wecomApp: wecomAppSchema.optional(),
+  identities: wecomIdentityMappingsSchema.optional(),
+  quietHours: z
+    .tuple([notificationTimeSchema, notificationTimeSchema])
+    .optional(),
+  timezone: text
+    .refine(isIanaTimezone, "业务时区不合法。")
+    .default("Asia/Shanghai"),
+  taskDeadlineNotify: taskDeadlineNotifySchema.optional(),
+  bugLifecycleNotify: bugLifecycleNotifySchema.optional(),
+});
+
+const taskDeadlineAdjustSchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  allowedInstances: z.array(instanceIdKey).optional(),
+  allowedAccounts: z.array(text).optional(),
+});
+
+export type ServerNotifyConfig = z.output<typeof serverNotifySchema>;
+export type ServerWecomAppConfig = z.output<typeof wecomAppSchema>;
+export type TaskDeadlineNotifyConfig = z.output<
+  typeof taskDeadlineNotifySchema
+>;
+export type BugLifecycleNotifyConfig = z.output<
+  typeof bugLifecycleNotifySchema
+>;
+export type TaskDeadlineAdjustConfig = z.output<
+  typeof taskDeadlineAdjustSchema
+>;
 
 function parseStrictOrigin(raw: string): string | undefined {
   const trimmed = raw.trim();
@@ -80,11 +161,8 @@ export const serverConfigSchema = z
         authReserve: positiveInt.default(2),
       })
       .prefault({}),
-    notify: z
-      .strictObject({
-        enabled: z.boolean().default(false),
-      })
-      .prefault({}),
+    notify: serverNotifySchema.prefault({}),
+    taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
     instances: z
       .record(instanceIdKey, serverInstanceSchema)
       .refine((value) => Object.keys(value).length > 0, {

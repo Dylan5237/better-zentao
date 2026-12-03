@@ -82,6 +82,95 @@ it("显式 HTTP 调试配置接受动态端口", async () => {
   ).toMatchObject({ port: 0, allowInsecureHttp: true });
 });
 
+it("提醒默认关闭，可在已有 HTTP 工作台独立配置调期权限", async () => {
+  const { serverConfigSchema } =
+    await import("../../src/core/server-config.ts");
+  const config = serverConfigSchema.parse({
+    ...source(),
+    externalOrigin: "http://workbench.invalid",
+    allowInsecureHttp: true,
+    notify: {
+      taskDeadlineNotify: { mode: "dry-run" },
+      bugLifecycleNotify: { mode: "send", products: [29] },
+    },
+    taskDeadlineAdjust: {
+      enabled: true,
+      allowedInstances: ["instanceA"],
+      allowedAccounts: ["alice"],
+    },
+  });
+  expect(config).toMatchObject({
+    readOnly: true,
+    taskDeadlineAdjust: { enabled: true },
+    notify: {
+      enabled: false,
+      timezone: "Asia/Shanghai",
+      taskDeadlineNotify: {
+        mode: "dry-run",
+        dueSoonWorkdays: 3,
+        runAt: "09:00",
+        workdaysOnly: true,
+        overdueMaxPerWorkday: 1,
+      },
+    },
+  });
+});
+
+it("应用映射须一对一且工作台卡片配置排除 OA", async () => {
+  const { serverConfigSchema } =
+    await import("../../src/core/server-config.ts");
+  const identity = {
+    instanceId: "instanceA",
+    zentaoAccount: "alice",
+    wecomUserId: "wx-alice",
+    status: "approved",
+  };
+  for (const notify of [
+    { identities: [identity, { ...identity, zentaoAccount: "bob" }] },
+    { identities: [identity, { ...identity, wecomUserId: "wx-other" }] },
+    { identities: [{ ...identity, wecomUserId: "@all" }] },
+    { timezone: "+08:00" },
+    { quietHours: ["22:00", "24:00"] },
+    { wecomApp: { verifiedWorkbenchUrl: "https://erp.zoesoft.com.cn." } },
+    {
+      wecomApp: {
+        verifiedWorkbenchUrl: "http://public.example",
+        allowInsecureWorkbenchHttp: true,
+      },
+    },
+    { wecomApp: { secret: "offline-example" } },
+  ])
+    expect(serverConfigSchema.safeParse({ ...source(), notify }).success).toBe(
+      false,
+    );
+  expect(
+    serverConfigSchema.safeParse({
+      ...source(),
+      notify: {
+        wecomApp: {
+          verifiedWorkbenchUrl: "http://workbench.internal",
+          allowInsecureWorkbenchHttp: true,
+        },
+      },
+    }).success,
+  ).toBe(true);
+});
+
+it.each(["BZT_WECOM_APP_SECRET", "WECOM_APP_SECRET"])(
+  "文件配置不能夹带应用密钥 %s",
+  async (key) => {
+    const { loadServerConfig } =
+      await import("../../src/core/server-config.ts");
+    const secret = "offline-fixture-app-secret";
+    const path = await writeConfig(
+      JSON.stringify({ ...source(), notify: { wecomApp: { corpId: secret } } }),
+    );
+    await expect(
+      loadServerConfig(path, { [key]: secret }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  },
+);
+
 it.each([
   "http://workbench.invalid",
   "https://workbench.invalid/portal",

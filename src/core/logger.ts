@@ -1,7 +1,18 @@
 import { stderr } from "node:process";
 import { z } from "zod";
-import { resolveLogLevel } from "./config.ts";
+import {
+  assertNoConfigCredentials,
+  resolveLogLevel,
+  type ConfigEnv,
+} from "./config.ts";
 import { BztError, errorCodes } from "./errors.ts";
+import {
+  notificationInstanceSchema,
+  notificationObjectTypeSchema,
+  notificationReasonCodeSchema,
+  notificationScenarioSchema,
+  notificationStateSchema,
+} from "./notification-contract.ts";
 
 const routeSegment = /^(?:[A-Za-z][A-Za-z0-9_-]*|\{[A-Za-z][A-Za-z0-9_]*\})$/u;
 const credentialWords =
@@ -134,6 +145,15 @@ const serverEventSchema = z.discriminatedUnion("event", [
     tokenUsable: z.boolean(),
     durationMs: z.number().min(0),
   }),
+  z.object({
+    event: z.literal("notification"),
+    scenario: notificationScenarioSchema,
+    instanceId: notificationInstanceSchema,
+    objectType: notificationObjectTypeSchema,
+    objectId: z.int().positive(),
+    state: notificationStateSchema,
+    reasonCode: notificationReasonCodeSchema.optional(),
+  }),
 ]);
 
 export type ServerEvent = z.infer<typeof serverEventSchema>;
@@ -155,18 +175,24 @@ function serverEventSeverity(event: ServerEvent): number {
       return event.outcome === "failed" ? logLevels.warn : logLevels.info;
     case "auth_recheck":
       return event.tokenUsable ? logLevels.info : logLevels.warn;
+    case "notification":
+      return event.state === "failed" || event.state === "unknown"
+        ? logLevels.warn
+        : logLevels.info;
   }
 }
 
 export function writeServerEvent(
   input: unknown,
   sink: (line: string) => void = (line) => stderr.write(line),
-  env?: Readonly<{ BZT_LOG_LEVEL?: string }>,
+  env?: ConfigEnv,
 ): void {
   const event = serverEventSchema.safeParse(input);
   if (!event.success) {
     throw new BztError("INVALID_INPUT", "日志字段不合法。");
   }
+  if (event.data.event === "notification")
+    assertNoConfigCredentials(event.data, env);
   const minimum = logLevels[resolveLogLevel(env)];
   if (serverEventSeverity(event.data) >= minimum)
     sink(JSON.stringify(event.data) + "\n");

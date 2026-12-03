@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { untilAbort } from "../../core/abort.ts";
 import type { Clock } from "../../core/clock.ts";
 import { resolveZentaoTimeout } from "../../core/config.ts";
 import { currentUserDto } from "../../core/dto/org.ts";
@@ -180,6 +181,9 @@ export async function exchangeZentaoToken(options: {
 }
 
 export interface ReadRequest extends HttpLogIds {
+  readonly signal?: AbortSignal;
+  readonly isAuthorized?: () => boolean;
+  readonly roundDeadline?: number;
   readonly pathTemplate: string;
   readonly params?: Readonly<Record<string, number>>;
   readonly query?: Readonly<Record<string, string | number>>;
@@ -488,6 +492,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
   async function send(
     request: PreparedRequest,
     token?: string,
+    roundSignal?: AbortSignal,
   ): Promise<Attempt> {
     const { url, method, body } = request;
     const headers: Record<string, string> = {};
@@ -503,14 +508,17 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
 
     async function exchange(): Promise<Attempt> {
       try {
+        roundSignal?.throwIfAborted();
         const response = await fetcher(url, {
           method,
           headers,
           body,
           redirect: "error",
-          signal: controller.signal,
+          signal: roundSignal
+            ? AbortSignal.any([controller.signal, roundSignal])
+            : controller.signal,
         });
-        if (!response.ok || controller.signal.aborted) {
+        if (!response.ok || controller.signal.aborted || roundSignal?.aborted) {
           // 失败正文不会参与重试、错误摘要或日志。
           void response.body?.cancel().catch(() => {});
           return { kind: "http-error", status: response.status };
@@ -525,11 +533,19 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       }
     }
 
-    const result = await Promise.race([exchange(), expired.promise]).finally(
-      () => clearTimeout(timer),
-    );
-    logResult(request, "status" in result ? result.status : 0, started);
-    return result;
+    try {
+      const result = await untilAbort(
+        Promise.race([exchange(), expired.promise]),
+        roundSignal,
+      );
+      logResult(request, "status" in result ? result.status : 0, started);
+      return result;
+    } catch (error) {
+      logResult(request, 0, started);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const loginRequest: PreparedRequest | undefined = credentials?.success
@@ -575,7 +591,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
    * 并发 401 共用一次复核并走认证保留通道。
    */
   async function confirmTokenUsable(
-    sessionToken: string,
+    session: Awaited<ReturnType<typeof auth.getSession>>,
     failed: Pick<PreparedRequest, "pathTemplate" | "objectId">,
   ): Promise<AuthRecheck> {
     if (authRecheck) return authRecheck;
@@ -587,7 +603,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       const runProbe = () => {
         if (isRevoked?.()) throw authFailed();
         dispatched = true;
-        return send(viewerRequest, sessionToken);
+        return send(viewerRequest, session.token);
       };
       let probe: Attempt | undefined;
       try {
@@ -626,6 +642,11 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         } catch {
           // 日志输出失败不改变鉴权结论。
         }
+      }
+      // 该复核由会话共享，单个读取取消后仍要处理已确认的会话失效。
+      if (result.outcome === "invalid" && !isRevoked?.()) {
+        auth.invalidate(session);
+        onAuthFailed?.();
       }
       return result;
     })();
@@ -682,26 +703,63 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     capture?: ReadCapture,
   ): Promise<T | ReadResponse<T>> {
     const prepared = prepareRequest(baseUrl, "GET", request);
+    const { roundDeadline, isAuthorized } = request;
+    if (roundDeadline !== undefined && !Number.isSafeInteger(roundDeadline))
+      throw new BztError("INVALID_INPUT", "禅道读取轮次截止时间不合法。");
+    const timeLeft =
+      roundDeadline === undefined ? undefined : roundDeadline - clock();
+    const deadlineSignal =
+      timeLeft === undefined
+        ? undefined
+        : timeLeft <= 0
+          ? AbortSignal.abort()
+          : AbortSignal.timeout(Math.min(timeLeft, 2_147_483_647));
+    const signal =
+      deadlineSignal && request.signal
+        ? AbortSignal.any([deadlineSignal, request.signal])
+        : (deadlineSignal ?? request.signal);
+    const ensureReadable = () => {
+      if (
+        deadlineSignal?.aborted ||
+        (roundDeadline !== undefined && clock() >= roundDeadline)
+      )
+        throw new BztError("ZENTAO_TIMEOUT", "禅道读取轮次已达到截止时间。");
+      signal?.throwIfAborted();
+      if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
+    };
+    const wait = async <R>(result: Promise<R>) => {
+      try {
+        return await untilAbort(result, signal);
+      } catch (error) {
+        if (signal?.aborted) ensureReadable();
+        throw error;
+      }
+    };
     let replayed = false;
     let retries = 0;
     for (;;) {
-      if (isRevoked?.()) throw authFailed();
-      const session = await auth.getSession();
+      ensureReadable();
+      const session = await (signal
+        ? wait(auth.getSession())
+        : auth.getSession());
       capture?.observeSession(session.token);
       const runRead = () => {
-        if (isRevoked?.()) throw authFailed();
-        return send(prepared, session.token);
+        ensureReadable();
+        return send(prepared, session.token, signal);
       };
-      const result =
+      const queued =
         readPool && instanceHash
-          ? await readPool.withReadSlot(
+          ? readPool.withReadSlot(
               {
                 instanceHash,
                 account,
+                signal,
               },
               runRead,
             )
-          : await withReadSlot(runRead);
+          : withReadSlot(runRead, signal);
+      const result = await (signal ? wait(queued) : queued);
+      if (signal || isAuthorized) ensureReadable();
       if (result.kind === "success") {
         const body = decodeJson(
           result.text,
@@ -715,12 +773,15 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       if (result.kind === "http-error" && result.status === 401) {
         if (tokenOnly) {
           // ADR-24：禅道可能对单个产品/需求返回 401，而 Token 仍然有效。
-          if (isRevoked?.()) throw authFailed();
-          const recheck: AuthRecheck =
-            prepared.pathTemplate === viewerPath
-              ? { outcome: "invalid" }
-              : await confirmTokenUsable(session.token, prepared);
-          if (isRevoked?.()) throw authFailed();
+          ensureReadable();
+          if (prepared.pathTemplate === viewerPath) {
+            auth.invalidate(session);
+            onAuthFailed?.();
+            throw authFailed();
+          }
+          const probe = confirmTokenUsable(session, prepared);
+          const recheck = await (signal ? wait(probe) : probe);
+          ensureReadable();
           if (
             recheck.outcome === "unavailable" ||
             recheck.outcome === "not_dispatched"
@@ -733,11 +794,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
               { ...error?.details, phase: "auth_recheck" },
             );
           }
-          if (recheck.outcome === "invalid") {
-            auth.invalidate(session);
-            onAuthFailed?.();
-            throw authFailed();
-          }
+          if (recheck.outcome === "invalid") throw authFailed();
           throw new BztError(
             "PERMISSION_DENIED",
             "禅道拒绝了该次读取，但登录仍然有效。",
@@ -752,7 +809,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       if (!isTransient(result) || delay === undefined)
         throw requestError(result);
       retries++;
-      await sleep(delay);
+      await (signal ? wait(sleep(delay)) : sleep(delay));
     }
   }
 
