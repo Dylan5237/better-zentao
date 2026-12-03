@@ -200,6 +200,7 @@ interface ReadResponse<T> {
 }
 
 interface WriteRequest extends ReadRequest {
+  readonly beforeSend?: () => Promise<void>;
   readonly method: z.infer<typeof writeMethod>;
   readonly body?: Readonly<Record<string, unknown>>;
   readonly allowReceiptMessage?: boolean;
@@ -835,7 +836,12 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           throw preSendAuthFailure(error);
         throw error;
       }
-      if (isRevoked?.()) {
+      if (request.beforeSend) await request.beforeSend();
+      if (
+        isRevoked?.() ||
+        request.isAuthorized?.() === false ||
+        request.signal?.aborted
+      ) {
         auth.invalidate(session);
         throw preSendAuthFailure(authFailed());
       }

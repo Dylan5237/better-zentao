@@ -71,6 +71,10 @@ journalctl -u better-zentao.service --since today | grep '"event"'
 
 ## 4. 备份、升级与回滚
 
+CR-015A 启用时，升级前备份整个 `dataDir`。个人通知与改期账本统一保存在 `notifications.db`，由单个集中服务进程持有。首次启用时会创建账本，重启时恢复已有记录。把企微应用密钥配置到服务环境，JSON 仅保存应用编号与审批映射。上线前检查 SSO 反代、工作台来源及应用可见人员范围。任务风险提醒可先启用 `dry-run`。实际调期的能力状态须有 #29 验证与写后回读依据。
+
+回滚前保存当前账本供核对，避免丢失已派发、结果未知或已确认的改期。回滚应用版本不回滚禅道业务截止日期。
+
 - **备份**：
   - 配置文件（`server.json` 与 `team.*.json`）纳入受控配置管理。
   - 用户状态库 `<dataDir>/users/<instanceHash>/<accountKey>/state.db` 建议在维护窗口停服后（或执行 SQLite WAL checkpoint 后）打包备份整个 `dataDir`。

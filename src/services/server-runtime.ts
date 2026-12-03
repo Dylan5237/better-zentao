@@ -10,6 +10,7 @@ import {
   type ZentaoReadClient,
 } from "../api/client.ts";
 import { sampleMyActivity } from "../api/my.ts";
+import { createWecomApplicationChannel } from "../api/wecom-application.ts";
 import { getCurrentUser, getInstanceWebRoute } from "../api/org.ts";
 import { allTools } from "../contracts/tools/index.ts";
 import { formatLocalDate } from "../core/calendar.ts";
@@ -24,6 +25,19 @@ import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
+import { taskNotificationControl } from "../core/store/task-notification-control.ts";
+import type { TaskDeadlineAdjustInput } from "../core/task-deadline.ts";
+import { createWecomIdentityResolver } from "../core/wecom-identity.ts";
+import { createNotificationHub } from "./notification-hub.ts";
+import {
+  createTaskDeadlineAdjustService,
+  type TaskDeadlineAdjustScope,
+} from "./task-deadline-adjust.ts";
+import {
+  runTaskDeadlineNotifications,
+  revalidateTaskRisk,
+  taskRiskScenarios,
+} from "./task-deadline-notify.ts";
 
 export { loadServerConfig, type Clock, type ConfigEnv, type ServerConfig };
 
@@ -78,6 +92,8 @@ export interface ServerRuntimeOptions {
   readonly clock: Clock;
   readonly env?: ConfigEnv;
   readonly logSink?: (line: string) => void;
+  /** 进程内离线测试注入。HTTP、配置与 CLI 均不接收能力覆盖。 */
+  readonly deadlineCapabilityGuard?: () => void;
 }
 
 interface UserContext {
@@ -118,6 +134,7 @@ interface ServerSession {
   revoked: boolean;
   busy: number;
   readonly previews: Map<string, PreviewGrant>;
+  readonly deadlineLifetime: AbortController;
   linkProjector?: Promise<ReturnType<typeof portalLinkProjector>>;
 }
 
@@ -185,7 +202,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     ...(config.notify.enabled ? {} : { BZT_WECOM_WEBHOOK: undefined }),
     ZENTAO_PASSWORD: undefined,
   };
-  const lockDb = acquireDataDirLock(config.dataDir);
   const readPool = createPartitionedReadPool({
     perInstanceLimit: config.http.perInstanceConcurrency,
     perUserLimit: config.http.perUserConcurrency,
@@ -199,6 +215,67 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const sessions = new Map<string, ServerSession>();
   const userContexts = new Map<string, UserContext>();
   let closed = false;
+  let scheduling: Promise<void> | undefined;
+  const setting = config.notify.taskDeadlineNotify;
+  const taskRiskSettings =
+    config.notify.enabled && setting && setting.mode !== "off"
+      ? setting
+      : undefined;
+  const mode = taskRiskSettings?.mode ?? "off";
+  const channel = createWecomApplicationChannel({
+    env: baseEnv,
+    clock,
+    config: config.notify.wecomApp,
+  });
+  const identities = createWecomIdentityResolver(
+    config.notify.identities ?? [],
+  );
+  const lockDb = acquireDataDirLock(config.dataDir);
+  const notification = (() => {
+    if (!taskRiskSettings && !config.taskDeadlineAdjust.enabled)
+      return undefined;
+    let hub: ReturnType<typeof createNotificationHub> | undefined;
+    try {
+      hub = createNotificationHub({
+        dataDir: config.dataDir,
+        clock,
+        env: baseEnv,
+        logSink,
+        timezone: config.notify.timezone,
+        quietHours: config.notify.quietHours,
+        identityResolver: identities,
+        channel,
+      });
+      const control = taskNotificationControl(config.dataDir, clock);
+      try {
+        control.cancelIncompatible(
+          mode,
+          config.taskDeadlineAdjust.enabled ? mode : "off",
+        );
+        control.reconcile();
+        return {
+          hub,
+          control,
+          adjust: createTaskDeadlineAdjustService({
+            hub,
+            channel,
+            identities,
+            mode,
+            coordinator: writeCoordinator,
+            cancelObsolete: control.cancelObsolete,
+            capabilityGuard: options.deadlineCapabilityGuard,
+          }),
+        };
+      } catch (error) {
+        control.close();
+        throw error;
+      }
+    } catch (error) {
+      hub?.close();
+      lockDb.close();
+      throw error;
+    }
+  })();
 
   function emitServerEvent(event: ServerEvent): void {
     try {
@@ -280,6 +357,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       ...(reason === "logout" ? { statusCode: 200 as const } : {}),
     });
     session.revoked = true;
+    session.deadlineLifetime.abort();
     revokeZentaoReadClient(session.client);
     session.previews.clear();
     if (sessions.get(session.sessionId) === session) {
@@ -343,6 +421,147 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return { config: loaded.config, version };
   }
 
+  function deadlineAllowed(session: ServerSession): boolean {
+    const policy = config.taskDeadlineAdjust;
+    return (
+      policy.enabled &&
+      (policy.allowedInstances?.includes(session.instanceId) ?? true) &&
+      (policy.allowedAccounts?.includes(session.account) ?? true)
+    );
+  }
+
+  function deadlineScope(
+    session: ServerSession,
+    team: TeamConfig,
+  ): TaskDeadlineAdjustScope {
+    const expires = Math.min(
+      session.createdAt + absoluteTimeoutMs,
+      session.lastUsedAt + idleTimeoutMs,
+    );
+    const timeLeft = Math.min(2_147_483_647, Math.max(0, expires - clock()));
+    return {
+      instanceId: session.instanceId,
+      instanceHash: session.instanceHash,
+      account: session.account,
+      client: session.client,
+      team,
+      clock,
+      signal: AbortSignal.any([
+        session.deadlineLifetime.signal,
+        AbortSignal.timeout(timeLeft),
+      ]),
+      isAuthorized: () =>
+        !closed && !session.revoked && !sessionExpiryReason(session, clock()),
+      timezone: config.notify.timezone,
+      settings: taskRiskSettings,
+      env: baseEnv,
+      invalidate: () => session.userContext.snapshots.invalidate(),
+    };
+  }
+
+  async function withDeadlineSession<T>(
+    sessionId: string,
+    run: (
+      scope: TaskDeadlineAdjustScope,
+      service: NonNullable<typeof notification>["adjust"],
+    ) => Promise<T>,
+  ): Promise<T> {
+    const session = getActiveSession(sessionId, true);
+    if (!notification || !deadlineAllowed(session))
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "当前实例或账号未开启自助任务改期。",
+      );
+    session.busy++;
+    try {
+      const team = await loadInstanceTeamConfig(session.instanceId);
+      getActiveSession(sessionId, false);
+      return await run(
+        deadlineScope(session, team.config),
+        notification.adjust,
+      );
+    } finally {
+      session.busy--;
+      if (session.busy === 0 && session.revoked)
+        releaseUserContext(session.userContext);
+    }
+  }
+
+  async function scheduleDeadlineRound(): Promise<void> {
+    if (!notification || !taskRiskSettings || closed) return;
+    const key = (instanceId: string, account: string) =>
+      JSON.stringify([instanceId, account]);
+    const scopes = new Map<
+      string,
+      { scope: TaskDeadlineAdjustScope; adjustable: boolean }
+    >();
+    const blocked = new Set<string>();
+    const online = [...sessions.values()].sort(
+      (first, second) => second.lastUsedAt - first.lastUsedAt,
+    );
+    for (const session of online) {
+      if (closed) return;
+      const scopeKey = key(session.instanceId, session.account);
+      if (scopes.has(scopeKey)) continue;
+      try {
+        getActiveSession(session.sessionId, false);
+        const { config: team } = await loadInstanceTeamConfig(
+          session.instanceId,
+        );
+        const scope = deadlineScope(session, team);
+        if (!scope.isAuthorized()) continue;
+        scopes.set(scopeKey, { scope, adjustable: deadlineAllowed(session) });
+        const result = await runTaskDeadlineNotifications(
+          scope,
+          notification.hub,
+          config.notify.wecomApp?.verifiedWorkbenchUrl,
+        );
+        if (result.completeness === "partial") blocked.add(scopeKey);
+      } catch {
+        blocked.add(scopeKey);
+      }
+    }
+    const active = [...scopes.values()].filter(
+      ({ scope }) => scope.isAuthorized() && scope.signal,
+    );
+    if (closed || active.length === 0) return;
+    await notification.hub.flushPending({
+      scenarios: [...taskRiskScenarios, "task_deadline_changed"],
+      signal: AbortSignal.any(
+        active.flatMap(({ scope }) => (scope.signal ? [scope.signal] : [])),
+      ),
+      revalidate: async (record, signal) => {
+        if (record.scenario === "task_deadline_changed") {
+          const change = notification.hub.findDeadlineChangeByRequestId(
+            record.eventVersion,
+          );
+          if (!change)
+            return { valid: false, reasonCode: "missing_deadline_change" };
+          const entry = scopes.get(
+            key(change.instanceId, change.operatorAccount),
+          );
+          if (!entry || !entry.scope.isAuthorized())
+            throw new BztError("AUTH_FAILED", "等待改期操作人的有效会话复核。");
+          if (!entry.adjustable)
+            return { valid: false, reasonCode: "adjustment_disabled" };
+          return notification.adjust.revalidateAdjustment(entry.scope, change)(
+            record,
+            signal,
+          );
+        }
+        const owner = key(record.instanceId, record.recipientAccount);
+        const entry = scopes.get(owner);
+        if (!entry || !entry.scope.isAuthorized() || blocked.has(owner))
+          throw new BztError(
+            "ZENTAO_UNAVAILABLE",
+            "等待完整的个人任务权限复核。",
+          );
+        return revalidateTaskRisk(entry.scope)(record, signal);
+      },
+    });
+    if (!closed) notification.control.reconcile();
+  }
+
   function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
     const roles = portalRoles(teamConfig.roles, session.account);
     const granted = new Set<string>(roles.map(({ id }) => id));
@@ -368,6 +587,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       displayName: session.displayName,
       csrfToken: session.csrfToken,
       readOnly: config.readOnly,
+      ...(deadlineAllowed(session) ? { taskDeadlineAdjust: true } : {}),
       dataMonth: formatLocalDate(clock(), teamConfig.timezone).slice(0, 7),
       roles,
       ...(roles.some((role) => role.id !== "FB")
@@ -547,6 +767,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           revoked: false,
           busy: 0,
           previews: new Map(),
+          deadlineLifetime: new AbortController(),
         };
         bound.session = session;
         sessions.set(sessionId, session);
@@ -577,6 +798,25 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const session = getActiveSession(sessionId, false);
       if (!provided || !safeEqual(session.csrfToken, provided))
         throw new BztError("PERMISSION_DENIED", "CSRF 校验失败。");
+    },
+
+    getDeadlineCandidates(sessionId: string) {
+      return withDeadlineSession(sessionId, (scope, service) =>
+        service.candidates(scope),
+      );
+    },
+
+    submitDeadlineAdjust(sessionId: string, input: TaskDeadlineAdjustInput) {
+      return withDeadlineSession(sessionId, (scope, service) =>
+        service.change(scope, input),
+      );
+    },
+
+    runTaskDeadlineScheduler(): Promise<void> {
+      scheduling ??= scheduleDeadlineRound().finally(() => {
+        scheduling = undefined;
+      });
+      return scheduling;
     },
 
     async readIdentity(sessionId: string) {
@@ -895,6 +1135,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         userContexts.delete(context.key);
         context.store.close();
       }
+      notification?.hub.close();
+      notification?.control.close();
       try {
         lockDb.close();
       } catch {

@@ -47,10 +47,10 @@ const taskDeadlineNotifySchema = z.discriminatedUnion("mode", [
   off,
   z.strictObject({
     mode: running,
-    dueSoonWorkdays: positiveInt.default(3),
+    dueSoonWorkdays: z.int().nonnegative().optional(),
     runAt: notificationTimeSchema.default("09:00"),
     workdaysOnly: z.boolean().default(true),
-    overdueMaxPerWorkday: positiveInt.default(1),
+    overdueMaxPerWorkday: z.int().nonnegative().default(1),
     maxPagesPerExecution: positiveInt.max(50).optional(),
     maxConcurrency: positiveInt.optional(),
     roundBudgetMs: positiveInt.optional(),

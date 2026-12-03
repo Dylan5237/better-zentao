@@ -7,6 +7,7 @@ const pageSizeSetting = z.int().positive();
 const paginationMode = z.enum(["v1", "v2"]);
 
 interface PaginationOptions<T> {
+  readonly maxPages?: number;
   readonly mode: z.infer<typeof paginationMode>;
   readonly pageSize: number;
   readonly schema: z.ZodType<{
@@ -28,11 +29,11 @@ export async function paginate<T>(
   options: PaginationOptions<T>,
 ): Promise<{ items: T[]; truncated: boolean }> {
   const { mode, pageSize, schema, countItems, stableScope } = options;
+  const pageLimit = stableScope?.maxPages ?? options.maxPages ?? maxPages;
   if (
     !pageSizeSetting.safeParse(pageSize).success ||
     !paginationMode.safeParse(mode).success ||
-    (stableScope !== undefined &&
-      !pageSizeSetting.max(maxPages).safeParse(stableScope.maxPages).success)
+    !pageSizeSetting.max(maxPages).safeParse(pageLimit).success
   ) {
     throw new BztError("INVALID_INPUT", "禅道分页参数不合法。");
   }
@@ -45,7 +46,7 @@ export async function paginate<T>(
     mode === "v1"
       ? (["limit", "page"] as const)
       : (["recPerPage", "pageID"] as const);
-  for (let page = 1; page <= (stableScope?.maxPages ?? maxPages); page++) {
+  for (let page = 1; page <= pageLimit; page++) {
     const data = await http.read(
       {
         ...request,

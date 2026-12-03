@@ -333,6 +333,13 @@ function taskTable(
           );
           if (open) button(cell, "查看需求", open, "zt-link-btn");
           else externalLink(cell, "在禅道查看", row.url, "zt-link-btn");
+          if (ctx.openDeadlineAdjust && row.timeState !== "done")
+            button(
+              cell,
+              "调整截止日期",
+              () => ctx.openDeadlineAdjust(row.id),
+              "zt-link-btn",
+            );
         },
         "",
         true,

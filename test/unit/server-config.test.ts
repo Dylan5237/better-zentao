@@ -107,7 +107,6 @@ it("提醒默认关闭，可在已有 HTTP 工作台独立配置调期权限", a
       timezone: "Asia/Shanghai",
       taskDeadlineNotify: {
         mode: "dry-run",
-        dueSoonWorkdays: 3,
         runAt: "09:00",
         workdaysOnly: true,
         overdueMaxPerWorkday: 1,

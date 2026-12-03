@@ -363,7 +363,11 @@ export function useServerFixture() {
       now += ms;
     },
     logs,
-    async start(overrides: Partial<ServerConfig> = {}, timeoutMs?: string) {
+    async start(
+      overrides: Partial<ServerConfig> = {},
+      timeoutMs?: string,
+      deadlineCapabilityGuard?: () => void,
+    ) {
       const { startServer } = await import("../../src/adapters/server/http.ts");
       const { serverConfigSchema } =
         await import("../../src/core/server-config.ts");
@@ -401,6 +405,7 @@ export function useServerFixture() {
       });
       const server = await startServer({
         config,
+        deadlineCapabilityGuard,
         clock: () => now,
         env: {
           BZT_HOME: root,

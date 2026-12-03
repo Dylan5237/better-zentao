@@ -29,7 +29,11 @@
     "taskDeadlineNotify": { "mode": "off" },
     "bugLifecycleNotify": { "mode": "off" }
   },
-  "taskDeadlineAdjust": { "enabled": false },
+  "taskDeadlineAdjust": {
+    "enabled": false,
+    "allowedInstances": ["primary"],
+    "allowedAccounts": []
+  },
   "instances": {
     "primary": {
       "name": "主禅道实例（示例）",

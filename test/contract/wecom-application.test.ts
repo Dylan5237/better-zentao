@@ -46,6 +46,22 @@ const message = { type: "text", content: "任务 #37 将到期" } as const;
 const active = { errcode: 0, userid: "wx-alice", status: 1 };
 
 describe("企微应用离线发送契约", () => {
+  it("主管可见性预检不派发消息", async () => {
+    const { channel, transport } = setup();
+    expect(await channel.checkRecipientVisible("wx-alice")).toEqual({
+      visible: true,
+    });
+    expect(transport).toHaveBeenCalledTimes(3);
+    expect(
+      transport.mock.calls.some(([{ url }]) => url.includes("message/send")),
+    ).toBe(false);
+    const denied = setup([[200, { errcode: 60011 }]]);
+    expect(await denied.channel.checkRecipientVisible("wx-alice")).toEqual({
+      visible: false,
+      reasonCode: "not_visible",
+      retryable: false,
+    });
+  });
   it("按顺序核对应用和可见性，逐人发送文本和 Markdown，复用 token", async () => {
     const { channel, transport } = setup();
     for (const type of ["text", "markdown"] as const) {

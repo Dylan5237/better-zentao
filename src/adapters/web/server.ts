@@ -111,6 +111,7 @@ const assets = new Map<string, readonly [string, string]>([
     "daily-pages",
     "management-pages",
     "workbench-page",
+    "task-deadline",
     "review-page",
     "review-content",
   ].map((name): [string, readonly [string, string]] => [
@@ -124,6 +125,7 @@ const assets = new Map<string, readonly [string, string]>([
     "daily-pages",
     "management-pages",
     "workbench-page",
+    "task-deadline",
   ].map((name): [string, readonly [string, string]] => [
     "/" + name + ".css",
     [name + ".css", "text/css"],
@@ -216,7 +218,8 @@ export async function startPortal({
         "PERMISSION_DENIED",
         "请使用启动时显示的本机地址。",
       );
-    const path = req.url ?? "";
+    const rawPath = req.url ?? "";
+    const path = rawPath.startsWith("/?") ? "/" : rawPath;
     if (req.method === "GET") {
       const asset = assets.get(path);
       if (asset) {

@@ -21,7 +21,7 @@ const executionTaskFilter = z.enum([
 
 export type ExecutionTaskFilter = z.infer<typeof executionTaskFilter>;
 
-interface TaskReadBoundary {
+export interface TaskReadBoundary {
   readonly signal?: AbortSignal;
   readonly isAuthorized?: () => boolean;
   readonly roundDeadline?: number;

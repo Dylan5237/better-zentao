@@ -1622,6 +1622,13 @@ function renderDeveloper(parent, ctx, { work, personalTasks }) {
         "btn-secondary btn-sm",
       );
       externalLink(actions, "在禅道查看或拆子任务", task.url);
+      if (ctx.openDeadlineAdjust)
+        button(
+          actions,
+          "调整截止日期",
+          () => ctx.openDeadlineAdjust(task.id),
+          "btn-secondary btn-sm",
+        );
     },
   });
 }

@@ -92,6 +92,16 @@ const registrations = [
     state: "unverified",
     note: "v1/products/{id}/releases 仅实测空列表，非空结构待验证",
   },
+  {
+    id: "task.deadline.update",
+    state: "unverified",
+    note: "v1 tasks PUT 仅 deadline；等待 #29 写后回读",
+  },
+  {
+    id: "task.comment",
+    state: "unverified",
+    note: "v2 action/comment objectType=task；等待 #29 回读",
+  },
   { id: "task.finish", state: "disabled", note: "事实性字段，禁止代填" },
   { id: "bug.create", state: "disabled" },
   { id: "story.delete", state: "cli-only" },

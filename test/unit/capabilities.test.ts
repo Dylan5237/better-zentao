@@ -7,7 +7,7 @@ import {
 } from "../../src/api/capabilities.ts";
 
 describe("WP-05 能力注册表（06 §7）", () => {
-  it("逐项列出约定的 18 个能力和四种状态", () => {
+  it("逐项列出约定的 20 个能力和四种状态", () => {
     expect(
       Object.fromEntries(
         listCapabilities().map(({ id, state }) => [id, state]),
@@ -27,6 +27,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.linkStory": "verified",
       "task.create": "verified",
       "task.close": "verified",
+      "task.deadline.update": "unverified",
+      "task.comment": "unverified",
       "release.read": "unverified",
       "task.finish": "disabled",
       "bug.create": "disabled",
@@ -54,6 +56,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.create.plan",
       "requirement.linkStory",
       "release.read",
+      "task.deadline.update",
+      "task.comment",
     ]) {
       expect(() => assertCapabilityExecutable(id)).toThrow(
         expect.objectContaining({ code: "CAPABILITY_UNVERIFIED" }),

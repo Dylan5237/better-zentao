@@ -40,6 +40,21 @@ export interface WecomApplicationChannel {
   ): Promise<WecomDeliveryResult>;
 }
 
+export type WecomRecipientVisibility =
+  | { readonly visible: true }
+  | {
+      readonly visible: false;
+      readonly reasonCode: string;
+      readonly retryable: boolean;
+    };
+
+export interface WecomApplicationWithVisibility extends WecomApplicationChannel {
+  checkRecipientVisible(
+    wecomUserId: string,
+    signal?: AbortSignal,
+  ): Promise<WecomRecipientVisibility>;
+}
+
 export interface WecomApplicationOptions {
   readonly clock: Clock;
   readonly env?: ConfigEnv;
@@ -109,7 +124,7 @@ function bodyOf(
 
 export function createWecomApplicationChannel(
   options: WecomApplicationOptions,
-): WecomApplicationChannel {
+): WecomApplicationWithVisibility {
   const {
     env = {},
     config,
@@ -267,6 +282,63 @@ export function createWecomApplicationChannel(
       return failed("invalid_user");
   }
 
+  async function recipientSession(
+    wecomUserId: string,
+    corp: string,
+    appSecret: string,
+    application: number,
+    signal?: AbortSignal,
+  ): Promise<Session | Failed> {
+    for (let attempt = 0; ; attempt++) {
+      const token = await getToken(corp, appSecret, signal);
+      if ("status" in token) return token;
+      const problem = await checkRecipient(
+        token,
+        application,
+        wecomUserId,
+        signal,
+      );
+      if (problem?.reasonCode === "app_auth_failed") {
+        invalidate(token);
+        if (problem.retryable && attempt === 0) continue;
+      }
+      return problem ?? token;
+    }
+  }
+
+  async function checkRecipientVisible(
+    wecomUserId: string,
+    signal?: AbortSignal,
+  ): Promise<WecomRecipientVisibility> {
+    if (!wecomUserIdSchema.safeParse(wecomUserId).success)
+      return { visible: false, reasonCode: "invalid_user", retryable: false };
+    try {
+      assertSafeNotificationData(wecomUserId, env);
+    } catch {
+      return { visible: false, reasonCode: "invalid_user", retryable: false };
+    }
+    if (!corpId || !agentId.success || !secret)
+      return {
+        visible: false,
+        reasonCode: "app_config_missing",
+        retryable: false,
+      };
+    const result = await recipientSession(
+      wecomUserId,
+      corpId,
+      secret,
+      agentId.data,
+      signal,
+    );
+    return "status" in result
+      ? {
+          visible: false,
+          reasonCode: result.reasonCode,
+          retryable: result.retryable,
+        }
+      : { visible: true };
+  }
+
   async function send(
     wecomUserId: string,
     message: NotificationMessage,
@@ -293,70 +365,63 @@ export function createWecomApplicationChannel(
     if (!corpId || !agentId.success || !secret)
       return failed("app_config_missing");
 
-    for (let attempt = 0; ; attempt++) {
-      const token = await getToken(corpId, secret, signal);
-      if ("status" in token) return token;
-      const problem = await checkRecipient(
-        token,
-        agentId.data,
-        wecomUserId,
-        signal,
-      );
-      if (problem?.reasonCode === "app_auth_failed") {
-        invalidate(token);
-        if (problem.retryable && attempt === 0) continue;
-      }
-      if (problem) return problem;
-      if (signal?.aborted) return failed("aborted", true);
+    const token = await recipientSession(
+      wecomUserId,
+      corpId,
+      secret,
+      agentId.data,
+      signal,
+    );
+    if ("status" in token) return token;
+    if (signal?.aborted) return failed("aborted", true);
 
-      const reply = await request(
-        "message/send",
-        { access_token: token.value },
-        signal,
-        bodyOf(wecomUserId, agentId.data, parsed.data),
-      );
-      const { status, data } = reply;
-      if (authStatuses.has(status ?? 0) || authCodes.has(data?.errcode ?? 0)) {
-        invalidate(token);
-        return failed("app_auth_failed", status !== 403);
-      }
-      if (status === 429) return failed("rate_limited", true);
-      if (status === 408)
-        return { status: "unknown", reasonCode: "timeout", retryable: false };
-      if (status !== undefined && status >= 400 && status < 500)
-        return failed("message_rejected");
-      if (status !== 200 || !data)
-        return {
-          status: "unknown",
-          reasonCode: reply.reason ?? "invalid_send_receipt",
-          retryable: false,
-        };
-      if (
-        data.invaliduser ||
-        data.unlicenseduser ||
-        data.invalidparty ||
-        data.invalidtag
-      )
-        return failed("invalid_recipient");
-      if (data.errcode === 81013) return failed("not_visible");
-      if (data.errcode !== 0)
-        return failed(
-          data.errcode === -1
-            ? "upstream_unavailable"
-            : transientCodes.has(data.errcode)
-              ? "rate_limited"
-              : "message_rejected",
-          transientCodes.has(data.errcode),
-        );
-      if (!sendMessageId.safeParse(reply.raw).success)
-        return {
-          status: "unknown",
-          reasonCode: "missing_msgid",
-          retryable: false,
-        };
-      return { status: "accepted", retryable: false };
+    const reply = await request(
+      "message/send",
+      { access_token: token.value },
+      signal,
+      bodyOf(wecomUserId, agentId.data, parsed.data),
+    );
+    const { status, data } = reply;
+    if (authStatuses.has(status ?? 0) || authCodes.has(data?.errcode ?? 0)) {
+      invalidate(token);
+      return failed("app_auth_failed", status !== 403);
     }
+    if (status === 429) return failed("rate_limited", true);
+    if (status === 408)
+      return { status: "unknown", reasonCode: "timeout", retryable: false };
+    if (status !== undefined && status >= 400 && status < 500)
+      return failed("message_rejected");
+    if (status !== 200 || !data)
+      return {
+        status: "unknown",
+        reasonCode: reply.reason ?? "invalid_send_receipt",
+        retryable: false,
+      };
+    if (
+      data.invaliduser ||
+      data.unlicenseduser ||
+      data.invalidparty ||
+      data.invalidtag
+    )
+      return failed("invalid_recipient");
+    if (data.errcode === 81013) return failed("not_visible");
+    if (data.errcode !== 0)
+      return failed(
+        data.errcode === -1
+          ? "upstream_unavailable"
+          : transientCodes.has(data.errcode)
+            ? "rate_limited"
+            : "message_rejected",
+        transientCodes.has(data.errcode),
+      );
+    if (!sendMessageId.safeParse(reply.raw).success)
+      return {
+        status: "unknown",
+        reasonCode: "missing_msgid",
+        retryable: false,
+      };
+    return { status: "accepted", retryable: false };
   }
 
-  return { send };
+  return { send, checkRecipientVisible };
 }
