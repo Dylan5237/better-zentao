@@ -96,6 +96,8 @@ function fakeZentao() {
   const unexpected: string[] = [];
   let wrongViewer = false;
   let redirectViewer = false;
+  let malformedToken = false;
+  let rejectAssignment = false;
   let serial = 0;
   let nextPause:
     | {
@@ -141,6 +143,12 @@ function fakeZentao() {
         return Response.json({ message: password }, { status: 401 });
       const issued = `synthetic-srv-token-${instanceId}-${person.account}-${++serial}`;
       sessions.set(issued, { instanceId, account: person.account });
+      // 模拟无法放入 HTTP 头的上游 Token（原生 TypeError，而非 BztError）。
+      if (malformedToken)
+        return Response.json(
+          { token: `${issued}\r${issued}` },
+          { status: 201 },
+        );
       return Response.json({ token: issued }, { status: 201 });
     }
 
@@ -179,6 +187,11 @@ function fakeZentao() {
         (body.assignedTo !== "alice" && body.assignedTo !== "bob")
       )
         return rejectRequest(path);
+      if (rejectAssignment)
+        return Response.json(
+          { result: "fail", message: "没有创建需求的权限" },
+          { status: 200 },
+        );
       instance.story.assignedTo = body.assignedTo;
       return Response.json({ id: 101 }, { status: 200 });
     }
@@ -211,11 +224,19 @@ function fakeZentao() {
           ],
           total: 1,
         });
-      case reportPath:
-        return Response.json(
+      case reportPath: {
+        const result = Response.json(
           { stories: [instance.story], total: 1 },
           { status: 201 },
         );
+        const pause = nextPause;
+        if (pause?.path === path) {
+          nextPause = undefined;
+          pause.started();
+          await pause.release;
+        }
+        return result;
+      }
       case storyPath: {
         const result = Response.json(instance.story);
         const pause = nextPause;
@@ -253,6 +274,12 @@ function fakeZentao() {
     },
     redirectViewer: () => {
       redirectViewer = true;
+    },
+    malformedToken: () => {
+      malformedToken = true;
+    },
+    rejectAssignment: () => {
+      rejectAssignment = true;
     },
     fail(
       instanceId: InstanceId,

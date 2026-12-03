@@ -17,6 +17,7 @@ import {
   storyPath,
   tokenPath,
   useServerFixture,
+  viewerPath,
 } from "../helpers/server-fixture.ts";
 
 const fixture = useServerFixture();
@@ -270,7 +271,7 @@ it.each(["cached", "default"])(
 );
 
 it.each(["cached", "default"])(
-  "SRV-LIFE-02 上游 Token 撤销后直查 query_stories（%s）不返回旧报表",
+  "SRV-ISO-03 上游单对象 401 后直查 query_stories（%s）不返回旧报表",
   async (readMode) => {
     const client = browser(await fixture.start());
     await login(client);
@@ -283,11 +284,8 @@ it.each(["cached", "default"])(
 
     expect.soft(JSON.stringify(result.body)).not.toContain(initialTitle);
     if (readMode === "default") {
-      expect.soft(result.status).toBe(401);
-      expect.soft(result.body).toHaveProperty("code", "AUTH_FAILED");
-      const session = await client.send("/api/session");
-      expect(session.status).toBe(401);
-      expect(session.body).toHaveProperty("code", "AUTH_FAILED");
+      expectPermissionDenied(result);
+      expect((await client.send("/api/session")).status).toBe(200);
     }
   },
 );
@@ -461,7 +459,66 @@ it("SRV-LIFE-01 主动登出清 Cookie、丢弃在途旧结果，另一会话可
   );
 });
 
-it("SRV-ISO-03 / SRV-LIFE-02 上游 401 撤销受影响会话，不回退报表或重新换 Token", async () => {
+it("SRV-LIFE-01 旧请求 401 不清除同一浏览器刚登录的新 Cookie", async () => {
+  const server = await fixture.start();
+  const client = browser(server);
+  await login(client);
+  const upstream = fixture.upstream();
+  const slow = upstream.pauseNextDetail();
+  const pending = client.call(detail);
+  try {
+    await Promise.race([
+      slow.started,
+      pending.then(() => {
+        throw new Error("旧请求提前结束，未进入假禅道暂停点。");
+      }),
+    ]);
+    const relogin = await client.login();
+    expect(relogin.status).toBe(200);
+    expect(client.cookie()).toEqual(expect.any(String));
+  } finally {
+    slow.release();
+  }
+  const late = await pending;
+  expect(late.status).toBe(401);
+  expect(late.headers.getSetCookie()).toEqual([]);
+  const session = await client.send("/api/session");
+  expect(session.status).toBe(200);
+});
+
+it("SRV-ISO-03 / SRV-LIFE-02 单对象 401 经复核 Token 有效时拒绝该次读取，不撤销会话", async () => {
+  const server = await fixture.start();
+  const alice = browser(server);
+  const bob = browser(server);
+  await Promise.all([login(alice), login(bob, "instanceA", "bob")]);
+  const upstream = fixture.upstream();
+  const { initialTitle } = upstream.instances.instanceA;
+  expectReport(await alice.call(report), initialTitle);
+  upstream.fail("instanceA", "alice", reportPath, 401);
+  const denied = await alice.call({ ...report, readMode: "sync" });
+  expect(denied.status).not.toBe(401);
+  if (denied.status === 200) {
+    expect(denied.body).toMatchObject({ completeness: "partial" });
+  } else {
+    expectPermissionDenied(denied);
+  }
+  expect(JSON.stringify(denied.body)).not.toContain(initialTitle);
+  expect((await alice.send("/api/session")).status).toBe(200);
+  const stillBob = await bob.send("/api/session");
+  expect(stillBob.status).toBe(200);
+  expect(stillBob.body).toMatchObject({ account: "bob" });
+  expect(
+    upstream.requests.filter(({ path }) => path === tokenPath),
+  ).toHaveLength(2);
+
+  upstream.fail("instanceA", "alice", reportPath);
+  expectReport(await alice.call(report), initialTitle);
+  expect(
+    upstream.requests.filter(({ path }) => path === tokenPath),
+  ).toHaveLength(2);
+});
+
+it("SRV-LIFE-02 复核 /user 也 401 时撤销受影响会话，不自动重登", async () => {
   const server = await fixture.start();
   const alice = browser(server);
   const bob = browser(server);
@@ -470,6 +527,7 @@ it("SRV-ISO-03 / SRV-LIFE-02 上游 401 撤销受影响会话，不回退报表�
   const { initialTitle, story } = upstream.instances.instanceA;
   expectReport(await alice.call(report), initialTitle);
   upstream.fail("instanceA", "alice", reportPath, 401);
+  upstream.fail("instanceA", "alice", viewerPath, 401);
   const expired = await alice.call({ ...report, readMode: "sync" });
   expect(expired.status).toBe(401);
   expect(expired.body).toMatchObject({ code: "AUTH_FAILED" });
@@ -484,6 +542,7 @@ it("SRV-ISO-03 / SRV-LIFE-02 上游 401 撤销受影响会话，不回退报表�
   ).toHaveLength(2);
 
   upstream.fail("instanceA", "alice", reportPath);
+  upstream.fail("instanceA", "alice", viewerPath);
   story.title = "fixture-story-after-reauth";
   await login(alice);
   expectReport(await alice.call(report), story.title);

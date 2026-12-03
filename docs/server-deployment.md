@@ -54,6 +54,21 @@ node dist/adapters/cli/bzt.js serve --server-config /etc/bzt/server.json
 docker compose -f docker/compose.example.yml up -d --build
 ```
 
+### 3.4 审计事件（journald）
+
+服务端在 stderr/journald 输出两类 JSON 行：上游请求日志（`method` / `pathTemplate` / `status` / `durationMs` / `objectId`）与 ADR-24 审计事件（`event`）。审计事件包括：
+
+- `login`：实例键、账号、结果、错误码、耗时；
+- `session_end`：实例键、账号、结束原因（`logout` / `relogin` / `idle_timeout` / `absolute_timeout` / `auth_rejected` / `session_limit` / `shutdown`）；
+- `tool_call`：实例键、账号、职责、工具、结果、错误码、耗时；
+- `auth_recheck`：401 后复核 `/user` 的账号、失败路径模板、对象 ID、是否实际派发（`probeDispatched`）、复核状态与 Token 是否仍有效。
+
+```sh
+journalctl -u better-zentao.service --since today | grep '"event"'
+```
+
+事件只记录上述白名单字段，不记录密码、Token、Cookie、CSRF 令牌、请求或响应正文。`BZT_LOG_LEVEL` 控制输出级别：失败类事件为 `warn`，正常事件为 `info`。
+
 ## 4. 备份、升级与回滚
 
 - **备份**：

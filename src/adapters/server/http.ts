@@ -373,9 +373,8 @@ export async function startServer(options: StartServerOptions) {
       return reply(res, 200, await runtime.invokeTool(sessionId, fields.data));
     } catch (error) {
       const projected = runtime.projectError(error);
-      if (projected.code === "AUTH_FAILED") {
-        clearSessionCookie(res);
-      }
+      // 不在工具请求上清 Cookie：旧请求可能在新标签页重新登录后才返回 401，
+      // 它对同名 Cookie 的 Max-Age=0 会覆盖浏览器里刚签发的新会话。
       if (isServerConflictError(error)) {
         return reply(res, 409, projected);
       }
