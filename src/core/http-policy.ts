@@ -16,6 +16,7 @@ export interface ReadSlotRequest {
   readonly instanceHash: string;
   readonly account: string;
   readonly priority?: "auth" | undefined;
+  readonly signal?: AbortSignal;
 }
 
 interface PoolSlot {
@@ -112,6 +113,8 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
     request: ReadSlotRequest,
     fn: () => Promise<T>,
   ): Promise<T> {
+    const { signal } = request;
+    signal?.throwIfAborted();
     if (hasCapacity(request)) {
       acquire(request);
     } else {
@@ -121,8 +124,21 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
           "上游请求排队已满，请稍后重试。",
         );
       }
-      await new Promise<void>((resolve) => {
-        waiting.push({ resolve, request });
+      await new Promise<void>((resolve, reject) => {
+        const slot = {
+          request,
+          resolve: () => {
+            signal?.removeEventListener("abort", abort);
+            resolve();
+          },
+        };
+        function abort() {
+          const index = waiting.indexOf(slot);
+          if (index !== -1) waiting.splice(index, 1);
+          reject(signal?.reason);
+        }
+        waiting.push(slot);
+        signal?.addEventListener("abort", abort, { once: true });
       });
     }
     try {

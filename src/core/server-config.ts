@@ -32,6 +32,25 @@ function parseStrictOrigin(raw: string): string | undefined {
   return parsed.origin;
 }
 
+const taskPilotInactive = z.strictObject({ mode: z.literal("off") });
+const taskPilotActive = z.strictObject({
+  mode: z.enum(["dry-run", "send"]),
+  instanceId: instanceIdKey,
+  executionId: positiveInt,
+  account: z.string().regex(/^[\w.@-]{1,64}$/u),
+  corpId: z.string().regex(/^[A-Za-z0-9_-]{3,96}$/u),
+  agentId: positiveInt,
+  wecomUserId: z
+    .string()
+    .regex(/^[\w.@-]{1,64}$/u)
+    .refine((value) => !/^@?all$/iu.test(value)),
+  mappingApproved: z.literal(true),
+});
+const taskAssignmentPilotSchema = z.discriminatedUnion("mode", [
+  taskPilotInactive,
+  taskPilotActive,
+]);
+export type TaskAssignmentPilotConfig = z.output<typeof taskPilotActive>;
 const serverInstanceSchema = z.strictObject({
   name: text,
   baseUrl: text
@@ -83,6 +102,7 @@ export const serverConfigSchema = z
     notify: z
       .strictObject({
         enabled: z.boolean().default(false),
+        taskAssignmentPilot: taskAssignmentPilotSchema.optional(),
       })
       .prefault({}),
     instances: z
@@ -100,6 +120,23 @@ export const serverConfigSchema = z
         code: "custom",
         path: ["externalOrigin"],
         message: "HTTP 外部源仅在显式设置 allowInsecureHttp: true 时允许。",
+      });
+    }
+    const pilot = config.notify.taskAssignmentPilot;
+    if (
+      pilot &&
+      pilot.mode !== "off" &&
+      (!config.readOnly ||
+        !Object.hasOwn(config.instances, pilot.instanceId) ||
+        config.instances[pilot.instanceId]?.enabled === false ||
+        (pilot.mode === "send" &&
+          !config.externalOrigin.startsWith("https://")))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["notify", "taskAssignmentPilot"],
+        message:
+          "个人试用须使用已启用实例和只读服务，真实发送须有 HTTPS 工作台入口。",
       });
     }
     const seenUrls = new Set<string>();

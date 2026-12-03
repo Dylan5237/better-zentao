@@ -415,9 +415,7 @@ export async function startServer(options: StartServerOptions) {
     cookieName = `bzt_session_${address.port}`;
   }
 
-  const timer = setInterval(() => {
-    runtime.pruneExpiredSessions();
-  }, 60_000);
+  const timer = setInterval(runtime.tickTaskAssignmentPilot, 60_000);
   timer.unref();
 
   return {
