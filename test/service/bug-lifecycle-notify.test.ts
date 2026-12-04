@@ -662,6 +662,46 @@ describe("Bug 生命周期通知服务", () => {
     });
   });
 
+  it.each([
+    ["unsafe_content", "患者姓名：SYNTHETIC_RELEASE_MARKER"],
+    ["invalid_fields", "😀".repeat(520)],
+  ] as const)(
+    "发布文案被确定性拒绝 %s 后标记已处理且重启不重复审计",
+    async (reasonCode, name) => {
+      const fx = setup({ bugs: [bug(9, "active", "alice")] });
+      await fx.scan();
+      fx.state.bugs = [
+        bug(9, "resolved", "alice", {
+          resolution: "fixed",
+          resolvedBuild: { id: "3001" },
+        }),
+      ];
+      fx.state.releases = [release(703, "normal", [3001], { name })];
+      expect(await fx.scan()).toMatchObject({
+        completeness: "complete",
+        undeliverable: 1,
+      });
+      expect(trackRows(fx.dataDir)).toMatchObject([{ bugId: 9, released: 1 }]);
+      fx.restart();
+      fx.advance(60_000);
+      expect(await fx.scan()).toMatchObject({
+        completeness: "complete",
+        undeliverable: 0,
+      });
+      expect(fx.audit.map((line) => JSON.parse(line))).toEqual([
+        {
+          event: "notification_rejected",
+          status: "invalid_request",
+          scenario: "bug_released",
+          objectId: 9,
+          reasonCode,
+        },
+      ]);
+      expect(fx.audit.join("\n")).not.toContain(name);
+      expect(fx.send).not.toHaveBeenCalled();
+    },
+  );
+
   it("详情读取失败时整轮保持 partial，修复后才发送", async () => {
     const fx = setup({
       bugs: [bug(9, "active", "爱丽丝"), bug(40, "active", "爱丽丝")],

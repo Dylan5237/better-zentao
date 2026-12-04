@@ -41,7 +41,10 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
     fixture.teamPath("instanceA"),
     JSON.stringify({
       roles: { RD: ["alice"] },
-      products: { "29": { name: "离线产品", state: "runtime" } },
+      products: {
+        "29": { name: "离线产品", state: "runtime" },
+        "42": { name: "<离线反馈组>", state: "runtime" },
+      },
       modules: { "29:4": { name: "模块", devLead: "manager" } },
     }),
   );
@@ -132,6 +135,10 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
     "X-Bzt-Csrf": undefined,
   });
   expect(result.status).toBe(200);
+  expect(result.body).toHaveProperty(
+    "bugLifecycle.productsPreview.0.productName",
+    "离线反馈组",
+  );
   expect(result.body).toMatchObject({
     sessionBoundaryNote: expect.stringContaining("在线"),
     taskDeadline: {

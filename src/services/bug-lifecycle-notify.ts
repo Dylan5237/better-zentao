@@ -166,14 +166,21 @@ function resultUndeliverable(result: NotificationDeliveryResult): boolean {
 }
 
 function consumed(result: NotificationDeliveryResult): boolean {
+  const { reasonCode, state, outboxId } = result;
   if (
-    result.reasonCode === "mapping_missing" ||
-    result.reasonCode === "mapping_pending"
+    reasonCode === "mapping_missing" ||
+    reasonCode === "mapping_pending" ||
+    reasonCode === "aborted"
   )
     return false;
+  // 通知中台对调用方合并两种确定性拒绝为 invalid_request，审计保留具体原因码。
   return (
-    result.outboxId !== undefined ||
-    (result.state === "cancelled" && result.reasonCode !== "aborted")
+    outboxId !== undefined ||
+    state === "cancelled" ||
+    (state === "failed" &&
+      (reasonCode === "unsafe_content" ||
+        reasonCode === "invalid_fields" ||
+        reasonCode === "invalid_request"))
   );
 }
 

@@ -105,6 +105,7 @@ function projectProduct(
   releases: readonly ReleaseDetail[],
   directory: readonly FeedbackDirectoryEntry[],
 ) {
+  const configuredName = scope.team.products[String(productId)]?.name;
   const bugs = rows.filter(({ deleted }) => !deleted);
   const today = formatLocalDate(scope.clock(), scope.timezone);
   const normalReleases = releases.filter((release) =>
@@ -152,6 +153,9 @@ function projectProduct(
   const sample = bugs[0];
   return {
     productId,
+    productName: configuredName
+      ? safeTaskNotificationText(configuredName, scope.env)
+      : null,
     totalBugs: bugs.length,
     activeBugs: bugs.filter(({ status }) => status === "active").length,
     resolvedBugs: bugs.filter(({ status }) => status === "resolved").length,

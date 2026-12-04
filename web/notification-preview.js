@@ -169,8 +169,8 @@ function bugPreview(value) {
     panel.append(
       node(
         "h3",
-        product.productId === 42
-          ? "天宫 · 产品 #42"
+        product.productName
+          ? `${product.productName} · 产品 #${product.productId}`
           : `产品 #${product.productId}`,
       ),
       stats([
