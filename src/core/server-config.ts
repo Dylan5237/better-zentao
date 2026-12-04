@@ -7,6 +7,10 @@ import {
   rejectDuplicateKeys,
   type ConfigEnv,
 } from "./config.ts";
+import {
+  managerScopeRuleSchema,
+  taskNotifyPolicySchema,
+} from "./dto/task-notification.ts";
 import { BztError } from "./errors.ts";
 import {
   isVerifiedWorkbenchBase,
@@ -82,8 +86,6 @@ const managerAuthorizationSchema = z.strictObject({
   approvedBy: text.optional(),
   approvedAt: text.optional(),
 });
-const adjustNotifyRequired =
-  "启用自助任务改期时，必须同时启用企微通知并将主管通知模式设为 send，禁止在 dry-run 或关闭状态下执行真实改期。";
 const duplicateManagerAuthorization =
   "同一实例的同一主管只能登记一条产品授权。";
 
@@ -179,6 +181,9 @@ export const serverConfigSchema = z
       .prefault({}),
     notify: serverNotifySchema.prefault({}),
     taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
+    adminAccounts: z.array(text).default([]),
+    managerScopes: z.array(managerScopeRuleSchema).default([]),
+    taskNotifyPolicy: taskNotifyPolicySchema,
     instances: z
       .record(instanceIdKey, serverInstanceSchema)
       .refine((value) => Object.keys(value).length > 0, {
@@ -186,15 +191,24 @@ export const serverConfigSchema = z
       }),
   })
   .superRefine((config, ctx) => {
-    if (
-      config.taskDeadlineAdjust.enabled &&
-      (!config.notify.enabled ||
-        config.notify.taskDeadlineNotify?.mode !== "send")
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["taskDeadlineAdjust", "enabled"],
-        message: adjustNotifyRequired,
+    for (const field of ["managerScopes", "taskNotifyPolicy"] as const) {
+      const rules =
+        field === "managerScopes"
+          ? config.managerScopes
+          : config.taskNotifyPolicy.scopedOverrides;
+      const seen = new Set<string>();
+      rules.forEach((rule, index) => {
+        const key = JSON.stringify([rule.instanceId, rule.id]);
+        if (seen.has(key))
+          ctx.addIssue({
+            code: "custom",
+            path:
+              field === "managerScopes"
+                ? [field, index]
+                : [field, "scopedOverrides", index],
+            message: "同一实例的规则编号必须唯一。",
+          });
+        seen.add(key);
       });
     }
     const seenManagers = new Set<string>();
@@ -263,9 +277,7 @@ export async function loadServerConfig(
   const parsed = serverConfigSchema.safeParse(raw);
   if (!parsed.success) {
     const issue = parsed.error.issues.find(
-      ({ message }) =>
-        message === adjustNotifyRequired ||
-        message === duplicateManagerAuthorization,
+      ({ message }) => message === duplicateManagerAuthorization,
     );
     throw new BztError(
       "INVALID_INPUT",

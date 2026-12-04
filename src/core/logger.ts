@@ -151,7 +151,7 @@ const serverEventSchema = z.discriminatedUnion("event", [
     scenario: notificationScenarioSchema,
     instanceId: notificationInstanceSchema,
     objectType: notificationObjectTypeSchema,
-    objectId: z.int().positive(),
+    objectId: z.int().nonnegative(),
     state: notificationStateSchema,
     reasonCode: notificationReasonCodeSchema.optional(),
   }),

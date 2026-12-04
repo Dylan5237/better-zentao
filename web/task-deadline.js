@@ -8,12 +8,10 @@ const timing = {
 
 const managerWarnings = {
   manager_not_configured: "未配置任务主管，请联系管理员。",
-  manager_ambiguous: "任务主管配置存在冲突，请联系管理员。",
   manager_mapping_missing: "主管的企微账号映射尚未审批。",
   notification_disabled: "主管通知未启用。",
-  manager_notify_not_live:
-    "当前任务通知未开启真实发送（send），禁止提交真实改期。",
-  manager_acl_denied: "主管在禅道无权查看该任务，已拦截改期。",
+  manager_notify_not_live: "当前通知处于试运行，主管不会收到企微消息。",
+  manager_acl_denied: "主管在禅道无权查看该任务，通知未发送。",
   manager_authorization_unverified:
     "主管当前未登录工作台且缺少该产品的管理员显式授权，无法核验通知权限。",
   manager_authorization_unavailable:
@@ -60,10 +58,10 @@ export function deadlineReceiptMessage(receipt) {
       accepted: "企微已接受主管通知。",
       pending: "主管通知正在等待发送。",
       unknown: "主管通知结果待核对。",
-      failed: "主管通知发送失败。",
+      failed: "部分或全部主管通知待管理员处理。",
       cancelled: "主管通知已取消。",
       simulated: "主管通知已完成模拟。",
-      skipped: "主管通知已跳过。",
+      skipped: "主管通知未发送，可由管理员后续处理。",
     }[receipt.notifyState] ?? "主管通知状态待核对。";
   return "禅道截止日期已更新。" + notification;
 }
@@ -73,7 +71,7 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
   add(
     root,
     "p",
-    "无需审批，提交后立即更新禅道并自动通知管理者。",
+    "无需审批，提交后更新禅道。主管通知结果会单独显示。",
     "task-deadline-muted",
   );
   const status = add(root, "p", "正在读取本人任务…", "task-deadline-status");
@@ -240,14 +238,15 @@ export async function renderTaskDeadline(root, scope, preferredTaskId) {
               "暂时无法核验主管通知条件。"
             : !data.writeAvailable
               ? "调期写入能力尚未通过 #29 验证。"
-              : task.managerAccount
-                ? "将通知主管 " + task.managerAccount
+              : task.managers?.length
+                ? "通知主管 " +
+                  task.managers
+                    .map(({ managerAccount }) => managerAccount)
+                    .join("、")
                 : "";
       date.value = task.deadline ?? "";
       date.min = task.estStarted || "";
-      submit.disabled = Boolean(
-        task.blockedReason || task.managerReasonCode || !data.writeAvailable,
-      );
+      submit.disabled = Boolean(task.blockedReason || !data.writeAvailable);
       submit.textContent = "提交调整";
     }
     picker.addEventListener("change", describe);

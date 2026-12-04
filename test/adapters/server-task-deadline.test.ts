@@ -31,15 +31,28 @@ function managerGrant(managerAccount: string, products = [29, 30]) {
   return { instanceId: "instanceA", managerAccount, products };
 }
 
+function managerRule(managerAccount: string) {
+  return {
+    id: "route",
+    instanceId: "instanceA",
+    managerAccount,
+    enabled: true,
+    scope: { type: "product_module" as const, productId: 29, moduleId: 4 },
+  };
+}
+
 async function setup(
   guard?: () => void,
   allowedAccounts = ["alice", "bob"],
   managerAccount = "manager",
   authorized = true,
+  adminAccounts: string[] = [],
 ) {
   const server = await fixture.start(
     {
       readOnly: true,
+      adminAccounts,
+      managerScopes: [managerRule(managerAccount)],
       notify: serverConfigSchema.shape.notify.parse({
         ...activeNotification,
         taskDeadlineNotify: { mode: "send" },
@@ -176,6 +189,103 @@ it("允许名单只含 alice 时 bob 的候选和写入明确拒绝且零 PUT", 
   expect(fx.fake.puts).toHaveLength(1);
 });
 
+it("管理员补救接口校验账号和 CSRF，补发不重复禅道写入", async () => {
+  const fx = await setup(() => {}, ["alice"], "manager", true, ["bob"]);
+  const queue = "/api/tasks/deadline-notifications";
+  const retry = queue + "/remediate";
+  await login(fx.client);
+  fx.setSendCode(81013);
+  const original = await fx.client.send(change, changeRequest);
+  expect(original.body).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "failed",
+  });
+  const request = { requestId: changeRequest.requestId };
+  expect((await fx.client.send(queue)).status).toBe(403);
+  expect((await fx.client.send(retry, request)).status).toBe(403);
+  const admin = browser(fx.server);
+  await login(admin, "instanceA", "bob");
+  expect((await admin.send(queue)).body).toMatchObject([
+    {
+      requestId: changeRequest.requestId,
+      managerAccount: "manager",
+      state: "failed",
+    },
+  ]);
+  expect(
+    (await admin.send(retry, request, { "X-Bzt-Csrf": "wrong" })).status,
+  ).toBe(403);
+  fx.setSendCode(0);
+  expect((await admin.send(retry, request)).body).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "accepted",
+    notifications: [{ state: "remediated" }],
+  });
+  expect((await admin.send(queue)).body).toEqual([]);
+  expect(fx.fake.puts).toHaveLength(1);
+  expect(fx.sends).toHaveLength(2);
+});
+
+it("无员工会话时只读授权来源可汇总，逐任务权限撤销后不发送", async () => {
+  const fake = fakeDeadlineApi();
+  const { sends } = installDeadlineFetch(fake);
+  const upstream = fixture.upstream();
+  await writeRouting("manager");
+  const logs: string[] = [];
+  const authorizeRecipientTask = vi.fn(async () => true);
+  let now = taskNow;
+  const runtime = createServerRuntime({
+    clock: () => now,
+    logSink: (line) => logs.push(line),
+    taskNotificationScopes: async () => [
+      {
+        instanceId: "instanceA",
+        account: "alice",
+        client: fake.client(),
+        isAuthorized: () => true,
+        authorizeRecipientTask,
+      },
+    ],
+    config: serverConfigSchema.parse({
+      externalOrigin,
+      dataDir: join(fixture.root(), "authorized-task-source"),
+      notify: activeNotification,
+      taskNotifyPolicy: { enabled: true },
+      instances: {
+        instanceA: {
+          name: "Fixture",
+          baseUrl: upstream.instances.instanceA.baseUrl,
+          teamConfigPath: fixture.teamPath("instanceA"),
+        },
+      },
+    }),
+  });
+  try {
+    await runtime.runTaskDeadlineScheduler();
+    expect(logs.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        scenario: "task_daily_digest",
+        objectId: 0,
+        state: "simulated",
+      }),
+    );
+    expect(authorizeRecipientTask).toHaveBeenCalledTimes(4);
+    now += 24 * 60 * 60_000;
+    authorizeRecipientTask.mockResolvedValue(false);
+    await runtime.runTaskDeadlineScheduler();
+    expect(logs.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        scenario: "task_deadline",
+        completeness: "partial",
+        gaps: [{ source: "任务 #31", reasonCode: "recipient_acl_denied" }],
+      }),
+    );
+    expect(sends).toEqual([]);
+  } finally {
+    runtime.close();
+  }
+});
+
 it.each([200, 403, 404, 503])(
   "在线主管状态 %i 以主管本人的禅道读取为准",
   async (status) => {
@@ -190,12 +300,9 @@ it.each([200, 403, 404, 503])(
           ? "manager_authorization_unavailable"
           : "manager_acl_denied";
     expect((await fx.client.send(candidates)).body).toMatchObject({
+      writeAvailable: true,
       tasks: expect.arrayContaining([
-        expect.objectContaining({
-          id: 31,
-          managerAccount: "bob",
-          ...(reasonCode ? { managerReasonCode: reasonCode } : {}),
-        }),
+        expect.objectContaining({ id: 31, managerAccount: "bob" }),
       ]),
     });
     fx.managerReads.length = 0;
@@ -210,30 +317,29 @@ it.each([200, 403, 404, 503])(
       expect(fx.sends).toHaveLength(1);
     } else {
       expect(result.body).toMatchObject({
-        code: status === 503 ? "ZENTAO_UNAVAILABLE" : "RULE_VIOLATION",
+        writeState: "confirmed",
+        notifyState: "failed",
+        notifications: [
+          { state: status === 503 ? "failed" : "unauthorized", reasonCode },
+        ],
       });
-      expect(fx.fake.puts).toHaveLength(0);
+      expect(fx.fake.puts).toHaveLength(1);
       expect(fx.sends).toHaveLength(0);
     }
   },
 );
 
-it("离线主管缺少该产品授权时保留候选但拒绝改期，零 PUT", async () => {
+it("离线主管缺少该产品授权时仍确认改期，通知落账待补救", async () => {
   const fx = await setup(() => {}, ["alice"], "bob", false);
   await login(fx.client);
-  expect((await fx.client.send(candidates)).body).toMatchObject({
-    tasks: expect.arrayContaining([
-      expect.objectContaining({
-        id: 31,
-        managerAccount: "bob",
-        managerReasonCode: "manager_authorization_unverified",
-      }),
-    ]),
-  });
   expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
-    code: "RULE_VIOLATION",
+    writeState: "confirmed",
+    notifyState: "failed",
+    notifications: [
+      { state: "unauthorized", reasonCode: "manager_authorization_unverified" },
+    ],
   });
-  expect(fx.fake.puts).toHaveLength(0);
+  expect(fx.fake.puts).toHaveLength(1);
   expect(fx.sends).toHaveLength(0);
 });
 
@@ -253,6 +359,7 @@ it.each([200, 403, 503])(
       config: serverConfigSchema.parse({
         externalOrigin,
         dataDir: join(fixture.root(), "manager-retry"),
+        managerScopes: [managerRule("bob")],
         notify: {
           ...activeNotification,
           taskDeadlineNotify: { mode: "send", runAt: "23:59" },
@@ -333,7 +440,7 @@ it.each([200, 403, 503])(
               status === 200
                 ? "accepted"
                 : status === 403
-                  ? "cancelled"
+                  ? "failed"
                   : "pending",
           },
         ],
@@ -585,6 +692,7 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
     config: serverConfigSchema.parse({
       externalOrigin,
       dataDir: join(fixture.root(), "risk-reset"),
+      managerScopes: [managerRule("manager")],
       notify: {
         ...activeNotification,
         wecomApp: wecomConfig,

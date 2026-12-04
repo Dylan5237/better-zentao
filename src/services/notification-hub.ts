@@ -16,6 +16,7 @@ import {
   notificationReasonCodeSchema,
   notificationScenarioSchema,
   quietHoursPolicySchema,
+  quietHoursSchema,
   type NotificationMessage,
 } from "../core/notification-contract.ts";
 import {
@@ -24,6 +25,8 @@ import {
   type DeadlineChange,
   type DeadlineChangeInput,
   type DeadlineChangePatch,
+  type DeadlineNotification,
+  type DeadlineNotificationInput,
   type NotificationState,
   type OutboxRow,
 } from "../core/store/notification-store.ts";
@@ -38,6 +41,7 @@ export type {
   DeadlineChange,
   DeadlineChangeInput,
   DeadlineChangePatch,
+  DeadlineNotification,
 };
 export type NotificationScenario = z.infer<typeof notificationScenarioSchema>;
 export type NotificationDeliveryRecord = Readonly<
@@ -47,7 +51,8 @@ export type NotificationDeliveryRecord = Readonly<
 export type NotificationRequest = NotificationDeliveryRecord & {
   readonly dedupeKey: string;
   readonly message: NotificationMessage;
-  readonly quietHoursPolicy?: "defer" | "immediate";
+  readonly quietHoursPolicy?: "defer" | "immediate" | "skip";
+  readonly quietHours?: readonly [string, string];
   readonly mode: "dry-run" | "send";
   readonly maxAttempts?: number;
 };
@@ -111,6 +116,21 @@ export interface NotificationHub {
     limit?: number,
     writeState?: "unknown",
   ): DeadlineChange[];
+  listDeadlineChangeNotifications(requestId: string): DeadlineNotification[];
+  listDeadlineNotificationsForRemediation(
+    instanceId: string,
+    limit?: number,
+  ): DeadlineNotification[];
+  saveDeadlineChangeNotification(input: DeadlineNotificationInput): void;
+  finishDeadlineNotificationRouting(requestId: string): void;
+  retryFailedDeadlineNotification(
+    request: NotificationRequest,
+    options: NotificationDeliveryOptions,
+  ): Promise<NotificationDeliveryResult>;
+  findDelivery(
+    mode: NotificationRequest["mode"],
+    dedupeKey: string,
+  ): NotificationDeliveryResult | undefined;
   summary(): Record<NotificationState, number>;
   close(): void;
 }
@@ -135,10 +155,15 @@ const requestSchema = deliveryRecordSchema
       .regex(/^[^\p{Cc}\p{Cf}]+$/u),
     message: notificationMessageSchema,
     quietHoursPolicy: quietHoursPolicySchema.default("defer"),
+    quietHours: quietHoursSchema.optional(),
     mode: notificationModeSchema,
     maxAttempts: z.int().min(1).max(20).default(3),
   })
-  .refine(({ scenario, objectType }) => scenario.startsWith(objectType + "_"));
+  .refine(
+    ({ scenario, objectType, objectId }) =>
+      scenario.startsWith(objectType + "_") &&
+      (scenario === "task_daily_digest" ? objectId === 0 : objectId > 0),
+  );
 
 const revalidationSchema = z.discriminatedUnion("valid", [
   z.strictObject({ valid: z.literal(true) }),
@@ -254,15 +279,16 @@ export function createNotificationHub(
 
   function quietEnd(
     time: number,
-    policy: "defer" | "immediate",
+    policy: NonNullable<NotificationRequest["quietHoursPolicy"]>,
+    hours = quietHours,
   ): number | undefined {
     if (
       policy === "immediate" ||
-      !quietHours ||
-      !isInQuietHours(time, timezone, quietHours)
+      !hours ||
+      !isInQuietHours(time, timezone, hours)
     )
       return undefined;
-    return nextQuietHoursEndMs(time, timezone, quietHours);
+    return nextQuietHoursEndMs(time, timezone, hours);
   }
 
   function recipient(record: NotificationDeliveryRecord) {
@@ -330,7 +356,13 @@ export function createNotificationHub(
         ),
       );
     }
-    const until = quietEnd(now, row.payload.quietHoursPolicy);
+    const until = quietEnd(
+      now,
+      row.payload.quietHoursPolicy,
+      row.payload.quietHours,
+    );
+    if (until !== undefined && row.payload.quietHoursPolicy === "skip")
+      return current(row, store.cancelPending(row.id, "quiet_hours"));
     if (until !== undefined)
       return current(row, store.postpone(row.id, until, "quiet_hours"));
     if (!revalidate)
@@ -377,7 +409,16 @@ export function createNotificationHub(
         "cancelled",
         updatedIdentity.reasonCode ?? "mapping_changed",
       );
-    const afterValidation = quietEnd(clock(), row.payload.quietHoursPolicy);
+    const afterValidation = quietEnd(
+      clock(),
+      row.payload.quietHoursPolicy,
+      row.payload.quietHours,
+    );
+    if (
+      afterValidation !== undefined &&
+      row.payload.quietHoursPolicy === "skip"
+    )
+      return settle("cancelled", "quiet_hours");
     if (afterValidation !== undefined)
       return defer(afterValidation, "quiet_hours");
     if (signal.aborted) return defer(clock(), "aborted");
@@ -411,7 +452,13 @@ export function createNotificationHub(
         store.scheduleRetry(
           row.id,
           time,
-          quietEnd(retryAt, row.payload.quietHoursPolicy) ?? retryAt,
+          (row.payload.quietHoursPolicy === "defer"
+            ? quietEnd(
+                retryAt,
+                row.payload.quietHoursPolicy,
+                row.payload.quietHours,
+              )
+            : undefined) ?? retryAt,
           reason,
         ),
       ),
@@ -438,6 +485,7 @@ export function createNotificationHub(
   function enqueueAndDeliver(
     request: NotificationRequest,
     { signal, revalidate }: NotificationDeliveryOptions = {},
+    remediation = false,
   ): Promise<NotificationDeliveryResult> {
     return run(signal, async (signal) => {
       const parsed = requestSchema.safeParse(request);
@@ -456,24 +504,38 @@ export function createNotificationHub(
           reasonCode: identity.reasonCode,
         });
 
-      const { dedupeKey, message, mode, maxAttempts, quietHoursPolicy } =
-        parsed.data;
+      const {
+        dedupeKey,
+        message,
+        mode,
+        maxAttempts,
+        quietHoursPolicy,
+        quietHours,
+      } = parsed.data;
       const now = clock();
-      const until = quietEnd(now, quietHoursPolicy);
+      const until = quietEnd(now, quietHoursPolicy, quietHours);
       const { row } = store.enqueue({
         ...record,
         dedupeKey: mode + ":" + dedupeKey,
         wecomUserId: identity.wecomUserId,
         maxAttempts,
-        nextAttemptAt: until ?? now,
+        nextAttemptAt: quietHoursPolicy === "skip" ? now : (until ?? now),
         reasonCode: until === undefined ? undefined : "quiet_hours",
-        payload: { message, mode, quietHoursPolicy },
+        payload: { message, mode, quietHoursPolicy, quietHours },
       });
       if (JSON.stringify(deliveryFields(row)) !== JSON.stringify(record))
         return audit(record, {
           state: "failed",
           reasonCode: "dedupe_conflict",
         });
+      if (
+        remediation &&
+        row.scenario === "task_deadline_changed" &&
+        mode === "send"
+      ) {
+        store.reopenFailedDeadlineOutbox(row.id, identity.wecomUserId);
+        return deliver(row, signal, revalidate);
+      }
       return row.state === "pending" && row.nextAttemptAt <= now
         ? deliver(row, signal, revalidate)
         : resultOf(row);
@@ -507,6 +569,17 @@ export function createNotificationHub(
     findDeadlineChangeByRequestId: store.findDeadlineChangeByRequestId,
     updateDeadlineChange: store.updateDeadlineChange,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,
+    listDeadlineChangeNotifications: store.listDeadlineChangeNotifications,
+    listDeadlineNotificationsForRemediation:
+      store.listDeadlineNotificationsForRemediation,
+    saveDeadlineChangeNotification: store.saveDeadlineChangeNotification,
+    finishDeadlineNotificationRouting: store.finishDeadlineNotificationRouting,
+    retryFailedDeadlineNotification: (request, options) =>
+      enqueueAndDeliver(request, options, true),
+    findDelivery(mode, key) {
+      const row = store.findOutboxByKey(mode + ":" + key);
+      return row && resultOf(row);
+    },
     summary: store.countsByState,
     close() {
       if (stopping.signal.aborted) return;

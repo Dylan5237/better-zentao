@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
+import { taskNotifyPolicySchema } from "../../src/core/dto/task-notification.ts";
 import {
   taskNotificationControl,
   taskRiskBaselineKey,
@@ -10,6 +11,7 @@ import {
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
   buildTaskRiskReminderMessage,
+  revalidatePolicyTaskNotification,
   runTaskDeadlineNotifications,
   safeTaskNotificationText,
   scanResponsibleTasks,
@@ -20,6 +22,7 @@ import {
   deadlineTask,
   fakeDeadlineApi,
   taskNow,
+  taskDay,
 } from "../helpers/task-deadline-fixture.ts";
 
 let resources: DisposableStack;
@@ -76,6 +79,120 @@ function fixture() {
     },
   };
 }
+
+function policyScope(fx: ReturnType<typeof fixture>, global = {}) {
+  return {
+    ...fx.scope,
+    notificationPolicy: taskNotifyPolicySchema.parse({ enabled: true, global }),
+  };
+}
+
+it("首轮只建指派和关键节点基线，汇总跨执行，新指派不会被汇总覆盖吞掉", async () => {
+  const fx = fixture();
+  const scope = policyScope(fx, { digestRunAt: "11:00" });
+  fx.tasks.set(31, { ...deadlineTask(31), deadline: "2026-12-02" });
+  fx.tasks.set(32, { ...deadlineTask(32, 8), deadline: "2026-12-04" });
+  expect((await runTaskDeadlineNotifications(scope, fx.hub)).results).toEqual(
+    [],
+  );
+  fx.advance(60 * 60_000);
+  fx.tasks.set(33, deadlineTask(33));
+  expect(
+    (await runTaskDeadlineNotifications(scope, fx.hub)).results,
+  ).toHaveLength(2);
+  expect(
+    fx.hub.findDelivery("dry-run", "instanceA:task-digest:alice:" + taskDay)
+      ?.state,
+  ).toBe("simulated");
+  expect(
+    fx.hub.findDelivery(
+      "dry-run",
+      "task-policy:instanceA:alice:dry-run:assigned:33:2",
+    )?.state,
+  ).toBe("simulated");
+  expect(
+    fx.hub.findDelivery(
+      "dry-run",
+      "task-policy:instanceA:alice:dry-run:task_due_today:33:" +
+        taskDay +
+        ":" +
+        taskDay,
+    ),
+  ).toBeUndefined();
+  fx.tasks.set(32, { ...deadlineTask(32, 8), deadline: taskDay });
+  expect(
+    (await runTaskDeadlineNotifications(scope, fx.hub)).results,
+  ).toHaveLength(1);
+  expect((await runTaskDeadlineNotifications(scope, fx.hub)).results).toEqual(
+    [],
+  );
+});
+
+it.each(["skip", "send"])(
+  "空汇总按配置 %s 处理",
+  async (emptyDigestBehavior) => {
+    const fx = fixture();
+    fx.tasks.clear();
+    const scope = policyScope(fx, { emptyDigestBehavior });
+    expect(
+      (await runTaskDeadlineNotifications(scope, fx.hub)).results,
+    ).toHaveLength(emptyDigestBehavior === "send" ? 1 : 0);
+  },
+);
+
+it("静默期暂存新指派并在到点后根据最新指派和接收授权取消", async () => {
+  const fx = fixture();
+  const authorizeRecipientTask = vi.fn(async () => true);
+  const scope = {
+    ...policyScope(fx, {
+      quietHours: ["09:30", "11:00"],
+      digestRunAt: "23:59",
+    }),
+    authorizeRecipientTask,
+  };
+  await runTaskDeadlineNotifications(scope, fx.hub);
+  fx.tasks.set(33, { ...deadlineTask(33), deadline: "2026-12-10" });
+  fx.tasks.set(34, { ...deadlineTask(34), deadline: "2026-12-10" });
+  expect(
+    (await runTaskDeadlineNotifications(scope, fx.hub)).results,
+  ).toMatchObject([
+    { state: "pending", reasonCode: "quiet_hours" },
+    { state: "pending", reasonCode: "quiet_hours" },
+  ]);
+  fx.tasks.set(33, { ...deadlineTask(33), assignedTo: "bob" });
+  authorizeRecipientTask.mockResolvedValue(false);
+  fx.advance(60 * 60_000);
+  expect(
+    await fx.hub.flushPending({
+      scenarios: ["task_assigned"],
+      revalidate: revalidatePolicyTaskNotification(scope, fx.hub),
+    }),
+  ).toMatchObject([
+    { state: "cancelled", reasonCode: "task_owner_changed" },
+    { state: "cancelled", reasonCode: "recipient_acl_denied" },
+  ]);
+});
+
+it("运行时拒绝同一员工的产品范围指定两个汇总时刻", async () => {
+  const fx = fixture();
+  const scope = {
+    ...fx.scope,
+    notificationPolicy: taskNotifyPolicySchema.parse({
+      enabled: true,
+      scopedOverrides: [29, 30].map((productId, index) => ({
+        id: String(index),
+        instanceId: "instanceA",
+        scope: { type: "product", productId },
+        policy: { digestRunAt: index ? "10:00" : "09:00" },
+      })),
+    }),
+  };
+  expect(await runTaskDeadlineNotifications(scope, fx.hub)).toMatchObject({
+    completeness: "partial",
+    gaps: [{ reasonCode: "task_policy_conflict" }],
+    results: [],
+  });
+});
 
 it("跨产品和执行通知单人、当前线性成员及未完成的并行成员", async () => {
   const fx = fixture();

@@ -14,6 +14,7 @@ import {
   notificationScenarioSchema,
   notificationStateSchema,
   quietHoursPolicySchema,
+  quietHoursSchema,
 } from "../notification-contract.ts";
 import { assertSafeNotificationData } from "../notification-privacy.ts";
 import { wecomUserIdSchema } from "../wecom-identity.ts";
@@ -36,7 +37,7 @@ export const deliveryRecordSchema = z.strictObject({
   instanceId: notificationInstanceSchema,
   recipientAccount: account,
   objectType: notificationObjectTypeSchema,
-  objectId: id,
+  objectId: z.int().nonnegative(),
   eventVersion: metadataKey,
 });
 
@@ -44,6 +45,7 @@ const payloadSchema = z.strictObject({
   message: notificationMessageSchema,
   mode: notificationModeSchema,
   quietHoursPolicy: quietHoursPolicySchema,
+  quietHours: quietHoursSchema.optional(),
 });
 
 const enqueueSchema = z.strictObject({
@@ -104,7 +106,12 @@ const deadlineInput = z.strictObject({
   outboxId: id.nullable().optional(),
 });
 const deadlinePatch = deadlineInput
-  .pick({ writeState: true, notifyState: true, outboxId: true })
+  .pick({
+    writeState: true,
+    notifyState: true,
+    outboxId: true,
+    managerAccount: true,
+  })
   .partial();
 const deadlineRow = deadlineInput.extend({
   id,
@@ -115,6 +122,59 @@ const deadlineRow = deadlineInput.extend({
 export type DeadlineChangeInput = z.infer<typeof deadlineInput>;
 export type DeadlineChangePatch = z.infer<typeof deadlinePatch>;
 export type DeadlineChange = z.infer<typeof deadlineRow>;
+
+const deadlineNotificationInput = z.strictObject({
+  requestId: metadataKey,
+  instanceId: notificationInstanceSchema,
+  taskId: id,
+  recipientKey: account,
+  managerAccount: account.nullable(),
+  matchedRuleIds: z.array(metadataKey),
+  state: z.enum([
+    "unrouted",
+    "mapping_missing",
+    "unauthorized",
+    "pending",
+    "accepted",
+    "failed",
+    "unknown",
+    "simulated",
+    "skipped",
+    "remediated",
+  ]),
+  reasonCode: notificationReasonCodeSchema.optional(),
+  outboxId: id.optional(),
+});
+export type DeadlineNotificationInput = z.infer<
+  typeof deadlineNotificationInput
+>;
+export type DeadlineNotification = DeadlineNotificationInput & {
+  createdAt: number;
+  updatedAt: number;
+};
+const deadlineNotificationRow = deadlineNotificationInput
+  .omit({ matchedRuleIds: true })
+  .extend({
+    matchedRuleIdsJson: z.string(),
+    reasonCode: notificationReasonCodeSchema.nullable(),
+    outboxId: id.nullable(),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+
+const deadlineNotificationColumns = `n.request_id AS requestId, n.instance_id AS instanceId,
+  n.task_id AS taskId, n.recipient_key AS recipientKey, n.manager_account AS managerAccount,
+  n.matched_rule_ids_json AS matchedRuleIdsJson, n.created_at AS createdAt,
+  max(n.updated_at, coalesce(o.updated_at, 0)) AS updatedAt, o.id AS outboxId,
+  CASE o.state
+    WHEN 'sending' THEN 'pending'
+    WHEN 'cancelled' THEN CASE
+      WHEN o.reason_code LIKE 'mapping_%' THEN 'mapping_missing'
+      WHEN o.reason_code = 'manager_acl_denied' THEN 'unauthorized'
+      ELSE 'failed' END
+    WHEN 'accepted' THEN CASE WHEN n.state = 'remediated' THEN n.state ELSE o.state END
+    ELSE coalesce(o.state, n.state) END AS state,
+  coalesce(o.reason_code, n.reason_code) AS reasonCode`;
 
 const schemaSql = `
 CREATE TABLE IF NOT EXISTS notification_outbox (
@@ -163,6 +223,34 @@ CREATE TABLE IF NOT EXISTS task_deadline_changes (
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS deadline_operator ON task_deadline_changes(instance_id, operator_account, changed_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS task_deadline_change_notifications (
+  request_id TEXT NOT NULL REFERENCES task_deadline_changes(request_id),
+  recipient_key TEXT NOT NULL,
+  instance_id TEXT NOT NULL,
+  task_id INTEGER NOT NULL,
+  manager_account TEXT,
+  matched_rule_ids_json TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('unrouted','mapping_missing','unauthorized','pending','accepted','failed','unknown','simulated','skipped','remediated')),
+  reason_code TEXT,
+  outbox_id INTEGER UNIQUE REFERENCES notification_outbox(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (request_id, recipient_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS deadline_notification_instance ON task_deadline_change_notifications(instance_id, updated_at DESC);
+INSERT OR IGNORE INTO task_deadline_change_notifications
+  (request_id, recipient_key, instance_id, task_id, manager_account, matched_rule_ids_json, state, outbox_id, created_at, updated_at)
+SELECT request_id, manager_account, instance_id, task_id, manager_account, '[]',
+  CASE notify_state WHEN 'cancelled' THEN 'failed' ELSE notify_state END,
+  outbox_id, changed_at, updated_at
+FROM task_deadline_changes
+WHERE write_state = 'confirmed' AND manager_account NOT IN ('__unrouted__', '__multiple__');
+INSERT OR IGNORE INTO task_deadline_change_notifications
+  (request_id, recipient_key, instance_id, task_id, matched_rule_ids_json, state, reason_code, created_at, updated_at)
+SELECT request_id, '__unrouted__', instance_id, task_id, '[]', 'unrouted',
+  'routing_unfinished', changed_at, updated_at
+FROM task_deadline_changes c WHERE c.write_state = 'confirmed'
+  AND NOT EXISTS (SELECT 1 FROM task_deadline_change_notifications n WHERE n.request_id = c.request_id);
 `;
 
 const outboxColumns = `id, dedupe_key AS dedupeKey, scenario, instance_id AS instanceId,
@@ -226,6 +314,23 @@ export function openNotificationStore(config: {
       )
       .get(id);
     return row && decodeOutbox(row);
+  }
+
+  function findOutboxByKey(key: string): OutboxRow | undefined {
+    const row = db
+      .prepare(
+        `SELECT ${outboxColumns} FROM notification_outbox WHERE dedupe_key = ?`,
+      )
+      .get(key);
+    return row && decodeOutbox(row);
+  }
+
+  function reopenFailedDeadlineOutbox(id: number, wecomUserId: string): void {
+    db.prepare(
+      `UPDATE notification_outbox SET state = 'pending', attempt_count = 0,
+      reason_code = NULL, wecom_user_id = ?, next_attempt_at = ?, updated_at = ?
+      WHERE id = ? AND scenario = 'task_deadline_changed' AND state IN ('failed', 'cancelled')`,
+    ).run(safe(wecomUserIdSchema, wecomUserId), clock(), clock(), id);
   }
 
   function enqueue(input: OutboxInput): { created: boolean; row: OutboxRow } {
@@ -497,18 +602,104 @@ export function openNotificationStore(config: {
     const row = db
       .prepare(
         `UPDATE task_deadline_changes SET write_state = COALESCE(?, write_state),
-      notify_state = COALESCE(?, notify_state), outbox_id = CASE WHEN ? THEN ? ELSE outbox_id END, updated_at = ?
+      notify_state = COALESCE(?, notify_state), manager_account = COALESCE(?, manager_account),
+      outbox_id = CASE WHEN ? THEN ? ELSE outbox_id END, updated_at = ?
       WHERE request_id = ? RETURNING ` + deadlineColumns,
       )
       .get(
         data.writeState ?? null,
         data.notifyState ?? null,
+        data.managerAccount ?? null,
         Number(data.outboxId !== undefined),
         data.outboxId ?? null,
         clock(),
         requestId,
       );
     return row && validate(deadlineRow, row);
+  }
+
+  function decodeDeadlineNotification(input: unknown): DeadlineNotification {
+    const { matchedRuleIdsJson, reasonCode, outboxId, ...row } = validate(
+      deadlineNotificationRow,
+      input,
+    );
+    return {
+      ...row,
+      reasonCode: reasonCode ?? undefined,
+      outboxId: outboxId ?? undefined,
+      matchedRuleIds: validate(
+        deadlineNotificationInput.shape.matchedRuleIds,
+        JSON.parse(matchedRuleIdsJson),
+      ),
+    };
+  }
+
+  const deadlineNotificationsSelect = `SELECT ${deadlineNotificationColumns}
+    FROM task_deadline_change_notifications n LEFT JOIN notification_outbox o ON o.id = n.outbox_id OR
+      (n.outbox_id IS NULL AND o.dedupe_key = 'send:deadline-change:' || n.request_id || ':' || n.task_id || ':' || n.recipient_key)`;
+
+  function listDeadlineChangeNotifications(
+    requestId: string,
+  ): DeadlineNotification[] {
+    return db
+      .prepare(
+        deadlineNotificationsSelect +
+          " WHERE n.request_id = ? ORDER BY n.recipient_key",
+      )
+      .all(requestId)
+      .map(decodeDeadlineNotification);
+  }
+
+  function listDeadlineNotificationsForRemediation(
+    instanceId: string,
+    limit = 100,
+  ): DeadlineNotification[] {
+    return db
+      .prepare(
+        `SELECT * FROM (${deadlineNotificationsSelect} WHERE n.instance_id = ?)
+      WHERE state IN ('unrouted', 'mapping_missing', 'unauthorized', 'failed', 'skipped', 'simulated', 'unknown')
+        OR (state = 'pending' AND outboxId IS NULL)
+        ORDER BY updatedAt DESC, requestId, recipientKey LIMIT ?`,
+      )
+      .all(instanceId, validate(z.int().min(1).max(1000), limit))
+      .map(decodeDeadlineNotification);
+  }
+
+  function saveDeadlineChangeNotification(
+    data: DeadlineNotificationInput,
+  ): void {
+    const row = safe(deadlineNotificationInput, data);
+    const now = clock();
+    db.prepare(
+      `INSERT INTO task_deadline_change_notifications
+      (request_id, recipient_key, instance_id, task_id, manager_account, matched_rule_ids_json,
+      state, reason_code, outbox_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(request_id, recipient_key) DO UPDATE SET
+        matched_rule_ids_json = excluded.matched_rule_ids_json, state = excluded.state,
+        reason_code = excluded.reason_code, updated_at = excluded.updated_at,
+        outbox_id = coalesce(excluded.outbox_id, task_deadline_change_notifications.outbox_id)
+      WHERE task_deadline_change_notifications.state NOT IN ('accepted', 'unknown', 'remediated')`,
+    ).run(
+      row.requestId,
+      row.recipientKey,
+      row.instanceId,
+      row.taskId,
+      row.managerAccount,
+      JSON.stringify(row.matchedRuleIds),
+      row.state,
+      row.reasonCode ?? null,
+      row.outboxId ?? null,
+      now,
+      now,
+    );
+  }
+
+  function finishDeadlineNotificationRouting(requestId: string): void {
+    db.prepare(
+      `DELETE FROM task_deadline_change_notifications
+      WHERE request_id = ? AND recipient_key = '__unrouted__' AND reason_code = 'routing_unfinished'`,
+    ).run(requestId);
   }
 
   function listDeadlineChangesForOperator(
@@ -559,6 +750,8 @@ export function openNotificationStore(config: {
   return {
     enqueue,
     findOutbox,
+    findOutboxByKey,
+    reopenFailedDeadlineOutbox,
     listDue,
     claimDue,
     settleClaim,
@@ -573,6 +766,10 @@ export function openNotificationStore(config: {
     findDeadlineChangeByRequestId,
     updateDeadlineChange,
     listDeadlineChangesForOperator,
+    listDeadlineChangeNotifications,
+    listDeadlineNotificationsForRemediation,
+    saveDeadlineChangeNotification,
+    finishDeadlineNotificationRouting,
     countsByState,
     close: () => db.close(),
   };

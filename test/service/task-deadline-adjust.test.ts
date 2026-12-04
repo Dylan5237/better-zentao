@@ -40,9 +40,15 @@ function fixture(
   vi.stubGlobal("fetch", fake.handler);
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-adjust-"));
   resources.defer(() => rmSync(dataDir, { recursive: true, force: true }));
-  const identities = createWecomIdentityResolver(
-    activeNotification.identities ?? [],
-  );
+  const identities = createWecomIdentityResolver([
+    ...(activeNotification.identities ?? []),
+    {
+      instanceId: "instanceA",
+      zentaoAccount: "bob",
+      wecomUserId: "wx-bob",
+      status: "approved",
+    },
+  ]);
   const send = vi.fn<WecomApplicationWithVisibility["send"]>(async () => ({
     status: "accepted",
     retryable: false,
@@ -79,6 +85,16 @@ function fixture(
     coordinator: createTargetWriteCoordinator(),
     cancelObsolete,
     capabilityGuard: () => {},
+    adminAccounts: ["admin"],
+    managerScopes: [
+      {
+        id: "scope",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "employees", accounts: ["alice"] },
+      },
+    ],
     authorizedManagers: [
       { instanceId: "instanceA", managerAccount: "manager", products: [29] },
     ],
@@ -99,41 +115,23 @@ function fixture(
 it.each([
   { mode: "dry-run" as const, reasonCode: "manager_notify_not_live" },
   { mode: "off" as const, reasonCode: "notification_disabled" },
-])(
-  "绕过配置解析仍禁止在 $mode 模式改期，历史确认不派发模拟通知",
-  async ({ mode, reasonCode }) => {
-    const fx = fixture({ mode });
-    await expect(
-      fx.service.change(fx.scope, changeRequest),
-    ).rejects.toMatchObject({
-      code: "RULE_VIOLATION",
-      details: { reasonCode },
-    });
-    expect(fx.puts).toEqual([]);
-    const task = fx.tasks.get(31);
-    if (!task) throw new Error("缺少离线夹具");
-    task.deadline = changeRequest.newDeadline;
-    fx.hub.recordDeadlineChange({
-      instanceId: fx.scope.instanceId,
-      taskId: changeRequest.taskId,
-      requestId: changeRequest.requestId,
-      operatorAccount: fx.scope.account,
-      managerAccount: "manager",
-      oldDeadline: changeRequest.expectedOldDeadline,
-      newDeadline: changeRequest.newDeadline,
-      reason: changeRequest.reason,
-      changedAt: taskNow,
-      writeState: "unknown",
-      notifyState: "pending",
-    });
-    await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
-      writeAvailable: false,
-      recent: [{ writeState: "confirmed", notifyState: "skipped" }],
-    });
-    expect(fx.hub.summary().simulated).toBe(0);
-    expect(fx.send).not.toHaveBeenCalled();
-  },
-);
+])("$mode 时独立确认改期并持久化通知缺口", async ({ mode, reasonCode }) => {
+  const fx = fixture({ mode });
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).resolves.toMatchObject({
+    writeState: "confirmed",
+    notifyState: "skipped",
+    notifications: [{ state: "skipped", reasonCode }],
+  });
+  await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
+    writeAvailable: true,
+    recent: [{ writeState: "confirmed", notifyState: "skipped" }],
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.hub.summary().simulated).toBe(0);
+  expect(fx.send).not.toHaveBeenCalled();
+});
 
 function productDefaults(team: ReturnType<typeof fakeDeadlineApi>["team"]) {
   return teamConfigSchema.parse({
@@ -162,11 +160,17 @@ it.each([29, 42])(
     if (product === 42) {
       await expect(
         fx.service.change(scope, changeRequest),
-      ).rejects.toMatchObject({
-        code: "RULE_VIOLATION",
-        details: { reasonCode: "manager_authorization_unverified" },
+      ).resolves.toMatchObject({
+        writeState: "confirmed",
+        notifyState: "failed",
+        notifications: [
+          {
+            state: "unauthorized",
+            reasonCode: "manager_authorization_unverified",
+          },
+        ],
       });
-      expect(fx.puts).toEqual([]);
+      expect(fx.puts).toHaveLength(1);
       expect(fx.send).not.toHaveBeenCalled();
       return;
     }
@@ -214,12 +218,15 @@ it.each([undefined, "/api.php/v1/tasks/31", "/api.php/v1/executions/7/tasks"])(
     if (deniedPath) {
       await expect(
         fx.service.change(scope, changeRequest),
-      ).rejects.toMatchObject({
-        code: "RULE_VIOLATION",
-        details: { reasonCode: "manager_acl_denied" },
+      ).resolves.toMatchObject({
+        writeState: "confirmed",
+        notifyState: "failed",
+        notifications: [
+          { state: "unauthorized", reasonCode: "manager_acl_denied" },
+        ],
       });
       expect(managerReads).toContain(deniedPath);
-      expect(fx.puts).toHaveLength(0);
+      expect(fx.puts).toHaveLength(1);
       expect(fx.send).not.toHaveBeenCalled();
     } else {
       await expect(
@@ -281,7 +288,7 @@ it("改期回读已确认时操作人退出，主管通知仍入队等待有效�
   expect(fx.puts).toHaveLength(1);
 });
 
-it("不可见主管阻止写入，写确认后的通知失败保留独立状态", async () => {
+it("不可见主管不拦写，管理员补救只投递失败接收人且不重复 PUT", async () => {
   const fx = fixture();
   fx.checkRecipientVisible.mockResolvedValueOnce({
     visible: false,
@@ -290,19 +297,144 @@ it("不可见主管阻止写入，写确认后的通知失败保留独立状态"
   });
   await expect(
     fx.service.change(fx.scope, changeRequest),
-  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
-  expect(fx.puts).toEqual([]);
+  ).resolves.toMatchObject({
+    writeState: "confirmed",
+    notifyState: "failed",
+    notifications: [{ state: "failed", reasonCode: "not_visible" }],
+  });
+  expect(fx.send).not.toHaveBeenCalled();
+  await expect(
+    fx.service.remediateDeadlineChangeNotifications(
+      fx.scope,
+      changeRequest.requestId,
+    ),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  const admin = { ...fx.scope, account: "admin" };
+  expect(
+    fx.service.listDeadlineNotificationsForRemediation(admin),
+  ).toMatchObject([{ state: "failed" }]);
+  const result = await fx.service.remediateDeadlineChangeNotifications(
+    admin,
+    changeRequest.requestId,
+  );
+  expect(result).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "accepted",
+    notifications: [{ state: "remediated", outboxId: expect.any(Number) }],
+  });
+  await fx.service.remediateDeadlineChangeNotifications(
+    admin,
+    changeRequest.requestId,
+  );
+  expect(fx.send).toHaveBeenCalledTimes(1);
+  expect(fx.puts).toHaveLength(1);
+});
+
+it("无显式路由照常确认改期并保留未路由行", async () => {
+  const fx = fixture({ managerScopes: [] });
+  expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "skipped",
+    notifications: [{ recipientKey: "__unrouted__", state: "unrouted" }],
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.send).not.toHaveBeenCalled();
+});
+
+it("管理员补救保留未知投递", async () => {
+  const fx = fixture();
   fx.send.mockResolvedValueOnce({
-    status: "failed",
-    reasonCode: "rate_limited",
-    retryable: true,
+    status: "unknown",
+    reasonCode: "transport_error",
+    retryable: false,
   });
   expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
     writeState: "confirmed",
-    notifyState: "pending",
+    notifyState: "unknown",
   });
-  expect(fx.tasks.get(31)?.deadline).toBe(changeRequest.newDeadline);
-  expect(fx.hub.summary().pending).toBe(1);
+  await fx.service.remediateDeadlineChangeNotifications(
+    { ...fx.scope, account: "admin" },
+    changeRequest.requestId,
+  );
+  expect(fx.send).toHaveBeenCalledTimes(1);
+  expect(fx.puts).toHaveLength(1);
+});
+
+it("多主管独立落账，明确失败的补救复用出箱且不重发已接受的主管", async () => {
+  const fx = fixture({
+    managerScopes: [
+      {
+        id: "product",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "product", productId: 29 },
+      },
+      {
+        id: "module",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "product_module", productId: 29, moduleId: 4 },
+      },
+      {
+        id: "employee",
+        instanceId: "instanceA",
+        managerAccount: "bob",
+        enabled: true,
+        scope: { type: "employees", accounts: ["alice"] },
+      },
+    ],
+    authorizedManagers: ["manager", "bob"].map((managerAccount) => ({
+      instanceId: "instanceA",
+      managerAccount,
+      products: [29],
+    })),
+  });
+  fx.send.mockResolvedValueOnce({
+    status: "failed",
+    reasonCode: "agent_disabled",
+    retryable: false,
+  });
+  const initial = await fx.service.change(fx.scope, changeRequest);
+  expect(initial).toMatchObject({
+    managerAccount: "__multiple__",
+    writeState: "confirmed",
+    notifyState: "failed",
+  });
+  const records = fx.hub.listDeadlineChangeNotifications(
+    changeRequest.requestId,
+  );
+  const oldId = records.find(
+    ({ managerAccount }) => managerAccount === "manager",
+  )?.outboxId;
+  expect(records).toMatchObject([
+    { managerAccount: "bob", matchedRuleIds: ["employee"], state: "accepted" },
+    {
+      managerAccount: "manager",
+      matchedRuleIds: ["module", "product"],
+      state: "failed",
+      outboxId: expect.any(Number),
+    },
+  ]);
+  const fixed = await fx.service.remediateDeadlineChangeNotifications(
+    { ...fx.scope, account: "admin" },
+    changeRequest.requestId,
+  );
+  expect(fixed).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "accepted",
+    notifications: [
+      { managerAccount: "bob", state: "accepted" },
+      { managerAccount: "manager", state: "remediated", outboxId: oldId },
+    ],
+  });
+  expect(fx.send.mock.calls.map(([recipient]) => recipient)).toEqual([
+    "wx-manager",
+    "wx-bob",
+    "wx-manager",
+  ]);
+  expect(fx.puts).toHaveLength(1);
 });
 
 it("未确认回执反查成功再通知，不重复 PUT", async () => {

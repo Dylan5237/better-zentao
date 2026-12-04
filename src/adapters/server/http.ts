@@ -254,6 +254,8 @@ export async function startServer(options: StartServerOptions) {
         "/api/roles",
         "/api/tasks/deadline-candidates",
         "/api/tasks/deadline-adjust",
+        "/api/tasks/deadline-notifications",
+        "/api/tasks/deadline-notifications/remediate",
       ].includes(path)
     ) {
       return failure(res, 404, "NOT_FOUND", "页面不存在。");
@@ -263,6 +265,7 @@ export async function startServer(options: StartServerOptions) {
       "/api/session",
       "/api/startup",
       "/api/tasks/deadline-candidates",
+      "/api/tasks/deadline-notifications",
     ].includes(path)
       ? "GET"
       : "POST";
@@ -335,6 +338,18 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
+    if (path === "/api/tasks/deadline-notifications") {
+      try {
+        return reply(
+          res,
+          200,
+          await runtime.listDeadlineNotificationRemediation(sessionId),
+        );
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
+
     // 所有认证后 POST 必须通过会话绑定 CSRF 校验。
     try {
       runtime.verifyCsrf(sessionId, readHeader(req.headers["x-bzt-csrf"]));
@@ -352,6 +367,23 @@ export async function startServer(options: StartServerOptions) {
     }
 
     const body = await readJsonBody(req);
+    if (path === "/api/tasks/deadline-notifications/remediate") {
+      const fields = taskDeadlineAdjustInput
+        .pick({ requestId: true })
+        .safeParse(body);
+      if (!fields.success)
+        return failure(res, 400, "INVALID_INPUT", "任务改期提交编号不合法。");
+      try {
+        const { writeState, notifyState, notifications } =
+          await runtime.remediateDeadlineChangeNotifications(
+            sessionId,
+            fields.data.requestId,
+          );
+        return reply(res, 200, { writeState, notifyState, notifications });
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
     if (path === "/api/tasks/deadline-adjust") {
       const fields = taskDeadlineAdjustInput.safeParse(body);
       if (!fields.success)

@@ -5,6 +5,8 @@ export const notificationScenarioSchema = z.enum([
   "task_due_today",
   "task_overdue",
   "task_deadline_changed",
+  "task_daily_digest",
+  "task_assigned",
   "bug_accepted",
   "bug_released",
 ]);
@@ -25,10 +27,14 @@ export const notificationReasonCodeSchema = z
   .string()
   .regex(/^[a-z][a-z0-9_]{0,63}$/u);
 export const notificationModeSchema = z.enum(["dry-run", "send"]);
-export const quietHoursPolicySchema = z.enum(["defer", "immediate"]);
+export const quietHoursPolicySchema = z.enum(["defer", "immediate", "skip"]);
 export const notificationTimeSchema = z
   .string()
   .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
+export const quietHoursSchema = z.tuple([
+  notificationTimeSchema,
+  notificationTimeSchema,
+]);
 
 export const taskRiskGapSchema = z.object({
   source: z.string().regex(/^(?:执行|轮次|(?:执行|任务) #[1-9]\d{0,15})$/u),
@@ -41,6 +47,8 @@ export const taskRiskGapSchema = z.object({
     "ambiguous_scope",
     "round_ended",
     "pre_delivery_acl_denied",
+    "task_policy_conflict",
+    "recipient_acl_denied",
   ]),
 });
 export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;

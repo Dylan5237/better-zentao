@@ -1,65 +1,75 @@
-import type { Task } from "../core/dto/task.ts";
+﻿import type { ManagerScopeRule } from "../core/dto/task-notification.ts";
 
-type TaskRoute = Pick<
-  Task,
-  "product" | "module" | "type" | "name" | "desc" | "assignedTo"
->;
-type Lead = "testLead" | "designLead" | "devLead";
-type Leads = Readonly<Partial<Record<Lead, string>>>;
-interface Scope {
-  readonly modules: Readonly<Record<string, Leads>>;
-  readonly moduleDefaults: Readonly<Record<string, Leads>>;
-  readonly teams: Readonly<
-    Record<
-      string,
-      {
-        readonly lead: string;
-        readonly members: readonly string[];
-        readonly executionKinds?: readonly string[];
-      }
-    >
-  >;
+export type { ManagerScopeRule };
+export interface TaskScopeTarget {
+  readonly instanceId: string;
+  readonly product?: number | null;
+  readonly module?: number | null;
+  readonly project?: number | null;
+  readonly execution?: number | null;
+  readonly assignedTo?: string | null;
+}
+export interface TaskScopeMembership {
+  readonly teamKeys?: readonly string[];
+  readonly deptIds?: readonly number[];
 }
 
-function classify(value: string): Lead | undefined {
-  if (/^(?:test|qa|acceptance|测试|验收)$/iu.test(value)) return "testLead";
-  if (/^(?:design|ui|review|handoff|设计|评审|传递|移交|原型)$/iu.test(value))
-    return "designLead";
-  if (/^(?:devel|dev|interface|integration|研发|开发|接口|联调)$/iu.test(value))
-    return "devLead";
+export function matchesTaskScope(
+  task: TaskScopeTarget,
+  scope: ManagerScopeRule["scope"],
+  member?: TaskScopeMembership,
+): boolean {
+  switch (scope.type) {
+    case "product":
+      return task.product === scope.productId;
+    case "product_module":
+      return task.product === scope.productId && task.module === scope.moduleId;
+    case "project_or_execution":
+      return (
+        (scope.projectId !== undefined && task.project === scope.projectId) ||
+        (scope.executionId !== undefined &&
+          task.execution === scope.executionId)
+      );
+    case "employees":
+      return scope.accounts.some((account) => account === task.assignedTo);
+    case "team_or_department":
+      return (
+        (scope.teamKeys?.some((key) => member?.teamKeys?.includes(key)) ??
+          false) ||
+        (scope.deptIds?.some((id) => member?.deptIds?.includes(id)) ?? false)
+      );
+  }
 }
 
-export function resolveTaskDeadlineManager(
-  task: TaskRoute,
-  config: Scope,
-):
-  | { account: string }
-  | { reasonCode: "manager_not_configured" | "manager_ambiguous" } {
-  const tag = /\[bzt:stage=([a-z_]+)\]/iu.exec(task.desc ?? "")?.[1];
-  const prefix = /^(?:【([^】]+)】|\[([^\]]+)\])/u.exec(task.name);
-  const plainPrefix = /^([\p{L}]+)(?:[:：\s_-])/u.exec(task.name)?.[1];
-  const field =
-    classify(tag ?? "") ??
-    classify(prefix?.[1] ?? prefix?.[2] ?? plainPrefix ?? "") ??
-    classify(task.type) ??
-    "devLead";
-  const configured =
-    config.modules[String(task.product) + ":" + String(task.module)]?.[field] ??
-    config.moduleDefaults[String(task.product)]?.[field];
-  if (configured) return { account: configured };
+export function resolveExplicitManagers(
+  task: TaskScopeTarget,
+  rules: readonly ManagerScopeRule[],
+  context?: TaskScopeMembership,
+) {
+  const matched = new Map<string, Set<string>>();
+  for (const rule of rules) {
+    if (
+      !rule.enabled ||
+      rule.revokedAt ||
+      task.instanceId !== rule.instanceId ||
+      !matchesTaskScope(task, rule.scope, context)
+    )
+      continue;
+    const ids = matched.get(rule.managerAccount) ?? new Set<string>();
+    ids.add(rule.id);
+    matched.set(rule.managerAccount, ids);
+  }
+  return [...matched].map(([managerAccount, ids]) => ({
+    managerAccount,
+    matchedRuleIds: [...ids].sort(),
+  }));
+}
 
-  const matches = new Set(
-    Object.entries(config.teams)
-      .filter(
-        ([key, team]) =>
-          (team.lead === task.assignedTo ||
-            team.members.some((member) => member === task.assignedTo)) &&
-          (classify(key) === field ||
-            team.executionKinds?.some((kind) => classify(kind) === field)),
-      )
-      .map(([, team]) => team.lead),
-  );
-  if (matches.size > 1) return { reasonCode: "manager_ambiguous" };
-  const account = matches.values().next().value;
-  return account ? { account } : { reasonCode: "manager_not_configured" };
+export function previewManagerRouting(
+  task: TaskScopeTarget,
+  rules: readonly ManagerScopeRule[],
+  context?: TaskScopeMembership,
+) {
+  const managers = resolveExplicitManagers(task, rules, context);
+  return { managers, unmatched: managers.length === 0 };
 }

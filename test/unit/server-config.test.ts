@@ -121,17 +121,21 @@ it.each([
   { enabled: true, taskDeadlineNotify: { mode: "off" } },
   { enabled: false, taskDeadlineNotify: { mode: "send" } },
   { enabled: true },
-])("配置拒绝启用真实改期但主管通知不能真实发送 %j", async (notify) => {
+])("改期可独立开启并保留通知配置 %j", async (notify) => {
   const { serverConfigSchema, loadServerConfig } =
     await import("../../src/core/server-config.ts");
   const config = { ...source(), notify, taskDeadlineAdjust: { enabled: true } };
-  const message =
-    "启用自助任务改期时，必须同时启用企微通知并将主管通知模式设为 send，禁止在 dry-run 或关闭状态下执行真实改期。";
-  expect(() => serverConfigSchema.parse(config)).toThrow(message);
+  expect(serverConfigSchema.parse(config)).toMatchObject({
+    taskDeadlineAdjust: { enabled: true },
+    notify,
+    adminAccounts: [],
+    managerScopes: [],
+    taskNotifyPolicy: { enabled: false, scopedOverrides: [] },
+  });
   const file = await writeConfig(JSON.stringify(config));
-  await expect(loadServerConfig(file, {})).rejects.toMatchObject({
-    code: "INVALID_INPUT",
-    message,
+  await expect(loadServerConfig(file, {})).resolves.toMatchObject({
+    taskDeadlineAdjust: { enabled: true },
+    notify,
   });
 });
 
