@@ -52,6 +52,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
   const upstream = fixture.upstream();
   const standard = upstream.fetcher;
   const fake = fakeDeadlineApi();
+  fake.omitDetailProduct();
   const task = fake.tasks.get(31);
   if (!task) throw new Error("missing task fixture");
   task.name = "患者姓名：SYNTHETIC_PATIENT";
@@ -152,12 +153,13 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
         {
           id: 31,
           name: "详情请在工作台查看",
+          product: 29,
           deadline: taskDay,
           timeState: "due_today",
           managerAccount: "manager",
           previewMessage: expect.objectContaining({ type: "text" }),
         },
-        { id: 32 },
+        { id: 32, product: 30 },
       ],
     },
     bugLifecycle: {
