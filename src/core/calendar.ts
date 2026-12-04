@@ -345,3 +345,65 @@ export function deadlineEndOfDayMs(
   // docs/04 §4.1 日期型截止日为业务时区 23:59:59。
   return interpretLocalTime(requireDay(date), 86_399, timezone, "later");
 }
+
+function quietHoursCheck(
+  timezone: string,
+  [start, end]: readonly [string, string],
+): (nowMs: number) => boolean {
+  const formatter = new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  return (nowMs) => {
+    const current = formatter.format(nowMs);
+    return start <= end
+      ? current >= start && current < end
+      : current >= start || current < end;
+  };
+}
+
+export function isInQuietHours(
+  nowMs: number,
+  timezone: string,
+  quietHours: readonly [string, string],
+): boolean {
+  return quietHoursCheck(timezone, quietHours)(nowMs);
+}
+
+export function nextQuietHoursEndMs(
+  nowMs: number,
+  timezone: string,
+  quietHours: readonly [string, string],
+): number {
+  const isQuiet = quietHoursCheck(timezone, quietHours);
+  if (!isQuiet(nowMs)) return nowMs;
+  const minute = 60_000;
+  const [hours = 0, minutes = 0] = quietHours[1].split(":").map(Number);
+  const formatter = localFormatter(timezone);
+  const local = localParts(formatter, nowMs);
+  const startOfSecond = Math.floor(nowMs / 1000) * 1000;
+  const endSeconds = hours * 3600 + minutes * 60;
+  const nominalEnd =
+    startOfSecond + ((endSeconds - local.seconds + 86_400) % 86_400) * 1000;
+  // 偏移未跨变更时，可直接定位到本地结束分钟。
+  const end = localParts(formatter, nominalEnd);
+  const dayDelta = local.seconds >= endSeconds ? 1 : 0;
+  if (
+    end.seconds === endSeconds &&
+    civilDay(end.year, end.month, end.day) -
+      civilDay(local.year, local.month, local.day) ===
+      dayDelta
+  )
+    return nominalEnd;
+  // 按真实时间推进，处理 DST 跳过或重复的本地时刻。
+  for (
+    let time = (Math.floor(nowMs / minute) + 1) * minute;
+    time <= nowMs + 2 * msPerDay;
+    time += minute
+  ) {
+    if (!isQuiet(time)) return time;
+  }
+  throw new BztError("INVALID_INPUT", "无法确定静默时段结束时间。");
+}

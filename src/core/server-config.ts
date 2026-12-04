@@ -1,16 +1,115 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { hasAbsoluteHttpSyntax, normalizeZentaoBaseUrl } from "./base-url.ts";
+import { isIanaTimezone } from "./calendar.ts";
 import {
   assertNoConfigCredentials,
   rejectDuplicateKeys,
   type ConfigEnv,
 } from "./config.ts";
+import {
+  managerScopeRuleSchema,
+  taskNotifyPolicySchema,
+} from "./dto/task-notification.ts";
 import { BztError } from "./errors.ts";
+import {
+  isVerifiedWorkbenchBase,
+  notificationTimeSchema,
+} from "./notification-contract.ts";
+import { wecomIdentityMappingsSchema } from "./wecom-identity.ts";
 
 const text = z.string().trim().min(1);
 const positiveInt = z.int().positive();
 const instanceIdKey = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
+
+const wecomAppSchema = z
+  .strictObject({
+    corpId: text.optional(),
+    agentId: positiveInt.optional(),
+    verifiedWorkbenchUrl: text.optional(),
+    allowInsecureWorkbenchHttp: z.boolean().optional(),
+  })
+  .superRefine((app, ctx) => {
+    if (
+      app.verifiedWorkbenchUrl !== undefined &&
+      !isVerifiedWorkbenchBase(
+        app.verifiedWorkbenchUrl,
+        app.allowInsecureWorkbenchHttp === true,
+      )
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["verifiedWorkbenchUrl"],
+        message: "工作台地址不合法或未显式允许内网 HTTP。",
+      });
+    }
+  });
+
+const running = z.enum(["dry-run", "send"]);
+const off = z.strictObject({ mode: z.literal("off") });
+const taskDeadlineNotifySchema = z.discriminatedUnion("mode", [
+  off,
+  z.strictObject({
+    mode: running,
+    dueSoonWorkdays: z.int().nonnegative().optional(),
+    runAt: notificationTimeSchema.default("09:00"),
+    workdaysOnly: z.boolean().default(true),
+    overdueMaxPerWorkday: z.int().nonnegative().default(1),
+    maxPagesPerExecution: positiveInt.max(50).optional(),
+    maxConcurrency: positiveInt.optional(),
+    roundBudgetMs: positiveInt.optional(),
+  }),
+]);
+const bugLifecycleNotifySchema = z.discriminatedUnion("mode", [
+  off,
+  z.strictObject({ mode: running, products: z.array(positiveInt).min(1) }),
+]);
+
+const serverNotifySchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  wecomApp: wecomAppSchema.optional(),
+  identities: wecomIdentityMappingsSchema.optional(),
+  quietHours: z
+    .tuple([notificationTimeSchema, notificationTimeSchema])
+    .optional(),
+  timezone: text
+    .refine(isIanaTimezone, "业务时区不合法。")
+    .default("Asia/Shanghai"),
+  taskDeadlineNotify: taskDeadlineNotifySchema.optional(),
+  bugLifecycleNotify: bugLifecycleNotifySchema.optional(),
+});
+
+const managerAuthorizationSchema = z.strictObject({
+  instanceId: instanceIdKey,
+  managerAccount: text,
+  products: z.array(positiveInt).min(1),
+  approvedBy: text.optional(),
+  approvedAt: text.optional(),
+});
+const duplicateManagerAuthorization =
+  "同一实例的同一主管只能登记一条产品授权。";
+
+const taskDeadlineAdjustSchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  allowedInstances: z.array(instanceIdKey).optional(),
+  allowedAccounts: z.array(text).optional(),
+  authorizedManagers: z.array(managerAuthorizationSchema).default([]),
+});
+
+export type ServerNotifyConfig = z.output<typeof serverNotifySchema>;
+export type ServerWecomAppConfig = z.output<typeof wecomAppSchema>;
+export type TaskDeadlineNotifyConfig = z.output<
+  typeof taskDeadlineNotifySchema
+>;
+export type BugLifecycleNotifyConfig = z.output<
+  typeof bugLifecycleNotifySchema
+>;
+export type TaskDeadlineAdjustConfig = z.output<
+  typeof taskDeadlineAdjustSchema
+>;
+export type TaskDeadlineManagerAuthorization = z.output<
+  typeof managerAuthorizationSchema
+>;
 
 function parseStrictOrigin(raw: string): string | undefined {
   const trimmed = raw.trim();
@@ -80,11 +179,11 @@ export const serverConfigSchema = z
         authReserve: positiveInt.default(2),
       })
       .prefault({}),
-    notify: z
-      .strictObject({
-        enabled: z.boolean().default(false),
-      })
-      .prefault({}),
+    notify: serverNotifySchema.prefault({}),
+    taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
+    adminAccounts: z.array(text).default([]),
+    managerScopes: z.array(managerScopeRuleSchema).default([]),
+    taskNotifyPolicy: taskNotifyPolicySchema,
     instances: z
       .record(instanceIdKey, serverInstanceSchema)
       .refine((value) => Object.keys(value).length > 0, {
@@ -92,6 +191,37 @@ export const serverConfigSchema = z
       }),
   })
   .superRefine((config, ctx) => {
+    for (const field of ["managerScopes", "taskNotifyPolicy"] as const) {
+      const rules =
+        field === "managerScopes"
+          ? config.managerScopes
+          : config.taskNotifyPolicy.scopedOverrides;
+      const seen = new Set<string>();
+      rules.forEach((rule, index) => {
+        const key = JSON.stringify([rule.instanceId, rule.id]);
+        if (seen.has(key))
+          ctx.addIssue({
+            code: "custom",
+            path:
+              field === "managerScopes"
+                ? [field, index]
+                : [field, "scopedOverrides", index],
+            message: "同一实例的规则编号必须唯一。",
+          });
+        seen.add(key);
+      });
+    }
+    const seenManagers = new Set<string>();
+    config.taskDeadlineAdjust.authorizedManagers.forEach((grant, index) => {
+      const key = JSON.stringify([grant.instanceId, grant.managerAccount]);
+      if (seenManagers.has(key))
+        ctx.addIssue({
+          code: "custom",
+          path: ["taskDeadlineAdjust", "authorizedManagers", index],
+          message: duplicateManagerAuthorization,
+        });
+      seenManagers.add(key);
+    });
     if (
       config.externalOrigin.startsWith("http://") &&
       !config.allowInsecureHttp
@@ -145,9 +275,17 @@ export async function loadServerConfig(
   rejectDuplicateKeys(contents, "serverConfig");
   assertNoConfigCredentials(raw, env);
   const parsed = serverConfigSchema.safeParse(raw);
-  if (!parsed.success)
-    throw new BztError("INVALID_INPUT", "集中服务配置字段不合法。", {
-      fields: ["serverConfig"],
-    });
+  if (!parsed.success) {
+    const issue = parsed.error.issues.find(
+      ({ message }) => message === duplicateManagerAuthorization,
+    );
+    throw new BztError(
+      "INVALID_INPUT",
+      issue?.message ?? "集中服务配置字段不合法。",
+      {
+        fields: ["serverConfig"],
+      },
+    );
+  }
   return parsed.data;
 }

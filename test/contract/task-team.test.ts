@@ -1,8 +1,49 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { getTaskDetail } from "../../src/api/task.ts";
+import { getTaskDetail, listExecutionTasks } from "../../src/api/task.ts";
+import { taskDtoFor } from "../../src/core/dto/task.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 import { mockReadFixture, readFixture } from "./read-fixture.ts";
+
+it.each(["", "bogus"])(
+  "任务列表和详情只兼容枚举或空状态 %j",
+  async (status) => {
+    const raw = z
+      .object({ tasks: z.array(z.looseObject({})).nonempty() })
+      .parse(readFixture("execution-tasks").body).tasks[0];
+    const row = { ...raw, status };
+    expect(taskDtoFor("Asia/Shanghai").safeParse(row).success).toBe(
+      status === "",
+    );
+    const list = mockReadFixture("execution-tasks", {
+      transform: () => ({ tasks: [row], total: 1 }),
+    });
+    if (status === "") {
+      await expect(listExecutionTasks(list.client, 224)).resolves.toMatchObject(
+        {
+          items: [{ status: "" }],
+          truncated: false,
+        },
+      );
+    } else {
+      await expect(listExecutionTasks(list.client, 224)).rejects.toMatchObject({
+        code: "ZENTAO_SCHEMA_MISMATCH",
+      });
+    }
+    const detail = mockReadFixture("task-detail", {
+      transform: (body) => ({ ...z.looseObject({}).parse(body), status }),
+    });
+    if (status === "") {
+      await expect(getTaskDetail(detail.client, 4324)).resolves.toMatchObject({
+        status: "",
+      });
+    } else {
+      await expect(getTaskDetail(detail.client, 4324)).rejects.toMatchObject({
+        code: "ZENTAO_SCHEMA_MISMATCH",
+      });
+    }
+  },
+);
 
 it("Q6 多人串行任务保留账号、工时、状态与顺位", async () => {
   const { client } = mockReadFixture("task-detail", {

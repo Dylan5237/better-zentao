@@ -7,7 +7,7 @@ import {
 } from "../../src/api/capabilities.ts";
 
 describe("WP-05 能力注册表（06 §7）", () => {
-  it("逐项列出约定的 18 个能力和四种状态", () => {
+  it("逐项列出约定的 20 个能力和四种状态", () => {
     expect(
       Object.fromEntries(
         listCapabilities().map(({ id, state }) => [id, state]),
@@ -27,6 +27,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.linkStory": "verified",
       "task.create": "verified",
       "task.close": "verified",
+      "task.deadline.update": "verified",
+      "task.comment": "verified",
       "release.read": "unverified",
       "task.finish": "disabled",
       "bug.create": "disabled",
@@ -35,7 +37,7 @@ describe("WP-05 能力注册表（06 §7）", () => {
     const verified = listCapabilities().filter(
       ({ state }) => state === "verified",
     );
-    expect(verified).toHaveLength(12);
+    expect(verified).toHaveLength(14);
     for (const capability of verified)
       expect(capability.verifiedOn).toBe("22.6");
   });
@@ -47,6 +49,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.linkStory",
       "task.create",
       "task.close",
+      "task.deadline.update",
+      "task.comment",
     ]) {
       expect(assertCapabilityExecutable(id)).toBe(getCapability(id));
     }
@@ -93,6 +97,7 @@ describe("WP-05 能力注册表（06 §7）", () => {
     for (const id of [
       "release.read",
       "story.create.plan",
+      "requirement.linkStory",
       "task.finish",
       "story.delete",
     ]) {

@@ -698,6 +698,28 @@ export function createPortalSession(send = fetch) {
         },
       };
     },
+    deadlineScope(signal) {
+      const initial = identity;
+      const current = () =>
+        identity === initial &&
+        Boolean(initial?.taskDeadlineAdjust) &&
+        !signal.aborted;
+      async function request(path, body) {
+        if (!current()) throw new StalePortalRequest();
+        const result = await requestJson(send, path, {
+          body,
+          csrfToken: initial.csrfToken,
+          signal,
+        });
+        if (!current()) throw new StalePortalRequest();
+        return result;
+      }
+      return {
+        current,
+        candidates: () => request("/api/tasks/deadline-candidates"),
+        submit: (body) => request("/api/tasks/deadline-adjust", body),
+      };
+    },
   };
 }
 
@@ -839,6 +861,7 @@ function mountPortal(
     renderStoryDrawer,
     renderSchedule,
     renderReleaseRisks,
+    renderTaskDeadline,
   },
   launch,
 ) {
@@ -1213,6 +1236,55 @@ function mountPortal(
         "请让团队配置维护者在角色表中加入此账号，保存后退出并重新登录。可用 bzt config-ui 打开配置编辑器。",
       );
     }
+    openDeadlineFromLocation();
+  }
+
+  let openedDeadlineLocation;
+  function openDeadlineFromLocation() {
+    const location = new URL(window.location.href);
+    if (
+      location.hash !== "#task-deadline" &&
+      location.searchParams.get("view") !== "task-deadline"
+    ) {
+      openedDeadlineLocation = undefined;
+      return;
+    }
+    const identity = session.identity;
+    if (!identity?.taskDeadlineAdjust) return;
+    const marker = JSON.stringify([
+      identity.instanceId,
+      identity.account,
+      location.href,
+    ]);
+    if (marker === openedDeadlineLocation) return;
+    openedDeadlineLocation = marker;
+    const id = Number(location.searchParams.get("taskId"));
+    openDeadlineAdjust(Number.isSafeInteger(id) && id > 0 ? id : undefined);
+  }
+
+  function openDeadlineAdjust(taskId) {
+    if (!session.identity?.taskDeadlineAdjust) return;
+    closeOverlay({ preserveReturn: true });
+    const dialog = make(
+      "dialog",
+      undefined,
+      "portal-dialog task-deadline-dialog",
+    );
+    dialog.setAttribute("aria-label", "调整任务截止日期");
+    const controller = new AbortController();
+    overlay = { dialog, controller };
+    const close = make("button", "关闭", "btn-secondary");
+    close.type = "button";
+    close.addEventListener("click", () => closeOverlay());
+    dialog.addEventListener("close", () => {
+      if (overlay?.dialog === dialog) closeOverlay();
+    });
+    const body = make("div", undefined, "task-deadline-body");
+    dialog.append(close, body);
+    portal.append(dialog);
+    dialog.showModal();
+    const scope = session.deadlineScope(controller.signal);
+    void runView(renderTaskDeadline, body, scope, taskId);
   }
 
   function showRoleSetup({ changes = new Map(), message = "" } = {}) {
@@ -1779,6 +1851,9 @@ function mountPortal(
       navigate: openSection,
       openTool,
       openStory,
+      openDeadlineAdjust: session.identity.taskDeadlineAdjust
+        ? openDeadlineAdjust
+        : undefined,
       close: closeOverlay,
       toast: shell.toast,
       setBadge: (id, count) => {
@@ -2011,6 +2086,7 @@ function mountPortal(
     pendingLaunch = next;
     openPendingLaunch();
   });
+  window.addEventListener("hashchange", openDeadlineFromLocation);
   void restore("", true);
 }
 
@@ -2022,6 +2098,7 @@ if (typeof document !== "undefined") {
     import("./workbench-page.js"),
     import("./daily-pages.js"),
     import("./management-pages.js"),
+    import("./task-deadline.js"),
   ])
     .then((modules) =>
       mountPortal(

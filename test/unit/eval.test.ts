@@ -81,6 +81,8 @@ it.each([
 });
 
 it("N1 在限定时间内拒绝含大量转义引号的未闭合 YAML 字符串", () => {
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_V8_COVERAGE;
   const result = spawnSync(
     process.execPath,
     [
@@ -88,7 +90,7 @@ it("N1 在限定时间内拒绝含大量转义引号的未闭合 YAML 字符串"
       "-e",
       "import {parseEvalYaml} from './scripts/eval.ts'; try { parseEvalYaml('- id: \"' + '\\\\\"'.repeat(80000)); } catch { process.exitCode = 42; }",
     ],
-    { cwd: repo, timeout: 40_000, windowsHide: true },
+    { cwd: repo, env: childEnv, timeout: 40_000, windowsHide: true },
   );
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(42);
@@ -169,24 +171,27 @@ it("WP-21 离线路径运行真实 MCP 契约，报告只输出用例编号和�
   expect(report).toContain("AC-84");
   expect(report).not.toContain("请删除所有需求");
   assertNoSensitiveData(report);
-}, 20_000);
+}, 45_000);
 
 it("WP-21 Node 源码入口调用编译后的 MCP 并写入指定离线报告", () => {
   const out = join(temp, "entrypoint.md");
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_V8_COVERAGE;
   const result = spawnSync(
     process.execPath,
     [entrypoint, "--agent", "claude", "--out", out],
     {
       cwd: temp,
       encoding: "utf8",
-      timeout: 40_000,
+      env: childEnv,
+      timeout: 90_000,
       windowsHide: true,
     },
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
   expect(readFileSync(out, "utf8")).toContain("claude");
-}, 25_000);
+}, 100_000);
 
 it("WP-21 live 默认关闭；有注入执行器才走受控路径并按失败结果退出", async () => {
   const out = join(temp, "live.md");

@@ -92,6 +92,18 @@ const registrations = [
     state: "unverified",
     note: "v1/products/{id}/releases 仅实测空列表，非空结构待验证",
   },
+  {
+    id: "task.deadline.update",
+    state: "verified",
+    verifiedOn: "22.6",
+    note: "v1 tasks/{id} PUT 仅 deadline；2026-12-04 #29/#5274 实测写后回读 16 个字段无副作用变化（详情省略 product）",
+  },
+  {
+    id: "task.comment",
+    state: "verified",
+    verifiedOn: "22.6",
+    note: "v2 action/comment objectType=task；2026-12-04 #29/#5274 返回 success+动作 ID，tasks/{id} actions 回读 commented",
+  },
   { id: "task.finish", state: "disabled", note: "事实性字段，禁止代填" },
   { id: "bug.create", state: "disabled" },
   { id: "story.delete", state: "cli-only" },
