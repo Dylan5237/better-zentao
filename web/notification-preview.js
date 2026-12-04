@@ -142,7 +142,11 @@ function taskPreview(value) {
         .join(" / "),
       task.deadline || "—",
       status,
-      [task.managerAccount, states[task.managerReasonCode]]
+      [
+        task.managers?.map(({ managerAccount }) => managerAccount).join("、") ||
+          task.managerAccount,
+        states[task.managerReasonCode],
+      ]
         .filter(Boolean)
         .join(" · ") || "—",
       body,
@@ -258,6 +262,20 @@ export async function renderNotificationPreview(container, scope) {
   container.replaceChildren(
     title,
     node("p", result.sessionBoundaryNote, "task-deadline-muted"),
+    ...(result.collector && result.taskPolicy
+      ? [
+          node(
+            "p",
+            "后台采集 " +
+              result.collector.state +
+              " · 统一策略 " +
+              (result.taskPolicy.enabled
+                ? "每日 " + result.taskPolicy.digestRunAt
+                : "关闭"),
+            "task-deadline-muted",
+          ),
+        ]
+      : []),
     ledger,
     taskPreview(result.taskDeadline),
     bugPreview(result.bugLifecycle),

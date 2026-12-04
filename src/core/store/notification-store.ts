@@ -295,6 +295,12 @@ export function openNotificationStore(config: {
   });
   try {
     db.exec(schemaSql);
+    db.exec("PRAGMA secure_delete = ON");
+    // Wave 1 可能存过渲染后的题目。保留去重键和回执，仅替换旧 Bug 文案。
+    db.exec(`UPDATE notification_outbox SET payload_json = json_set(
+      payload_json, '$.message', json_object('type', 'markdown', 'content', 'Bug #' || object_id))
+      WHERE scenario IN ('bug_accepted','bug_released')
+        AND instr(json_extract(payload_json, '$.message.content'), '> 问题：') > 0`);
     db.prepare(
       "UPDATE notification_outbox SET state = 'unknown', reason_code = COALESCE(reason_code, 'interrupted_sending'), updated_at = ? WHERE state = 'sending'",
     ).run(clock());
@@ -734,7 +740,9 @@ export function openNotificationStore(config: {
       .map((row) => validate(deadlineRow, row));
   }
 
-  function countsByState(): Record<NotificationState, number> {
+  function countsByState(
+    instanceId?: string,
+  ): Record<NotificationState, number> {
     const counts = {
       pending: 0,
       sending: 0,
@@ -746,9 +754,11 @@ export function openNotificationStore(config: {
     };
     for (const row of db
       .prepare(
-        "SELECT state, COUNT(*) AS count FROM notification_outbox GROUP BY state",
+        "SELECT state, COUNT(*) AS count FROM notification_outbox" +
+          (instanceId === undefined ? "" : " WHERE instance_id = ?") +
+          " GROUP BY state",
       )
-      .all()) {
+      .all(...(instanceId === undefined ? [] : [instanceId]))) {
       counts[validate(notificationStateSchema, row.state)] = validate(
         timestamp,
         row.count,

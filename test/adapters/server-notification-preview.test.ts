@@ -31,6 +31,15 @@ it("通知预览要求登录和通知总开关，且仅接受 GET", async () => 
 it("通知预览只用本人会话，脱敏展示任务、手工线索和发布文案，账本与改期门禁不变", async () => {
   fixture.advance(taskNow - Date.UTC(2026, 10, 26, 1));
   const server = await fixture.start({
+    managerScopes: [
+      {
+        id: "mgr",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "product", productId: 29 },
+      },
+    ],
     notify: serverConfigSchema.shape.notify.parse({
       ...activeNotification,
       bugLifecycleNotify: {

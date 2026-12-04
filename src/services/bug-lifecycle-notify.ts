@@ -137,15 +137,18 @@ function readGap(
 ): BugLifecycleGap {
   const code = error instanceof BztError ? error.code : undefined;
   const reasonCode =
-    code === "NOT_FOUND"
-      ? "not_found"
-      : code === "PERMISSION_DENIED" || code === "AUTH_FAILED"
-        ? "permission_denied"
-        : code === "ZENTAO_SCHEMA_MISMATCH"
-          ? "schema_mismatch"
-          : code === "ZENTAO_TIMEOUT"
-            ? "read_timeout"
-            : "read_failed";
+    error instanceof BztError &&
+    error.details?.reasonCode === "bug_product_mismatch"
+      ? "bug_product_mismatch"
+      : code === "NOT_FOUND"
+        ? "not_found"
+        : code === "PERMISSION_DENIED" || code === "AUTH_FAILED"
+          ? "permission_denied"
+          : code === "ZENTAO_SCHEMA_MISMATCH"
+            ? "schema_mismatch"
+            : code === "ZENTAO_TIMEOUT"
+              ? "read_timeout"
+              : "read_failed";
   return {
     source,
     reasonCode,
@@ -235,6 +238,7 @@ export function createBugLifecycleNotifier(
       throw new BztError(
         "ZENTAO_SCHEMA_MISMATCH",
         "Bug 详情编号或产品与请求不一致。",
+        { reasonCode: "bug_product_mismatch" },
       );
     return detail;
   }
@@ -305,9 +309,26 @@ export function createBugLifecycleNotifier(
   function revalidateDelivery(
     context: ScanContext,
     expectedProduct?: number,
+    fallback?: Pick<BugLifecycleRow, "title" | "module">,
   ): RevalidateDelivery {
     return async (record, deliverySignal) => {
       ensureReadable(context);
+      const productMismatch = () => {
+        const source = `bug:${record.objectId}` as const;
+        if (
+          !context.gaps.some(
+            (gap) =>
+              gap.source === source &&
+              gap.reasonCode === "bug_product_mismatch",
+          )
+        )
+          context.gaps.push({
+            source,
+            reasonCode: "bug_product_mismatch",
+            reason: "Bug 详情产品归属不一致。",
+          });
+        return { valid: false as const, reasonCode: "bug_product_mismatch" };
+      };
       // D1 的发布事实仍未确认，旧版本排队的发布消息也不可继续投递。
       if (record.scenario !== "bug_accepted")
         return { valid: false, reasonCode: "bug_release_disabled" };
@@ -334,7 +355,7 @@ export function createBugLifecycleNotifier(
           !config.products.includes(detail.product) ||
           (expectedProduct !== undefined && detail.product !== expectedProduct)
         )
-          return { valid: false, reasonCode: "bug_product_mismatch" };
+          return productMismatch();
         const scopeKey = scopeOf(detail.product);
         const boundary = store.getLaunchBoundary(scopeKey);
         const track = store.get(scopeKey, detail.id);
@@ -358,12 +379,34 @@ export function createBugLifecycleNotifier(
           return { valid: false, reasonCode: "bug_reporter_changed" };
         if (detail.status === "closed" && detail.resolution !== "fixed")
           return { valid: false, reasonCode: "bug_closed" };
-        return checkRecipient(
+        const decision = checkRecipient(
           record.recipientAccount,
           detail.product,
           entries.find(({ account }) => account === record.recipientAccount),
         );
+        if (!decision.valid) return decision;
+        const moduleId = detail.module ?? fallback?.module;
+        return {
+          valid: true,
+          message: buildBugAcceptedMessage(detail.id, {
+            productName: options.productNames?.[String(detail.product)],
+            moduleName:
+              moduleId == null
+                ? undefined
+                : options.moduleNames?.[`${detail.product}:${moduleId}`],
+            title: detail.title ?? fallback?.title,
+            directory: entries,
+            isUnsafe: (text) =>
+              sanitizeNotificationInlineText(text, 120, options.env) ===
+              undefined,
+          }),
+        };
       } catch (error) {
+        if (
+          error instanceof BztError &&
+          error.details?.reasonCode === "bug_product_mismatch"
+        )
+          return productMismatch();
         if (error instanceof BztError && error.code === "NOT_FOUND")
           return { valid: false, reasonCode: "bug_or_release_not_found" };
         throw error;
@@ -592,9 +635,6 @@ export function createBugLifecycleNotifier(
         .filter(({ eventType }) => eventType === "accepted")
         .map((row) => [`${row.bugId}:${row.recipientAccount}`, row]),
     );
-    const productName = options.productNames?.[String(productId)];
-    const isUnsafe = (text: string) =>
-      sanitizeNotificationInlineText(text, 120, options.env) === undefined;
     let accepted = 0;
     let undeliverable = 0;
     const acceptedTracks: BugLifecycleTrackUpdate[] = [];
@@ -607,7 +647,6 @@ export function createBugLifecycleNotifier(
       undeliverable += unresolved.length;
       const detail = detailDisplay.get(bugId);
       const listed = listedById.get(bugId);
-      const moduleId = detail?.module ?? listed?.module;
       let acceptedThisBug = false;
       for (const { account: recipientAccount } of resolved) {
         const prior = priorEvents.get(`${bugId}:${recipientAccount}`);
@@ -656,26 +695,15 @@ export function createBugLifecycleNotifier(
             objectType: "bug",
             objectId: bugId,
             eventVersion,
-            dedupeKey: `${scopeKey}:bug:${bugId}:${recipientAccount}:${eventVersion}${retryId === null ? "" : ":" + retryId}`,
-            // 集中最小披露只覆盖编号与受理状态，本人会话保留完整模板。
-            message: buildBugAcceptedMessage(
-              bugId,
-              options.authorizeRecipient
-                ? undefined
-                : {
-                    productName,
-                    moduleName:
-                      moduleId == null
-                        ? undefined
-                        : options.moduleNames?.[`${productId}:${moduleId}`],
-                    title: detail?.title ?? listed?.title,
-                    directory: entries,
-                    isUnsafe,
-                  },
-            ),
+            dedupeKey: `${instanceId}:bug:${mode}:${bugId}:${recipientAccount}:${eventVersion}${retryId === null ? "" : ":" + retryId}`,
+            // 标题只在权限复核后渲染。出箱从不保存题目。
+            message: buildBugAcceptedMessage(bugId),
             mode,
           },
-          revalidateDelivery(context, productId),
+          revalidateDelivery(context, productId, {
+            title: detail?.title ?? listed?.title,
+            module: detail?.module ?? listed?.module,
+          }),
           context,
         );
         if (resultUndeliverable(result)) undeliverable++;

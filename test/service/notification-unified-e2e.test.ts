@@ -64,7 +64,7 @@ async function setup(
     scannerAccounts?: string[];
     taskMode?: "send" | "off";
     adjustment?: boolean;
-    managers?: "missing" | "ambiguous" | "unapproved";
+    managers?: "missing" | "unauthorized" | "unapproved";
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "bzt-unified-notifications-"));
@@ -85,24 +85,6 @@ async function setup(
           : {}),
         "30:4": { name: "模块二", devLead: "alice" },
       },
-      ...(options.managers === "ambiguous"
-        ? {
-            teams: {
-              first: {
-                name: "离线一组",
-                lead: "manager",
-                members: ["alice"],
-                executionKinds: ["dev"],
-              },
-              second: {
-                name: "离线二组",
-                lead: "bob",
-                members: ["alice"],
-                executionKinds: ["dev"],
-              },
-            },
-          }
-        : {}),
     }),
   );
 
@@ -315,8 +297,36 @@ async function setup(
     },
     taskDeadlineAdjust: {
       enabled: options.adjustment ?? options.taskMode !== "off",
+      managerScopes: [
+        {
+          id: "product-30",
+          instanceId: "instanceA",
+          managerAccount: "alice",
+          enabled: true,
+          scope: { type: "product", productId: 30 },
+        },
+        ...(options.managers === "missing"
+          ? []
+          : [
+              {
+                id: "product-29",
+                instanceId: "instanceA",
+                managerAccount: "manager",
+                enabled: true,
+                scope: { type: "product", productId: 29 },
+              },
+            ]),
+      ],
       authorizedManagers: [
-        { instanceId: "instanceA", managerAccount: "manager", products: [29] },
+        ...(options.managers === "unauthorized"
+          ? []
+          : [
+              {
+                instanceId: "instanceA",
+                managerAccount: "manager",
+                products: [29],
+              },
+            ]),
         { instanceId: "instanceA", managerAccount: "alice", products: [30] },
       ],
     },
@@ -549,18 +559,26 @@ it("04 仅写截止日期并回读，保留审计、撤销旧提醒并同日重�
 });
 
 it.each([
-  ["missing", "未配置"],
-  ["ambiguous", "多个"],
-  ["unapproved", "未配置已审批"],
-] as const)("05 主管配置异常 %s 时在 PUT 前拦截", async (managers, message) => {
-  const f = await setup({ managers });
-  const session = await f.login();
-  await expect(
-    f.runtime.submitDeadlineAdjust(session, changeRequest),
-  ).rejects.toThrow(message);
-  expect(f.taskApi.puts).toEqual([]);
-  expect(f.sent).toEqual([]);
-});
+  ["missing", "unrouted"],
+  ["unauthorized", "unauthorized"],
+  ["unapproved", "mapping_missing"],
+] as const)(
+  "05 主管配置异常 %s 时仍确认改期并记录缺口",
+  async (managers, state) => {
+    const f = await setup({ managers });
+    const session = await f.login();
+    await expect(
+      f.runtime.submitDeadlineAdjust(session, changeRequest),
+    ).resolves.toMatchObject({
+      writeState: "confirmed",
+      notifications: expect.arrayContaining([
+        expect.objectContaining({ state }),
+      ]),
+    });
+    expect(f.taskApi.puts).toHaveLength(1);
+    expect(f.sent).toEqual([]);
+  },
+);
 
 it.each(["hidden", "inactive"] as const)(
   "06 企微成员 %s 时不发送应用消息或群消息",

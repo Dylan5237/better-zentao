@@ -30,6 +30,10 @@ const credentialsSchema = z.strictObject({
     .max(4096)
     .refine((value) => value.trim() !== ""),
 });
+const instance = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
+const credentialsDocument = z.strictObject({
+  instances: z.record(instance, credentialsSchema),
+});
 type CollectorCredentials = z.input<typeof credentialsSchema>;
 export type CollectorCredentialProvider =
   | {
@@ -49,6 +53,7 @@ function validateCredentials(input: unknown): CollectorCredentials {
 
 export async function loadCollectorCredentials(
   provider: CollectorCredentialProvider,
+  instanceId?: string,
 ): Promise<CollectorCredentials | undefined> {
   if (provider.kind === "manual_memory") return;
   const env = provider.env ?? {};
@@ -81,7 +86,15 @@ export async function loadCollectorCredentials(
       if (metadata.size > 8192)
         throw new BztError("INVALID_INPUT", "采集凭据文件大小不合法。");
       try {
-        return validateCredentials(JSON.parse(await file.readFile("utf8")));
+        const content: unknown = JSON.parse(await file.readFile("utf8"));
+        const document = credentialsDocument.safeParse(content);
+        if (document.success)
+          return instanceId === undefined
+            ? undefined
+            : document.data.instances[instanceId];
+        // 旧格式仅供不指定实例的独立调用，避免跨实例复用凭据。
+        if (instanceId === undefined) return validateCredentials(content);
+        throw new BztError("INVALID_INPUT", "采集凭据须按实例登记。");
       } catch {
         throw new BztError("INVALID_INPUT", "采集凭据文件无法解析。");
       }
@@ -95,7 +108,12 @@ export async function loadCollectorCredentials(
 }
 
 type CollectorAuthState =
-  "ready" | "recovering" | "auth_failed" | "revoked" | "unconfigured";
+  | "ready"
+  | "recovering"
+  | "auth_failed"
+  | "suspended"
+  | "revoked"
+  | "unconfigured";
 
 interface CollectorAuthStatus {
   readonly state: CollectorAuthState;
@@ -110,6 +128,10 @@ export function createBackgroundCollectorAuth(options: {
   readonly clock: Clock;
   readonly credentials?: CollectorCredentialProvider;
   readonly scope: CollectorReadScope;
+  readonly protection?: {
+    readonly read: () => number;
+    readonly save: (rejections: number) => void;
+  };
   readonly env?: ZentaoTokenExchangeConfig["env"];
   readonly logSink?: ZentaoTokenExchangeConfig["logSink"];
   readonly audit?: (
@@ -120,7 +142,6 @@ export function createBackgroundCollectorAuth(options: {
   ) => void;
 }) {
   const { clock, instanceId, credentials } = options;
-  const instance = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
   const ids = z.array(z.int().positive());
   if (
     !instance.safeParse(instanceId).success ||
@@ -146,6 +167,7 @@ export function createBackgroundCollectorAuth(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
   let failures = 0;
+  let rejections = 0;
   let retryAt = 0;
   let status: CollectorAuthStatus = {
     state: "unconfigured",
@@ -158,6 +180,12 @@ export function createBackgroundCollectorAuth(options: {
     state: CollectorAuthState,
     errorCode: ErrorCode | null = null,
   ): void {
+    if (
+      status.state === state &&
+      status.errorCode === errorCode &&
+      state !== "ready"
+    )
+      return;
     const lastAuthenticatedAt =
       state === "ready" ? clock() : status.lastAuthenticatedAt;
     status = Object.freeze({ state, errorCode, lastAuthenticatedAt, scope });
@@ -204,12 +232,19 @@ export function createBackgroundCollectorAuth(options: {
     try {
       const secret =
         manual ??
-        (credentials && (await loadCollectorCredentials(credentials)));
+        (credentials &&
+          (await loadCollectorCredentials(credentials, instanceId)));
       if (version !== generation) return;
       if (!secret) {
         transition("unconfigured");
         return;
       }
+      rejections = options.protection?.read() ?? rejections;
+      if (rejections >= 2) {
+        transition("suspended", "AUTH_FAILED");
+        return;
+      }
+      transition("recovering");
       const { token } = await exchangeZentaoSessionToken({
         ...transport,
         ...secret,
@@ -232,18 +267,36 @@ export function createBackgroundCollectorAuth(options: {
       if (version !== generation) return;
       if (viewer.account !== account)
         throw new BztError("AUTH_FAILED", "采集身份复核未通过。");
+      options.protection?.save(0);
+      rejections = 0;
       current = { base, scoped: createScopedCollectorClient(base, scope) };
       failures = 0;
       retryAt = 0;
       transition("ready");
     } catch (error) {
       if (version !== generation) return;
-      failures++;
       const code =
         error instanceof BztError ? error.code : "ZENTAO_UNAVAILABLE";
+      if (code === "AUTH_FAILED" && !base) {
+        rejections++;
+        try {
+          options.protection?.save(rejections);
+        } catch {
+          transition("suspended", code);
+          return;
+        }
+        if (rejections >= 2) {
+          transition("suspended", code);
+          return;
+        }
+      }
       transition("auth_failed", code);
-      if (automatic && failures < 5) {
-        const delay = Math.min(60_000, 1000 * 2 ** (failures - 1));
+      if (
+        automatic &&
+        ((!base && code === "AUTH_FAILED") ||
+          (error instanceof BztError && error.retryable))
+      ) {
+        const delay = Math.min(300_000, 5000 * 2 ** Math.min(failures++, 6));
         retryAt = clock() + delay;
         timer = setTimeout(() => {
           retryAt = 0;
@@ -261,7 +314,7 @@ export function createBackgroundCollectorAuth(options: {
     if (
       current ||
       status.state === "revoked" ||
-      failures >= 5 ||
+      status.state === "suspended" ||
       retryAt > clock() ||
       (!automatic && !manual)
     )
@@ -271,7 +324,6 @@ export function createBackgroundCollectorAuth(options: {
     inFlight = Promise.resolve()
       .then(async () => {
         if (version !== generation) return;
-        transition("recovering");
         await authenticate(version, manual);
       })
       .finally(() => {
@@ -289,6 +341,8 @@ export function createBackgroundCollectorAuth(options: {
       return current.scoped;
     },
     rotate(): Promise<void> {
+      options.protection?.save(0);
+      rejections = 0;
       reset();
       transition("unconfigured");
       return start();
@@ -297,6 +351,8 @@ export function createBackgroundCollectorAuth(options: {
       if (credentials?.kind !== "manual_memory")
         throw new BztError("PERMISSION_DENIED", "当前采集模式未启用手工认证。");
       const manual = validateCredentials(input);
+      options.protection?.save(0);
+      rejections = 0;
       reset();
       transition("unconfigured");
       return start(manual);

@@ -48,6 +48,7 @@ export const taskRiskGapSchema = z.object({
     "round_ended",
     "pre_delivery_acl_denied",
     "task_policy_conflict",
+    "execution_mismatch",
     "recipient_acl_denied",
   ]),
 });
@@ -65,6 +66,7 @@ export const bugLifecycleGapSchema = z.strictObject({
     "read_failed",
     "page_truncated",
     "product_mismatch",
+    "bug_product_mismatch",
     "round_aborted",
     "detail_budget",
     "scanner_session_unavailable",

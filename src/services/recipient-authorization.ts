@@ -137,6 +137,7 @@ type RecipientScenario =
   | "task_overdue"
   | "task_assigned"
   | "task_daily_summary"
+  | "task_daily_digest"
   | "task_deadline_changed"
   | "bug_accepted"
   | "bug_released";
@@ -175,6 +176,7 @@ function scenarioAuthorized(
     case "task_overdue":
     case "task_assigned":
     case "task_daily_summary":
+    case "task_daily_digest":
       return grant.taskNotifyAuthorized;
   }
 }

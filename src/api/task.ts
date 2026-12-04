@@ -36,8 +36,8 @@ export async function listExecutionTasks(
   if (!executionTaskFilter.safeParse(status).success) {
     throw new BztError("INVALID_INPUT", "执行任务查询状态不合法。");
   }
-  const { http, timezone } = getReadClient(client);
-  return paginate(
+  const { http, timezone, collectorProductAllowed } = getReadClient(client);
+  const result = await paginate(
     http,
     {
       pathTemplate: "/api.php/v1/executions/{id}/tasks",
@@ -65,6 +65,14 @@ export async function listExecutionTasks(
         : {}),
     },
   );
+  return !collectorProductAllowed
+    ? result
+    : {
+        ...result,
+        items: result.items.filter(
+          ({ product }) => product == null || collectorProductAllowed(product),
+        ),
+      };
 }
 
 export async function getTaskDetail(

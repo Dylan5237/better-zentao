@@ -79,6 +79,31 @@ describe("resolveBugFeedbackReporter（反馈人只认结构化文本）", () =>
   });
 });
 
+it("容量边界与 HTML 实体只将可疑片段留待人工确认", () => {
+  const accounts = [
+    { account: "alice", realname: "甲" },
+    { account: "bob", realname: "乙" },
+    { account: "x".repeat(94), realname: "丙" },
+  ];
+  expect(resolveBugFeedbackReporters("alice,bo&amp;b,bob", accounts)).toEqual({
+    resolved: [
+      { token: "alice", account: "alice" },
+      { token: "bob", account: "bob" },
+    ],
+    unresolved: [{ token: "bo&amp;b", reason: "unresolved" }],
+  });
+  expect(
+    resolveBugFeedbackReporters("alice," + "x".repeat(94), accounts),
+  ).toMatchObject({
+    resolved: [{ account: "alice" }],
+    unresolved: [{ token: "x".repeat(94) }],
+  });
+  expect(
+    resolveBugFeedbackReporters("alice,bob," + "字".repeat(100), accounts)
+      .resolved,
+  ).toEqual([]);
+});
+
 describe("extractHistoricalFeedbackHint（离线提示，永不发送）", () => {
   it("普通括号只采用有效目录唯一实名且保留显式反馈标记优先级", () => {
     const people = [

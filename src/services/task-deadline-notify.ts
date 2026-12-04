@@ -83,6 +83,7 @@ export interface TaskDeadlineScope {
   readonly riskControl?: TaskRiskControl;
   readonly notificationPolicy?: TaskNotifyPolicyConfig;
   readonly membership?: TaskScopeMembership;
+  readonly inventory?: TaskScan;
   readonly authorizeRecipientTask?: (
     task: TaskDetail,
     signal: AbortSignal,
@@ -147,6 +148,7 @@ const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
   round_ended: "本次扫描轮次结束。",
   pre_delivery_acl_denied: "派发前无法确认任务读取权限。",
   task_policy_conflict: "个人汇总策略存在冲突。",
+  execution_mismatch: "禅道返回的任务不属于请求的执行。",
   recipient_acl_denied: "接收人无权查看任务。",
 };
 
@@ -156,6 +158,8 @@ function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
 
 function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
   if (error instanceof BztError) {
+    if (error.details?.reasonCode === "execution_mismatch")
+      return "execution_mismatch";
     if (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
       return "acl_denied";
     if (error.code === "ZENTAO_SCHEMA_MISMATCH") return "schema_mismatch";
@@ -165,6 +169,21 @@ function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
 
 export async function scanResponsibleTasks(
   scope: TaskDeadlineScope,
+  boundary = readBoundary(scope),
+): Promise<TaskScan> {
+  if (scope.inventory)
+    return {
+      ...scope.inventory,
+      tasks: scope.inventory.tasks.filter((task) =>
+        isResponsibleForTask(task, scope.account),
+      ),
+    };
+  return scanTaskInventory(scope, scope.account, boundary);
+}
+
+export async function scanTaskInventory(
+  scope: TaskDeadlineScope,
+  account?: string,
   boundary = readBoundary(scope),
 ): Promise<TaskScan> {
   let executions: Awaited<ReturnType<typeof listExecutions>>;
@@ -229,12 +248,15 @@ export async function scanResponsibleTasks(
       throw new BztError(
         "ZENTAO_SCHEMA_MISMATCH",
         "执行分页返回了其他执行的任务。",
+        { reasonCode: "execution_mismatch" },
       );
     const eligible = selectLeafTasks(fromExecution).filter(
       (task) =>
         task.status !== "" &&
         !isTaskFinished(task.status) &&
-        (task.mode === "multi" || task.assignedTo === scope.account),
+        (account === undefined ||
+          task.mode === "multi" ||
+          task.assignedTo === account),
     );
     const result: TaskDetail[] = [];
     for (const task of eligible) {
@@ -243,8 +265,9 @@ export async function scanResponsibleTasks(
         throw new BztError(
           "ZENTAO_SCHEMA_MISMATCH",
           "任务详情与执行列表不一致。",
+          { reasonCode: "execution_mismatch" },
         );
-      if (isResponsibleForTask(detail, scope.account))
+      if (account === undefined || isResponsibleForTask(detail, account))
         result.push(
           await resolveTaskDetailProduct(
             scope.client,
@@ -1016,7 +1039,7 @@ async function runTaskPolicyRound(
   )
     return empty;
   hub.saveBaseline(key, { revision, tasks: next });
-  return empty;
+  return { ...empty, results };
 }
 
 export function previewTaskDeadlineMessage(

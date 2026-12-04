@@ -18,18 +18,19 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("连续认证失败按退避恢复，五次后锁定直到轮换", async () => {
+it("两次确定性拒绝后暂停，重启不重试，轮换后才恢复", async () => {
   vi.useFakeTimers();
   const request = vi.fn<typeof fetch>(
     async () => new Response(null, { status: 401 }),
   );
   vi.stubGlobal("fetch", request);
-  const auth = createBackgroundCollectorAuth({
+  let count = 0;
+  const options = {
     baseUrl: "https://collector.invalid",
     instanceId: "primary",
     clock: () => Date.now(),
     credentials: {
-      kind: "env_secret",
+      kind: "env_secret" as const,
       env: {
         BZT_COLLECTOR_ACCOUNT: "collector",
         BZT_COLLECTOR_PASSWORD: "fixture-value",
@@ -37,22 +38,33 @@ it("连续认证失败按退避恢复，五次后锁定直到轮换", async () =
     },
     scope: { products: [42], projects: [] },
     logSink: () => {},
-  });
+    protection: {
+      read: () => count,
+      save: (value: number) => {
+        count = value;
+      },
+    },
+  };
+  let auth = createBackgroundCollectorAuth(options);
   try {
     await auth.start();
     await auth.start();
     expect(request).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(auth.status()).toMatchObject({
-      state: "auth_failed",
+      state: "suspended",
       errorCode: "AUTH_FAILED",
     });
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(2);
+    auth.revoke();
+    auth = createBackgroundCollectorAuth(options);
     await vi.advanceTimersByTimeAsync(60_000);
     await auth.start();
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(2);
     await auth.rotate();
-    expect(request).toHaveBeenCalledTimes(6);
+    expect(request).toHaveBeenCalledTimes(3);
   } finally {
     auth.revoke();
     vi.useRealTimers();
@@ -65,17 +77,22 @@ it("OS 凭据文件从运维路径读取，权限和格式错误脱敏", async (
     const path = join(root, "collector-auth.json");
     await writeFile(
       path,
-      JSON.stringify({ account: "collector", password: "fixture-value" }),
+      JSON.stringify({
+        instances: {
+          primary: { account: "collector", password: "fixture-value" },
+        },
+      }),
       { mode: 0o600 },
     );
     const source = {
       kind: "os_credential_file" as const,
       env: { CREDENTIALS_DIRECTORY: root },
     };
-    expect(await loadCollectorCredentials(source)).toEqual({
+    expect(await loadCollectorCredentials(source, "primary")).toEqual({
       account: "collector",
       password: "fixture-value",
     });
+    expect(await loadCollectorCredentials(source, "other")).toBeUndefined();
     if (process.platform !== "win32") {
       await chmod(path, 0o644);
       await expect(loadCollectorCredentials(source)).rejects.toMatchObject({
@@ -89,6 +106,60 @@ it("OS 凭据文件从运维路径读取，权限和格式错误脱敏", async (
     });
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("限流与 5xx 按指数退避，恢复时清零，且不增加错密次数", async () => {
+  vi.useFakeTimers();
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(
+      Response.json({ token: "mock-token" }, { status: 201 }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        profile: {
+          id: 1,
+          account: "collector",
+          realname: "采集服务",
+          dept: 0,
+          role: "",
+        },
+      }),
+    );
+  vi.stubGlobal("fetch", request);
+  const save = vi.fn<(count: number) => void>();
+  const auth = createBackgroundCollectorAuth({
+    baseUrl: "https://collector.invalid",
+    instanceId: "primary",
+    clock: () => Date.now(),
+    credentials: {
+      kind: "env_secret",
+      env: {
+        BZT_COLLECTOR_ACCOUNT: "collector",
+        BZT_COLLECTOR_PASSWORD: "fixture-value",
+      },
+    },
+    scope: { products: [42], projects: [] },
+    protection: { read: () => 0, save },
+    logSink: () => {},
+  });
+  try {
+    await auth.start();
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(auth.status()).toMatchObject({ state: "ready", errorCode: null });
+    expect(save.mock.calls).toEqual([[0]]);
+  } finally {
+    auth.revoke();
+    vi.useRealTimers();
   }
 });
 

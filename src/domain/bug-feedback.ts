@@ -51,12 +51,15 @@ export function resolveBugFeedbackReporters(
     candidates?: readonly string[];
   }[];
 } {
-  const tokens = new Set(
-    (feedbackBy ?? "")
-      .split(/[,，、;；/\r\n]+/u)
-      .map((token) => token.trim())
-      .filter(Boolean),
-  );
+  const raw = feedbackBy ?? "";
+  const length = [...raw].length;
+  const pieces = (
+    raw.match(/(?:&(?:amp|lt|gt|quot|#039);|[^,，、;；/\r\n])+/gu) ?? []
+  )
+    .map((token) => token.trim())
+    .filter(Boolean);
+  const tokens = new Set(pieces);
+  const suspectTail = length === 100 ? pieces.at(-1) : undefined;
   const resolved = new Map<string, { token: string; account: string }>();
   const unresolved: {
     token: string;
@@ -64,6 +67,14 @@ export function resolveBugFeedbackReporters(
     candidates?: readonly string[];
   }[] = [];
   for (const token of tokens) {
+    if (
+      length > 100 ||
+      token === suspectTail ||
+      /&(?:amp|lt|gt|quot|#039);/u.test(token)
+    ) {
+      unresolved.push({ token, reason: "unresolved" });
+      continue;
+    }
     const result = resolveBugFeedbackReporter(token, directory);
     if (result.status === "resolved") {
       if (!resolved.has(result.account))

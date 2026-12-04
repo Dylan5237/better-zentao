@@ -17,7 +17,10 @@ import {
   resolveBugFeedbackReporter,
   type FeedbackDirectoryEntry,
 } from "../domain/bug-feedback.ts";
-import { resolveTaskDeadlineManager } from "../domain/manager-routing.ts";
+import {
+  previewManagerRouting,
+  type ManagerScopeRule,
+} from "../domain/manager-routing.ts";
 import {
   previewTaskDeadlineMessage,
   safeTaskNotificationText,
@@ -31,6 +34,7 @@ interface PreviewOptions {
   readonly identities: WecomIdentityResolver;
   readonly adjustEnabled: boolean;
   readonly workbenchUrl?: string;
+  readonly managerScopes?: readonly ManagerScopeRule[];
 }
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
@@ -52,15 +56,27 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
       else if (timeState === "due_soon") summary.dueSoon++;
       else if (timeState === "unscheduled") summary.unscheduled++;
       else summary.normal++;
-      const route = resolveTaskDeadlineManager(task, scope.team);
-      const manager = "account" in route ? route.account : null;
-      const managerReasonCode =
-        "reasonCode" in route
-          ? route.reasonCode
-          : options.identities.resolve(scope.instanceId, route.account)
-                .status !== "approved"
-            ? "manager_mapping_missing"
-            : "manager_authorization_unverified";
+      const routes = previewManagerRouting(
+        { ...task, instanceId: scope.instanceId },
+        options.managerScopes ?? [],
+        {
+          teamKeys: Object.entries(scope.team.teams)
+            .filter(
+              ([, team]) =>
+                task.assignedTo != null &&
+                team.members.includes(task.assignedTo),
+            )
+            .map(([key]) => key),
+          deptIds: scope.membership?.deptIds,
+        },
+      );
+      const manager = routes.managers[0]?.managerAccount ?? null;
+      const managerReasonCode = !manager
+        ? "manager_not_configured"
+        : options.identities.resolve(scope.instanceId, manager).status !==
+            "approved"
+          ? "manager_mapping_missing"
+          : "manager_authorization_unverified";
       return {
         id: task.id,
         name: safeTaskNotificationText(task.name, scope.env),
@@ -74,6 +90,10 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
           ? safeTaskNotificationText(manager, scope.env)
           : null,
         managerReasonCode,
+        managers: routes.managers.map(({ managerAccount, matchedRuleIds }) => ({
+          managerAccount: safeTaskNotificationText(managerAccount, scope.env),
+          matchedRuleIds,
+        })),
         previewMessage: previewTaskDeadlineMessage(
           task,
           scope,
@@ -87,7 +107,6 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
     adjustEnabled: options.adjustEnabled,
     writeAvailable:
       options.adjustEnabled &&
-      mode === "send" &&
       getCapability("task.deadline.update").state === "verified",
     mappingStatus: options.identities.resolve(scope.instanceId, scope.account)
       .status,

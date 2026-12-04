@@ -451,6 +451,23 @@ export function openBugLifecycleStore(config: {
     listReporterNotifications,
     saveReporterNotification,
     updateReporterState,
+    listLaunchBoundaries(instanceId: string) {
+      const prefix = instanceId + ":product:";
+      return queryAll(
+        db,
+        `SELECT b.scope_key AS scopeKey, enabled_at AS enabledAt,
+        baseline_completed_at AS baselineCompletedAt, max_historical_bug_id AS maxHistoricalBugId,
+        (SELECT COUNT(*) FROM bug_lifecycle_tracks t WHERE t.scope_key = b.scope_key
+          AND t.pre_launch_excluded = 1) AS historicalCount
+        FROM bug_launch_boundaries b WHERE substr(b.scope_key,1,?) = ? ORDER BY b.scope_key`,
+        [prefix.length, prefix],
+        launchBoundary.extend({
+          scopeKey: scopeKeySchema,
+          historicalCount: z.int().nonnegative(),
+        }),
+        "读取 Bug 上线边界概览",
+      );
+    },
     close: (): void => db.close(),
   };
 }

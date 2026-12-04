@@ -68,9 +68,24 @@ const bugLifecycleNotifySchema = z.discriminatedUnion("mode", [
     scannerAccounts: z.array(text).min(1).optional(),
   }),
 ]);
+const collectorAuthSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  provider: z
+    .enum(["os_credential_file", "env_secret", "manual_memory"])
+    .default("os_credential_file"),
+  instances: z.record(
+    instanceIdKey,
+    z.strictObject({
+      products: z.array(positiveInt).min(1),
+      projects: z.array(positiveInt),
+    }),
+  ),
+});
 
 const serverNotifySchema = z.strictObject({
   enabled: z.boolean().default(false),
+  adminAccounts: z.array(text).optional(),
+  collectorAuth: collectorAuthSchema.optional(),
   wecomApp: wecomAppSchema.optional(),
   identities: wecomIdentityMappingsSchema.optional(),
   quietHours: z
@@ -98,6 +113,7 @@ const taskDeadlineAdjustSchema = z.strictObject({
   allowedInstances: z.array(instanceIdKey).optional(),
   allowedAccounts: z.array(text).optional(),
   authorizedManagers: z.array(managerAuthorizationSchema).default([]),
+  managerScopes: z.array(managerScopeRuleSchema).optional(),
 });
 
 export type ServerNotifyConfig = z.output<typeof serverNotifySchema>;

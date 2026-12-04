@@ -60,11 +60,21 @@ const grant = z.strictObject({
   revokedAt: timestamp.nullable(),
   updatedAt: timestamp,
 });
+export const notificationAdminActions = [
+  "confirm",
+  "revoke",
+  "manager_save",
+  "manager_revoke",
+  "policy_save",
+  "deadline_remediate",
+  "collector_rotate",
+  "collector_revoke",
+] as const;
 const auditRow = z.strictObject({
   id: z.int().positive(),
   instanceId: instance,
   actorAccount: account,
-  action: z.enum(["confirm", "revoke"]),
+  action: z.enum(notificationAdminActions),
   targetKey: account,
   summary: z.string(),
   createdAt: timestamp,
@@ -98,16 +108,46 @@ CREATE TABLE IF NOT EXISTS notification_recipient_grants (
 CREATE UNIQUE INDEX IF NOT EXISTS notification_recipient_approved_wecom
   ON notification_recipient_grants (instance_id, lower(wecom_user_id))
   WHERE mapping_status = 'approved';
-CREATE TABLE IF NOT EXISTS notification_admin_audit (
+`;
+const auditSchema = `CREATE TABLE IF NOT EXISTS notification_admin_audit (
   id INTEGER PRIMARY KEY,
   instance_id TEXT NOT NULL,
   actor_account TEXT NOT NULL,
-  action TEXT NOT NULL CHECK (action IN ('confirm','revoke')),
+  action TEXT NOT NULL CHECK (action IN (${notificationAdminActions.map((action) => "'" + action + "'").join(",")})),
   target_key TEXT NOT NULL,
   summary TEXT NOT NULL CHECK (json_valid(summary) AND json_type(summary) = 'object'),
   created_at INTEGER NOT NULL
 ) STRICT;
 `;
+
+export function ensureNotificationAdminAudit(db: DatabaseSync): void {
+  execSql(db, auditSchema, "建立通知管理审计表");
+  const declaration = queryOne(
+    db,
+    "SELECT sql FROM sqlite_master WHERE name = 'notification_admin_audit'",
+    [],
+    z.object({ sql: z.string() }),
+    "读取管理审计表版本",
+  )?.sql;
+  if (declaration?.includes("manager_save")) return;
+  execSql(db, "BEGIN IMMEDIATE", "迁移通知管理审计表");
+  try {
+    execSql(
+      db,
+      "ALTER TABLE notification_admin_audit RENAME TO notification_admin_audit_v1",
+      "迁移通知管理审计表",
+    );
+    execSql(
+      db,
+      auditSchema +
+        "INSERT INTO notification_admin_audit SELECT * FROM notification_admin_audit_v1; DROP TABLE notification_admin_audit_v1; COMMIT;",
+      "迁移通知管理审计表",
+    );
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
 
 const columns = `instance_id AS instanceId, zentao_account AS account,
   wecom_user_id AS wecomUserId, mapping_status AS mappingStatus,
@@ -135,6 +175,7 @@ export function openRecipientGrantStore(options: {
   });
   try {
     execSql(db, schema, "建立通知接收授权表");
+    ensureNotificationAdminAudit(db);
   } catch (error) {
     db.close();
     throw error;

@@ -948,10 +948,13 @@ describe("隐私与模式边界", () => {
         undeliverable: 2,
       });
       expect(fx.send.mock.calls.map(([id]) => id)).toEqual(["wx-alice"]);
-      expect(JSON.stringify(fx.send.mock.calls)).toContain("> 编号：Bug #12");
-      expect(JSON.stringify(fx.send.mock.calls)).not.toMatch(
-        /离线内部|待确认|爱丽丝/u,
+      expect(JSON.stringify(fx.send.mock.calls)).toContain(
+        "> 问题：#12 离线内部标题",
       );
+      expect(JSON.stringify(fx.send.mock.calls)).toContain(
+        "【Bug 已受理】离线内部产品",
+      );
+      expect(JSON.stringify(fx.send.mock.calls)).not.toMatch(/待确认|爱丽丝/u);
       approve("bob", [42]);
       fx.restart();
       expect(await fx.scan()).toMatchObject({ acceptedNotified: 1 });

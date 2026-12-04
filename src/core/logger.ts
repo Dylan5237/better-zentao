@@ -104,6 +104,20 @@ const sessionEndReason = z.enum([
 
 /** ADR-24：服务端审计事件。只接受白名单字段，未知字段被丢弃。 */
 const serverEventSchema = z.discriminatedUnion("event", [
+  z.strictObject({
+    event: z.literal("collector_auth"),
+    instanceId: notificationInstanceSchema,
+    state: z.enum([
+      "ready",
+      "recovering",
+      "auth_failed",
+      "suspended",
+      "revoked",
+      "unconfigured",
+    ]),
+    lastAuthenticatedAt: z.int().nonnegative().nullable(),
+    errorCode: logErrorCode.nullable(),
+  }),
   z.object({
     event: z.literal("login"),
     sessionTraceId,
@@ -185,6 +199,10 @@ export type ServerEvent = z.infer<typeof serverEventSchema>;
 
 function serverEventSeverity(event: ServerEvent): number {
   switch (event.event) {
+    case "collector_auth":
+      return event.state === "suspended" || event.state === "auth_failed"
+        ? logLevels.warn
+        : logLevels.info;
     case "login":
       return event.outcome === "failed" ? logLevels.warn : logLevels.info;
     case "session_end":
@@ -222,7 +240,8 @@ export function writeServerEvent(
   }
   if (
     event.data.event === "notification" ||
-    event.data.event === "notification_scan"
+    event.data.event === "notification_scan" ||
+    event.data.event === "collector_auth"
   )
     assertNoConfigCredentials(event.data, env);
   const minimum = logLevels[resolveLogLevel(env)];

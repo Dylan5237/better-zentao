@@ -61,7 +61,10 @@ export type NotificationRequest = NotificationDeliveryRecord & {
 export type RevalidateDelivery = (
   record: NotificationDeliveryRecord,
   signal: AbortSignal,
-) => Promise<{ valid: true } | { valid: false; reasonCode: string }>;
+) => Promise<
+  | { valid: true; message?: NotificationMessage }
+  | { valid: false; reasonCode: string }
+>;
 
 export interface NotificationDeliveryResult {
   readonly state: NotificationState;
@@ -134,7 +137,7 @@ export interface NotificationHub {
     mode: NotificationRequest["mode"],
     dedupeKey: string,
   ): NotificationDeliveryResult | undefined;
-  summary(): Record<NotificationState, number>;
+  summary(instanceId?: string): Record<NotificationState, number>;
   mappingStatus(
     instanceId: string,
     account: string,
@@ -179,7 +182,10 @@ const requestSchema = deliveryRecordSchema
   );
 
 const revalidationSchema = z.discriminatedUnion("valid", [
-  z.strictObject({ valid: z.literal(true) }),
+  z.strictObject({
+    valid: z.literal(true),
+    message: notificationMessageSchema.optional(),
+  }),
   z.strictObject({ valid: z.literal(false), reasonCode: z.string() }),
 ]);
 
@@ -401,6 +407,7 @@ export function createNotificationHub(
         row,
         current(row, store.settleClaim(row.id, clock(), state, reason)),
       );
+    let message = claim.payload.message;
     try {
       const verdict = revalidationSchema.parse(
         await untilAbort(revalidate(deliveryFields(row), signal), signal),
@@ -411,6 +418,10 @@ export function createNotificationHub(
           "cancelled",
           safeReason(verdict.reasonCode, "revalidation_denied"),
         );
+      if (verdict.message !== undefined) {
+        assertSafeNotificationData(verdict.message, env);
+        message = verdict.message;
+      }
     } catch {
       return signal.aborted
         ? defer(clock(), "aborted")
@@ -440,11 +451,7 @@ export function createNotificationHub(
 
     let receipt: WecomDeliveryResult;
     try {
-      receipt = await channel.send(
-        identity.wecomUserId,
-        claim.payload.message,
-        signal,
-      );
+      receipt = await channel.send(identity.wecomUserId, message, signal);
     } catch {
       return settle("unknown", signal.aborted ? "aborted" : "transport_error");
     }

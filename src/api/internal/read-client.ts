@@ -14,6 +14,8 @@ interface ReadClientState {
   readonly account: string;
   readonly timezone: string;
   readonly collector?: true;
+  readonly collectorProjectAllowed?: (project: number) => boolean;
+  readonly collectorProductAllowed?: (product: number) => boolean;
   readonly http: Pick<ReturnType<typeof createZentaoHttp>, "read">;
   readonly getProbeSender: ReturnType<
     typeof createZentaoHttp
@@ -70,6 +72,16 @@ const projectOwner = z.object({
   project: z.object({ id: scopeId, products: z.array(scopeId).optional() }),
   products: z.array(scopeId).optional(),
 });
+const executionPage = z.object({
+  items: z.array(z.object({ id: scopeId, project: scopeId })),
+});
+const taskOwner = z.object({
+  id: scopeId,
+  execution: scopeId,
+  project: scopeId.nullish(),
+  product: scopeId.nullish(),
+});
+const taskPage = z.object({ items: z.array(taskOwner) });
 
 /** 采集身份只允许已知 DTO 端点。详情编号须先由纳管列表取得归属。 */
 export function registerScopedCollectorReadClient(
@@ -86,6 +98,8 @@ export function registerScopedCollectorReadClient(
   const projects = new Set(checked.data.projects);
   const allowDirectory = scope.allowDirectory === true;
   const bugProducts = new Map<number, number>();
+  const executions = new Map<number, number>();
+  const tasks = new Map<number, z.output<typeof taskOwner>>();
   let revoked = false;
 
   function denied(): never {
@@ -114,6 +128,58 @@ export function registerScopedCollectorReadClient(
     const id = params?.id;
     const verify = (value: T): void => {
       switch (pathTemplate) {
+        case "/api.php/v2/executions": {
+          const page = executionPage.safeParse(value).data;
+          if (!page) denied();
+          for (const execution of page.items)
+            if (projects.has(execution.project))
+              executions.set(execution.id, execution.project);
+          break;
+        }
+        case "/api.php/v1/executions/{id}/tasks": {
+          const page = taskPage.safeParse(value).data;
+          if (
+            !page?.items.every(
+              (row) =>
+                row.execution === id &&
+                (row.project == null ||
+                  row.project === executions.get(row.execution)),
+            )
+          )
+            throw new BztError(
+              "ZENTAO_SCHEMA_MISMATCH",
+              "执行任务列表归属不一致。",
+              { reasonCode: "execution_mismatch" },
+            );
+          for (const row of page.items)
+            if (row.product == null || products.has(row.product))
+              tasks.set(row.id, row);
+          break;
+        }
+        case "/api.php/v1/tasks/{id}": {
+          const row = taskOwner.safeParse(value).data;
+          const previous = id === undefined ? undefined : tasks.get(id);
+          if (
+            !row ||
+            row.id !== id ||
+            !previous ||
+            row.execution !== previous.execution ||
+            (row.project != null &&
+              row.project !== executions.get(row.execution))
+          )
+            throw new BztError(
+              "ZENTAO_SCHEMA_MISMATCH",
+              "任务详情的执行归属不一致。",
+              { reasonCode: "execution_mismatch" },
+            );
+          if (
+            row.product != null &&
+            (!products.has(row.product) ||
+              (previous.product != null && row.product !== previous.product))
+          )
+            denied();
+          break;
+        }
         case "/api.php/v1/products/{id}/bugs":
         case "/api.php/v1/projects/{id}/bugs": {
           const page = bugPageOwners.safeParse(value).data;
@@ -128,7 +194,11 @@ export function registerScopedCollectorReadClient(
                   : row.project === id),
             )
           )
-            denied();
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "Bug 产品不在已核对范围。",
+              { reasonCode: "bug_product_mismatch" },
+            );
           for (const row of page.items) bugProducts.set(row.id, row.product);
           break;
         }
@@ -140,7 +210,11 @@ export function registerScopedCollectorReadClient(
             bug.product !== bugProducts.get(bug.id) ||
             (bug.project != null && !projects.has(bug.project))
           )
-            denied();
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "Bug 详情产品归属不一致。",
+              { reasonCode: "bug_product_mismatch" },
+            );
           break;
         }
         case "/api.php/v2/project/view": {
@@ -159,7 +233,17 @@ export function registerScopedCollectorReadClient(
       case "/api.php/v1/user":
         break;
       case "/api.php/v2/users":
+      case "/api.php/v1/departments":
         if (!allowDirectory) denied();
+        break;
+      case "/api.php/v2/executions":
+        if (projects.size === 0) denied();
+        break;
+      case "/api.php/v1/executions/{id}/tasks":
+        if (id === undefined || !executions.has(id)) denied();
+        break;
+      case "/api.php/v1/tasks/{id}":
+        if (id === undefined || !tasks.has(id)) denied();
         break;
       case "/api.php/v1/products/{id}/bugs":
         if (id === undefined || !products.has(id)) denied();
@@ -195,6 +279,8 @@ export function registerScopedCollectorReadClient(
     read: {
       ...source,
       collector: true,
+      collectorProjectAllowed: (project) => projects.has(project),
+      collectorProductAllowed: (product) => products.has(product),
       http: { read },
       getProbeSender: denyWrite,
     },
@@ -202,6 +288,8 @@ export function registerScopedCollectorReadClient(
     revoke() {
       revoked = true;
       bugProducts.clear();
+      executions.clear();
+      tasks.clear();
     },
   });
 }

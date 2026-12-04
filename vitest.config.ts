@@ -6,7 +6,7 @@ export default defineConfig(({ mode }) => ({
     include:
       mode === "smoke"
         ? ["test/smoke/**/*.test.ts"]
-        : ["test/{unit,contract,service,adapters}/**/*.test.ts"],
+        : ["test/{unit,contract,service,adapters,e2e}/**/*.test.ts"],
     testTimeout: mode === "smoke" ? 120_000 : 15_000,
     // SQLite migrations and eval child processes contend for CPU and disk on Windows CI.
     maxWorkers:

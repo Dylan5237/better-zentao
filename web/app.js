@@ -418,14 +418,14 @@ class StalePortalRequest extends Error {
 async function requestJson(
   send,
   url,
-  { body, account, launch, csrfToken, signal } = {},
+  { body, account, launch, csrfToken, signal, json = false } = {},
 ) {
   const headers = { Accept: "application/json" };
   if (account !== undefined)
     headers["X-Bzt-Account"] = encodeURIComponent(account);
   if (launch) headers["X-Bzt-Launch"] = launch;
   if (csrfToken) headers["X-Bzt-Csrf"] = csrfToken;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined || json) headers["Content-Type"] = "application/json";
   const response = await send(url, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
@@ -720,6 +720,25 @@ export function createPortalSession(send = fetch) {
         submit: (body) => request("/api/tasks/deadline-adjust", body),
       };
     },
+    notificationAdminScope(signal) {
+      const initial = identity;
+      const current = () =>
+        identity === initial &&
+        initial?.notificationAdmin === true &&
+        !signal.aborted;
+      return {
+        current,
+        request(action, body) {
+          if (!current()) throw new Error("管理会话已结束。");
+          return requestJson(send, "/api/admin/notifications/" + action, {
+            body,
+            json: true,
+            csrfToken: initial.csrfToken,
+            signal,
+          });
+        },
+      };
+    },
     notificationPreviewScope(signal) {
       const initial = identity;
       const current = () =>
@@ -904,6 +923,7 @@ function mountPortal(
   const roleTabs = byId("role-tabs");
   const toolbarDataGroup = byId("toolbar-data-group");
   const notificationPreview = byId("notification-preview-button");
+  const notificationAdmin = byId("notification-admin-button");
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
@@ -1200,6 +1220,8 @@ function mountPortal(
     portal.hidden = !identity;
     if (notificationPreview)
       notificationPreview.hidden = !identity?.notificationPreview;
+    if (notificationAdmin)
+      notificationAdmin.hidden = identity?.notificationAdmin !== true;
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1319,6 +1341,39 @@ function mountPortal(
       },
       body,
       session.notificationPreviewScope(controller.signal),
+    );
+  }
+
+  function openNotificationAdmin() {
+    const identity = session.identity;
+    if (identity?.notificationAdmin !== true) return;
+    closeOverlay({ preserveReturn: true });
+    const dialog = make(
+      "dialog",
+      undefined,
+      "portal-dialog notification-admin-dialog",
+    );
+    dialog.setAttribute("aria-label", "通知配置管理");
+    const controller = new AbortController();
+    overlay = { dialog, controller };
+    const close = make("button", "关闭", "btn-secondary");
+    close.type = "button";
+    close.addEventListener("click", () => closeOverlay());
+    dialog.addEventListener("close", () => {
+      if (overlay?.dialog === dialog) closeOverlay();
+    });
+    const body = make("div", undefined, "notification-admin-body");
+    dialog.append(close, body);
+    portal.append(dialog);
+    dialog.showModal();
+    void runView(
+      async (content, scope) => {
+        const { renderNotificationAdmin } =
+          await import("./notification-admin.js");
+        if (scope.current()) await renderNotificationAdmin(content, scope);
+      },
+      body,
+      session.notificationAdminScope(controller.signal),
     );
   }
 
@@ -2172,6 +2227,7 @@ function mountPortal(
   window.addEventListener("hashchange", openDeadlineFromLocation);
   window.addEventListener("hashchange", openPreviewFromLocation);
   notificationPreview?.addEventListener("click", openNotificationPreview);
+  notificationAdmin?.addEventListener("click", openNotificationAdmin);
   void restore("", true);
 }
 
