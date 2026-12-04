@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { WecomApplicationWithVisibility } from "../../src/api/wecom-application.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
@@ -14,10 +14,16 @@ import {
   taskNow,
 } from "../helpers/task-deadline-fixture.ts";
 
-const cleanups: Array<() => void> = [];
+let resources: DisposableStack;
+beforeEach(() => {
+  resources = new DisposableStack();
+});
 afterEach(() => {
-  vi.unstubAllGlobals();
-  cleanups.splice(0).forEach((cleanup) => cleanup());
+  try {
+    resources.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 function fixture(
@@ -28,6 +34,7 @@ function fixture(
   const fake = fakeDeadlineApi();
   vi.stubGlobal("fetch", fake.handler);
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-adjust-"));
+  resources.defer(() => rmSync(dataDir, { recursive: true, force: true }));
   const identities = createWecomIdentityResolver(
     activeNotification.identities ?? [],
   );
@@ -45,10 +52,7 @@ function fixture(
     channel: { send },
     logSink: () => {},
   });
-  cleanups.push(() => {
-    hub.close();
-    rmSync(dataDir, { recursive: true, force: true });
-  });
+  resources.defer(() => hub.close());
   const invalidate = vi.fn();
   const scope = {
     client: fake.client(),

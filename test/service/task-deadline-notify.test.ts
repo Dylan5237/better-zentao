@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import {
   taskNotificationControl,
@@ -20,16 +20,23 @@ import {
   taskNow,
 } from "../helpers/task-deadline-fixture.ts";
 
-const cleanups: Array<() => void> = [];
+let resources: DisposableStack;
+beforeEach(() => {
+  resources = new DisposableStack();
+});
 afterEach(() => {
-  vi.unstubAllGlobals();
-  cleanups.splice(0).forEach((cleanup) => cleanup());
+  try {
+    resources.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 function fixture() {
   const fake = fakeDeadlineApi();
   vi.stubGlobal("fetch", fake.handler);
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-risk-"));
+  resources.defer(() => rmSync(dataDir, { recursive: true, force: true }));
   const setting = activeNotification.taskDeadlineNotify;
   if (!setting || setting.mode === "off") throw new Error("invalid fixture");
   let now = taskNow;
@@ -42,7 +49,9 @@ function fixture() {
     ),
     logSink: () => {},
   });
+  resources.defer(() => hub.close());
   const riskControl = taskNotificationControl(dataDir, clock);
+  resources.defer(() => riskControl.close());
   const scope: TaskDeadlineScope = {
     client: fake.client(),
     account: "alice",
@@ -54,11 +63,6 @@ function fixture() {
     isAuthorized: () => true,
     riskControl,
   };
-  cleanups.push(() => {
-    riskControl.close();
-    hub.close();
-    rmSync(dataDir, { recursive: true, force: true });
-  });
   return {
     ...fake,
     scope,
