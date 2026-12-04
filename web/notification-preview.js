@@ -32,6 +32,13 @@ function node(tag, text, className) {
   return element;
 }
 
+function plainNotificationText(text) {
+  return text
+    .replace(/\*\*|<\/?font\b[^>]*>/giu, "")
+    .replace(/<\/div>\s*<div\b[^>]*>/giu, "\n")
+    .replace(/<\/?div\b[^>]*>/giu, "");
+}
+
 function stats(values) {
   const group = node("dl", undefined, "notification-preview-stats");
   for (const [label, value] of values) {
@@ -95,7 +102,7 @@ function taskPreview(value) {
       value.writeAvailable
         ? "预览不提交改期。改期入口会另行复核任务、主管权限和企微可见性。"
         : value.adjustEnabled
-          ? "改期写入已锁定，当前能力尚未通过现场验证。"
+          ? "改期写入已锁定，请核对通知模式与写入能力。"
           : "当前账号的自助改期入口未启用。",
     ),
     stats([
@@ -125,7 +132,7 @@ function taskPreview(value) {
           : message.content;
       body.append(
         node("summary", "查看文案"),
-        node("p", text, "notification-preview-message"),
+        node("p", plainNotificationText(text), "notification-preview-message"),
       );
     }
     return [
@@ -192,8 +199,16 @@ function bugPreview(value) {
       const messages = node("div", undefined, "notification-preview-samples");
       messages.append(
         node("h4", "通知文案示例"),
-        node("p", product.sampleAcceptedMessage ?? ""),
-        node("p", product.sampleReleasedMessage ?? ""),
+        node(
+          "p",
+          plainNotificationText(product.sampleAcceptedMessage ?? ""),
+          "notification-preview-message",
+        ),
+        node(
+          "p",
+          plainNotificationText(product.sampleReleasedMessage ?? ""),
+          "notification-preview-message",
+        ),
       );
       panel.append(messages);
     }

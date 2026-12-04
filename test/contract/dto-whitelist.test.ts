@@ -35,6 +35,11 @@ import {
   listProductStories,
 } from "../../src/api/story.ts";
 import { getTaskDetail, listExecutionTasks } from "../../src/api/task.ts";
+import {
+  bugDetailDtoFor,
+  bugLifecycleDtoFor,
+  bugPreviewDtoFor,
+} from "../../src/core/dto/bug.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 import { mockReadFixture, readFixture } from "./read-fixture.ts";
 
@@ -284,6 +289,26 @@ function malformedField(body: unknown, field: string): unknown {
 }
 
 describe("Q1/S01 WP-04 真实夹具门面白名单", () => {
+  it("Bug 通知 DTO 只增加标题和模块，丢弃正文、评论、附件和抄送", () => {
+    const input = {
+      id: 7001,
+      product: 42,
+      status: "active",
+      title: "离线标题",
+      module: 7,
+      steps: "SYNTHETIC_STEPS",
+      desc: "SYNTHETIC_BODY",
+      comments: ["SYNTHETIC_COMMENT"],
+      files: ["SYNTHETIC_FILE"],
+      mailto: ["SYNTHETIC_CC"],
+    };
+    for (const dto of [bugDetailDtoFor, bugLifecycleDtoFor, bugPreviewDtoFor]) {
+      const projected = dto("Asia/Shanghai").parse(input);
+      expect(projected).toMatchObject({ title: "离线标题", module: 7 });
+      expect(JSON.stringify(projected)).not.toContain("SYNTHETIC_");
+    }
+  });
+
   it("登记 28 个端点并使用全部 42 份真实夹具", () => {
     expect(Object.keys(endpoints)).toHaveLength(28);
     expect(idEndpoints).toHaveLength(17);

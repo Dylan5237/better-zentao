@@ -6,6 +6,7 @@ import { formatLocalDate } from "../core/calendar.ts";
 import type { BugPreviewRow } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
 import { BztError } from "../core/errors.ts";
+import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
 import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
 import {
@@ -151,6 +152,18 @@ function projectProduct(
     Number(hint.status === "closed") * 2 +
     Number(!hint.hintCandidate || Boolean(hint.feedbackAccount));
   const sample = bugs[0];
+  const moduleId = sample?.module;
+  const messageContext = {
+    productName: configuredName,
+    moduleName:
+      moduleId == null
+        ? undefined
+        : scope.team.modules[`${productId}:${moduleId}`]?.name,
+    title: sample?.title,
+    directory,
+    isUnsafe: (text: string) =>
+      sanitizeNotificationInlineText(text, 120, scope.env) === undefined,
+  };
   return {
     productId,
     productName: configuredName
@@ -174,15 +187,13 @@ function projectProduct(
     normalReleaseCount: normalReleases.length,
     totalReleases: releases.length,
     sampleAcceptedMessage: sample
-      ? buildBugAcceptedMessage(sample.id).content
+      ? buildBugAcceptedMessage(sample.id, messageContext).content
       : null,
     sampleReleasedMessage: sample
       ? buildBugReleasedMessage(
           sample.id,
-          safeTaskNotificationText(
-            normalReleases[0]?.name ?? "示例版本",
-            scope.env,
-          ),
+          normalReleases[0]?.name ?? "示例版本",
+          messageContext,
         ).content
       : null,
     manualConfirmHints: hints

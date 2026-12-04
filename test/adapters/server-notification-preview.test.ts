@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
+// @ts-expect-error Native browser module.
+import { renderNotificationPreview } from "../../web/notification-preview.js";
 import { browser, login, useServerFixture } from "../helpers/server-fixture.ts";
+import { deadlineDocument } from "../helpers/task-deadline-dom.ts";
 import {
   activeNotification,
   changeRequest,
@@ -45,7 +48,10 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
         "29": { name: "离线产品", state: "runtime" },
         "42": { name: "<离线反馈组>", state: "runtime" },
       },
-      modules: { "29:4": { name: "模块", devLead: "manager" } },
+      modules: {
+        "29:4": { name: "模块", devLead: "manager" },
+        "42:7": { name: "离线模块" },
+      },
     }),
   );
   const client = browser(server);
@@ -101,6 +107,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
               {
                 id: 101,
                 product: 42,
+                module: 7,
                 status: "active",
                 title:
                   "【离线成员】SYNTHETIC_TITLE 患者姓名：SYNTHETIC_PATIENT",
@@ -157,7 +164,10 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
           deadline: taskDay,
           timeState: "due_today",
           managerAccount: "manager",
-          previewMessage: expect.objectContaining({ type: "text" }),
+          previewMessage: expect.objectContaining({
+            type: "markdown",
+            content: expect.stringContaining("【今日到期】任务提醒"),
+          }),
         },
         { id: 32, product: 30 },
       ],
@@ -174,6 +184,9 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
           closedBugs: 1,
           titleHintCount: 1,
           structuredResolvedCount: 1,
+          sampleAcceptedMessage: expect.stringContaining(
+            "**【Bug 已受理】离线反馈组**\n> 问题：#101（标题含敏感信息，请到工作台查看）\n> 模块：离线模块",
+          ),
           sampleReleasedMessage: expect.stringContaining(
             "请协助验收；如仍有问题请按原渠道反馈。",
           ),
@@ -222,4 +235,51 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
     db.close();
   }
   expect((await client.send("/notification-preview.js")).status).toBe(200);
+
+  const root = deadlineDocument();
+  await renderNotificationPreview(root, {
+    preview: async () => result.body,
+    current: () => true,
+  });
+  expect(root.find("details").text).toContain(
+    "【今日到期】任务提醒\n> 任务：#31",
+  );
+  expect(root.text).toContain(
+    "【Bug 已受理】离线反馈组\n> 问题：#101（标题含敏感信息，请到工作台查看）\n> 模块：离线模块",
+  );
+  expect(root.text).not.toMatch(/\*\*|<\/?font\b/u);
+});
+
+it("通知预览使用 textContent 保留未知标签文字并换行显示白卡片", async () => {
+  const root = deadlineDocument();
+  await renderNotificationPreview(root, {
+    current: () => true,
+    preview: async () => ({
+      sessionBoundaryNote: "离线样例",
+      recentOutbox: {},
+      taskDeadline: {
+        mode: "dry-run",
+        mappingStatus: "approved",
+        summary: {},
+        items: [
+          {
+            id: 31,
+            name: "离线任务",
+            timeState: "due_today",
+            previewMessage: {
+              type: "textcard",
+              title: "任务提醒",
+              description:
+                '<div class="normal">第一行</div><div class="highlight">第二行</div><img src=x>',
+            },
+          },
+        ],
+      },
+      bugLifecycle: { mode: "off", productsPreview: [] },
+    }),
+  });
+  expect(
+    root.find("details").find("p", "任务提醒\n第一行\n第二行<img src=x>")
+      .textContent,
+  ).toBe("任务提醒\n第一行\n第二行<img src=x>");
 });

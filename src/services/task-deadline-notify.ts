@@ -1026,7 +1026,12 @@ export function previewTaskDeadlineMessage(
 ): NotificationMessage | null {
   const risk = riskOf(task, scope);
   return risk && task.deadline
-    ? reminder(task, risk, scope, workbenchUrl)
+    ? buildTaskRiskReminderMessage(
+        { ...task, deadline: task.deadline },
+        risk,
+        scope,
+        workbenchUrl,
+      )
     : null;
 }
 

@@ -48,12 +48,14 @@ export function bugLifecycleDtoFor(timezone: string) {
       id: true,
       product: true,
       status: true,
+      module: true,
       feedbackBy: true,
       deleted: true,
       resolvedDate: true,
       closedDate: true,
     })
     .extend({
+      title: z.string().optional(),
       // 列表中的构建名称只用于判定是否需要刷新详情，不能用于发布关联。
       resolvedBuild: z.string().nullish().catch(undefined),
       lastEditedDate: dateTimeSchema(timezone).optional(),
@@ -63,15 +65,15 @@ export function bugLifecycleDtoFor(timezone: string) {
 export type BugLifecycleRow = z.output<ReturnType<typeof bugLifecycleDtoFor>>;
 
 export function bugPreviewDtoFor(timezone: string) {
-  return bugLifecycleDtoFor(timezone)
-    .pick({
-      id: true,
-      product: true,
-      status: true,
-      feedbackBy: true,
-      deleted: true,
-    })
-    .extend({ title: z.string().optional() });
+  return bugLifecycleDtoFor(timezone).pick({
+    id: true,
+    product: true,
+    status: true,
+    title: true,
+    module: true,
+    feedbackBy: true,
+    deleted: true,
+  });
 }
 
 export type BugPreviewRow = z.output<ReturnType<typeof bugPreviewDtoFor>>;
@@ -108,6 +110,8 @@ export function bugDetailDtoFor(timezone: string) {
     .object({
       id: zId,
       product: zId,
+      title: z.string().optional(),
+      module: zNullableId.optional(),
       status: z.string().min(1),
       resolution: z
         .string()
@@ -121,11 +125,14 @@ export function bugDetailDtoFor(timezone: string) {
       deleted: zBool.optional(),
     })
     .transform((bug) => {
+      const { title, module } = bug;
       const build = projectResolvedBuild(bug.resolvedBuild ?? null);
       return brandDto(
         {
           id: bug.id,
           product: bug.product,
+          ...(title !== undefined && { title }),
+          ...(module !== undefined && { module }),
           status: bug.status,
           resolution: bug.resolution,
           resolvedBuildId: build.resolvedBuildId,

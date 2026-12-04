@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildBugAcceptedMessage,
   buildBugReleasedMessage,
+  safeBugTitleForNotification,
   evaluateBugReleaseAcceptance,
   extractHistoricalFeedbackHint,
   resolveBugFeedbackReporter,
@@ -255,20 +256,114 @@ describe("evaluateBugReleaseAcceptance（四道门）", () => {
   });
 });
 
-describe("通知模板只含编号与版本名", () => {
-  it("受理模板只出现 Bug 编号", () => {
-    expect(buildBugAcceptedMessage(7001)).toEqual({
-      type: "text",
-      content: "Bug #7001 已受理。",
+describe("Bug 通知标题与 Markdown", () => {
+  const directory = [{ account: "alice", realname: "爱丽丝" }];
+
+  it.each([
+    "【反馈人：爱丽丝】 [反馈:alice] 反馈人: alice 导出失败",
+    "【爱丽丝】[alice] 导出失败",
+  ])("剥离标题开头的反馈人标记 %s", (title) => {
+    expect(safeBugTitleForNotification(title, { directory })).toEqual({
+      text: "导出失败",
+      redacted: false,
     });
   });
 
-  it("发布模板只出现 Bug 编号与发布名称", () => {
-    expect(buildBugReleasedMessage(7002, "示例版本甲")).toEqual({
-      type: "text",
-      content:
-        "Bug #7002 已在版本「示例版本甲」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
+  it("保留功能模块前缀，清洗控制字符、标签和换行", () => {
+    expect(
+      safeBugTitleForNotification("【报表中心】<font>导出\n> 失败\u200b", {
+        directory,
+      }),
+    ).toEqual({
+      text: "【报表中心】 font 导出 失败",
+      redacted: false,
     });
+    expect(safeBugTitleForNotification("【爱丽丝】导出失败")?.text).toBe(
+      "【爱丽丝】导出失败",
+    );
+  });
+
+  it.each([
+    "患者信息",
+    "编号 123-4567",
+    "medical-record",
+    "【反馈人：甲】[{code: 1}]",
+    "导出 https://example.invalid",
+    "转发 a@example.invalid",
+  ])("敏感标题仅返回降级文案 %s", (title) => {
+    expect(safeBugTitleForNotification(title)).toEqual({
+      text: "标题含敏感信息，请到工作台查看",
+      redacted: true,
+    });
+  });
+
+  it("空标题不返回文案，长标题按 60 个 Unicode 码点裁剪", () => {
+    expect(safeBugTitleForNotification(undefined)).toBeUndefined();
+    expect(safeBugTitleForNotification(" \t ")).toBeUndefined();
+    expect(safeBugTitleForNotification("【反馈人：甲】 <> ")).toBeUndefined();
+    expect(safeBugTitleForNotification("😀".repeat(61))?.text).toBe(
+      "😀".repeat(59) + "…",
+    );
+  });
+
+  it("受理模板显示安全字段和固定三段文案", () => {
+    expect(
+      buildBugAcceptedMessage(7001, {
+        productName: "<报表平台>",
+        title: "【爱丽丝】导出失败",
+        moduleName: "日报\n列表",
+        directory,
+      }),
+    ).toEqual({
+      type: "markdown",
+      content: [
+        "**【Bug 已受理】报表平台**",
+        "> 问题：#7001 导出失败",
+        "> 模块：日报 列表",
+        '> 状态：<font color="info">已受理</font>',
+        '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
+      ].join("\n"),
+    });
+    expect(buildBugAcceptedMessage(7001)).toEqual({
+      type: "markdown",
+      content: [
+        "**【Bug 已受理】反馈进度更新**",
+        "> 编号：Bug #7001",
+        '> 状态：<font color="info">已受理</font>',
+        '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
+      ].join("\n"),
+    });
+  });
+
+  it("发布模板降级敏感标题和版本名，省略不安全的产品和模块", () => {
+    expect(
+      buildBugReleasedMessage(7002, "患者版本", {
+        productName: "患者服务",
+        moduleName: "检索 1234567",
+        title: "异常描述",
+        isUnsafe: (text) => text === "异常描述",
+      }),
+    ).toEqual({
+      type: "markdown",
+      content: [
+        "**【Bug 已发布】请协助验收**",
+        "> 问题：#7002（标题含敏感信息，请到工作台查看）",
+        '> 版本：<font color="info">版本名称请到工作台查看</font>',
+        '<font color="comment">请协助验收；如仍有问题请按原渠道反馈。</font>',
+      ].join("\n"),
+    });
+  });
+
+  it("长版本名在 2048 字节内保留验收提示与有效 Unicode", () => {
+    const { content } = buildBugReleasedMessage(7002, "😀".repeat(800), {
+      productName: "😀".repeat(160),
+      moduleName: "😀".repeat(160),
+      title: "😀".repeat(60),
+    });
+    expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(2048);
+    expect(content).toContain('版本：<font color="info">😀');
+    expect(content).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(content.endsWith("如仍有问题请按原渠道反馈。</font>")).toBe(true);
   });
 
   it("模板不携带标题、步骤或患者资料，且通过隐私扫描", () => {

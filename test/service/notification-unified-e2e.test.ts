@@ -20,7 +20,7 @@ import {
 const hour = 60 * 60_000;
 const workbench = "https://workbench.invalid";
 const scope = "instanceA:product:29";
-const titleMarker = "SYNTHETIC_BUG_TITLE";
+const titleMarker = "患者姓名：SYNTHETIC_BUG_TITLE";
 const stepsMarker = "SYNTHETIC_BUG_STEPS";
 const privateMarker = "患者姓名：SYNTHETIC_PATIENT";
 const bugListPath = "/api.php/v1/products/29/bugs";
@@ -34,6 +34,11 @@ const identities = ["alice", "bob", "manager"].map((account) => ({
   status: "approved" as const,
 }));
 const cleanups: (() => Promise<void>)[] = [];
+const acceptedBug = (id: number) =>
+  expect.stringContaining(`> 问题：#${id}（标题含敏感信息，请到工作台查看）`);
+const releasedBug = expect.stringContaining(
+  '> 版本：<font color="info">离线版本 91</font>',
+);
 
 afterEach(async () => {
   try {
@@ -111,6 +116,7 @@ async function setup(
   const bug = {
     id: 101,
     product: 29,
+    module: 4,
     title: titleMarker,
     steps: stepsMarker,
     description: privateMarker,
@@ -131,8 +137,13 @@ async function setup(
   const faults = new Map<string, number>();
   const unexpected: string[] = [];
   const logs: string[] = [];
-  const sent: { touser: string; agentid: number; text: { content: string } }[] =
-    [];
+  const sendBody = z.object({
+    touser: z.string(),
+    agentid: z.number(),
+    msgtype: z.literal("markdown"),
+    markdown: z.object({ content: z.string() }),
+  });
+  const sent: z.infer<typeof sendBody>[] = [];
   const sendReplies: Response[] = [];
   const visible = new Map<string, "hidden" | "inactive">();
   const wecomReads = { token: 0, people: [] as string[] };
@@ -238,11 +249,6 @@ async function setup(
     throw new Error("missing fake server port");
   const zentao = `http://127.0.0.1:${address.port}`;
   const realFetch = globalThis.fetch;
-  const sendBody = z.object({
-    touser: z.string(),
-    agentid: z.number(),
-    text: z.object({ content: z.string() }),
-  });
   vi.stubGlobal(
     "fetch",
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -425,7 +431,7 @@ async function setup(
       runtime.close();
       runtime = createRuntime(bugMode);
     },
-    contents: () => sent.map(({ text }) => text.content),
+    contents: () => sent.map(({ markdown }) => markdown.content),
   };
 }
 
@@ -462,10 +468,13 @@ it("02 员工在同一企微应用接收提醒、Bug 受理和发布、主管改
   await f.runtime.submitDeadlineAdjust(bob, { ...changeRequest, taskId: 32 });
   expect(f.contents()).toEqual([
     expect.stringContaining("#31"),
-    "Bug #101 已受理。",
-    "Bug #101 已在版本「离线版本 91」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
-    expect.stringContaining("任务截止日期已调整"),
+    acceptedBug(101),
+    releasedBug,
+    expect.stringContaining("**【任务改期】截止日期已调整**"),
   ]);
+  expect(f.contents()[1]).toContain(
+    "**【Bug 已受理】离线产品一**\n> 问题：#101（标题含敏感信息，请到工作台查看）\n> 模块：模块一",
+  );
   expect(f.sent.map(({ touser, agentid }) => [touser, agentid])).toEqual(
     Array(4).fill(["wx-alice", 17]),
   );
@@ -629,7 +638,7 @@ it("09 Bug 已修复但没有正式关联发布，仅发送受理通知", async 
   f.fixBug();
   await f.tick();
   expect(f.requests.some(({ path }) => path === releaseListPath)).toBe(true);
-  expect(f.contents()).toEqual(["Bug #101 已受理。"]);
+  expect(f.contents()).toEqual([acceptedBug(101)]);
 });
 
 it("10 正式发布未含修复构建，含构建的非正式发布也不触发", async () => {
@@ -647,7 +656,7 @@ it("10 正式发布未含修复构建，含构建的非正式发布也不触发"
     releasedDate: "2026-12-04",
   });
   await f.tick();
-  expect(f.contents()).toEqual(["Bug #101 已受理。"]);
+  expect(f.contents()).toEqual([acceptedBug(101)]);
   expect(
     f.requests.some(({ path }) => path.startsWith("/api.php/v1/releases/")),
   ).toBe(false);
@@ -670,10 +679,7 @@ it("11 已跟踪的 Bug 离开列表后继续读详情，正式发布仅通知�
   f.releases.set(91, release(91, "normal", 501));
   await f.tick();
   await f.tick();
-  expect(f.contents()).toEqual([
-    "Bug #101 已受理。",
-    "Bug #101 已在版本「离线版本 91」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
-  ]);
+  expect(f.contents()).toEqual([acceptedBug(101), releasedBug]);
   expect(f.requests).toContainEqual(
     expect.objectContaining({ path: "/api.php/v1/releases/91" }),
   );
@@ -791,7 +797,7 @@ it("14 Bug 静默时段入账，恢复时使用收件人权限重新读取后发
     method: "GET",
     account: "alice",
   });
-  expect(f.contents()).toEqual(["Bug #101 已受理。"]);
+  expect(f.contents()).toEqual([acceptedBug(101)]);
 });
 
 it.each([
@@ -840,10 +846,7 @@ it("M30 / P1-1 404 隔离故障 Bug，partial 轮次仍通知同产品健康 Bug
       gaps: [{ source: "bug:101", reasonCode: "not_found" }],
     },
   ]);
-  expect(f.contents().sort()).toEqual([
-    "Bug #303 已受理。",
-    "Bug #404 已受理。",
-  ]);
+  expect(f.contents().sort()).toEqual([acceptedBug(303), acceptedBug(404)]);
   expect(f.readOutbox()).toMatchObject([
     { objectId: 101, state: "cancelled", reasonCode: "bug_not_found" },
     { objectId: 303, state: "accepted" },

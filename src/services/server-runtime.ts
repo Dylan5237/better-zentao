@@ -783,6 +783,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         isAuthorized: reader.isAuthorized,
         signal: AbortSignal.any([reader.signal, roundTimer]),
       };
+      const team = await loadInstanceTeamConfig(session.instanceId)
+        .then(({ config }) => config)
+        .catch(() => undefined);
       const notifier = createBugLifecycleNotifier({
         instanceId: session.instanceId,
         client: reader.client,
@@ -791,6 +794,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         config: bugSettings,
         clock,
         timezone: config.notify.timezone,
+        productNames: Object.fromEntries(
+          Object.entries(team?.products ?? {}).map(([id, { name }]) => [
+            id,
+            name,
+          ]),
+        ),
+        moduleNames: Object.fromEntries(
+          Object.entries(team?.modules ?? {}).map(([id, { name }]) => [
+            id,
+            name,
+          ]),
+        ),
+        env: baseEnv,
         recipientScope: (account) => {
           for (const candidate of online) {
             if (

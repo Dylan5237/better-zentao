@@ -20,6 +20,8 @@ import { mockReadClient } from "../contract/read-fixture.ts";
 
 interface FakeDetail {
   readonly product?: number;
+  readonly module?: number;
+  readonly title?: string;
   readonly status?: string;
   readonly resolution?: string;
   readonly resolvedBuild?: unknown;
@@ -32,6 +34,7 @@ interface FakeBug {
   readonly product: number;
   readonly status: string;
   readonly title: string;
+  readonly module?: number;
   readonly feedbackBy?: string | null;
   readonly deleted?: boolean;
   readonly listBuild?: string;
@@ -182,9 +185,10 @@ function router(state: FakeState) {
               id: entry.id,
               product: entry.product,
               title: entry.title,
+              module: entry.module,
               status: entry.status,
               severity: 3,
-              feedbackBy: entry.feedbackBy ?? "",
+              feedbackBy: entry.feedbackBy,
               deleted: entry.deleted ?? false,
               resolvedBuild: entry.listBuild,
             })),
@@ -210,7 +214,8 @@ function router(state: FakeState) {
           id: entry.id,
           product: detail.product ?? entry.product,
           status: detail.status ?? entry.status,
-          title: entry.title,
+          title: detail.title ?? entry.title,
+          module: detail.module ?? entry.module,
           resolution: detail.resolution ?? "",
           resolvedBuild: detail.resolvedBuild ?? null,
           feedbackBy:
@@ -284,6 +289,8 @@ interface SetupInput {
   readonly mappings?: readonly MappingInput[];
   readonly mode?: "off" | "dry-run" | "send";
   readonly products?: readonly number[];
+  readonly productNames?: Readonly<Record<string, string>>;
+  readonly moduleNames?: Readonly<Record<string, string>>;
   readonly send?: WecomApplicationChannel["send"];
 }
 
@@ -365,6 +372,9 @@ function setup(input: SetupInput = {}): Harness {
       dataDir,
       config,
       clock: () => now,
+      env: { BZT_WECOM_APP_SECRET: "fixture-app-secret" },
+      productNames: input.productNames,
+      moduleNames: input.moduleNames,
     });
   };
   open();
@@ -466,8 +476,8 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[0]).toBe("wx-alice");
     expect(fx.send.mock.calls[0]?.[1]).toEqual({
-      type: "text",
-      content: "Bug #11 已受理。",
+      type: "markdown",
+      content: expect.stringContaining("> 问题：#11 示例标题"),
     });
     expect(fx.summary().accepted).toBe(1);
     fx.restart();
@@ -494,9 +504,10 @@ describe("Bug 生命周期通知服务", () => {
     expect(scan.releasedNotified).toBe(1);
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toEqual({
-      type: "text",
-      content:
-        "Bug #20 已在版本「版本甲」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
+      type: "markdown",
+      content: expect.stringContaining(
+        '> 版本：<font color="info">版本甲</font>',
+      ),
     });
   });
 
@@ -560,9 +571,10 @@ describe("Bug 生命周期通知服务", () => {
     expect(scan.releasedNotified).toBe(1);
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toEqual({
-      type: "text",
-      content:
-        "Bug #22 已在版本「版本乙」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
+      type: "markdown",
+      content: expect.stringContaining(
+        '> 版本：<font color="info">版本乙</font>',
+      ),
     });
   });
 
@@ -618,7 +630,7 @@ describe("Bug 生命周期通知服务", () => {
     await fx.scan();
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
-      content: "Bug #30 已受理。",
+      content: expect.stringContaining("> 问题：#30 示例标题"),
     });
   });
 
@@ -657,17 +669,17 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
       content: expect.stringMatching(
-        /^Bug #30 .*请协助验收；如仍有问题请按原渠道反馈。$/u,
+        /> 问题：#30 [^\n]+\n[\s\S]*请协助验收；如仍有问题请按原渠道反馈。<\/font>$/u,
       ),
     });
   });
 
   it.each([
-    ["unsafe_content", "患者姓名：SYNTHETIC_RELEASE_MARKER"],
-    ["invalid_fields", "😀".repeat(520)],
+    ["患者姓名：SYNTHETIC_RELEASE_MARKER", "版本名称请到工作台查看"],
+    ["😀".repeat(520), "😀"],
   ] as const)(
-    "发布文案被确定性拒绝 %s 后标记已处理且重启不重复审计",
-    async (reasonCode, name) => {
+    "不安全或超长版本名称清洗后仍只发送一次",
+    async (name, expectedVersion) => {
       const fx = setup({ bugs: [bug(9, "active", "alice")] });
       await fx.scan();
       fx.state.bugs = [
@@ -679,7 +691,8 @@ describe("Bug 生命周期通知服务", () => {
       fx.state.releases = [release(703, "normal", [3001], { name })];
       expect(await fx.scan()).toMatchObject({
         completeness: "complete",
-        undeliverable: 1,
+        releasedNotified: 1,
+        undeliverable: 0,
       });
       expect(trackRows(fx.dataDir)).toMatchObject([{ bugId: 9, released: 1 }]);
       fx.restart();
@@ -690,15 +703,24 @@ describe("Bug 生命周期通知服务", () => {
       });
       expect(fx.audit.map((line) => JSON.parse(line))).toEqual([
         {
-          event: "notification_rejected",
-          status: "invalid_request",
+          event: "notification",
           scenario: "bug_released",
+          instanceId: "primary",
+          objectType: "bug",
           objectId: 9,
-          reasonCode,
+          state: "accepted",
         },
       ]);
+      expect(fx.send).toHaveBeenCalledTimes(1);
+      const message = fx.send.mock.calls[0]?.[1];
+      expect(message).toMatchObject({
+        type: "markdown",
+        content: expect.stringContaining(
+          '> 版本：<font color="info">' + expectedVersion,
+        ),
+      });
+      expect(JSON.stringify(message)).not.toContain(name);
       expect(fx.audit.join("\n")).not.toContain(name);
-      expect(fx.send).not.toHaveBeenCalled();
     },
   );
 
@@ -863,8 +885,12 @@ describe("Bug 生命周期通知服务", () => {
 });
 
 describe("隐私与模式边界", () => {
-  it("含患者资料的标题不进入模板、账本或审计", async () => {
-    const fx = setup({ bugs: [bug(9, "active", "爱丽丝")] });
+  it("安全标题和配置名称只进入已清洗文案，患者资料与环境凭据降级", async () => {
+    const fx = setup({
+      bugs: [bug(9, "active", "爱丽丝")],
+      productNames: { "42": "离线报表" },
+      moduleNames: { "42:7": "列表配置", "42:8": "详情配置" },
+    });
     await fx.scan();
     fx.state.bugs.push({
       id: 50,
@@ -873,13 +899,72 @@ describe("隐私与模式边界", () => {
       title: "患者姓名：张三，诊断结果：示例",
       feedbackBy: "爱丽丝",
     });
+    fx.state.bugs.push(
+      bug(52, "active", "爱丽丝", undefined, {
+        title: "【爱丽丝】导出显示 fixture-app-secret",
+      }),
+      bug(53, "active", "爱丽丝", undefined, {
+        title: "【报表中心】列表导出失败",
+        module: 7,
+      }),
+      bug(
+        54,
+        "active",
+        null,
+        { title: "【爱丽丝】详情加载失败", module: 8, feedbackBy: "alice" },
+        { title: "列表标题", module: 7, feedbackBy: undefined },
+      ),
+    );
+    // 明确省略列表反馈人，促使扫描从详情读取标题和模块。
     const scan = await fx.scan();
-    expect(scan.acceptedNotified).toBe(1);
+    expect(scan.acceptedNotified).toBe(4);
     const calls = fx.send.mock.calls;
+    expect(calls.map(([, message]) => message)).toEqual([
+      expect.objectContaining({
+        type: "markdown",
+        content: expect.stringContaining(
+          "> 问题：#50（标题含敏感信息，请到工作台查看）",
+        ),
+      }),
+      expect.objectContaining({
+        type: "markdown",
+        content: expect.stringContaining(
+          "> 问题：#52（标题含敏感信息，请到工作台查看）",
+        ),
+      }),
+      expect.objectContaining({
+        type: "markdown",
+        content: expect.stringContaining(
+          "**【Bug 已受理】离线报表**\n> 问题：#53 【报表中心】列表导出失败\n> 模块：列表配置",
+        ),
+      }),
+      expect.objectContaining({
+        type: "markdown",
+        content: expect.stringContaining(
+          "> 问题：#54 详情加载失败\n> 模块：详情配置",
+        ),
+      }),
+    ]);
     expect(JSON.stringify(calls)).not.toContain("患者");
     expect(JSON.stringify(calls)).not.toContain("张三");
-    assertNoSensitiveData(calls, ["患者姓名：张三，诊断结果：示例", "张三"]);
-    assertNoSensitiveData(fx.audit, ["张三", "患者姓名：张三"]);
+    assertNoSensitiveData(calls, ["张三", "爱丽丝", "fixture-app-secret"]);
+    assertNoSensitiveData(fx.audit, ["张三", "爱丽丝", "fixture-app-secret"]);
+    const db = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"), {
+      readOnly: true,
+    });
+    try {
+      const columns = db
+        .prepare("PRAGMA table_info(bug_lifecycle_tracks)")
+        .all();
+      expect(columns.map(({ name }) => name)).not.toContain("title");
+      expect(columns.map(({ name }) => name)).not.toContain("module");
+      const rows = db.prepare("SELECT * FROM bug_lifecycle_tracks").all();
+      expect(JSON.stringify(rows)).not.toMatch(
+        /列表导出失败|详情加载失败|爱丽丝|fixture-app-secret/u,
+      );
+    } finally {
+      db.close();
+    }
   });
 
   it("历史标题提示不触发通知", async () => {

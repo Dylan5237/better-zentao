@@ -6,10 +6,12 @@ import { listUsers } from "../api/org.ts";
 import { getReleaseDetail, listProductReleases } from "../api/release.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
+import type { ConfigEnv } from "../core/config.ts";
 import type { BugDetail, BugLifecycleRow } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
 import { BztError } from "../core/errors.ts";
 import type { BugLifecycleGapAudit } from "../core/notification-contract.ts";
+import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
 import {
   openBugLifecycleStore,
@@ -68,6 +70,9 @@ export interface BugLifecycleNotifierOptions {
   readonly config: BugLifecycleNotifyConfig;
   readonly clock: Clock;
   readonly timezone?: string;
+  readonly productNames?: Readonly<Record<string, string>>;
+  readonly moduleNames?: Readonly<Record<string, string>>;
+  readonly env?: ConfigEnv;
   readonly maxPages?: number;
   readonly maxDetails?: number;
   readonly recipientScope?: (
@@ -469,6 +474,10 @@ export function createBugLifecycleNotifier(
       store.list(scopeKey).map((track) => [track.bugId, track]),
     );
     const listedById = new Map(items.map((bug) => [bug.id, bug]));
+    const detailDisplay = new Map<
+      number,
+      Pick<BugDetail, "title" | "module">
+    >();
     const updates = new Map<number, BugLifecycleTrackUpdate>();
     for (const track of tracks.values())
       updates.set(track.bugId, {
@@ -617,6 +626,7 @@ export function createBugLifecycleNotifier(
         closeTrack(update, "bug_deleted");
         continue;
       }
+      detailDisplay.set(bugId, { title: detail.title, module: detail.module });
       update.status = detail.status;
       update.feedbackBy = feedbackText(detail.feedbackBy);
       update.resolution = detail.resolution === "" ? null : detail.resolution;
@@ -646,6 +656,9 @@ export function createBugLifecycleNotifier(
         (!update.acceptedNotified || releaseCandidates.has(update.bugId)),
     );
     const entries = pending.length > 0 ? await directoryEntries(context) : [];
+    const productName = options.productNames?.[String(productId)];
+    const isUnsafe = (text: string) =>
+      sanitizeNotificationInlineText(text, 120, options.env) === undefined;
     let accepted = 0;
     let released = 0;
     let undeliverable = 0;
@@ -669,6 +682,19 @@ export function createBugLifecycleNotifier(
       }
       const bugId = update.bugId;
       const verdict = releaseCandidates.get(bugId);
+      const detail = detailDisplay.get(bugId);
+      const listed = listedById.get(bugId);
+      const moduleId = detail?.module ?? listed?.module;
+      const messageContext = {
+        productName,
+        moduleName:
+          moduleId == null
+            ? undefined
+            : options.moduleNames?.[`${productId}:${moduleId}`],
+        title: detail?.title ?? listed?.title,
+        directory: entries,
+        isUnsafe,
+      };
       // 正式发布已经可以验收时，跳过尚未发出的旧受理事件。
       const eventVersion = verdict
         ? `released:build=${verdict.resolvedBuildId}:rel=${verdict.releaseId}`
@@ -683,8 +709,12 @@ export function createBugLifecycleNotifier(
           eventVersion,
           dedupeKey: `${instanceId}:bug:${bugId}:${recipientAccount}:${eventVersion}`,
           message: verdict
-            ? buildBugReleasedMessage(bugId, verdict.releaseName)
-            : buildBugAcceptedMessage(bugId),
+            ? buildBugReleasedMessage(
+                bugId,
+                verdict.releaseName,
+                messageContext,
+              )
+            : buildBugAcceptedMessage(bugId, messageContext),
           mode,
         },
         revalidateDelivery(context, productId),
