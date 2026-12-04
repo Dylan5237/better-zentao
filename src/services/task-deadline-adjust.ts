@@ -11,10 +11,15 @@ import { checkZentaoVersion } from "../core/config.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import {
+  formatNotificationDateTime,
   notificationByteLimits,
   truncateNotificationText,
+  type NotificationMessage,
 } from "../core/notification-contract.ts";
-import { assertSafeNotificationData } from "../core/notification-privacy.ts";
+import {
+  assertSafeNotificationData,
+  sanitizeNotificationInlineText,
+} from "../core/notification-privacy.ts";
 import type { TaskDeadlineManagerAuthorization } from "../core/server-config.ts";
 import {
   taskDeadlineAdjustInput,
@@ -31,6 +36,7 @@ import {
   assertSafeTaskNotificationText,
   safeTaskNotificationText,
   scanResponsibleTasks,
+  taskNotificationProductLabel,
   taskDeadlineTimeState,
   type TaskDeadlineScope,
 } from "./task-deadline-notify.ts";
@@ -69,6 +75,50 @@ interface Options {
     oldDeadline: string,
   ) => void;
   readonly capabilityGuard?: () => void;
+}
+
+export function buildTaskDeadlineChangedMessage(
+  task: Pick<TaskDetail, "id" | "name" | "product" | "module">,
+  receipt: Pick<
+    DeadlineChange,
+    "oldDeadline" | "newDeadline" | "reason" | "changedAt"
+  >,
+  scope: Pick<TaskDeadlineAdjustScope, "team" | "account" | "timezone" | "env">,
+): Extract<NotificationMessage, { type: "markdown" }> {
+  const product = taskNotificationProductLabel(task.product, scope);
+  const module =
+    sanitizeNotificationInlineText(
+      scope.team.modules[`${task.product}:${task.module}`]?.name,
+      40,
+      scope.env,
+    ) ??
+    (typeof task.module === "number" && task.module > 0
+      ? `模块 #${task.module}`
+      : undefined);
+  const scopeLabel = [product, module].filter(Boolean).join(" / ") || "未指定";
+  const safeOperator = safeTaskNotificationText(scope.account, scope.env);
+  const changedAt = formatNotificationDateTime(
+    receipt.changedAt,
+    scope.timezone,
+  );
+  const prefix = `**【任务改期】截止日期已调整**\n> 任务：#${task.id} `;
+  const details = `\n> 归属：${scopeLabel}\n> 截止日：${receipt.oldDeadline || "未设置"} → <font color="warning">${receipt.newDeadline}</font>\n> 原因：`;
+  const suffix = `\n<font color="comment">操作人：${safeOperator} · ${changedAt}</font>`;
+  const available =
+    notificationByteLimits.text - Buffer.byteLength(prefix + details + suffix);
+  const name = truncateNotificationText(
+    safeTaskNotificationText(task.name, scope.env),
+    available,
+  );
+  const reason = truncateNotificationText(
+    sanitizeNotificationInlineText(receipt.reason, 500, scope.env) ??
+      "详情请在工作台查看",
+    available - Buffer.byteLength(name),
+  );
+  return {
+    type: "markdown",
+    content: prefix + name + details + reason + suffix,
+  };
 }
 
 function assertActive(scope: TaskDeadlineAdjustScope): void {
@@ -446,40 +496,6 @@ export function createTaskDeadlineAdjustService(options: Options) {
           notifyState: "skipped",
         }) ?? confirmed
       );
-    const prefix = [
-      "任务截止日期已调整",
-      "任务 #" + task.id + " " + safeTaskNotificationText(task.name, scope.env),
-      "产品 #" +
-        (task.product ?? "未指定") +
-        "，模块 #" +
-        (task.module ?? "未指定"),
-      "操作人 " + safeTaskNotificationText(scope.account, scope.env),
-      "截止日期 " +
-        (receipt.oldDeadline || "未设置") +
-        " → " +
-        receipt.newDeadline,
-      "原因 ",
-    ].join("\n");
-    const suffix =
-      "\n变更时间 " +
-      new Intl.DateTimeFormat("zh-CN", {
-        timeZone: scope.timezone,
-        dateStyle: "short",
-        timeStyle: "medium",
-        hourCycle: "h23",
-      }).format(receipt.changedAt);
-    const reason =
-      safeTaskNotificationText(receipt.reason, scope.env) ===
-      "详情请在工作台查看"
-        ? "详情请在工作台查看"
-        : receipt.reason;
-    const content =
-      prefix +
-      truncateNotificationText(
-        reason,
-        notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
-      ) +
-      suffix;
     const dispatched = await hub.enqueueAndDeliver(
       {
         instanceId: scope.instanceId,
@@ -494,7 +510,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         objectType: "task",
         objectId: task.id,
         eventVersion: receipt.requestId,
-        message: { type: "text", content },
+        message: buildTaskDeadlineChangedMessage(task, receipt, scope),
         quietHoursPolicy: "immediate",
         mode,
       },

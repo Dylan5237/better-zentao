@@ -9,7 +9,9 @@ import {
 } from "../../src/core/store/task-notification-control.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
+  buildTaskRiskReminderMessage,
   runTaskDeadlineNotifications,
+  safeTaskNotificationText,
   scanResponsibleTasks,
   type TaskDeadlineScope,
 } from "../../src/services/task-deadline-notify.ts";
@@ -221,10 +223,91 @@ it("退避跨连接保存，15、30、60 分钟递增封顶，新日及基线失
   }
 });
 
-it("120 个 emoji 的卡片保留截止日期与操作说明并正常投递", async () => {
+it.each([
+  [
+    "task_due_soon",
+    "【即将到期】任务进度提醒",
+    "即将到期",
+    "info",
+    "normal",
+    "请关注完成进度，必要时进入工作台调整计划。",
+  ],
+  [
+    "task_due_today",
+    "【今日到期】任务提醒",
+    "今日到期",
+    "warning",
+    "highlight",
+    "请及时完成，或进入工作台调整计划。",
+  ],
+  [
+    "task_overdue",
+    "【已逾期】任务提醒",
+    "已逾期",
+    "warning",
+    "highlight",
+    "请尽快处理，或进入工作台说明并调整计划。",
+  ],
+] as const)(
+  "构建 %s 的 Markdown 和工作台白卡片",
+  (scenario, header, tag, color, cardClass, hint) => {
+    const task = deadlineTask();
+    const scope = { team: fakeDeadlineApi().team };
+    expect(buildTaskRiskReminderMessage(task, scenario, scope)).toEqual({
+      type: "markdown",
+      content: [
+        `**${header}**`,
+        "> 任务：#31 测试工作",
+        "> 产品：离线产品",
+        `> 截止日：<font color="${color}">2026-12-03（${tag}）</font>`,
+        `<font color="comment">${hint}</font>`,
+      ].join("\n"),
+    });
+    const url = "https://workbench.invalid";
+    expect(buildTaskRiskReminderMessage(task, scenario, scope, url)).toEqual({
+      type: "textcard",
+      title: header,
+      description:
+        '<div class="normal">任务：#31 测试工作</div>' +
+        `<div class="${cardClass}">截止日：2026-12-03（${tag}）</div>` +
+        `<div class="gray">离线产品 · ${hint}</div>`,
+      url,
+      btntxt: "打开工作台",
+    });
+  },
+);
+
+it("任务名拆行和标签被清洗，未知产品省略产品行", () => {
+  const team = fakeDeadlineApi().team;
+  const task = {
+    ...deadlineTask(),
+    name: "整理<font>报表\n>查看</font>",
+    product: undefined,
+  };
+  const message = buildTaskRiskReminderMessage(task, "task_due_today", {
+    team,
+  });
+  expect(message).toMatchObject({
+    type: "markdown",
+    content: expect.stringContaining(
+      "> 任务：#31 整理 font 报表 查看 /font\n> 截止日：",
+    ),
+  });
+  const fallback = buildTaskRiskReminderMessage(
+    { ...task, product: 42 },
+    "task_due_today",
+    { team },
+  );
+  expect(fallback).toMatchObject({
+    content: expect.stringContaining("> 产品：产品 #42"),
+  });
+  expect(safeTaskNotificationText("甲".repeat(121))).toBe("甲".repeat(120));
+});
+
+it("多字节超长任务名只截断名称，保留白卡片完整结构并正常投递", async () => {
   const fx = fixture();
   const task = fx.tasks.get(31);
-  if (task) task.name = "😀".repeat(120);
+  if (task) task.name = "任务😀".repeat(120);
   const delivery = vi.spyOn(fx.hub, "enqueueAndDeliver");
   const result = await runTaskDeadlineNotifications(
     fx.scope,
@@ -237,8 +320,11 @@ it("120 个 emoji 的卡片保留截止日期与操作说明并正常投递", as
   if (card?.type !== "textcard") throw new Error("缺少卡片");
   expect(Buffer.byteLength(card.title)).toBeLessThanOrEqual(128);
   expect(Buffer.byteLength(card.description)).toBeLessThanOrEqual(512);
-  expect(card.description).toContain("截止日期 2026-12-03");
+  expect(card.description).toContain("截止日：2026-12-03（今日到期）");
   expect(card.description).toContain("进入工作台");
+  expect(card.description).toMatch(
+    /^<div class="normal">任务：#31 [^<>]+<\/div><div class="highlight">[^<>]+<\/div><div class="gray">[^<>]+<\/div>$/u,
+  );
   expect(Buffer.from(card.description).toString()).toBe(card.description);
 });
 
@@ -303,9 +389,9 @@ it("按场景版本生成去重键，按工作日节制逾期通知，安全呈�
     "instanceA:task:31:alice:due_soon:dl=2026-12-08:enter",
   ]);
   expect(sent.mock.calls[3]?.[0].message).toMatchObject({
-    type: "text",
+    type: "markdown",
     content: expect.stringContaining(
-      "你的任务即将到期，请关注完成进度。\n任务 #31 详情请在工作台查看",
+      "**【即将到期】任务进度提醒**\n> 任务：#31 详情请在工作台查看",
     ),
   });
 });

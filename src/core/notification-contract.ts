@@ -51,6 +51,26 @@ export const notificationByteLimits = {
   cardDescription: 512,
 } as const;
 
+export function formatNotificationDateTime(
+  timestampMs: number,
+  timeZone: string,
+): string {
+  const parts = new Map(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(timestampMs)
+      .map(({ type, value }) => [type, value]),
+  );
+  return `${parts.get("year")?.padStart(4, "0")}-${parts.get("month")}-${parts.get("day")} ${parts.get("hour")}:${parts.get("minute")}`;
+}
+
 /** 按完整 Unicode 码点计算字节，保留代理对。 */
 export function truncateNotificationText(
   value: string,

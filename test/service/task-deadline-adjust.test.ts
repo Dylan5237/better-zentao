@@ -7,7 +7,10 @@ import type { WecomApplicationWithVisibility } from "../../src/api/wecom-applica
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
-import { createTaskDeadlineAdjustService } from "../../src/services/task-deadline-adjust.ts";
+import {
+  buildTaskDeadlineChangedMessage,
+  createTaskDeadlineAdjustService,
+} from "../../src/services/task-deadline-adjust.ts";
 import { createTargetWriteCoordinator } from "../../src/services/write-coordinator.ts";
 import {
   activeNotification,
@@ -176,7 +179,10 @@ it.each([29, 42])(
     expect(fx.puts).toHaveLength(1);
     expect(fx.send).toHaveBeenCalledExactlyOnceWith(
       "wx-manager",
-      { type: "text", content: expect.stringContaining("产品 #29") },
+      {
+        type: "markdown",
+        content: expect.stringContaining("> 归属：离线产品 / 模块 #4"),
+      },
       expect.any(AbortSignal),
     );
   },
@@ -320,8 +326,8 @@ it("未确认回执反查成功再通知，不重复 PUT", async () => {
   expect(fx.puts).toHaveLength(1);
   expect(fx.send).toHaveBeenCalledTimes(1);
   expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
-    type: "text",
-    content: expect.stringContaining("产品 #29"),
+    type: "markdown",
+    content: expect.stringContaining("> 归属：离线产品 / 模块"),
   });
 });
 
@@ -350,6 +356,60 @@ it("拒绝将患者资料落入改期账本", async () => {
   ).toBeUndefined();
 });
 
+it("改期通知使用中文归属和固定时间，并清洗标题及历史原因中的标记", () => {
+  const scope = {
+    team: fakeDeadlineApi().team,
+    account: "alice",
+    timezone: "Asia/Shanghai",
+  };
+  const task = {
+    id: 31,
+    name: "整理<font>报表\n>查看</font>",
+    product: 29,
+    module: 4,
+  };
+  const receipt = {
+    oldDeadline: "",
+    newDeadline: changeRequest.newDeadline,
+    reason: "联调\n> 延期<div>安排</div>",
+    changedAt: Date.parse("2026-12-03T16:05:59Z"),
+  };
+  expect(buildTaskDeadlineChangedMessage(task, receipt, scope)).toEqual({
+    type: "markdown",
+    content: [
+      "**【任务改期】截止日期已调整**",
+      "> 任务：#31 整理 font 报表 查看 /font",
+      "> 归属：离线产品 / 模块",
+      '> 截止日：未设置 → <font color="warning">2026-12-08</font>',
+      "> 原因：联调 延期 div 安排 /div",
+      '<font color="comment">操作人：alice · 2026-12-04 00:05</font>',
+    ].join("\n"),
+  });
+});
+
+it.each([
+  { product: 29, module: undefined, label: "产品 #29" },
+  { product: undefined, module: 4, label: "模块 #4" },
+  { product: undefined, module: undefined, label: "未指定" },
+])("改期通知归属降级为 $label", ({ product, module, label }) => {
+  const team = teamConfigSchema.parse({
+    products: { "29": { name: "姓名资料", state: "runtime" } },
+  });
+  const message = buildTaskDeadlineChangedMessage(
+    { id: 31, name: "测试工作", product, module },
+    {
+      oldDeadline: changeRequest.expectedOldDeadline,
+      newDeadline: changeRequest.newDeadline,
+      reason: "姓名资料",
+      changedAt: taskNow,
+    },
+    { team, account: "alice", timezone: "Asia/Shanghai" },
+  );
+  expect(message.content).toContain(`> 归属：${label}\n`);
+  expect(message.content).toContain("> 原因：详情请在工作台查看\n");
+  expect(message.content).not.toContain("姓名资料");
+});
+
 it("保留 500 个 emoji 原因，通知按 UTF-8 截断并正常投递", async () => {
   const fx = fixture();
   const task = fx.tasks.get(31);
@@ -363,11 +423,11 @@ it("保留 500 个 emoji 原因，通知按 UTF-8 截断并正常投递", async 
     reason,
   });
   const message = fx.send.mock.calls[0]?.[1];
-  expect(message?.type).toBe("text");
-  if (message?.type !== "text") throw new Error("缺少测试消息");
+  expect(message?.type).toBe("markdown");
+  if (message?.type !== "markdown") throw new Error("缺少测试消息");
   expect(Buffer.byteLength(message.content)).toBeLessThanOrEqual(2048);
   expect(message.content).toContain("😀");
-  expect(message.content).toContain("变更时间");
+  expect(message.content).toContain("操作人：alice · 2026-12-03 10:00");
   expect(message.content).not.toContain("\uFFFD");
   expect(Buffer.from(message.content).toString()).toBe(message.content);
 });

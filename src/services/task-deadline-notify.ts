@@ -20,7 +20,7 @@ import {
   truncateNotificationText,
   type TaskRiskGap,
 } from "../core/notification-contract.ts";
-import { assertSafeNotificationData } from "../core/notification-privacy.ts";
+import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
 import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
 import {
   taskRiskBaselineKey,
@@ -275,14 +275,11 @@ export async function scanResponsibleTasks(
   };
 }
 
-const privateLabel =
-  /患者|病历|病人|诊疗|诊断|病例|身份证|医保|手机号|住院号|门诊号|patient|medical.record/iu;
 export function assertSafeTaskNotificationText(
   text: string,
   env: ConfigEnv = {},
 ): void {
-  assertSafeNotificationData(text, env);
-  if (privateLabel.test(text) || /(?:\d[\s-]*){7,}|https?:|@/iu.test(text))
+  if (!sanitizeNotificationInlineText(text, 1, env))
     throw new BztError(
       "INVALID_INPUT",
       "调整原因含疑似个人资料或链接，请用工作项状态描述原因。",
@@ -293,15 +290,20 @@ export function safeTaskNotificationText(
   text: string,
   env: ConfigEnv = {},
 ): string {
-  try {
-    assertSafeTaskNotificationText(text, env);
-  } catch {
-    return "详情请在工作台查看";
-  }
+  return sanitizeNotificationInlineText(text, 120, env) ?? "详情请在工作台查看";
+}
+
+export function taskNotificationProductLabel(
+  product: TaskDetail["product"],
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
+): string | undefined {
+  if (typeof product !== "number" || product <= 0) return;
   return (
-    [...text.replace(/[\p{Cc}\p{Cf}<>]/gu, " ").trim()]
-      .slice(0, 120)
-      .join("") || "详情请在工作台查看"
+    sanitizeNotificationInlineText(
+      scope.team.products[String(product)]?.name,
+      40,
+      scope.env,
+    ) ?? `产品 #${product}`
   );
 }
 
@@ -375,41 +377,69 @@ export function revalidateTaskRisk(
   };
 }
 
-const riskTitle = {
-  task_due_soon: "你的任务即将到期，请关注完成进度。",
-  task_due_today: "你的任务今天到期，请及时完成或调整计划。",
-  task_overdue: "你的任务已经逾期，请及时处理。",
-};
+const riskReminder = {
+  task_due_soon: {
+    header: "【即将到期】任务进度提醒",
+    tag: "即将到期",
+    mdColor: "info",
+    cardClass: "normal",
+    hint: "请关注完成进度，必要时进入工作台调整计划。",
+  },
+  task_due_today: {
+    header: "【今日到期】任务提醒",
+    tag: "今日到期",
+    mdColor: "warning",
+    cardClass: "highlight",
+    hint: "请及时完成，或进入工作台调整计划。",
+  },
+  task_overdue: {
+    header: "【已逾期】任务提醒",
+    tag: "已逾期",
+    mdColor: "warning",
+    cardClass: "highlight",
+    hint: "请尽快处理，或进入工作台说明并调整计划。",
+  },
+} as const;
 
-function reminder(
-  task: TaskDetail,
+export function buildTaskRiskReminderMessage(
+  task: Pick<TaskDetail, "id" | "name" | "product"> & {
+    readonly deadline: string;
+  },
   risk: Risk,
-  scope: TaskDeadlineScope,
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
   workbenchUrl?: string,
 ): NotificationMessage {
-  const title = riskTitle[risk];
-  const prefix = (workbenchUrl ? "" : title + "\n") + "任务 #" + task.id + " ";
-  const suffix = "\n截止日期 " + task.deadline + "\n进入工作台查看任务。";
-  const maxBytes = workbenchUrl
-    ? notificationByteLimits.cardDescription
-    : notificationByteLimits.text;
+  const { header, tag, mdColor, cardClass, hint } = riskReminder[risk];
+  const product = taskNotificationProductLabel(task.product, scope);
+  const safeName = safeTaskNotificationText(task.name, scope.env);
+  const date = `${task.deadline}（${tag}）`;
+  if (workbenchUrl) {
+    const prefix = `<div class="normal">任务：#${task.id} `;
+    const suffix =
+      `</div><div class="${cardClass}">截止日：${date}</div>` +
+      `<div class="gray">${product ? `${product} · ` : ""}${hint}</div>`;
+    const name = truncateNotificationText(
+      safeName,
+      notificationByteLimits.cardDescription -
+        Buffer.byteLength(prefix + suffix),
+    );
+    return {
+      type: "textcard",
+      title: truncateNotificationText(header, notificationByteLimits.cardTitle),
+      description: prefix + name + suffix,
+      url: workbenchUrl,
+      btntxt: "打开工作台",
+    };
+  }
+  const prefix = `**${header}**\n> 任务：#${task.id} `;
+  const suffix =
+    (product ? `\n> 产品：${product}` : "") +
+    `\n> 截止日：<font color="${mdColor}">${date}</font>\n<font color="comment">${hint}</font>`;
   const name = truncateNotificationText(
-    safeTaskNotificationText(task.name, scope.env),
-    maxBytes - Buffer.byteLength(prefix + suffix),
+    safeName,
+    notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
   );
-  const content = prefix + name + suffix;
-  return workbenchUrl
-    ? {
-        type: "textcard",
-        title: truncateNotificationText(
-          title,
-          notificationByteLimits.cardTitle,
-        ),
-        description: content,
-        url: workbenchUrl,
-        btntxt: "打开工作台",
-      }
-    : { type: "text", content };
+  return { type: "markdown", content: prefix + name + suffix };
 }
 
 export async function runTaskDeadlineNotifications(
@@ -494,7 +524,17 @@ export async function runTaskDeadlineNotifications(
           objectType: "task",
           objectId: task.id,
           eventVersion: task.deadline,
-          message: reminder(task, risk, scope, workbenchUrl),
+          message: buildTaskRiskReminderMessage(
+            {
+              id: task.id,
+              name: task.name,
+              product: task.product,
+              deadline: task.deadline,
+            },
+            risk,
+            scope,
+            workbenchUrl,
+          ),
           mode: settings.mode,
         },
         {

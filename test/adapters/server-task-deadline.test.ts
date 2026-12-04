@@ -388,6 +388,8 @@ it.each(["刷新列表", "刷新列表且任务已退出候选", "点击行核�
     expect(fx.sends).toHaveLength(1);
     expect(JSON.parse(fx.sends[0] ?? "{}")).toMatchObject({
       touser: "wx-manager",
+      msgtype: "markdown",
+      markdown: { content: expect.stringContaining("> 归属：离线产品 / 模块") },
     });
     expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
       writeState: "confirmed",
