@@ -883,7 +883,7 @@ describe("WP-05 / ADR-19 需求 ID 路由", () => {
 describe("WP-30 / ADR-19 任务关闭", () => {
   const request = { action: "task.close", id: 71, productId: 29, body: {} };
 
-  function setupTaskClose(execution: number) {
+  function setupTaskClose(execution: number, status = "wait") {
     const send = vi.fn<typeof fetch>(async (input, init) => {
       const path = new URL(String(input)).pathname.replace("/zentao", "");
       expect(init?.redirect).toBe("error");
@@ -900,7 +900,7 @@ describe("WP-30 / ADR-19 任务关闭", () => {
             name: "Synthetic task",
             type: "devel",
             mode: "",
-            status: "wait",
+            status,
             estStarted: "2027-01-15",
             deadline: "2027-01-15",
             estimate: 0,
@@ -953,6 +953,14 @@ describe("WP-30 / ADR-19 任务关闭", () => {
   }
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it("探查任务的状态为空时，业务写请求为 0", async () => {
+    const { run, writes } = setupTaskClose(60, "");
+    await expect
+      .soft(run())
+      .rejects.toHaveProperty("code", "ZENTAO_SCHEMA_MISMATCH");
+    expect(writes()).toEqual([]);
+  });
 
   it("任务属于未获 #29 归属证明的执行时，业务写请求为 0", async () => {
     const { run, writes } = setupTaskClose(42);

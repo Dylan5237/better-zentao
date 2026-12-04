@@ -142,6 +142,11 @@ export async function closeTask(
     const task = await getTaskDetail(client, objectId);
     if (task.id !== objectId || task.deleted)
       throw new BztError("NOT_FOUND", "未找到待关闭的任务。");
+    if (task.status === "")
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "待关闭任务的状态为空，无法安全执行关闭。",
+      );
     return task.status;
   }
 
