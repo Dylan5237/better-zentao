@@ -20,7 +20,11 @@ afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup());
 });
 
-function fixture() {
+function fixture(
+  overrides: Partial<
+    Parameters<typeof createTaskDeadlineAdjustService>[0]
+  > = {},
+) {
   const fake = fakeDeadlineApi();
   vi.stubGlobal("fetch", fake.handler);
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-adjust-"));
@@ -66,6 +70,10 @@ function fixture() {
     coordinator: createTargetWriteCoordinator(),
     cancelObsolete,
     capabilityGuard: () => {},
+    authorizedManagers: [
+      { instanceId: "instanceA", managerAccount: "manager", products: [29] },
+    ],
+    ...overrides,
   });
   return {
     ...fake,
@@ -78,6 +86,45 @@ function fixture() {
     invalidate,
   };
 }
+
+it.each([
+  { mode: "dry-run" as const, reasonCode: "manager_notify_not_live" },
+  { mode: "off" as const, reasonCode: "notification_disabled" },
+])(
+  "绕过配置解析仍禁止在 $mode 模式改期，历史确认不派发模拟通知",
+  async ({ mode, reasonCode }) => {
+    const fx = fixture({ mode });
+    await expect(
+      fx.service.change(fx.scope, changeRequest),
+    ).rejects.toMatchObject({
+      code: "RULE_VIOLATION",
+      details: { reasonCode },
+    });
+    expect(fx.puts).toEqual([]);
+    const task = fx.tasks.get(31);
+    if (!task) throw new Error("缺少离线夹具");
+    task.deadline = changeRequest.newDeadline;
+    fx.hub.recordDeadlineChange({
+      instanceId: fx.scope.instanceId,
+      taskId: changeRequest.taskId,
+      requestId: changeRequest.requestId,
+      operatorAccount: fx.scope.account,
+      managerAccount: "manager",
+      oldDeadline: changeRequest.expectedOldDeadline,
+      newDeadline: changeRequest.newDeadline,
+      reason: changeRequest.reason,
+      changedAt: taskNow,
+      writeState: "unknown",
+      notifyState: "pending",
+    });
+    await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
+      writeAvailable: false,
+      recent: [{ writeState: "confirmed", notifyState: "skipped" }],
+    });
+    expect(fx.hub.summary().simulated).toBe(0);
+    expect(fx.send).not.toHaveBeenCalled();
+  },
+);
 
 it("同一请求并发只写及通知一次，保留原始改期原因", async () => {
   const fx = fixture();
@@ -104,6 +151,25 @@ it("同一请求并发只写及通知一次，保留原始改期原因", async (
     "2026-12-03",
   );
   expect(fx.invalidate).toHaveBeenCalledTimes(1);
+});
+
+it("改期回读已确认时操作人退出，主管通知仍入队等待有效会话", async () => {
+  const fx = fixture();
+  const lifetime = new AbortController();
+  const scope = {
+    ...fx.scope,
+    signal: lifetime.signal,
+    isAuthorized: () => !lifetime.signal.aborted,
+  };
+  fx.invalidate.mockImplementation(() => lifetime.abort());
+  await expect(fx.service.change(scope, changeRequest)).resolves.toMatchObject({
+    writeState: "confirmed",
+    notifyState: "pending",
+    outboxId: expect.any(Number),
+  });
+  expect(fx.hub.summary().pending).toBe(1);
+  expect(fx.send).not.toHaveBeenCalled();
+  expect(fx.puts).toHaveLength(1);
 });
 
 it("不可见主管阻止写入，写确认后的通知失败保留独立状态", async () => {

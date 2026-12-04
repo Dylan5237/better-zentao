@@ -11,6 +11,13 @@ const managerWarnings = {
   manager_ambiguous: "任务主管配置存在冲突，请联系管理员。",
   manager_mapping_missing: "主管的企微账号映射尚未审批。",
   notification_disabled: "主管通知未启用。",
+  manager_notify_not_live:
+    "当前任务通知未开启真实发送（send），禁止提交真实改期。",
+  manager_acl_denied: "主管在禅道无权查看该任务，已拦截改期。",
+  manager_authorization_unverified:
+    "主管当前未登录工作台且缺少该产品的管理员显式授权，无法核验通知权限。",
+  manager_authorization_unavailable:
+    "暂时无法核验主管在禅道的任务权限，请稍后重试。",
   not_visible: "主管不在企微应用可见范围内。",
   invalid_user: "主管的企微成员状态不可用。",
 };

@@ -32,7 +32,8 @@
   "taskDeadlineAdjust": {
     "enabled": false,
     "allowedInstances": ["primary"],
-    "allowedAccounts": []
+    "allowedAccounts": [],
+    "authorizedManagers": []
   },
   "instances": {
     "primary": {

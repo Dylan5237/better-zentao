@@ -119,6 +119,25 @@ it("一个执行拒绝访问时只发送其他已核对范围，不推进基线"
   expect(fx.hub.summary().simulated).toBe(2);
 });
 
+it("同一执行夹有空状态时，扫描保持完整且只发已知状态任务", async () => {
+  const fx = fixture();
+  fx.tasks.set(5006, { ...deadlineTask(5006), status: "" });
+  fx.tasks.set(5007, {
+    ...deadlineTask(5007),
+    mode: "multi",
+    status: "",
+    team: [{ account: "alice", status: "doing" }],
+  });
+  await expect(scanResponsibleTasks(fx.scope)).resolves.toMatchObject({
+    completeness: "complete",
+    tasks: [{ id: 31 }, { id: 32 }],
+    gaps: [],
+  });
+  const result = await runTaskDeadlineNotifications(fx.scope, fx.hub);
+  expect(result.completeness).toBe("complete");
+  expect(result.results).toHaveLength(2);
+});
+
 it("四次分钟 tick 只扫描一次，冷却到期后重新读取并恢复", async () => {
   const fx = fixture();
   fx.fall.set("/api.php/v1/executions/8/tasks", 403);

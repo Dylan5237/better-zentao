@@ -75,10 +75,23 @@ const serverNotifySchema = z.strictObject({
   bugLifecycleNotify: bugLifecycleNotifySchema.optional(),
 });
 
+const managerAuthorizationSchema = z.strictObject({
+  instanceId: instanceIdKey,
+  managerAccount: text,
+  products: z.array(positiveInt).min(1),
+  approvedBy: text.optional(),
+  approvedAt: text.optional(),
+});
+const adjustNotifyRequired =
+  "启用自助任务改期时，必须同时启用企微通知并将主管通知模式设为 send，禁止在 dry-run 或关闭状态下执行真实改期。";
+const duplicateManagerAuthorization =
+  "同一实例的同一主管只能登记一条产品授权。";
+
 const taskDeadlineAdjustSchema = z.strictObject({
   enabled: z.boolean().default(false),
   allowedInstances: z.array(instanceIdKey).optional(),
   allowedAccounts: z.array(text).optional(),
+  authorizedManagers: z.array(managerAuthorizationSchema).default([]),
 });
 
 export type ServerNotifyConfig = z.output<typeof serverNotifySchema>;
@@ -91,6 +104,9 @@ export type BugLifecycleNotifyConfig = z.output<
 >;
 export type TaskDeadlineAdjustConfig = z.output<
   typeof taskDeadlineAdjustSchema
+>;
+export type TaskDeadlineManagerAuthorization = z.output<
+  typeof managerAuthorizationSchema
 >;
 
 function parseStrictOrigin(raw: string): string | undefined {
@@ -171,6 +187,28 @@ export const serverConfigSchema = z
   })
   .superRefine((config, ctx) => {
     if (
+      config.taskDeadlineAdjust.enabled &&
+      (!config.notify.enabled ||
+        config.notify.taskDeadlineNotify?.mode !== "send")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["taskDeadlineAdjust", "enabled"],
+        message: adjustNotifyRequired,
+      });
+    }
+    const seenManagers = new Set<string>();
+    config.taskDeadlineAdjust.authorizedManagers.forEach((grant, index) => {
+      const key = JSON.stringify([grant.instanceId, grant.managerAccount]);
+      if (seenManagers.has(key))
+        ctx.addIssue({
+          code: "custom",
+          path: ["taskDeadlineAdjust", "authorizedManagers", index],
+          message: duplicateManagerAuthorization,
+        });
+      seenManagers.add(key);
+    });
+    if (
       config.externalOrigin.startsWith("http://") &&
       !config.allowInsecureHttp
     ) {
@@ -223,9 +261,19 @@ export async function loadServerConfig(
   rejectDuplicateKeys(contents, "serverConfig");
   assertNoConfigCredentials(raw, env);
   const parsed = serverConfigSchema.safeParse(raw);
-  if (!parsed.success)
-    throw new BztError("INVALID_INPUT", "集中服务配置字段不合法。", {
-      fields: ["serverConfig"],
-    });
+  if (!parsed.success) {
+    const issue = parsed.error.issues.find(
+      ({ message }) =>
+        message === adjustNotifyRequired ||
+        message === duplicateManagerAuthorization,
+    );
+    throw new BztError(
+      "INVALID_INPUT",
+      issue?.message ?? "集中服务配置字段不合法。",
+      {
+        fields: ["serverConfig"],
+      },
+    );
+  }
   return parsed.data;
 }

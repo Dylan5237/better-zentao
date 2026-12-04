@@ -65,6 +65,16 @@ it("默认能力未验证，零派发", async () => {
   expect(fx.fetcher).not.toHaveBeenCalled();
 });
 
+it("合法空状态只允许读取，不能提交改期", async () => {
+  const fx = client({ ...task, status: "" });
+  await expect(
+    updateTaskDeadline(fx.client, input, { capabilityGuard: allow }),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  expect(fx.fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
+    "GET",
+  ]);
+});
+
 it("仅发送 deadline 并立刻回读核对", async () => {
   const fx = client();
   expect(

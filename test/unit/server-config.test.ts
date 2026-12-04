@@ -90,7 +90,8 @@ it("提醒默认关闭，可在已有 HTTP 工作台独立配置调期权限", a
     externalOrigin: "http://workbench.invalid",
     allowInsecureHttp: true,
     notify: {
-      taskDeadlineNotify: { mode: "dry-run" },
+      enabled: true,
+      taskDeadlineNotify: { mode: "send" },
       bugLifecycleNotify: { mode: "send", products: [29] },
     },
     taskDeadlineAdjust: {
@@ -101,18 +102,59 @@ it("提醒默认关闭，可在已有 HTTP 工作台独立配置调期权限", a
   });
   expect(config).toMatchObject({
     readOnly: true,
-    taskDeadlineAdjust: { enabled: true },
+    taskDeadlineAdjust: { enabled: true, authorizedManagers: [] },
     notify: {
-      enabled: false,
+      enabled: true,
       timezone: "Asia/Shanghai",
       taskDeadlineNotify: {
-        mode: "dry-run",
+        mode: "send",
         runAt: "09:00",
         workdaysOnly: true,
         overdueMaxPerWorkday: 1,
       },
     },
   });
+});
+
+it.each([
+  { enabled: true, taskDeadlineNotify: { mode: "dry-run" } },
+  { enabled: true, taskDeadlineNotify: { mode: "off" } },
+  { enabled: false, taskDeadlineNotify: { mode: "send" } },
+  { enabled: true },
+])("配置拒绝启用真实改期但主管通知不能真实发送 %j", async (notify) => {
+  const { serverConfigSchema, loadServerConfig } =
+    await import("../../src/core/server-config.ts");
+  const config = { ...source(), notify, taskDeadlineAdjust: { enabled: true } };
+  const message =
+    "启用自助任务改期时，必须同时启用企微通知并将主管通知模式设为 send，禁止在 dry-run 或关闭状态下执行真实改期。";
+  expect(() => serverConfigSchema.parse(config)).toThrow(message);
+  const file = await writeConfig(JSON.stringify(config));
+  await expect(loadServerConfig(file, {})).rejects.toMatchObject({
+    code: "INVALID_INPUT",
+    message,
+  });
+});
+
+it("主管授权要求非空正整数产品范围且按实例和主管账号去重", async () => {
+  const { serverConfigSchema } =
+    await import("../../src/core/server-config.ts");
+  const grant = {
+    instanceId: "instanceA",
+    managerAccount: "bob",
+    products: [29],
+  };
+  const parse = (authorizedManagers: readonly object[]) =>
+    serverConfigSchema.safeParse({
+      ...source(),
+      taskDeadlineAdjust: { authorizedManagers },
+    });
+  expect(parse([grant, { ...grant, instanceId: "instanceB" }]).success).toBe(
+    true,
+  );
+  expect(parse([grant, { ...grant, products: [30] }]).success).toBe(false);
+  expect(parse([{ ...grant, products: [] }]).success).toBe(false);
+  expect(parse([{ ...grant, products: [0] }]).success).toBe(false);
+  expect(parse([{ ...grant, operatorAccount: "alice" }]).success).toBe(false);
 });
 
 it("应用映射须一对一且工作台卡片配置排除 OA", async () => {

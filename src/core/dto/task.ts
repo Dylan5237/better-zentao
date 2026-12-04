@@ -25,6 +25,7 @@ const taskStatus = z.enum([
   "done",
   "closed",
   "cancel",
+  "",
 ]);
 const emptyMode = z.union([z.literal(""), z.null()]).transform(() => null);
 const taskMode = z.union([z.enum(["single", "linear", "multi"]), emptyMode]);
@@ -79,7 +80,7 @@ const taskTeamMemberDto = z
     estimate: zHours.optional(),
     consumed: zHours.optional(),
     left: zHours.optional(),
-    status: z.union([taskStatus, emptyMode]).optional(),
+    status: z.union([emptyMode, taskStatus]).optional(),
     order: zCount.optional(),
   })
   .transform((member) => brandDto(member, taskTeamMemberBrand));

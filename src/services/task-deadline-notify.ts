@@ -97,6 +97,7 @@ export function isResponsibleForTask(
     task.deleted ||
     task.isParent ||
     task.children.length > 0 ||
+    task.status === "" ||
     isTaskFinished(task.status)
   )
     return false;
@@ -204,6 +205,7 @@ export async function scanResponsibleTasks(
       );
     const eligible = selectLeafTasks(fromExecution).filter(
       (task) =>
+        task.status !== "" &&
         !isTaskFinished(task.status) &&
         (task.mode === "multi" || task.assignedTo === scope.account),
     );
@@ -311,6 +313,7 @@ function riskOf(
   task: Pick<Task, "status" | "deadline" | "finishedDate">,
   scope: TaskDeadlineScope,
 ): Risk | undefined {
+  if (task.status === "") return;
   const status = taskDeadlineTimeState(task, scope);
   if (status === "due_soon") return "task_due_soon";
   if (status === "due_today") return "task_due_today";

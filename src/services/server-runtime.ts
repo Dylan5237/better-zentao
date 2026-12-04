@@ -264,6 +264,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             coordinator: writeCoordinator,
             cancelObsolete: control.cancelObsolete,
             capabilityGuard: options.deadlineCapabilityGuard,
+            managerScope,
+            authorizedManagers: config.taskDeadlineAdjust.authorizedManagers,
           }),
         };
       } catch (error) {
@@ -421,37 +423,57 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return { config: loaded.config, version };
   }
 
-  function deadlineAllowed(session: ServerSession): boolean {
+  function deadlineAllowed(instanceId: string, account: string): boolean {
     const policy = config.taskDeadlineAdjust;
     return (
       policy.enabled &&
-      (policy.allowedInstances?.includes(session.instanceId) ?? true) &&
-      (policy.allowedAccounts?.includes(session.account) ?? true)
+      (policy.allowedInstances?.includes(instanceId) ?? true) &&
+      (policy.allowedAccounts?.includes(account) ?? true)
     );
   }
 
-  function deadlineScope(
-    session: ServerSession,
-    team: TeamConfig,
-  ): TaskDeadlineAdjustScope {
+  function sessionReadScope(session: ServerSession) {
     const expires = Math.min(
       session.createdAt + absoluteTimeoutMs,
       session.lastUsedAt + idleTimeoutMs,
     );
     const timeLeft = Math.min(2_147_483_647, Math.max(0, expires - clock()));
     return {
-      instanceId: session.instanceId,
-      instanceHash: session.instanceHash,
-      account: session.account,
       client: session.client,
-      team,
-      clock,
       signal: AbortSignal.any([
         session.deadlineLifetime.signal,
         AbortSignal.timeout(timeLeft),
       ]),
       isAuthorized: () =>
         !closed && !session.revoked && !sessionExpiryReason(session, clock()),
+    };
+  }
+
+  function managerScope(instanceId: string, managerAccount: string) {
+    const now = clock();
+    const session = [...sessions.values()]
+      .filter(
+        (entry) =>
+          entry.instanceId === instanceId &&
+          entry.account === managerAccount &&
+          !entry.revoked &&
+          !sessionExpiryReason(entry, now),
+      )
+      .sort((first, second) => second.lastUsedAt - first.lastUsedAt)[0];
+    return !closed && session ? sessionReadScope(session) : undefined;
+  }
+
+  function deadlineScope(
+    session: ServerSession,
+    team: TeamConfig,
+  ): TaskDeadlineAdjustScope {
+    return {
+      ...sessionReadScope(session),
+      instanceId: session.instanceId,
+      instanceHash: session.instanceHash,
+      account: session.account,
+      team,
+      clock,
       timezone: config.notify.timezone,
       settings: taskRiskSettings,
       env: baseEnv,
@@ -474,7 +496,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     ) => Promise<T>,
   ): Promise<T> {
     const session = getActiveSession(sessionId, true);
-    if (!notification || !deadlineAllowed(session))
+    if (!notification || !deadlineAllowed(session.instanceId, session.account))
       throw new BztError(
         "PERMISSION_DENIED",
         "当前实例或账号未开启自助任务改期。",
@@ -498,10 +520,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (!notification || !taskRiskSettings || closed) return;
     const key = (instanceId: string, account: string) =>
       JSON.stringify([instanceId, account]);
-    const scopes = new Map<
-      string,
-      { scope: TaskDeadlineAdjustScope; adjustable: boolean }
-    >();
+    const scopes = new Map<string, TaskDeadlineAdjustScope>();
     const blocked = new Set<string>();
     const online = [...sessions.values()].sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
@@ -517,7 +536,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
         const scope = deadlineScope(session, team);
         if (!scope.isAuthorized()) continue;
-        scopes.set(scopeKey, { scope, adjustable: deadlineAllowed(session) });
+        scopes.set(scopeKey, scope);
         const result = await runTaskDeadlineNotifications(
           scope,
           notification.hub,
@@ -540,13 +559,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     }
     const active = [...scopes.values()].filter(
-      ({ scope }) => scope.isAuthorized() && scope.signal,
+      (scope) => scope.isAuthorized() && scope.signal,
     );
     if (closed || active.length === 0) return;
     await notification.hub.flushPending({
       scenarios: [...taskRiskScenarios, "task_deadline_changed"],
       signal: AbortSignal.any(
-        active.flatMap(({ scope }) => (scope.signal ? [scope.signal] : [])),
+        active.flatMap(({ signal }) => (signal ? [signal] : [])),
       ),
       revalidate: async (record, signal) => {
         if (record.scenario === "task_deadline_changed") {
@@ -555,26 +574,33 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           );
           if (!change)
             return { valid: false, reasonCode: "missing_deadline_change" };
-          const entry = scopes.get(
+          if (!deadlineAllowed(change.instanceId, change.operatorAccount))
+            return { valid: false, reasonCode: "adjustment_disabled" };
+          const manager = scopes.get(
+            key(change.instanceId, change.managerAccount),
+          );
+          const operator = scopes.get(
             key(change.instanceId, change.operatorAccount),
           );
-          if (!entry || !entry.scope.isAuthorized())
-            throw new BztError("AUTH_FAILED", "等待改期操作人的有效会话复核。");
-          if (!entry.adjustable)
-            return { valid: false, reasonCode: "adjustment_disabled" };
-          return notification.adjust.revalidateAdjustment(entry.scope, change)(
+          const scope = manager?.isAuthorized() ? manager : operator;
+          if (!scope?.isAuthorized())
+            throw new BztError(
+              "AUTH_FAILED",
+              "等待主管或改期操作人的有效会话复核。",
+            );
+          return notification.adjust.revalidateAdjustment(scope, change)(
             record,
             signal,
           );
         }
         const owner = key(record.instanceId, record.recipientAccount);
         const entry = scopes.get(owner);
-        if (!entry || !entry.scope.isAuthorized() || blocked.has(owner))
+        if (!entry || !entry.isAuthorized() || blocked.has(owner))
           throw new BztError(
             "ZENTAO_UNAVAILABLE",
             "等待完整的个人任务权限复核。",
           );
-        return revalidateTaskRisk(entry.scope)(record, signal);
+        return revalidateTaskRisk(entry)(record, signal);
       },
     });
     if (!closed) notification.control.reconcile();
@@ -605,7 +631,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       displayName: session.displayName,
       csrfToken: session.csrfToken,
       readOnly: config.readOnly,
-      ...(deadlineAllowed(session) ? { taskDeadlineAdjust: true } : {}),
+      ...(deadlineAllowed(session.instanceId, session.account)
+        ? { taskDeadlineAdjust: true }
+        : {}),
       dataMonth: formatLocalDate(clock(), teamConfig.timezone).slice(0, 7),
       roles,
       ...(roles.some((role) => role.id !== "FB")

@@ -65,7 +65,8 @@ export async function updateTaskDeadline(
   input: TaskDeadlineAdjustInput,
   options: TaskReadBoundary & {
     readonly capabilityGuard?: () => void;
-    readonly beforeDispatch?: (current: TaskDetail) => void;
+    readonly beforeDispatch?: (current: TaskDetail) => void | Promise<void>;
+    readonly isDispatchAuthorized?: () => boolean;
   } = {},
 ): Promise<TaskDeadlineWriteResult> {
   const validated = taskDeadlineAdjustInput.safeParse(input);
@@ -89,11 +90,13 @@ export async function updateTaskDeadline(
         body: { deadline: newDeadline },
         allowReceiptMessage: true,
         signal: options.signal,
-        isAuthorized: options.isAuthorized,
+        isAuthorized: () =>
+          options.isAuthorized?.() !== false &&
+          options.isDispatchAuthorized?.() !== false,
         beforeSend: async () => {
           const current = await getTaskDetail(client, taskId, options);
           assertTaskDeadlineChange(current, account, validated.data);
-          options.beforeDispatch?.(current);
+          await options.beforeDispatch?.(current);
           before = current;
         },
       },

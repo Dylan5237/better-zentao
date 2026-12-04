@@ -24,41 +24,74 @@ import {
 const fixture = useServerFixture();
 const candidates = "/api/tasks/deadline-candidates";
 const change = "/api/tasks/deadline-adjust";
+const wecomConfig = { corpId: "fixture-corp", agentId: 100 };
+const wecomEnv = { BZT_WECOM_APP_SECRET: "isolated-app-fixture-secret" };
+
+function managerGrant(managerAccount: string, products = [29, 30]) {
+  return { instanceId: "instanceA", managerAccount, products };
+}
 
 async function setup(
   guard?: () => void,
   allowedAccounts = ["alice", "bob"],
-  mode: "dry-run" | "send" = "dry-run",
+  managerAccount = "manager",
+  authorized = true,
 ) {
   const server = await fixture.start(
     {
       readOnly: true,
       notify: serverConfigSchema.shape.notify.parse({
         ...activeNotification,
-        taskDeadlineNotify: { mode },
-        wecomApp: { corpId: "fixture-corp", agentId: 100 },
+        taskDeadlineNotify: { mode: "send" },
+        wecomApp: wecomConfig,
+        identities: [
+          ...(activeNotification.identities ?? []),
+          {
+            instanceId: "instanceA",
+            zentaoAccount: "bob",
+            wecomUserId: "wx-bob",
+            status: "approved",
+          },
+        ],
       }),
       taskDeadlineAdjust: {
         enabled: true,
         allowedAccounts,
         allowedInstances: ["instanceA"],
+        authorizedManagers: authorized ? [managerGrant(managerAccount)] : [],
       },
     },
     undefined,
     guard,
-    { BZT_WECOM_APP_SECRET: "isolated-app-fixture-secret" },
+    wecomEnv,
   );
+  await writeRouting(managerAccount);
+  const fake = fakeDeadlineApi();
+  return {
+    client: browser(server),
+    server,
+    fake,
+    ...installDeadlineFetch(fake),
+  };
+}
+
+async function writeRouting(managerAccount: string) {
   await writeFile(
     fixture.teamPath("instanceA"),
     JSON.stringify({
       roles: { RD: ["alice", "bob"] },
       products: { "29": { name: "离线产品", state: "runtime" } },
-      modules: { "29:4": { name: "模块", devLead: "manager" } },
+      modules: { "29:4": { name: "模块", devLead: managerAccount } },
     }),
   );
-  const fake = fakeDeadlineApi();
+}
+
+function installDeadlineFetch(fake: ReturnType<typeof fakeDeadlineApi>) {
   const standard = fixture.upstream().fetcher;
   const sends: string[] = [];
+  const managerReads: string[] = [];
+  let managerStatus = 200;
+  let sendCode = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn<typeof fetch>((url, init) => {
@@ -89,11 +122,22 @@ async function setup(
           case "/cgi-bin/message/send":
             sends.push(String(init?.body));
             return Promise.resolve(
-              Response.json({ errcode: 0, msgid: "fixture-receipt" }),
+              Response.json({ errcode: sendCode, msgid: "fixture-receipt" }),
             );
           default:
             throw new Error("禁止未登记的企微请求");
         }
+      }
+      if (
+        path.startsWith("/api.php/v1/tasks/") &&
+        init?.method === "GET" &&
+        new Headers(init.headers)
+          .get("Token")
+          ?.startsWith("synthetic-srv-token-instanceA-bob-")
+      ) {
+        managerReads.push(path);
+        if (managerStatus !== 200)
+          return Promise.resolve(new Response(null, { status: managerStatus }));
       }
       return path.startsWith("/api.php/v1/tasks/") ||
         path.startsWith("/api.php/v1/executions/") ||
@@ -102,7 +146,16 @@ async function setup(
         : standard(url, init);
     }),
   );
-  return { client: browser(server), server, fake, sends };
+  return {
+    sends,
+    managerReads,
+    setManagerStatus: (status: number) => {
+      managerStatus = status;
+    },
+    setSendCode: (code: number) => {
+      sendCode = code;
+    },
+  };
 }
 
 it("允许名单只含 alice 时 bob 的候选和写入明确拒绝且零 PUT", async () => {
@@ -123,10 +176,179 @@ it("允许名单只含 alice 时 bob 的候选和写入明确拒绝且零 PUT", 
   expect(fx.fake.puts).toHaveLength(1);
 });
 
+it.each([200, 403, 404, 503])(
+  "在线主管状态 %i 以主管本人的禅道读取为准",
+  async (status) => {
+    const fx = await setup(() => {}, ["alice"], "bob", status !== 200);
+    fx.setManagerStatus(status);
+    await login(fx.client);
+    await login(browser(fx.server), "instanceA", "bob");
+    const reasonCode =
+      status === 200
+        ? undefined
+        : status === 503
+          ? "manager_authorization_unavailable"
+          : "manager_acl_denied";
+    expect((await fx.client.send(candidates)).body).toMatchObject({
+      tasks: expect.arrayContaining([
+        expect.objectContaining({
+          id: 31,
+          managerAccount: "bob",
+          ...(reasonCode ? { managerReasonCode: reasonCode } : {}),
+        }),
+      ]),
+    });
+    fx.managerReads.length = 0;
+    const result = await fx.client.send(change, changeRequest);
+    expect(fx.managerReads).toContain("/api.php/v1/tasks/31");
+    if (status === 200) {
+      expect(result.body).toMatchObject({
+        writeState: "confirmed",
+        notifyState: "accepted",
+      });
+      expect(fx.fake.puts).toHaveLength(1);
+      expect(fx.sends).toHaveLength(1);
+    } else {
+      expect(result.body).toMatchObject({
+        code: status === 503 ? "ZENTAO_UNAVAILABLE" : "RULE_VIOLATION",
+      });
+      expect(fx.fake.puts).toHaveLength(0);
+      expect(fx.sends).toHaveLength(0);
+    }
+  },
+);
+
+it("离线主管缺少该产品授权时保留候选但拒绝改期，零 PUT", async () => {
+  const fx = await setup(() => {}, ["alice"], "bob", false);
+  await login(fx.client);
+  expect((await fx.client.send(candidates)).body).toMatchObject({
+    tasks: expect.arrayContaining([
+      expect.objectContaining({
+        id: 31,
+        managerAccount: "bob",
+        managerReasonCode: "manager_authorization_unverified",
+      }),
+    ]),
+  });
+  expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
+    code: "RULE_VIOLATION",
+  });
+  expect(fx.fake.puts).toHaveLength(0);
+  expect(fx.sends).toHaveLength(0);
+});
+
+it.each([200, 403, 503])(
+  "操作人退出后，独立复核主管状态 %i 可补发、取消或暂缓",
+  async (status) => {
+    const fake = fakeDeadlineApi();
+    const fx = installDeadlineFetch(fake);
+    const upstream = fixture.upstream();
+    await writeRouting("bob");
+    let now = taskNow;
+    const runtime = createServerRuntime({
+      clock: () => now,
+      env: wecomEnv,
+      logSink: () => {},
+      deadlineCapabilityGuard: () => {},
+      config: serverConfigSchema.parse({
+        externalOrigin,
+        dataDir: join(fixture.root(), "manager-retry"),
+        notify: {
+          ...activeNotification,
+          taskDeadlineNotify: { mode: "send", runAt: "23:59" },
+          wecomApp: wecomConfig,
+          identities: [
+            {
+              instanceId: "instanceA",
+              zentaoAccount: "bob",
+              wecomUserId: "wx-bob",
+              status: "approved",
+            },
+          ],
+        },
+        taskDeadlineAdjust: {
+          enabled: true,
+          allowedAccounts: ["alice"],
+          authorizedManagers: [managerGrant("bob", [29])],
+        },
+        instances: {
+          instanceA: {
+            name: "Fixture",
+            baseUrl: upstream.instances.instanceA.baseUrl,
+            teamConfigPath: fixture.teamPath("instanceA"),
+          },
+        },
+      }),
+    });
+    try {
+      const actor = await runtime.login({
+        instanceId: "instanceA",
+        account: "alice",
+        password,
+      });
+      fx.setSendCode(45009);
+      expect(
+        await runtime.submitDeadlineAdjust(actor.sessionId, changeRequest),
+      ).toMatchObject({
+        writeState: "confirmed",
+        notifyState: "pending",
+      });
+      expect(fx.sends).toHaveLength(1);
+      if (status === 200) {
+        // 操作人的读取拒绝不能代替现在离线的主管证明。
+        fake.fall.set("/api.php/v1/tasks/31", 403);
+        now += 60_001;
+        await runtime.runTaskDeadlineScheduler();
+        expect(
+          await runtime.getDeadlineCandidates(actor.sessionId),
+        ).toMatchObject({
+          recent: [{ writeState: "confirmed", notifyState: "pending" }],
+        });
+        fake.fall.clear();
+      }
+      runtime.logout(actor.sessionId);
+      fx.setSendCode(0);
+      fx.setManagerStatus(status);
+      await runtime.login({
+        instanceId: "instanceA",
+        account: "bob",
+        password,
+      });
+      now += 60_001;
+      await runtime.runTaskDeadlineScheduler();
+      expect(fx.managerReads).toContain("/api.php/v1/tasks/31");
+      expect(fx.sends).toHaveLength(status === 200 ? 2 : 1);
+      const again = await runtime.login({
+        instanceId: "instanceA",
+        account: "alice",
+        password,
+      });
+      expect(
+        await runtime.getDeadlineCandidates(again.sessionId),
+      ).toMatchObject({
+        recent: [
+          {
+            writeState: "confirmed",
+            notifyState:
+              status === 200
+                ? "accepted"
+                : status === 403
+                  ? "cancelled"
+                  : "pending",
+          },
+        ],
+      });
+      expect(fake.puts).toHaveLength(1);
+    } finally {
+      runtime.close();
+    }
+  },
+);
+
 it.each(["刷新列表", "刷新列表且任务已退出候选", "点击行核对状态"])(
   "PUT 已落地而回读失败后，%s 只确认及通知一次",
   async (method) => {
-    const fx = await setup(() => {}, ["alice"], "send");
+    const fx = await setup(() => {}, ["alice"]);
     await login(fx.client);
     fx.fake.failReadback(404);
     expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
@@ -216,7 +438,7 @@ it("候选和改期都需登录，改期独立于通用只读且缺少 CSRF 或 
   expect(fx.fake.puts).toEqual([]);
   expect((await client.send(change, changeRequest)).body).toMatchObject({
     writeState: "confirmed",
-    notifyState: "simulated",
+    notifyState: "accepted",
   });
   expect(fx.fake.puts).toEqual(['{"deadline":"2026-12-08"}']);
   expect((await client.send(candidates)).body).toMatchObject({
@@ -314,34 +536,27 @@ it("退出会话会中止后台扫描，不使用过期身份派发", async () =
 it("后台读取缺口只审计受约束字段，改期成功当日立即重算提醒", async () => {
   const fx = fakeDeadlineApi();
   const upstream = fixture.upstream();
-  vi.stubGlobal(
-    "fetch",
-    vi.fn<typeof fetch>((url, init) => {
-      const path = new URL(String(url)).pathname;
-      return path === "/api.php/v2/executions" ||
-        /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(path)
-        ? fx.handler(url, init)
-        : upstream.fetcher(url, init);
-    }),
-  );
-  await writeFile(
-    fixture.teamPath("instanceA"),
-    JSON.stringify({
-      products: { "29": { name: "离线产品", state: "runtime" } },
-      modules: { "29:4": { name: "模块", devLead: "manager" } },
-    }),
-  );
+  installDeadlineFetch(fx);
+  await writeRouting("manager");
   let now = taskNow;
   const logs: string[] = [];
   const runtime = createServerRuntime({
     clock: () => now,
+    env: wecomEnv,
     logSink: (line) => logs.push(line),
     deadlineCapabilityGuard: () => {},
     config: serverConfigSchema.parse({
       externalOrigin,
       dataDir: join(fixture.root(), "risk-reset"),
-      notify: activeNotification,
-      taskDeadlineAdjust: { enabled: true },
+      notify: {
+        ...activeNotification,
+        wecomApp: wecomConfig,
+        taskDeadlineNotify: { mode: "send" },
+      },
+      taskDeadlineAdjust: {
+        enabled: true,
+        authorizedManagers: [managerGrant("manager")],
+      },
       instances: {
         instanceA: {
           name: "Fixture",
@@ -389,7 +604,7 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
       expect.objectContaining({
         scenario: "task_due_soon",
         objectId: 31,
-        state: "simulated",
+        state: "accepted",
       }),
     );
   } finally {
