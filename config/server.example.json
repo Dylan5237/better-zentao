@@ -23,8 +23,15 @@
   },
   "notify": {
     "enabled": false,
+    "adminAccounts": [],
+    "collectorAuth": {
+      "enabled": false,
+      "provider": "os_credential_file",
+      "instances": {}
+    },
     "timezone": "Asia/Shanghai",
     "quietHours": ["22:00", "08:00"],
+    "wecomApp": {},
     "identities": [],
     "taskDeadlineNotify": { "mode": "off" },
     "bugLifecycleNotify": { "mode": "off" }
@@ -33,6 +40,7 @@
     "enabled": false,
     "allowedInstances": ["primary"],
     "allowedAccounts": [],
+    "managerScopes": [],
     "authorizedManagers": []
   },
   "instances": {

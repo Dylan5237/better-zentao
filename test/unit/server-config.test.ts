@@ -62,7 +62,7 @@ it("配置 schema 和文件加载器都应用安全默认值", async () => {
     readOnly: true,
     allowInsecureHttp: false,
     trustedProxies: [],
-    notify: { enabled: false },
+    notify: { enabled: false, bugLifecycleNotify: { mode: "off" } },
     cache: { reportTtlSeconds: 60 },
   });
   const file = await writeConfig(JSON.stringify(input));

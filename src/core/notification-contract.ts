@@ -48,10 +48,32 @@ export const taskRiskGapSchema = z.object({
     "round_ended",
     "pre_delivery_acl_denied",
     "task_policy_conflict",
+    "execution_mismatch",
     "recipient_acl_denied",
   ]),
 });
 export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;
+
+export const bugLifecycleGapSchema = z.strictObject({
+  source: z
+    .string()
+    .regex(/^(?:(?:bug|bugs|releases|product):[1-9]\d{0,15}|bugs)$/u),
+  reasonCode: z.enum([
+    "not_found",
+    "permission_denied",
+    "schema_mismatch",
+    "read_timeout",
+    "read_failed",
+    "page_truncated",
+    "product_mismatch",
+    "bug_product_mismatch",
+    "round_aborted",
+    "detail_budget",
+    "scanner_session_unavailable",
+  ]),
+});
+
+export type BugLifecycleGapAudit = z.infer<typeof bugLifecycleGapSchema>;
 
 export const notificationByteLimits = {
   text: 2048,

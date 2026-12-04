@@ -131,26 +131,39 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
       riskMode: string,
       adjustMode: string,
       unifiedPolicy = false,
+      bugMode = "off",
+      instanceId?: string,
     ) {
       db.prepare(
         "UPDATE notification_outbox SET state = 'cancelled', reason_code = 'notification_mode_changed', updated_at = ? " +
-          "WHERE state = 'pending' AND ((scenario IN " +
+          "WHERE state = 'pending' AND (? IS NULL OR instance_id = ?) AND ((scenario IN " +
           scanningScenarios +
           " AND (json_extract(payload_json, '$.mode') <> ? OR " +
           " (scenario = 'task_due_soon' AND ?) OR " +
           " (scenario IN ('task_due_today', 'task_overdue') AND (instr(dedupe_key, ':task-policy:') > 0) <> ?) OR " +
           " (scenario IN ('task_daily_digest', 'task_assigned') AND NOT ?))) " +
-          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?))",
+          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?) " +
+          "OR (scenario IN ('bug_accepted', 'bug_released') AND json_extract(payload_json, '$.mode') <> ?))",
       ).run(
         clock(),
+        instanceId ?? null,
+        instanceId ?? null,
         riskMode,
         Number(unifiedPolicy),
         Number(unifiedPolicy),
         Number(unifiedPolicy),
         adjustMode,
+        bugMode,
       );
     },
     reconcile() {
+      db.prepare(
+        `UPDATE task_deadline_changes AS change SET notify_state = 'unknown', updated_at = ?
+         WHERE change.write_state = 'confirmed' AND change.notify_state <> 'unknown'
+           AND EXISTS (SELECT 1 FROM task_deadline_change_notifications AS notice
+             JOIN notification_outbox AS item ON item.id = notice.outbox_id
+             WHERE notice.request_id = change.request_id AND item.state = 'unknown')`,
+      ).run(clock());
       db.prepare(
         "UPDATE task_deadline_changes AS change SET notify_state = item.state, updated_at = ? " +
           "FROM notification_outbox AS item WHERE change.outbox_id = item.id AND change.write_state = 'confirmed'" +

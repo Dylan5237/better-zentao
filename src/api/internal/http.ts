@@ -144,7 +144,13 @@ export async function exchangeZentaoToken(options: {
       throw new BztError("ZENTAO_UNAVAILABLE", "无法连接禅道。");
     }
     if (outcome.kind === "http-error") {
-      if (outcome.status >= 400 && outcome.status < 500) throw authFailed();
+      if (outcome.status === 429)
+        throw new BztError("ZENTAO_UNAVAILABLE", "禅道认证请求受到频率限制。", {
+          status: 429,
+        });
+      if ([400, 401, 403, 423].includes(outcome.status)) throw authFailed();
+      if (outcome.status >= 400 && outcome.status < 500)
+        throw new BztError("CONFIG_MISSING", "禅道认证入口不可用。");
       throw new BztError("ZENTAO_UNAVAILABLE", "无法连接禅道。", {
         status: outcome.status,
       });

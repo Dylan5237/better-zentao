@@ -1,0 +1,132 @@
+.notification-admin-dialog {
+  box-sizing: border-box;
+  width: min(72rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: clamp(1rem, 3vw, 2rem);
+}
+
+.notification-admin-body {
+  min-width: 0;
+}
+
+.notification-admin-tabs,
+.notification-admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.notification-admin-tabs {
+  padding-block: 0.5rem;
+  border-block-end: 1px solid var(--line, #d6dce3);
+}
+
+.notification-admin-tabs [aria-selected="true"] {
+  font-weight: 700;
+  box-shadow: inset 0 -2px currentColor;
+}
+
+.notification-admin-body [role="tabpanel"] {
+  display: grid;
+  justify-items: start;
+  gap: 0.8rem;
+}
+
+.notification-admin-body :is(h2, h3, p) {
+  margin: 0;
+}
+
+.notification-admin-body h3 {
+  margin-block-start: 0.75rem;
+}
+
+.notification-admin-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-block: 0.5rem;
+}
+
+.notification-admin-field {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.notification-admin-field:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.4rem;
+}
+
+.notification-admin-field textarea {
+  min-height: 5rem;
+  width: min(46rem, 100%);
+}
+
+.notification-admin-muted,
+.notification-admin-status {
+  color: var(--text-muted, #596777);
+}
+
+.notification-admin-status {
+  min-height: 1.6rem;
+  padding-block: 0.3rem;
+}
+
+.notification-admin-table {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.notification-admin-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+
+.notification-admin-table :is(td, th) {
+  padding: 0.55rem;
+  text-align: start;
+  vertical-align: top;
+  border-block-end: 1px solid var(--line, #d6dce3);
+  overflow-wrap: anywhere;
+}
+
+.notification-admin-table th {
+  background: var(--bg-subtle, #eef2f6);
+}
+
+.notification-admin-badge,
+.notification-admin-conflict {
+  border: 1px solid currentColor;
+  border-radius: 0.3rem;
+  padding: 0.2rem 0.5rem;
+}
+
+.notification-admin-badge:is(
+  [data-state="ready"],
+  [data-state="matched"],
+  [data-state="approved"]
+) {
+  color: var(--success, #14634d);
+}
+
+.notification-admin-conflict,
+.notification-admin-badge:is(
+  [data-state="failed"],
+  [data-state="suspended"],
+  [data-state="duplicate_wecom_user"],
+  [data-state="ambiguous"]
+) {
+  color: var(--danger, #a42a2a);
+}
+
+.notification-admin-result,
+.notification-admin-body pre {
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

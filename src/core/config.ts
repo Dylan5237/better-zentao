@@ -489,6 +489,7 @@ function knownCredentials(env: ConfigEnv): string[] {
   }
   return [
     env.ZENTAO_PASSWORD,
+    env.BZT_COLLECTOR_PASSWORD,
     env.BZT_WECOM_APP_SECRET?.trim(),
     env.WECOM_APP_SECRET?.trim(),
     webhook,

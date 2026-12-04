@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -12,6 +13,7 @@ import {
 import { sampleMyActivity } from "../api/my.ts";
 import { createWecomApplicationChannel } from "../api/wecom-application.ts";
 import { getCurrentUser, getInstanceWebRoute } from "../api/org.ts";
+import { getTaskDetail } from "../api/task.ts";
 import { allTools } from "../contracts/tools/index.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
@@ -25,17 +27,43 @@ import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
+import { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
+import { openNotificationAdminConfigStore } from "../core/store/notification-admin-config-store.ts";
+import { openRecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { taskNotificationControl } from "../core/store/task-notification-control.ts";
 import type { TaskDeadlineAdjustInput } from "../core/task-deadline.ts";
-import { createWecomIdentityResolver } from "../core/wecom-identity.ts";
+import {
+  createWecomIdentityResolver,
+  type WecomIdentityMapping,
+  type WecomIdentityResolver,
+} from "../core/wecom-identity.ts";
 import { validateTaskPolicyConfig } from "../domain/task-notify-policy.ts";
+import {
+  createBugLifecycleNotifier,
+  type BugLifecycleNotifier,
+  type BugLifecycleScanResult,
+} from "./bug-lifecycle-notify.ts";
 import { createNotificationHub } from "./notification-hub.ts";
+import {
+  loadNotificationDirectory,
+  loadNotificationEvidence,
+  type NotificationEvidence,
+} from "./background-notifications.ts";
+import { createBackgroundCollectorAuth } from "./collector-auth.ts";
+import {
+  createNotificationAdmin,
+  taskPolicyConflicts,
+  type NotificationAdminAction,
+} from "./notification-admin.ts";
+import { createRecipientAuthorization } from "./recipient-authorization.ts";
+import { buildNotificationPreview } from "./notification-preview.ts";
 import {
   createTaskDeadlineAdjustService,
   type TaskDeadlineAdjustScope,
 } from "./task-deadline-adjust.ts";
 import {
   runTaskDeadlineNotifications,
+  isResponsibleForTask,
   revalidateTaskRisk,
   revalidatePolicyTaskNotification,
   taskPolicyScenarios,
@@ -233,8 +261,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const userContexts = new Map<string, UserContext>();
   let closed = false;
   let scheduling: Promise<void> | undefined;
+  let bugScheduling: Promise<BugLifecycleScanResult[]> | undefined;
+  let activeBugNotifier: BugLifecycleNotifier | undefined;
   const setting = config.notify.taskDeadlineNotify;
   const taskPolicy = config.taskNotifyPolicy;
+  const admins = config.notify.adminAccounts ?? [];
+  const deadlineAdmins = [...new Set([...config.adminAccounts, ...admins])];
+  const collectorConfig = config.notify.collectorAuth;
+  const configuredManagerScopes =
+    config.taskDeadlineAdjust.managerScopes ?? config.managerScopes;
   if (
     taskPolicy.enabled &&
     validateTaskPolicyConfig(taskPolicy.global, taskPolicy.scopedOverrides)
@@ -249,17 +284,107 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       ? setting
       : undefined;
   const mode = taskRiskSettings?.mode ?? "off";
+  const bugSettings = config.notify.bugLifecycleNotify;
+  const bugMode = config.notify.enabled ? bugSettings.mode : "off";
   const channel = createWecomApplicationChannel({
     env: baseEnv,
     clock,
     config: config.notify.wecomApp,
   });
-  const identities = createWecomIdentityResolver(
-    config.notify.identities ?? [],
-  );
   const lockDb = acquireDataDirLock(config.dataDir);
+  const databaseOptions = { dataDir: config.dataDir, clock, env: baseEnv };
+  const stores = (() => {
+    if (!collectorConfig && admins.length === 0) return undefined;
+    let settings:
+      ReturnType<typeof openNotificationAdminConfigStore> | undefined;
+    try {
+      settings = openNotificationAdminConfigStore(databaseOptions);
+      for (const id of Object.keys(config.instances))
+        settings.seed(id, configuredManagerScopes, taskPolicy);
+      return { settings, grants: openRecipientGrantStore(databaseOptions) };
+    } catch (error) {
+      settings?.close();
+      lockDb.close();
+      throw error;
+    }
+  })();
+  function isManaged(instanceId: string): boolean {
+    return collectorConfig?.instances[instanceId] !== undefined;
+  }
+  function effectivePolicy(instanceId: string) {
+    return stores?.settings.getPolicy(instanceId) ?? taskPolicy;
+  }
+  function managerRules(instanceId: string) {
+    return (
+      stores?.settings.listManagerScopes(instanceId) ?? configuredManagerScopes
+    );
+  }
+  function mappingsFor(instanceId: string): WecomIdentityMapping[] {
+    const persisted = stores?.grants.list(instanceId) ?? [];
+    const mapped = persisted.flatMap((grant): WecomIdentityMapping[] =>
+      grant.wecomUserId && grant.mappingStatus === "approved"
+        ? [
+            {
+              instanceId,
+              zentaoAccount: grant.account,
+              wecomUserId: grant.wecomUserId,
+              status: grant.mappingStatus,
+            },
+          ]
+        : [],
+    );
+    if (isManaged(instanceId)) return mapped;
+    const claimed = new Set(mapped.map((row) => row.wecomUserId.toLowerCase()));
+    return [
+      ...(config.notify.identities ?? []).filter(
+        (row) =>
+          row.instanceId === instanceId &&
+          !persisted.some((grant) => grant.account === row.zentaoAccount) &&
+          !claimed.has(row.wecomUserId.toLowerCase()),
+      ),
+      ...mapped,
+    ];
+  }
+  const identities: WecomIdentityResolver = stores
+    ? {
+        resolve(id, account) {
+          const grant = stores.grants.get(id, account);
+          if (grant && grant.mappingStatus !== "approved")
+            return { status: grant.mappingStatus };
+          return createWecomIdentityResolver(mappingsFor(id)).resolve(
+            id,
+            account,
+          );
+        },
+        listApprovedForInstance: (id) =>
+          createWecomIdentityResolver(mappingsFor(id)).listApprovedForInstance(
+            id,
+          ),
+        hasUniqueMapping: (id, account) =>
+          createWecomIdentityResolver(mappingsFor(id)).hasUniqueMapping(
+            id,
+            account,
+          ),
+      }
+    : createWecomIdentityResolver(config.notify.identities ?? []);
+  const collectorEvents = new Map<string, ServerEvent[]>();
+  const recentGaps = new Map<
+    string,
+    { source: string; reasonCode: string }[]
+  >();
+  const evidenceByInstance = new Map<string, NotificationEvidence>();
+  const collectors = new Map<
+    string,
+    ReturnType<typeof createBackgroundCollectorAuth>
+  >();
   const notification = (() => {
-    if (!taskRiskSettings && !config.taskDeadlineAdjust.enabled)
+    if (
+      !taskRiskSettings &&
+      !config.taskDeadlineAdjust.enabled &&
+      bugMode === "off" &&
+      !stores &&
+      !existsSync(join(config.dataDir, "notifications.db"))
+    )
       return undefined;
     let hub: ReturnType<typeof createNotificationHub> | undefined;
     try {
@@ -275,15 +400,36 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       });
       const control = taskNotificationControl(config.dataDir, clock);
       try {
-        control.cancelIncompatible(
-          mode,
-          config.taskDeadlineAdjust.enabled ? mode : "off",
-          taskPolicy.enabled,
-        );
+        for (const instanceId of Object.keys(config.instances))
+          control.cancelIncompatible(
+            mode,
+            config.taskDeadlineAdjust.enabled ? mode : "off",
+            effectivePolicy(instanceId).enabled,
+            bugMode,
+            instanceId,
+          );
         control.reconcile();
+        const authorization =
+          stores &&
+          createRecipientAuthorization({
+            store: stores.grants,
+            cancelPending: hub.cancelPendingForRecipient,
+          });
+        const admin =
+          stores &&
+          authorization &&
+          createNotificationAdmin({
+            admins,
+            settings: stores.settings,
+            grants: stores.grants,
+            authorization,
+            hub,
+          });
         return {
           hub,
           control,
+          authorization,
+          admin,
           adjust: createTaskDeadlineAdjustService({
             hub,
             channel,
@@ -293,10 +439,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             cancelObsolete: control.cancelObsolete,
             capabilityGuard: options.deadlineCapabilityGuard,
             managerScope,
-            adminAccounts: config.adminAccounts,
-            managerScopes: config.managerScopes,
-            departmentForAccount: (instanceId, account) =>
-              onlineSession(instanceId, account)?.viewer.dept,
+            adminAccounts: deadlineAdmins,
+            managerScopesFor: managerRules,
+            authorizeManager,
+            departmentForAccount: (instanceId, account) => {
+              const evidence = evidenceByInstance.get(instanceId);
+              return (
+                onlineSession(instanceId, account)?.viewer.dept ??
+                (evidence?.departmentDirectoryComplete
+                  ? evidence.directory.get(account)?.dept
+                  : undefined)
+              );
+            },
             authorizedManagers: config.taskDeadlineAdjust.authorizedManagers,
           }),
         };
@@ -306,10 +460,40 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     } catch (error) {
       hub?.close();
+      stores?.grants.close();
+      stores?.settings.close();
       lockDb.close();
       throw error;
     }
   })();
+  if (collectorConfig?.enabled && stores) {
+    for (const [instanceId, scope] of Object.entries(
+      collectorConfig.instances,
+    )) {
+      const remote = config.instances[instanceId];
+      if (!remote || remote.enabled === false) continue;
+      collectors.set(
+        instanceId,
+        createBackgroundCollectorAuth({
+          baseUrl: remote.baseUrl,
+          instanceId,
+          clock,
+          scope: { ...scope, allowDirectory: true },
+          credentials: { kind: collectorConfig.provider, env: baseEnv },
+          protection: stores.settings.collectorProtection(instanceId),
+          env: baseEnv,
+          logSink,
+          audit(event) {
+            collectorEvents.set(instanceId, [
+              ...(collectorEvents.get(instanceId) ?? []).slice(-19),
+              event,
+            ]);
+            emitServerEvent(event);
+          },
+        }),
+      );
+    }
+  }
 
   function emitServerEvent(event: ServerEvent): void {
     try {
@@ -513,7 +697,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       clock,
       timezone: config.notify.timezone,
       settings: taskRiskSettings,
-      notificationPolicy: taskPolicy,
+      notificationPolicy: effectivePolicy(session.instanceId),
       membership: { deptIds: session.viewer.dept ? [session.viewer.dept] : [] },
       env: baseEnv,
       riskControl: notification?.control,
@@ -525,6 +709,120 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         session.userContext.snapshots.invalidate();
       },
     };
+  }
+
+  async function collectorScope(
+    instanceId: string,
+  ): Promise<TaskDeadlineAdjustScope | undefined> {
+    const auth = collectors.get(instanceId);
+    const instance = config.instances[instanceId];
+    if (!auth || !instance || closed) return;
+    await auth.start();
+    if (auth.status().state !== "ready" || closed) return;
+    const { config: team } = await loadInstanceTeamConfig(instanceId);
+    const client = auth.client();
+    const signal = AbortSignal.timeout(60_000);
+    return {
+      client,
+      signal,
+      team,
+      clock,
+      instanceId,
+      account: "__collector__",
+      instanceHash: instanceHashOf(instance.baseUrl),
+      backgroundRead: true,
+      timezone: config.notify.timezone,
+      settings: taskRiskSettings,
+      env: baseEnv,
+      notificationPolicy: effectivePolicy(instanceId),
+      riskControl: notification?.control,
+      invalidate: () => {},
+      isAuthorized: () =>
+        !closed &&
+        !signal.aborted &&
+        auth.status().state === "ready" &&
+        auth.client() === client,
+    };
+  }
+
+  async function authorizeManager(
+    scope: TaskDeadlineAdjustScope,
+    task: Awaited<ReturnType<typeof getTaskDetail>>,
+    account: string,
+  ) {
+    if (!isManaged(scope.instanceId)) return undefined;
+    if (typeof task.product !== "number" || !notification?.authorization)
+      return false;
+    const reader = scope.backgroundRead
+      ? scope
+      : await collectorScope(scope.instanceId);
+    if (!reader) return false;
+    const { directory } = await loadNotificationDirectory(reader);
+    const decision = notification.authorization.authorizeDelivery({
+      instanceId: scope.instanceId,
+      recipientAccount: account,
+      scenario: "task_deadline_changed",
+      productId: task.product,
+      directoryEntry: directory.get(account),
+    });
+    return (
+      decision.valid &&
+      notification.hub.mappingMatches(
+        scope.instanceId,
+        account,
+        decision.wecomUserId,
+      )
+    );
+  }
+
+  function collectorRecipients(
+    scope: TaskDeadlineScope,
+    evidence: NotificationEvidence,
+  ): TaskDeadlineScope[] {
+    const authorization = notification?.authorization;
+    if (!authorization || !stores) return [];
+    const allowedProducts =
+      collectorConfig?.instances[scope.instanceId]?.products ??
+      Object.keys(scope.team.products).map(Number);
+    return stores.grants.list(scope.instanceId).flatMap((grant) => {
+      const account = grant.account;
+      const user = evidence.directory.get(account);
+      if (!user) return [];
+      const allows = (productId: number) => {
+        const decision = authorization.authorizeDelivery({
+          instanceId: scope.instanceId,
+          recipientAccount: account,
+          scenario: "task_daily_digest",
+          productId,
+          directoryEntry: user,
+        });
+        return (
+          decision.valid &&
+          identities.resolve(scope.instanceId, account).status === "approved"
+        );
+      };
+      if (!allowedProducts.some(allows)) return [];
+      return [
+        {
+          ...scope,
+          account,
+          membership: evidence.membership(user),
+          inventory: {
+            ...evidence.inventory,
+            tasks: evidence.inventory.tasks.filter(
+              (task) =>
+                isResponsibleForTask(task, account) &&
+                typeof task.product === "number" &&
+                allows(task.product),
+            ),
+          },
+          authorizeRecipientTask: async (task) =>
+            typeof task.product === "number" && allows(task.product),
+          isAuthorized: () =>
+            scope.isAuthorized() && allowedProducts.some(allows),
+        },
+      ];
+    });
   }
 
   async function withDeadlineSession<T>(
@@ -539,7 +837,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (
       !notification ||
       !(admin
-        ? config.adminAccounts.includes(session.account)
+        ? deadlineAdmins.includes(session.account)
         : deadlineAllowed(session.instanceId, session.account))
     )
       throw new BztError(
@@ -567,12 +865,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       JSON.stringify([instanceId, account]);
     const scopes = new Map<string, TaskDeadlineScope>();
     const operatorScopes = new Map<string, TaskDeadlineAdjustScope>();
+    const backgroundReaders = new Map<string, TaskDeadlineAdjustScope>();
     const blocked = new Set<string>();
     const online = [...sessions.values()].sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
     );
     for (const session of online) {
       if (closed) return;
+      if (isManaged(session.instanceId)) continue;
       const scopeKey = key(session.instanceId, session.account);
       if (scopes.has(scopeKey)) continue;
       try {
@@ -586,6 +886,50 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         operatorScopes.set(scopeKey, scope);
       } catch {
         blocked.add(scopeKey);
+      }
+    }
+    for (const instanceId of collectors.keys()) {
+      if (closed) return;
+      try {
+        const reader = await collectorScope(instanceId);
+        if (!reader) continue;
+        const evidence = await loadNotificationEvidence(reader);
+        if (closed) return;
+        evidenceByInstance.set(instanceId, evidence);
+        recentGaps.set(instanceId, evidence.inventory.gaps);
+        if (evidence.inventory.completeness !== "complete") continue;
+        backgroundReaders.set(instanceId, reader);
+        const policy = effectivePolicy(instanceId);
+        notification.control.cancelIncompatible(
+          mode,
+          config.taskDeadlineAdjust.enabled ? mode : "off",
+          policy.enabled,
+          bugMode,
+          instanceId,
+        );
+        const directoryUnavailable =
+          !evidence.departmentDirectoryComplete &&
+          policy.scopedOverrides.some(
+            ({ scope }) =>
+              scope.type === "team_or_department" && scope.deptIds?.length,
+          );
+        if (
+          !policy.enabled ||
+          directoryUnavailable ||
+          taskPolicyConflicts(policy, evidence.members).length
+        ) {
+          if (policy.enabled)
+            recentGaps.set(instanceId, [
+              { source: "轮次", reasonCode: "task_policy_conflict" },
+            ]);
+          continue;
+        }
+        for (const scope of collectorRecipients(reader, evidence))
+          scopes.set(key(instanceId, scope.account), scope);
+      } catch {
+        recentGaps.set(instanceId, [
+          { source: "轮次", reasonCode: "read_unavailable" },
+        ]);
       }
     }
     if (taskPolicy.enabled && options.taskNotificationScopes && !closed) {
@@ -652,7 +996,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     }
     const active = [...scopes.values()].filter((scope) => scope.isAuthorized());
-    if (closed || active.length === 0) return;
+    if (closed || (active.length === 0 && backgroundReaders.size === 0)) return;
     await notification.hub.flushPending({
       scenarios: [
         ...taskPolicyScenarios,
@@ -674,7 +1018,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           const operator = operatorScopes.get(
             key(change.instanceId, change.operatorAccount),
           );
-          const scope = manager?.isAuthorized() ? manager : operator;
+          const scope = isManaged(change.instanceId)
+            ? backgroundReaders.get(change.instanceId)
+            : manager?.isAuthorized()
+              ? manager
+              : operator;
           if (!scope?.isAuthorized())
             throw new BztError(
               "AUTH_FAILED",
@@ -693,13 +1041,308 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             "等待完整的个人任务权限复核。",
           );
         return (
-          taskPolicy.enabled
+          entry.notificationPolicy?.enabled
             ? revalidatePolicyTaskNotification(entry, notification.hub)
             : revalidateTaskRisk(entry)
         )(record, signal);
       },
     });
     if (!closed) notification.control.reconcile();
+  }
+
+  async function scheduleBugRound(): Promise<BugLifecycleScanResult[]> {
+    const results: BugLifecycleScanResult[] = [];
+    if (
+      !notification ||
+      !config.notify.enabled ||
+      bugSettings.mode === "off" ||
+      closed
+    )
+      return results;
+    pruneExpiredSessions();
+    const roundDeadline = clock() + 30_000;
+    const roundTimer = AbortSignal.timeout(30_000);
+    const online = [...sessions.values()].sort(
+      (first, second) => second.lastUsedAt - first.lastUsedAt,
+    );
+    const record = (result: BugLifecycleScanResult) => {
+      results.push(result);
+      if (result.gaps.length > 0)
+        recentGaps.set(
+          result.instanceId,
+          [...(recentGaps.get(result.instanceId) ?? []), ...result.gaps].slice(
+            -20,
+          ),
+        );
+      if (result.gaps.length > 0)
+        emitServerEvent({
+          event: "notification_scan",
+          instanceId: result.instanceId,
+          scenario: "bug_lifecycle",
+          completeness: "partial",
+          gaps: result.gaps.map(({ source, reasonCode }) => ({
+            source,
+            reasonCode,
+          })),
+        });
+    };
+    const onlineInstances = new Set([
+      ...collectors.keys(),
+      ...online.map(({ instanceId }) => instanceId),
+    ]);
+    for (const instanceId of onlineInstances) {
+      if (closed || roundTimer.aborted || clock() >= roundDeadline) break;
+      const session = online.find(
+        (candidate) =>
+          candidate.instanceId === instanceId &&
+          (bugSettings.scannerAccounts?.includes(candidate.account) ?? true) &&
+          !candidate.revoked &&
+          !sessionExpiryReason(candidate, clock()),
+      );
+      const managed = isManaged(instanceId);
+      const background = managed
+        ? await collectorScope(instanceId).catch(() => undefined)
+        : undefined;
+      const reader = managed
+        ? background
+        : session && sessionReadScope(session);
+      if (!reader) {
+        record({
+          instanceId,
+          mode: bugSettings.mode,
+          completeness: "partial",
+          gaps: [
+            {
+              source: "bugs",
+              reasonCode: "scanner_session_unavailable",
+              reason: "等待配置中扫描账号的有效会话。",
+            },
+          ],
+          baselineEstablished: false,
+          acceptedNotified: 0,
+          releasedNotified: 0,
+          undeliverable: 0,
+        });
+        continue;
+      }
+      if (!reader.isAuthorized()) continue;
+      const boundary = {
+        roundDeadline,
+        isAuthorized: reader.isAuthorized,
+        signal: reader.signal
+          ? AbortSignal.any([reader.signal, roundTimer])
+          : roundTimer,
+      };
+      const team =
+        background?.team ??
+        (await loadInstanceTeamConfig(instanceId)
+          .then(({ config }) => config)
+          .catch(() => undefined));
+      const products = managed
+        ? bugSettings.products.filter((id) =>
+            collectorConfig?.instances[instanceId]?.products.includes(id),
+          )
+        : bugSettings.products;
+      if (products.length === 0 || (managed && !notification.authorization))
+        continue;
+      const notifier = createBugLifecycleNotifier({
+        instanceId,
+        client: reader.client,
+        hub: notification.hub,
+        dataDir: config.dataDir,
+        config: { ...bugSettings, products },
+        clock,
+        timezone: config.notify.timezone,
+        productNames: Object.fromEntries(
+          Object.entries(team?.products ?? {}).map(([id, { name }]) => [
+            id,
+            name,
+          ]),
+        ),
+        moduleNames: Object.fromEntries(
+          Object.entries(team?.modules ?? {}).map(([id, { name }]) => [
+            id,
+            name,
+          ]),
+        ),
+        env: baseEnv,
+        authorizeRecipient: managed
+          ? notification.authorization?.authorizeDelivery
+          : undefined,
+        recipientScope: managed
+          ? undefined
+          : (account) => {
+              for (const candidate of online) {
+                if (
+                  candidate.instanceId !== instanceId ||
+                  candidate.account !== account
+                )
+                  continue;
+                const scope = sessionReadScope(candidate);
+                if (scope.isAuthorized()) return scope;
+              }
+              return undefined;
+            },
+      });
+      activeBugNotifier = notifier;
+      try {
+        const result = await notifier.scan(boundary);
+        record(result);
+        if (!closed) await notifier.flushPending(boundary, result.gaps);
+      } finally {
+        notifier.close();
+        activeBugNotifier = undefined;
+      }
+    }
+    return results;
+  }
+
+  async function simulateNotificationRound(scope: TaskDeadlineAdjustScope) {
+    if (!scope.isAuthorized() || !notification?.authorization)
+      throw new BztError("PERMISSION_DENIED", "通知模拟不可用。");
+    const dataDir = await mkdtemp(join(config.dataDir, "notification-sim-"));
+    let simulation: ReturnType<typeof createNotificationHub> | undefined;
+    let notifier: BugLifecycleNotifier | undefined;
+    try {
+      // 独立账本不接入真实企微通道。所有消息强制 dry-run。
+      simulation = createNotificationHub({
+        dataDir,
+        clock,
+        timezone: config.notify.timezone,
+        identityResolver: identities,
+        env: baseEnv,
+        logSink: () => {},
+      });
+      const policy = effectivePolicy(scope.instanceId);
+      const dryScope: TaskDeadlineScope = {
+        ...scope,
+        riskControl: undefined,
+        settings: {
+          mode: "dry-run",
+          runAt: policy.global.digestRunAt,
+          workdaysOnly: policy.global.workdaysOnly,
+          overdueMaxPerWorkday: 1,
+        },
+        notificationPolicy: { ...policy, enabled: true },
+      };
+      const evidence = await loadNotificationEvidence(dryScope);
+      const recipients = collectorRecipients(dryScope, evidence);
+      const conflicts = taskPolicyConflicts(policy, evidence.members);
+      const taskResults = [];
+      if (conflicts.length === 0)
+        for (const source of recipients)
+          taskResults.push(
+            await runTaskDeadlineNotifications(source, simulation),
+          );
+      const scopeProducts =
+        collectorConfig?.instances[scope.instanceId]?.products ??
+        Object.keys(scope.team.products).map(Number);
+      const products =
+        bugSettings.mode === "off"
+          ? scopeProducts
+          : bugSettings.products.filter((id) => scopeProducts.includes(id));
+      if (products.length > 0) {
+        notifier = createBugLifecycleNotifier({
+          instanceId: scope.instanceId,
+          client: scope.client,
+          hub: simulation,
+          dataDir,
+          clock,
+          config: { mode: "dry-run", products },
+          authorizeRecipient: notification.authorization.authorizeDelivery,
+          timezone: config.notify.timezone,
+          env: baseEnv,
+        });
+      }
+      const bugs = await notifier?.scan({
+        signal: scope.signal,
+        isAuthorized: scope.isAuthorized,
+      });
+      return {
+        mode: "dry-run" as const,
+        reader: scope.backgroundRead ? "collector" : "admin_read_only",
+        recipients: recipients.length,
+        tasks: evidence.inventory.tasks.length,
+        conflicts,
+        taskGaps: [
+          ...evidence.inventory.gaps,
+          ...taskResults.flatMap((result) => result.gaps),
+        ],
+        bugs,
+        outbox: simulation.summary(scope.instanceId),
+      };
+    } finally {
+      notifier?.close();
+      simulation?.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }
+
+  async function notificationAdminAction(
+    sessionId: string,
+    action: NotificationAdminAction,
+    body: unknown,
+  ) {
+    const session = getActiveSession(sessionId, true);
+    const service = notification?.admin;
+    if (!service || !admins.includes(session.account))
+      throw new BztError("PERMISSION_DENIED", "当前账号无权管理通知。");
+    session.busy++;
+    try {
+      const { config: team } = await loadInstanceTeamConfig(session.instanceId);
+      const scope = deadlineScope(session, team);
+      const { instanceId } = scope;
+      const reader = async () => (await collectorScope(instanceId)) ?? scope;
+      const launchStore =
+        action === "state" &&
+        existsSync(join(config.dataDir, "bug-lifecycle.db"))
+          ? openBugLifecycleStore(databaseOptions)
+          : undefined;
+      const launches = (() => {
+        try {
+          return launchStore?.listLaunchBoundaries(instanceId) ?? [];
+        } finally {
+          launchStore?.close();
+        }
+      })();
+      return await service(
+        {
+          scope,
+          collector: collectors.get(instanceId),
+          recentCollectorEvents: collectorEvents.get(instanceId) ?? [],
+          recentGaps: recentGaps.get(instanceId) ?? [],
+          launches,
+          readDirectory: async () => [
+            ...(
+              await loadNotificationDirectory(await reader())
+            ).directory.values(),
+          ],
+          evidence: async (fresh) => {
+            if (!fresh) return evidenceByInstance.get(instanceId);
+            const result = await loadNotificationEvidence(await reader()).catch(
+              () => undefined,
+            );
+            if (result && scope.isAuthorized())
+              evidenceByInstance.set(instanceId, result);
+            return result;
+          },
+          readTask: (id) =>
+            getTaskDetail(scope.client, id, {
+              signal: scope.signal,
+              isAuthorized: scope.isAuthorized,
+            }),
+          remediate: (id) =>
+            notification.adjust.remediateDeadlineChangeNotifications(scope, id),
+          simulate: async () => simulateNotificationRound(await reader()),
+        },
+        action,
+        body,
+      );
+    } finally {
+      session.busy--;
+      if (session.busy === 0 && session.revoked)
+        releaseUserContext(session.userContext);
+    }
   }
 
   function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
@@ -727,6 +1370,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       displayName: session.displayName,
       csrfToken: session.csrfToken,
       readOnly: config.readOnly,
+      ...(config.notify.enabled ? { notificationPreview: true } : {}),
+      ...(admins.includes(session.account) ? { notificationAdmin: true } : {}),
       ...(deadlineAllowed(session.instanceId, session.account)
         ? { taskDeadlineAdjust: true }
         : {}),
@@ -977,6 +1622,71 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         scheduling = undefined;
       });
       return scheduling;
+    },
+
+    runBugLifecycleScheduler(): Promise<BugLifecycleScanResult[]> {
+      bugScheduling ??= scheduleBugRound().finally(() => {
+        bugScheduling = undefined;
+      });
+      return bugScheduling;
+    },
+
+    async scheduleBackgroundNotificationRound() {
+      scheduling ??= scheduleDeadlineRound().finally(() => {
+        scheduling = undefined;
+      });
+      await scheduling;
+      bugScheduling ??= scheduleBugRound().finally(() => {
+        bugScheduling = undefined;
+      });
+      return bugScheduling;
+    },
+
+    notificationAdminAction,
+
+    async getNotificationPreview(sessionId: string) {
+      const session = getActiveSession(sessionId, false);
+      if (!config.notify.enabled)
+        throw new BztError("PERMISSION_DENIED", "管理员尚未启用通知预览。");
+      session.busy += 1;
+      try {
+        const team = await loadInstanceTeamConfig(session.instanceId);
+        const scope = deadlineScope(session, team.config);
+        if (!scope.isAuthorized())
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const preview = await buildNotificationPreview(scope, {
+          bug: bugSettings,
+          identities,
+          adjustEnabled: deadlineAllowed(session.instanceId, session.account),
+          workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+          managerScopes: managerRules(session.instanceId),
+        });
+        if (!scope.isAuthorized())
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        return {
+          ...preview,
+          collector: collectors.get(session.instanceId)?.status() ?? {
+            state: "unconfigured",
+          },
+          taskPolicy: {
+            enabled: effectivePolicy(session.instanceId).enabled,
+            digestRunAt: effectivePolicy(session.instanceId).global.digestRunAt,
+          },
+          recentOutbox: notification?.hub.summary() ?? {
+            pending: 0,
+            sending: 0,
+            accepted: 0,
+            failed: 0,
+            unknown: 0,
+            cancelled: 0,
+            simulated: 0,
+          },
+        };
+      } finally {
+        session.busy -= 1;
+        if (session.busy === 0 && session.revoked)
+          releaseUserContext(session.userContext);
+      }
     },
 
     async readIdentity(sessionId: string) {
@@ -1295,8 +2005,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         userContexts.delete(context.key);
         context.store.close();
       }
+      activeBugNotifier?.close();
+      for (const collector of collectors.values()) collector.revoke();
       notification?.hub.close();
       notification?.control.close();
+      stores?.grants.close();
+      stores?.settings.close();
       try {
         lockDb.close();
       } catch {

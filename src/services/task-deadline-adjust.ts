@@ -53,6 +53,7 @@ export { taskDeadlineAdjustInput };
 export interface TaskDeadlineAdjustScope extends TaskDeadlineScope {
   readonly instanceHash: string;
   readonly invalidate: () => void;
+  readonly backgroundRead?: true;
 }
 
 type ManagerScope = Pick<
@@ -74,6 +75,14 @@ interface Options {
   ) => ManagerScope | undefined;
   readonly adminAccounts?: readonly string[];
   readonly managerScopes?: readonly ManagerScopeRule[];
+  readonly managerScopesFor?: (
+    instanceId: string,
+  ) => readonly ManagerScopeRule[];
+  readonly authorizeManager?: (
+    scope: TaskDeadlineAdjustScope,
+    task: TaskDetail,
+    account: string,
+  ) => Promise<boolean | undefined>;
   readonly departmentForAccount?: (
     instanceId: string,
     account: string,
@@ -162,7 +171,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
       : undefined;
     return resolveExplicitManagers(
       { ...task, instanceId: scope.instanceId },
-      options.managerScopes ?? [],
+      options.managerScopesFor?.(scope.instanceId) ??
+        options.managerScopes ??
+        [],
       {
         teamKeys: Object.entries(scope.team.teams)
           .filter(([, team]) =>
@@ -296,6 +307,13 @@ export function createTaskDeadlineAdjustService(options: Options) {
         reasonCode: "manager_acl_denied" | "manager_authorization_unverified";
       }
   > {
+    const granted = await options.authorizeManager?.(
+      scope,
+      task,
+      managerAccount,
+    );
+    if (granted === false)
+      return { allowed: false, reasonCode: "manager_acl_denied" };
     const session = onlineManager(scope.instanceId, managerAccount);
     if (session) {
       const detail = await readManagerTask(session, task.id, signal);
@@ -304,7 +322,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
         ? { allowed: true, session }
         : { allowed: false, reasonCode: "manager_acl_denied" };
     }
-    return hasProductGrant(scope.instanceId, managerAccount, task.product)
+    return granted === true ||
+      hasProductGrant(scope.instanceId, managerAccount, task.product)
       ? { allowed: true }
       : { allowed: false, reasonCode: "manager_authorization_unverified" };
   }
@@ -438,7 +457,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
       } else {
         if (
           !isActive(scope) ||
-          (scope.account !== receipt.operatorAccount &&
+          (!scope.backgroundRead &&
+            scope.account !== receipt.operatorAccount &&
             !options.adminAccounts?.includes(scope.account))
         )
           throw new BztError("AUTH_FAILED", "等待有效的任务复核会话。");
@@ -485,6 +505,11 @@ export function createTaskDeadlineAdjustService(options: Options) {
         )
       )
         return { valid: false, reasonCode: "manager_or_deadline_changed" };
+      if (
+        (await options.authorizeManager?.(scope, detail, managerAccount)) ===
+        false
+      )
+        return { valid: false, reasonCode: "manager_acl_denied" };
       return { valid: true };
     };
   }
