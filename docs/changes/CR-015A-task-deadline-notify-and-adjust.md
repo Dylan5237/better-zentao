@@ -9,7 +9,7 @@
 | 能力 | 两个 Server 1.0 路由，调期开关独立于通用只读。启用改期要求企微通知使用 `send`，生产写入仍由 #29 能力验证约束。 |
 | 验收 | 离线验证跨执行范围、静默后权限、本人和单人门禁、写后回读、冲突、请求去重、结果不确定及页面真实回执。 |
 
-调期只提交 `deadline`，原因保存在 SQLite。`task.deadline.update` 和 `task.comment` 单独登记为 `unverified`。用户请求不触发能力探查。
+调期只提交 `deadline`，原因保存在 SQLite。`task.deadline.update` 和 `task.comment` 已在 22.6 的 #29 通过[写入与回读验证](../research/2026-12-04-p29-task-deadline-probe.md)。工作台仍校验实例版本和三级需求模式，用户请求不触发能力探查。
 
 本轮通知聚焦个人任务时效（临期、到期、逾期与改期）及配套的 Bug 反馈闭环。新任务指派通知保留在 [PR #18](https://github.com/Dylan5237/better-zentao/pull/18)，后续单独评估，见决策 O-13。
 

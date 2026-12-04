@@ -27,8 +27,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.linkStory": "verified",
       "task.create": "verified",
       "task.close": "verified",
-      "task.deadline.update": "unverified",
-      "task.comment": "unverified",
+      "task.deadline.update": "verified",
+      "task.comment": "verified",
       "release.read": "unverified",
       "task.finish": "disabled",
       "bug.create": "disabled",
@@ -37,7 +37,7 @@ describe("WP-05 能力注册表（06 §7）", () => {
     const verified = listCapabilities().filter(
       ({ state }) => state === "verified",
     );
-    expect(verified).toHaveLength(12);
+    expect(verified).toHaveLength(14);
     for (const capability of verified)
       expect(capability.verifiedOn).toBe("22.6");
   });
@@ -49,6 +49,8 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.linkStory",
       "task.create",
       "task.close",
+      "task.deadline.update",
+      "task.comment",
     ]) {
       expect(assertCapabilityExecutable(id)).toBe(getCapability(id));
     }
@@ -56,8 +58,6 @@ describe("WP-05 能力注册表（06 §7）", () => {
       "story.create.plan",
       "requirement.linkStory",
       "release.read",
-      "task.deadline.update",
-      "task.comment",
     ]) {
       expect(() => assertCapabilityExecutable(id)).toThrow(
         expect.objectContaining({ code: "CAPABILITY_UNVERIFIED" }),
@@ -97,6 +97,7 @@ describe("WP-05 能力注册表（06 §7）", () => {
     for (const id of [
       "release.read",
       "story.create.plan",
+      "requirement.linkStory",
       "task.finish",
       "story.delete",
     ]) {

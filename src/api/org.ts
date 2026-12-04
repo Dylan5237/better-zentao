@@ -18,6 +18,7 @@ import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { pageSchema } from "./internal/read-page.ts";
+import type { TaskReadBoundary } from "./task.ts";
 
 const userPage = pageSchema("users", userDto, true);
 const instanceRequest = {
@@ -27,10 +28,12 @@ const instanceRequest = {
 
 export async function getInstanceConfig(
   client: ZentaoReadClient,
+  boundary?: TaskReadBoundary,
 ): Promise<InstanceConfig> {
   return getReadClient(client).http.read(
     {
       ...instanceRequest,
+      ...boundary,
       schemaFields: Object.keys(instanceConfigDto.in.shape),
     },
     instanceConfigDto,

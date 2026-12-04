@@ -398,7 +398,7 @@ it.each(["刷新列表", "刷新列表且任务已退出候选", "点击行核�
 );
 
 it("候选和改期都需登录，改期独立于通用只读且缺少 CSRF 或 Origin 拒绝", async () => {
-  const fx = await setup(() => {});
+  const fx = await setup();
   const { client } = fx;
   expect((await client.send(candidates)).status).toBe(401);
   expect((await client.send(change, changeRequest)).status).toBe(401);
@@ -450,15 +450,23 @@ it("候选和改期都需登录，改期独立于通用只读且缺少 CSRF 或 
   expect((await client.send("/task-deadline.js")).status).toBe(200);
 });
 
-it("默认能力关闭，其他账号不能操作或查询本人的改期", async () => {
+it("其他账号不能操作或查询本人的改期", async () => {
   const fx = await setup();
   await login(fx.client);
   expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
-    code: "CAPABILITY_UNVERIFIED",
+    writeState: "confirmed",
   });
   const bob = browser(fx.server);
   await login(bob, "instanceA", "bob");
-  expect((await bob.send(change, changeRequest)).status).toBe(403);
+  expect(
+    (
+      await bob.send(change, {
+        ...changeRequest,
+        requestId: "offline-bob-request",
+      })
+    ).status,
+  ).toBe(403);
+  expect((await bob.send(change, changeRequest)).status).toBe(409);
   expect((await bob.send(candidates)).body).toMatchObject({
     tasks: [],
     recent: [],
@@ -468,7 +476,34 @@ it("默认能力关闭，其他账号不能操作或查询本人的改期", asyn
     "taskDeadlineAdjust",
   );
   expect((await excluded.send(change, changeRequest)).status).toBe(403);
-  expect(fx.fake.puts).toEqual([]);
+  expect(fx.fake.puts).toHaveLength(1);
+});
+
+it("实例版本不匹配时禁用改期，且零 PUT", async () => {
+  const fx = await setup();
+  const transport = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>((url, init) => {
+      const parsed = new URL(String(url));
+      if (
+        parsed.pathname === "/index.php" &&
+        parsed.searchParams.get("mode") === "getconfig"
+      )
+        return Promise.resolve(
+          Response.json({ version: "22.5", URAndSR: true }),
+        );
+      return transport(url, init);
+    }),
+  );
+  await login(fx.client);
+  expect((await fx.client.send(candidates)).body).toMatchObject({
+    writeAvailable: false,
+  });
+  expect((await fx.client.send(change, changeRequest)).body).toMatchObject({
+    code: "CAPABILITY_UNVERIFIED",
+  });
+  expect(fx.fake.puts).toHaveLength(0);
 });
 
 it("开关关闭时隐藏入口、拒绝候选和改期", async () => {

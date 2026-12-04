@@ -64,6 +64,7 @@ export async function updateTaskDeadline(
   client: ZentaoReadClient,
   input: TaskDeadlineAdjustInput,
   options: TaskReadBoundary & {
+    readonly instanceVersion?: string;
     readonly capabilityGuard?: () => void;
     readonly beforeDispatch?: (current: TaskDetail) => void | Promise<void>;
     readonly isDispatchAuthorized?: () => boolean;
@@ -75,7 +76,10 @@ export async function updateTaskDeadline(
   const { taskId, newDeadline } = validated.data;
   const guard =
     options.capabilityGuard ??
-    (() => assertCapabilityExecutable("task.deadline.update"));
+    (() =>
+      assertCapabilityExecutable("task.deadline.update", {
+        instanceVersion: options.instanceVersion,
+      }));
   guard();
   const { account } = getReadClient(client);
   const { http } = getReadClient(client, "write");

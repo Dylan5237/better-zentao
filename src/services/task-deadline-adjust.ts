@@ -1,4 +1,5 @@
 import { assertCapabilityExecutable } from "../api/capabilities.ts";
+import { getInstanceConfig } from "../api/org.ts";
 import { getTaskDetail } from "../api/task.ts";
 import {
   assertTaskDeadlineChange,
@@ -6,6 +7,7 @@ import {
   updateTaskDeadline,
 } from "../api/task-deadline-write.ts";
 import type { WecomApplicationWithVisibility } from "../api/wecom-application.ts";
+import { checkZentaoVersion } from "../core/config.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import {
@@ -76,9 +78,22 @@ function assertActive(scope: TaskDeadlineAdjustScope): void {
 
 export function createTaskDeadlineAdjustService(options: Options) {
   const { hub, identities, mode, channel } = options;
-  const guard =
-    options.capabilityGuard ??
-    (() => assertCapabilityExecutable("task.deadline.update"));
+
+  async function deadlineCapability(scope: TaskDeadlineAdjustScope) {
+    if (options.capabilityGuard) {
+      options.capabilityGuard();
+      return { capabilityGuard: options.capabilityGuard };
+    }
+    const instance = await getInstanceConfig(scope.client, {
+      signal: scope.signal,
+      isAuthorized: scope.isAuthorized,
+    });
+    const instanceVersion = checkZentaoVersion(instance).ok
+      ? instance.version
+      : "unverified";
+    assertCapabilityExecutable("task.deadline.update", { instanceVersion });
+    return { instanceVersion };
+  }
 
   function manager(
     scope: TaskDeadlineAdjustScope,
@@ -286,11 +301,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
     let writeAvailable = mode === "send";
     if (writeAvailable) {
       try {
-        guard();
+        await deadlineCapability(scope);
       } catch {
         writeAvailable = false;
       }
     }
+    assertActive(scope);
     return {
       tasks,
       completeness: scan.completeness,
@@ -619,7 +635,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
           boundary,
         );
         assertTaskDeadlineChange(detail, scope.account, request);
-        guard();
+        const capability = await deadlineCapability(scope);
         const task = await resolveTaskDetailProduct(
           scope.client,
           detail,
@@ -636,7 +652,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         try {
           write = await updateTaskDeadline(scope.client, request, {
             ...boundary,
-            capabilityGuard: guard,
+            ...capability,
             isDispatchAuthorized: () =>
               managerSession
                 ? isActive(managerSession)

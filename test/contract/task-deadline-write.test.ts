@@ -1,6 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createZentaoReadClient } from "../../src/api/client.ts";
+import { assertSanitizedJson } from "../../src/api/internal/fixture-sensitivity.ts";
 import { updateTaskDeadline } from "../../src/api/task-deadline-write.ts";
+import { taskDetailDtoFor } from "../../src/core/dto/task.ts";
+import { BztError } from "../../src/core/errors.ts";
+import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
+import { readFixture } from "./read-fixture.ts";
 
 const task = {
   id: 33,
@@ -57,9 +62,33 @@ function client(get: object = task, putStatus = 200, update: object = {}) {
   };
 }
 
-it("默认能力未验证，零派发", async () => {
+it("实采 #5274 回读通过脱敏扫描并保留截止日期、缺省产品和备注动作", () => {
+  const fixture = readFixture("task-detail.5274");
+  assertSanitizedJson(fixture);
+  assertNoSensitiveData(fixture);
+  const detail = taskDetailDtoFor("Asia/Shanghai").parse(fixture.body);
+  expect(detail).toMatchObject({ id: 5274, deadline: "2026-12-10" });
+  expect(detail).not.toHaveProperty("product");
+  expect(detail.actions).toEqual(
+    expect.arrayContaining([expect.objectContaining({ action: "commented" })]),
+  );
+});
+
+it.each([
+  {
+    name: "注入门禁拒绝",
+    options: {
+      capabilityGuard: () => {
+        throw new BztError("CAPABILITY_UNVERIFIED", "夹具能力门禁拒绝。");
+      },
+    },
+  },
+  { name: "实例版本低于 22.6", options: { instanceVersion: "22.5" } },
+])("$name 时零派发", async ({ options }) => {
   const fx = client();
-  await expect(updateTaskDeadline(fx.client, input)).rejects.toMatchObject({
+  await expect(
+    updateTaskDeadline(fx.client, input, options),
+  ).rejects.toMatchObject({
     code: "CAPABILITY_UNVERIFIED",
   });
   expect(fx.fetcher).not.toHaveBeenCalled();
@@ -75,11 +104,11 @@ it("合法空状态只允许读取，不能提交改期", async () => {
   ]);
 });
 
-it("仅发送 deadline 并立刻回读核对", async () => {
+it("默认采用 22.6 已验证配方，仅发送 deadline 并立刻回读核对", async () => {
   const fx = client();
-  expect(
-    await updateTaskDeadline(fx.client, input, { capabilityGuard: allow }),
-  ).toMatchObject({ state: "confirmed" });
+  expect(await updateTaskDeadline(fx.client, input)).toMatchObject({
+    state: "confirmed",
+  });
   expect(fx.fetcher.mock.calls.map(([, init]) => init?.method)).toEqual([
     "GET",
     "PUT",
