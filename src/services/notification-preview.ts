@@ -1,0 +1,283 @@
+import { listProductBugsForPreview } from "../api/bug.ts";
+import { getCapability } from "../api/capabilities.ts";
+import { listUsers } from "../api/org.ts";
+import { listProductReleases } from "../api/release.ts";
+import { formatLocalDate } from "../core/calendar.ts";
+import type { BugPreviewRow } from "../core/dto/bug.ts";
+import type { ReleaseDetail } from "../core/dto/release.ts";
+import { BztError } from "../core/errors.ts";
+import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
+import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
+import {
+  buildBugAcceptedMessage,
+  buildBugReleasedMessage,
+  extractHistoricalFeedbackHint,
+  isFormallyPublishedRelease,
+  resolveBugFeedbackReporter,
+  type FeedbackDirectoryEntry,
+} from "../domain/bug-feedback.ts";
+import { resolveTaskDeadlineManager } from "../domain/manager-routing.ts";
+import {
+  previewTaskDeadlineMessage,
+  safeTaskNotificationText,
+  scanResponsibleTasks,
+  taskDeadlineTimeState,
+  type TaskDeadlineScope,
+} from "./task-deadline-notify.ts";
+
+interface PreviewOptions {
+  readonly bug: BugLifecycleNotifyConfig;
+  readonly identities: WecomIdentityResolver;
+  readonly adjustEnabled: boolean;
+  readonly workbenchUrl?: string;
+}
+
+async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
+  const scan = await scanResponsibleTasks(scope);
+  const summary = {
+    total: scan.tasks.length,
+    overdue: 0,
+    dueToday: 0,
+    dueSoon: 0,
+    normal: 0,
+    unscheduled: 0,
+  };
+  const items = scan.tasks
+    .sort((a, b) => a.id - b.id)
+    .map((task) => {
+      const timeState = taskDeadlineTimeState(task, scope);
+      if (timeState === "overdue") summary.overdue++;
+      else if (timeState === "due_today") summary.dueToday++;
+      else if (timeState === "due_soon") summary.dueSoon++;
+      else if (timeState === "unscheduled") summary.unscheduled++;
+      else summary.normal++;
+      const route = resolveTaskDeadlineManager(task, scope.team);
+      const manager = "account" in route ? route.account : null;
+      const managerReasonCode =
+        "reasonCode" in route
+          ? route.reasonCode
+          : options.identities.resolve(scope.instanceId, route.account)
+                .status !== "approved"
+            ? "manager_mapping_missing"
+            : "manager_authorization_unverified";
+      return {
+        id: task.id,
+        name: safeTaskNotificationText(task.name, scope.env),
+        product: task.product ?? null,
+        module: task.module ?? null,
+        status: task.status,
+        deadline: task.deadline,
+        timeState,
+        isMultiPerson: task.mode === "multi",
+        managerAccount: manager
+          ? safeTaskNotificationText(manager, scope.env)
+          : null,
+        managerReasonCode,
+        previewMessage: previewTaskDeadlineMessage(
+          task,
+          scope,
+          options.workbenchUrl,
+        ),
+      };
+    });
+  const mode = scope.settings?.mode ?? "off";
+  return {
+    mode,
+    adjustEnabled: options.adjustEnabled,
+    writeAvailable:
+      options.adjustEnabled &&
+      mode === "send" &&
+      getCapability("task.deadline.update").state === "verified",
+    mappingStatus: options.identities.resolve(scope.instanceId, scope.account)
+      .status,
+    completeness: scan.completeness,
+    gaps: scan.gaps,
+    summary,
+    items,
+  };
+}
+
+function projectProduct(
+  scope: TaskDeadlineScope,
+  identities: WecomIdentityResolver,
+  productId: number,
+  rows: readonly BugPreviewRow[],
+  releases: readonly ReleaseDetail[],
+  directory: readonly FeedbackDirectoryEntry[],
+) {
+  const bugs = rows.filter(({ deleted }) => !deleted);
+  const today = formatLocalDate(scope.clock(), scope.timezone);
+  const normalReleases = releases.filter((release) =>
+    isFormallyPublishedRelease(release, today),
+  );
+  const hints = bugs.map((bug) => {
+    const reporter = resolveBugFeedbackReporter(bug.feedbackBy, directory);
+    const hint = extractHistoricalFeedbackHint(bug.title ?? "", directory);
+    const hintReporter =
+      hint.status === "needs_manual_confirm"
+        ? resolveBugFeedbackReporter(hint.candidateText, directory)
+        : undefined;
+    // 即使标题带显式标记，也只显示已在本人可读目录中核对的候选。
+    const hintCandidate =
+      hint.status === "needs_manual_confirm" &&
+      hintReporter?.status === "resolved" &&
+      safeTaskNotificationText(hint.candidateText, scope.env) ===
+        hint.candidateText
+        ? hint.candidateText
+        : null;
+    const account = reporter.status === "resolved" ? reporter.account : null;
+    const mappingAccount =
+      account ??
+      (hintCandidate && hintReporter?.status === "resolved"
+        ? hintReporter.account
+        : null);
+    return {
+      bugId: bug.id,
+      status: ["active", "resolved", "closed"].includes(bug.status)
+        ? bug.status
+        : "unknown",
+      hasStructuredFeedback: Boolean(bug.feedbackBy?.trim()),
+      hintCandidate,
+      feedbackAccount: account
+        ? safeTaskNotificationText(account, scope.env)
+        : null,
+      mappingStatus: mappingAccount
+        ? identities.resolve(scope.instanceId, mappingAccount).status
+        : ("missing" as const),
+    };
+  });
+  const confirmRank = (hint: (typeof hints)[number]) =>
+    Number(hint.status === "closed") * 2 +
+    Number(!hint.hintCandidate || Boolean(hint.feedbackAccount));
+  const sample = bugs[0];
+  return {
+    productId,
+    totalBugs: bugs.length,
+    activeBugs: bugs.filter(({ status }) => status === "active").length,
+    resolvedBugs: bugs.filter(({ status }) => status === "resolved").length,
+    closedBugs: bugs.filter(({ status }) => status === "closed").length,
+    structuredFeedbackCount: hints.filter(
+      ({ hasStructuredFeedback }) => hasStructuredFeedback,
+    ).length,
+    structuredResolvedCount: hints.filter(
+      ({ feedbackAccount }) => feedbackAccount !== null,
+    ).length,
+    titleHintCount: hints.filter(({ hintCandidate }) => hintCandidate !== null)
+      .length,
+    missingFeedbackCount: hints.filter(
+      ({ hasStructuredFeedback }) => !hasStructuredFeedback,
+    ).length,
+    normalReleaseCount: normalReleases.length,
+    totalReleases: releases.length,
+    sampleAcceptedMessage: sample
+      ? buildBugAcceptedMessage(sample.id).content
+      : null,
+    sampleReleasedMessage: sample
+      ? buildBugReleasedMessage(
+          sample.id,
+          safeTaskNotificationText(
+            normalReleases[0]?.name ?? "示例版本",
+            scope.env,
+          ),
+        ).content
+      : null,
+    manualConfirmHints: hints
+      .filter(
+        ({ hintCandidate, hasStructuredFeedback }) =>
+          hintCandidate || hasStructuredFeedback,
+      )
+      .sort((a, b) => confirmRank(a) - confirmRank(b) || a.bugId - b.bugId)
+      .slice(0, 30),
+  };
+}
+
+async function previewBugs(scope: TaskDeadlineScope, options: PreviewOptions) {
+  const { bug, identities } = options;
+  const products = bug.mode === "off" ? [] : [...new Set(bug.products)];
+  const scannerAllowed =
+    bug.mode !== "off" &&
+    (bug.scannerAccounts?.includes(scope.account) ?? true);
+  const productsPreview: ReturnType<typeof projectProduct>[] = [];
+  const gaps: { source: string; reason: string }[] = [];
+  const boundary = {
+    signal: scope.signal,
+    isAuthorized: scope.isAuthorized,
+    roundDeadline: scope.clock() + 30_000,
+  };
+  let directory: readonly FeedbackDirectoryEntry[] = [];
+  if (products.length > 0) {
+    try {
+      const users = await listUsers(scope.client, boundary);
+      if (users.truncated)
+        throw new BztError("ZENTAO_SCHEMA_MISMATCH", "用户目录不完整。");
+      directory = users.items.filter(({ deleted }) => !deleted);
+    } catch {
+      gaps.push({ source: "users", reason: "本人会话未能完整读取用户目录。" });
+    }
+  }
+  for (const productId of products) {
+    let bugs;
+    try {
+      bugs = await listProductBugsForPreview(scope.client, productId, boundary);
+      if (bugs.truncated || bugs.productMismatch)
+        throw new BztError("ZENTAO_SCHEMA_MISMATCH", "Bug 列表不完整。");
+    } catch {
+      gaps.push({
+        source: `bugs:${productId}`,
+        reason: "本人会话未能完整读取该产品的 Bug。",
+      });
+      continue;
+    }
+    let releases: readonly ReleaseDetail[] = [];
+    try {
+      const listed = await listProductReleases(
+        scope.client,
+        productId,
+        boundary,
+      );
+      if (listed.truncated)
+        throw new BztError("ZENTAO_SCHEMA_MISMATCH", "发布列表不完整。");
+      releases = listed.items;
+    } catch {
+      gaps.push({
+        source: `releases:${productId}`,
+        reason: "本人会话未能完整读取该产品的发布。",
+      });
+    }
+    productsPreview.push(
+      projectProduct(
+        scope,
+        identities,
+        productId,
+        bugs.items,
+        releases,
+        directory,
+      ),
+    );
+  }
+  return {
+    mode: bug.mode,
+    products,
+    scannerAllowed,
+    mappingStatus: identities.resolve(scope.instanceId, scope.account).status,
+    completeness: gaps.length ? ("partial" as const) : ("complete" as const),
+    gaps,
+    productsPreview,
+  };
+}
+
+export async function buildNotificationPreview(
+  scope: TaskDeadlineScope,
+  options: PreviewOptions,
+) {
+  const [taskDeadline, bugLifecycle] = await Promise.all([
+    previewTasks(scope, options),
+    previewBugs(scope, options),
+  ]);
+  return {
+    sessionBoundaryNote:
+      "通知试运行依赖工作台有效在线会话。此预览只用本人权限读取，按 dry-run 展示文案和统计。",
+    taskDeadline,
+    bugLifecycle,
+  };
+}

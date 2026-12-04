@@ -1,0 +1,216 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, vi } from "vitest";
+import { serverConfigSchema } from "../../src/core/server-config.ts";
+import { browser, login, useServerFixture } from "../helpers/server-fixture.ts";
+import {
+  activeNotification,
+  changeRequest,
+  fakeDeadlineApi,
+  taskDay,
+  taskNow,
+} from "../helpers/task-deadline-fixture.ts";
+
+const fixture = useServerFixture();
+const path = "/api/notifications/preview";
+
+it("通知预览要求登录和通知总开关，且仅接受 GET", async () => {
+  const client = browser(await fixture.start());
+  expect((await client.send(path)).status).toBe(401);
+  expect((await login(client)).body).not.toHaveProperty("notificationPreview");
+  expect((await client.send(path)).body).toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  expect((await client.send(path, {})).status).toBe(405);
+});
+
+it("通知预览只用本人会话，脱敏展示任务、手工线索和发布文案，账本与改期门禁不变", async () => {
+  fixture.advance(taskNow - Date.UTC(2026, 10, 26, 1));
+  const server = await fixture.start({
+    notify: serverConfigSchema.shape.notify.parse({
+      ...activeNotification,
+      bugLifecycleNotify: {
+        mode: "dry-run",
+        products: [42],
+        scannerAccounts: ["bob"],
+      },
+    }),
+  });
+  await writeFile(
+    fixture.teamPath("instanceA"),
+    JSON.stringify({
+      roles: { RD: ["alice"] },
+      products: { "29": { name: "离线产品", state: "runtime" } },
+      modules: { "29:4": { name: "模块", devLead: "manager" } },
+    }),
+  );
+  const client = browser(server);
+  const upstream = fixture.upstream();
+  const standard = upstream.fetcher;
+  const fake = fakeDeadlineApi();
+  const task = fake.tasks.get(31);
+  if (!task) throw new Error("missing task fixture");
+  task.name = "患者姓名：SYNTHETIC_PATIENT";
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", ((url, init) => {
+    const parsed = new URL(String(url));
+    const upstreamPath = parsed.pathname;
+    if (parsed.origin !== upstream.instances.instanceA.baseUrl)
+      throw new Error("Unexpected outbound preview call");
+    if (
+      upstreamPath.startsWith("/api.php/v1/tasks/") ||
+      upstreamPath.startsWith("/api.php/v1/executions/") ||
+      upstreamPath === "/api.php/v2/executions" ||
+      upstreamPath === "/api.php/v2/users" ||
+      upstreamPath.startsWith("/api.php/v1/products/42/")
+    ) {
+      expect(init?.method ?? "GET").toBe("GET");
+      const requester = upstream.requests.find(
+        ({ path }) => path === "/api.php/v1/user",
+      )?.token;
+      expect(requester).toBeTruthy();
+      expect(new Headers(init?.headers).get("Token")).toBe(requester);
+      calls.push(upstreamPath);
+    }
+    switch (upstreamPath) {
+      case "/api.php/v2/users":
+        return Promise.resolve(
+          Response.json({
+            users: [
+              {
+                id: 1,
+                account: "alice",
+                realname: "离线成员",
+                dept: 0,
+                role: "dev",
+                deleted: false,
+              },
+            ],
+            total: 1,
+          }),
+        );
+      case "/api.php/v1/products/42/bugs":
+        return Promise.resolve(
+          Response.json({
+            bugs: [
+              {
+                id: 101,
+                product: 42,
+                status: "active",
+                title:
+                  "【离线成员】SYNTHETIC_TITLE 患者姓名：SYNTHETIC_PATIENT",
+                steps: "SYNTHETIC_STEPS",
+              },
+              {
+                id: 102,
+                product: 42,
+                status: "closed",
+                title: "【反馈人：SYNTHETIC_PATIENT】 未登记文本",
+                feedbackBy: "alice",
+              },
+            ],
+            total: 2,
+          }),
+        );
+      case "/api.php/v1/products/42/releases":
+        return Promise.resolve(Response.json({ releases: [], total: 0 }));
+    }
+    return upstreamPath.startsWith("/api.php/v1/tasks/") ||
+      upstreamPath.startsWith("/api.php/v1/executions/") ||
+      upstreamPath === "/api.php/v2/executions"
+      ? fake.handler(url, init)
+      : standard(url, init);
+  }) satisfies typeof fetch);
+  expect((await login(client)).body).toMatchObject({
+    notificationPreview: true,
+  });
+  expect(
+    (await client.send(path, undefined, { "X-Bzt-Csrf": "invalid" })).status,
+  ).toBe(403);
+  const result = await client.send(path, undefined, {
+    "X-Bzt-Csrf": undefined,
+  });
+  expect(result.status).toBe(200);
+  expect(result.body).toMatchObject({
+    sessionBoundaryNote: expect.stringContaining("在线"),
+    taskDeadline: {
+      mode: "dry-run",
+      adjustEnabled: false,
+      writeAvailable: false,
+      mappingStatus: "approved",
+      completeness: "complete",
+      summary: { total: 2, dueToday: 2 },
+      items: [
+        {
+          id: 31,
+          name: "详情请在工作台查看",
+          deadline: taskDay,
+          timeState: "due_today",
+          managerAccount: "manager",
+          previewMessage: expect.objectContaining({ type: "text" }),
+        },
+        { id: 32 },
+      ],
+    },
+    bugLifecycle: {
+      mode: "dry-run",
+      scannerAllowed: false,
+      completeness: "complete",
+      productsPreview: [
+        {
+          productId: 42,
+          totalBugs: 2,
+          activeBugs: 1,
+          closedBugs: 1,
+          titleHintCount: 1,
+          structuredResolvedCount: 1,
+          sampleReleasedMessage: expect.stringContaining(
+            "请协助验收；如仍有问题请按原渠道反馈。",
+          ),
+          manualConfirmHints: [
+            {
+              bugId: 101,
+              hintCandidate: "离线成员",
+              hasStructuredFeedback: false,
+            },
+            { bugId: 102, feedbackAccount: "alice" },
+          ],
+        },
+      ],
+    },
+    recentOutbox: { accepted: 0, pending: 0, simulated: 0 },
+  });
+  expect(JSON.stringify(result.body)).not.toMatch(
+    /SYNTHETIC_|wx-alice|原始标题/u,
+  );
+  expect(calls).toContain("/api.php/v1/products/42/bugs");
+  expect((await client.send("/api/tasks/deadline-candidates")).status).toBe(
+    403,
+  );
+  expect(
+    (await client.send("/api/tasks/deadline-adjust", changeRequest)).status,
+  ).toBe(403);
+  expect(fake.puts).toEqual([]);
+  await expect(
+    readFile(join(fixture.root(), "data", "bug-lifecycle.db")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+  const db = new DatabaseSync(
+    join(fixture.root(), "data", "notifications.db"),
+    { readOnly: true },
+  );
+  try {
+    for (const table of [
+      "notification_baselines",
+      "notification_outbox",
+      "task_deadline_changes",
+      "task_risk_rounds",
+    ])
+      expect(
+        db.prepare(`SELECT count(*) AS count FROM ${table}`).get(),
+      ).toMatchObject({ count: 0 });
+  } finally {
+    db.close();
+  }
+  expect((await client.send("/notification-preview.js")).status).toBe(200);
+});

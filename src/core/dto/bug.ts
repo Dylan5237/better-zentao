@@ -62,6 +62,20 @@ export function bugLifecycleDtoFor(timezone: string) {
 
 export type BugLifecycleRow = z.output<ReturnType<typeof bugLifecycleDtoFor>>;
 
+export function bugPreviewDtoFor(timezone: string) {
+  return bugLifecycleDtoFor(timezone)
+    .pick({
+      id: true,
+      product: true,
+      status: true,
+      feedbackBy: true,
+      deleted: true,
+    })
+    .extend({ title: z.string().optional() });
+}
+
+export type BugPreviewRow = z.output<ReturnType<typeof bugPreviewDtoFor>>;
+
 export type Bug = z.output<ReturnType<typeof bugDtoFor>>;
 
 const bugDetailBrand: unique symbol = Symbol("BugDetail");

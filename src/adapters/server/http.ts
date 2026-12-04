@@ -71,6 +71,7 @@ const assets = new Map<string, readonly [string, string]>([
     "management-pages",
     "workbench-page",
     "task-deadline",
+    "notification-preview",
     "review-page",
     "review-content",
   ].map((name): [string, readonly [string, string]] => [
@@ -256,6 +257,7 @@ export async function startServer(options: StartServerOptions) {
         "/api/tasks/deadline-adjust",
         "/api/tasks/deadline-notifications",
         "/api/tasks/deadline-notifications/remediate",
+        "/api/notifications/preview",
       ].includes(path)
     ) {
       return failure(res, 404, "NOT_FOUND", "页面不存在。");
@@ -266,6 +268,7 @@ export async function startServer(options: StartServerOptions) {
       "/api/startup",
       "/api/tasks/deadline-candidates",
       "/api/tasks/deadline-notifications",
+      "/api/notifications/preview",
     ].includes(path)
       ? "GET"
       : "POST";
@@ -328,11 +331,18 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
-    if (path === "/api/tasks/deadline-candidates") {
+    if (
+      path === "/api/tasks/deadline-candidates" ||
+      path === "/api/notifications/preview"
+    ) {
       try {
         const csrf = readHeader(req.headers["x-bzt-csrf"]);
         if (csrf !== undefined) runtime.verifyCsrf(sessionId, csrf);
-        return reply(res, 200, await runtime.getDeadlineCandidates(sessionId));
+        const value =
+          path === "/api/notifications/preview"
+            ? await runtime.getNotificationPreview(sessionId)
+            : await runtime.getDeadlineCandidates(sessionId);
+        return reply(res, 200, value);
       } catch (error) {
         return businessError(res, runtime.projectError(error));
       }

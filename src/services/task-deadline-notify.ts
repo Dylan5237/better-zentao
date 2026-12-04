@@ -1019,6 +1019,17 @@ async function runTaskPolicyRound(
   return empty;
 }
 
+export function previewTaskDeadlineMessage(
+  task: TaskDetail,
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+): NotificationMessage | null {
+  const risk = riskOf(task, scope);
+  return risk && task.deadline
+    ? reminder(task, risk, scope, workbenchUrl)
+    : null;
+}
+
 export async function runTaskDeadlineNotifications(
   scope: TaskDeadlineScope,
   hub: NotificationHub,

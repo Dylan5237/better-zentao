@@ -297,6 +297,7 @@ interface Harness {
     boundary?: BugLifecycleScanBoundary,
   ) => ReturnType<BugLifecycleNotifier["scan"]>;
   readonly restart: () => void;
+  readonly setMappings: (mappings: readonly MappingInput[]) => void;
   readonly summary: () => ReturnType<NotificationHub["summary"]>;
   readonly advance: (ms: number) => void;
   readonly close: () => void;
@@ -335,6 +336,7 @@ function setup(input: SetupInput = {}): Harness {
     input.send ?? (async () => ({ status: "accepted", retryable: false })),
   );
   const mode = input.mode ?? "send";
+  let mappings = input.mappings ?? defaultMappings;
   const config: BugLifecycleNotifyConfig =
     mode === "off"
       ? { mode: "off" }
@@ -345,14 +347,12 @@ function setup(input: SetupInput = {}): Harness {
       clock: () => now,
       timezone: "Asia/Shanghai",
       identityResolver: createWecomIdentityResolver(
-        (input.mappings ?? defaultMappings).map(
-          ({ account, wecomUserId, status }) => ({
-            instanceId: "primary",
-            zentaoAccount: account,
-            wecomUserId,
-            status,
-          }),
-        ),
+        mappings.map(({ account, wecomUserId, status }) => ({
+          instanceId: "primary",
+          zentaoAccount: account,
+          wecomUserId,
+          status,
+        })),
       ),
       channel: { send },
       logSink: (line) => audit.push(line),
@@ -382,6 +382,9 @@ function setup(input: SetupInput = {}): Harness {
       notifier?.close();
       hub?.close();
       open();
+    },
+    setMappings: (next) => {
+      mappings = next;
     },
     summary: () => {
       if (!hub) throw new Error("hub closed");
@@ -492,7 +495,8 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toEqual({
       type: "text",
-      content: "Bug #20 已在版本「版本甲」正式发布。",
+      content:
+        "Bug #20 已在版本「版本甲」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
     });
   });
 
@@ -557,7 +561,8 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toEqual({
       type: "text",
-      content: "Bug #22 已在版本「版本乙」正式发布。",
+      content:
+        "Bug #22 已在版本「版本乙」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
     });
   });
 
@@ -582,7 +587,7 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send.mock.calls[0]?.[0]).toBe("wx-carol");
   });
 
-  it("反馈人没有已审批映射时零发送并记录取消", async () => {
+  it("反馈人没有已审批映射时不消费受理，也不重复审计", async () => {
     const fx = setup({
       bugs: [bug(9, "active", "爱丽丝")],
       users: [{ account: "dave", realname: "戴夫" }],
@@ -591,9 +596,70 @@ describe("Bug 生命周期通知服务", () => {
     await fx.scan();
     fx.state.bugs.push(bug(31, "active", "戴夫"));
     const scan = await fx.scan();
-    expect(scan.acceptedNotified).toBe(1);
+    expect(scan.acceptedNotified).toBe(0);
     expect(scan.undeliverable).toBe(1);
     expect(fx.send).not.toHaveBeenCalled();
+    const auditCount = fx.audit.length;
+    await fx.scan();
+    expect(fx.audit).toHaveLength(auditCount);
+  });
+
+  it("新 Bug 补录反馈人后只补发一次受理，历史基线零重放", async () => {
+    const fx = setup({ bugs: [bug(9, "active", null)] });
+    await fx.scan();
+    fx.state.bugs.push(bug(30, "active", null));
+    expect(await fx.scan()).toMatchObject({ acceptedNotified: 0 });
+    expect(trackRows(fx.dataDir)).toMatchObject([
+      { bugId: 9, accepted: 1 },
+      { bugId: 30, accepted: 0 },
+    ]);
+    fx.state.bugs = [bug(9, "active", "alice"), bug(30, "active", "alice")];
+    expect(await fx.scan()).toMatchObject({ acceptedNotified: 1 });
+    await fx.scan();
+    expect(fx.send).toHaveBeenCalledTimes(1);
+    expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
+      content: "Bug #30 已受理。",
+    });
+  });
+
+  it("映射批准后补发一次正式发布验收，省略过期受理和历史已发布事件", async () => {
+    const fixed = (id: number) =>
+      bug(
+        id,
+        "resolved",
+        "alice",
+        { resolution: "fixed", resolvedBuild: { id: "3001" } },
+        { listBuild: "构建" },
+      );
+    const fx = setup({
+      bugs: [fixed(9)],
+      releases: [release(703, "normal", [3001])],
+      mappings: [
+        { account: "alice", wecomUserId: "wx-alice", status: "pending" },
+      ],
+    });
+    await fx.scan();
+    fx.state.bugs.push(fixed(30));
+    await fx.scan();
+    await fx.scan();
+    expect(trackRows(fx.dataDir)).toMatchObject([
+      { bugId: 9, accepted: 1, released: 1 },
+      { bugId: 30, accepted: 0, released: 0 },
+    ]);
+    expect(fx.send).not.toHaveBeenCalled();
+    fx.setMappings(defaultMappings);
+    fx.restart();
+    expect(await fx.scan()).toMatchObject({
+      acceptedNotified: 0,
+      releasedNotified: 1,
+    });
+    await fx.scan();
+    expect(fx.send).toHaveBeenCalledTimes(1);
+    expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
+      content: expect.stringMatching(
+        /^Bug #30 .*请协助验收；如仍有问题请按原渠道反馈。$/u,
+      ),
+    });
   });
 
   it("详情读取失败时整轮保持 partial，修复后才发送", async () => {

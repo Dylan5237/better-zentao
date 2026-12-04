@@ -720,6 +720,26 @@ export function createPortalSession(send = fetch) {
         submit: (body) => request("/api/tasks/deadline-adjust", body),
       };
     },
+    notificationPreviewScope(signal) {
+      const initial = identity;
+      const current = () =>
+        identity === initial &&
+        Boolean(initial?.notificationPreview) &&
+        !signal.aborted;
+      return {
+        signal,
+        current,
+        async preview() {
+          if (!current()) throw new StalePortalRequest();
+          const result = await requestJson(send, "/api/notifications/preview", {
+            csrfToken: initial.csrfToken,
+            signal,
+          });
+          if (!current()) throw new StalePortalRequest();
+          return result;
+        },
+      };
+    },
   };
 }
 
@@ -883,6 +903,7 @@ function mountPortal(
   const accountDisplay = byId("session-account");
   const roleTabs = byId("role-tabs");
   const toolbarDataGroup = byId("toolbar-data-group");
+  const notificationPreview = byId("notification-preview-button");
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
@@ -1177,6 +1198,8 @@ function mountPortal(
     startup.hidden = true;
     loginPage.hidden = Boolean(identity);
     portal.hidden = !identity;
+    if (notificationPreview)
+      notificationPreview.hidden = !identity?.notificationPreview;
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1194,6 +1217,7 @@ function mountPortal(
       periodAccount = nextPeriodKey;
     }
     if (!identity) {
+      openedPreviewLocation = undefined;
       closeAccountMenu();
       accountDisplay.textContent = "";
       if (aboutMode) aboutMode.textContent = "禅道协作工作台";
@@ -1237,6 +1261,65 @@ function mountPortal(
       );
     }
     openDeadlineFromLocation();
+    openPreviewFromLocation();
+  }
+
+  let openedPreviewLocation;
+  function openPreviewFromLocation() {
+    const location = new URL(window.location.href);
+    if (
+      location.hash !== "#notifications-preview" &&
+      location.searchParams.get("view") !== "notifications-preview"
+    ) {
+      openedPreviewLocation = undefined;
+      return;
+    }
+    const identity = session.identity;
+    if (!identity?.notificationPreview) return;
+    const marker = JSON.stringify([
+      identity.instanceId,
+      identity.account,
+      location.href,
+    ]);
+    if (openedPreviewLocation === marker) return;
+    openedPreviewLocation = marker;
+    openNotificationPreview();
+  }
+
+  function openNotificationPreview() {
+    if (!session.identity?.notificationPreview) return;
+    closeOverlay({ preserveReturn: true });
+    const dialog = make(
+      "dialog",
+      undefined,
+      "portal-dialog task-deadline-dialog notification-preview-dialog",
+    );
+    dialog.setAttribute("aria-label", "通知预览");
+    const controller = new AbortController();
+    overlay = { dialog, controller };
+    const close = make("button", "关闭", "btn-secondary");
+    close.type = "button";
+    close.addEventListener("click", () => closeOverlay());
+    dialog.addEventListener("close", () => {
+      if (overlay?.dialog === dialog) closeOverlay();
+    });
+    const body = make(
+      "div",
+      undefined,
+      "task-deadline-body notification-preview-body",
+    );
+    dialog.append(close, body);
+    portal.append(dialog);
+    dialog.showModal();
+    void runView(
+      async (content, scope) => {
+        const { renderNotificationPreview } =
+          await import("./notification-preview.js");
+        if (scope.current()) await renderNotificationPreview(content, scope);
+      },
+      body,
+      session.notificationPreviewScope(controller.signal),
+    );
   }
 
   let openedDeadlineLocation;
@@ -2087,6 +2170,8 @@ function mountPortal(
     openPendingLaunch();
   });
   window.addEventListener("hashchange", openDeadlineFromLocation);
+  window.addEventListener("hashchange", openPreviewFromLocation);
+  notificationPreview?.addEventListener("click", openNotificationPreview);
   void restore("", true);
 }
 

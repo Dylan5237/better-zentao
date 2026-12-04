@@ -1,10 +1,13 @@
+import type { z } from "zod";
 import {
   bugDetailDtoFor,
   bugDtoFor,
   bugLifecycleDtoFor,
+  bugPreviewDtoFor,
   type Bug,
   type BugDetail,
   type BugLifecycleRow,
+  type BugPreviewRow,
 } from "../core/dto/bug.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
@@ -62,6 +65,27 @@ export async function listProductBugsForLifecycle(
   truncated: boolean;
   productMismatch: boolean;
 }> {
+  return readLifecycleRows(client, productId, options, bugLifecycleDtoFor);
+}
+
+export async function listProductBugsForPreview(
+  client: ZentaoReadClient,
+  productId: number,
+  options: BugLifecycleListOptions = {},
+): Promise<{
+  items: BugPreviewRow[];
+  truncated: boolean;
+  productMismatch: boolean;
+}> {
+  return readLifecycleRows(client, productId, options, bugPreviewDtoFor);
+}
+
+async function readLifecycleRows<T extends { id: number; product: number }>(
+  client: ZentaoReadClient,
+  productId: number,
+  options: BugLifecycleListOptions,
+  dto: (timezone: string) => z.ZodType<T>,
+) {
   const { http, timezone } = getReadClient(client);
   const { maxPages = 50, signal, isAuthorized, roundDeadline } = options;
   const result = await paginate(
@@ -79,7 +103,7 @@ export async function listProductBugsForLifecycle(
     {
       mode: "v1",
       pageSize: 100,
-      schema: pageSchema("bugs", bugLifecycleDtoFor(timezone), false, true),
+      schema: pageSchema("bugs", dto(timezone), false, true),
       stableScope: { maxPages, identity: (bug) => bug.id },
     },
   );

@@ -62,7 +62,11 @@ const taskDeadlineNotifySchema = z.discriminatedUnion("mode", [
 ]);
 const bugLifecycleNotifySchema = z.discriminatedUnion("mode", [
   off,
-  z.strictObject({ mode: running, products: z.array(positiveInt).min(1) }),
+  z.strictObject({
+    mode: running,
+    products: z.array(positiveInt).min(1),
+    scannerAccounts: z.array(text).min(1).optional(),
+  }),
 ]);
 
 const serverNotifySchema = z.strictObject({

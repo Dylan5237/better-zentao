@@ -67,6 +67,7 @@ export const bugLifecycleGapSchema = z.strictObject({
     "product_mismatch",
     "round_aborted",
     "detail_budget",
+    "scanner_session_unavailable",
   ]),
 });
 

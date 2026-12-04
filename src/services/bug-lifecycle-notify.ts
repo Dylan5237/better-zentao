@@ -20,7 +20,9 @@ import {
   buildBugAcceptedMessage,
   buildBugReleasedMessage,
   evaluateBugReleaseAcceptance,
+  isFormallyPublishedRelease,
   resolveBugFeedbackReporter,
+  type AcceptanceBug,
   type BugReleaseAcceptance,
   type FeedbackDirectoryEntry,
 } from "../domain/bug-feedback.ts";
@@ -110,11 +112,6 @@ interface TerminalCancel {
   readonly reason: string;
 }
 
-interface AcceptancePlan {
-  readonly bug: BugLifecycleRow;
-  readonly account: string;
-}
-
 interface ProductOutcome {
   accepted: number;
   released: number;
@@ -168,6 +165,18 @@ function resultUndeliverable(result: NotificationDeliveryResult): boolean {
   return result.state === "failed" || result.state === "cancelled";
 }
 
+function consumed(result: NotificationDeliveryResult): boolean {
+  if (
+    result.reasonCode === "mapping_missing" ||
+    result.reasonCode === "mapping_pending"
+  )
+    return false;
+  return (
+    result.outboxId !== undefined ||
+    (result.state === "cancelled" && result.reasonCode !== "aborted")
+  );
+}
+
 export function createBugLifecycleNotifier(
   options: BugLifecycleNotifierOptions,
 ): BugLifecycleNotifier {
@@ -182,7 +191,7 @@ export function createBugLifecycleNotifier(
   }
 
   function releaseAcceptance(
-    bug: BugDetail,
+    bug: AcceptanceBug,
     releases: readonly ReleaseDetail[],
   ) {
     return evaluateBugReleaseAcceptance(
@@ -197,12 +206,7 @@ export function createBugLifecycleNotifier(
     // 适配器已按发布 ID 及构建 ID 排序。实际发布日期到达时也视为发布清单变化。
     return fingerprint(
       releases
-        .filter(
-          ({ status, deleted, releasedDate }) =>
-            status === "normal" &&
-            !deleted &&
-            (!releasedDate || releasedDate <= today),
-        )
+        .filter((release) => isFormallyPublishedRelease(release, today))
         .map(({ id, buildIds }) => [id, buildIds]),
     );
   }
@@ -464,7 +468,7 @@ export function createBugLifecycleNotifier(
         scopeKey,
         bugId: track.bugId,
         productId,
-        feedbackBy: track.feedbackBy,
+        feedbackBy: null,
         status: track.status,
         resolution: track.resolution,
         resolvedBuildId: track.resolvedBuildId,
@@ -489,11 +493,24 @@ export function createBugLifecycleNotifier(
       terminalCancels.push({ bugId: update.bugId, reason });
     }
 
-    const newBugs: BugLifecycleRow[] = [];
     for (const bug of items) {
       const update = updates.get(bug.id);
       if (update === undefined) {
-        if (bug.deleted !== true) newBugs.push(bug);
+        updates.set(bug.id, {
+          scopeKey,
+          productId,
+          bugId: bug.id,
+          status: bug.status,
+          feedbackBy: feedbackText(bug.feedbackBy),
+          resolution: null,
+          resolvedBuildId: null,
+          acceptedNotified: bug.deleted === true,
+          releasedNotified: bug.deleted === true,
+          releaseId: null,
+          terminalClosed: bug.deleted === true,
+          terminalReason: bug.deleted ? "bug_deleted" : null,
+          listFingerprint: listFingerprint(bug),
+        });
         continue;
       }
       if (update.terminalClosed) continue;
@@ -505,18 +522,35 @@ export function createBugLifecycleNotifier(
       if (feedback !== null) update.feedbackBy = feedback;
     }
 
-    const releaseCandidates: {
-      bugId: number;
-      verdict: Extract<BugReleaseAcceptance, { eligible: true }>;
-    }[] = [];
+    const releaseCandidates = new Map<
+      number,
+      Extract<BugReleaseAcceptance, { eligible: true }>
+    >();
     let releases: readonly ReleaseDetail[] | undefined;
     let published: string | undefined;
+    function considerRelease(
+      update: BugLifecycleTrackUpdate,
+      releaseList: readonly ReleaseDetail[],
+    ) {
+      const verdict = releaseAcceptance(
+        {
+          product: update.productId,
+          status: update.status,
+          resolution: update.resolution ?? "",
+          resolvedBuildId: update.resolvedBuildId,
+          deleted: false,
+        },
+        releaseList,
+      );
+      if (verdict.eligible) releaseCandidates.set(update.bugId, verdict);
+    }
     const detailTargets = [...updates.values()].filter((update) => {
       if (update.terminalClosed || update.releasedNotified) return false;
       const listed = listedById.get(update.bugId);
       return (
         !listed ||
         (update.detailFailCount ?? 0) > 0 ||
+        (!update.acceptedNotified && listed.feedbackBy === undefined) ||
         listed.status === "resolved" ||
         listed.status === "closed" ||
         update.resolution === "fixed" ||
@@ -530,18 +564,24 @@ export function createBugLifecycleNotifier(
       releases = await loadReleases(context, productId);
       published = releaseFingerprint(releases);
     }
+    const waitingForDetail = new Set(detailTargets.map(({ bugId }) => bugId));
     for (const update of detailTargets) {
       const { bugId } = update;
-      const listed = listFingerprint(listedById.get(bugId));
+      const listedBug = listedById.get(bugId);
+      const listed = listFingerprint(listedBug);
       if (
-        update.acceptedNotified &&
         update.detailFailCount === 0 &&
         listed !== null &&
         listed === update.listFingerprint &&
+        listedBug?.feedbackBy !== undefined &&
+        releases !== undefined &&
         published !== undefined &&
         published === update.releaseFingerprint
-      )
+      ) {
+        waitingForDetail.delete(bugId);
+        considerRelease(update, releases);
         continue;
+      }
       if (context.budget.remaining <= 0) {
         context.gaps.push({
           source: `bugs:${productId}`,
@@ -563,6 +603,7 @@ export function createBugLifecycleNotifier(
           closeTrack(update, "bug_detail_unreadable");
         continue;
       }
+      waitingForDetail.delete(bugId);
       update.detailFailCount = 0;
       update.listFingerprint = listed;
       if (detail.deleted) {
@@ -570,7 +611,7 @@ export function createBugLifecycleNotifier(
         continue;
       }
       update.status = detail.status;
-      update.feedbackBy = feedbackText(detail.feedbackBy) ?? update.feedbackBy;
+      update.feedbackBy = feedbackText(detail.feedbackBy);
       update.resolution = detail.resolution === "" ? null : detail.resolution;
       update.resolvedBuildId = detail.resolvedBuildId;
       if (detail.status === "closed" && detail.resolution !== "fixed") {
@@ -587,73 +628,17 @@ export function createBugLifecycleNotifier(
       releases ??= await loadReleases(context, productId);
       published ??= releaseFingerprint(releases);
       update.releaseFingerprint = published;
-      const verdict = releaseAcceptance(detail, releases);
-      if (verdict.eligible) releaseCandidates.push({ bugId, verdict });
+      considerRelease(update, releases);
     }
 
-    const deletedNewBugs = items.filter(
-      (bug) => !tracks.has(bug.id) && bug.deleted === true,
+    const pending = [...updates.values()].filter(
+      (update) =>
+        !update.terminalClosed &&
+        !waitingForDetail.has(update.bugId) &&
+        update.feedbackBy !== null &&
+        (!update.acceptedNotified || releaseCandidates.has(update.bugId)),
     );
-    for (const bug of newBugs)
-      updates.set(bug.id, {
-        scopeKey,
-        bugId: bug.id,
-        productId,
-        feedbackBy: feedbackText(bug.feedbackBy),
-        status: bug.status,
-        resolution: null,
-        resolvedBuildId: null,
-        acceptedNotified: true,
-        releasedNotified: false,
-        releaseId: null,
-        terminalClosed: false,
-        listFingerprint: listFingerprint(bug),
-      });
-    for (const bug of deletedNewBugs)
-      updates.set(bug.id, {
-        scopeKey,
-        bugId: bug.id,
-        productId,
-        feedbackBy: feedbackText(bug.feedbackBy),
-        status: bug.status,
-        resolution: null,
-        resolvedBuildId: null,
-        acceptedNotified: true,
-        releasedNotified: true,
-        releaseId: null,
-        terminalClosed: true,
-        terminalReason: "bug_deleted",
-      });
-
-    const acceptanceReporterText = new Map<number, string>();
-    for (const bug of newBugs) {
-      const text = feedbackText(bug.feedbackBy);
-      if (text !== null) acceptanceReporterText.set(bug.id, text);
-    }
-    const releaseReporterText = new Map<number, string>();
-    for (const candidate of releaseCandidates) {
-      const update = updates.get(candidate.bugId);
-      if (update === undefined) continue;
-      update.releasedNotified = true;
-      update.releaseId = candidate.verdict.releaseId;
-      const text = feedbackText(update.feedbackBy);
-      if (text !== null) releaseReporterText.set(candidate.bugId, text);
-    }
-    const needsDirectory =
-      acceptanceReporterText.size > 0 || releaseReporterText.size > 0;
-    const entries = needsDirectory
-      ? await directoryEntries(context)
-      : ([] satisfies readonly FeedbackDirectoryEntry[]);
-
-    const acceptancePlans: AcceptancePlan[] = [];
-    for (const bug of newBugs) {
-      const text = acceptanceReporterText.get(bug.id);
-      if (text === undefined) continue;
-      const reporter = resolveBugFeedbackReporter(text, entries);
-      if (reporter.status !== "resolved") continue;
-      acceptancePlans.push({ bug, account: reporter.account });
-    }
-
+    const entries = pending.length > 0 ? await directoryEntries(context) : [];
     let accepted = 0;
     let released = 0;
     let undeliverable = 0;
@@ -665,54 +650,52 @@ export function createBugLifecycleNotifier(
         cancel.bugId,
         cancel.reason,
       );
-    for (const plan of acceptancePlans) {
-      const result = await notify(
-        {
-          scenario: "bug_accepted",
-          instanceId,
-          recipientAccount: plan.account,
-          objectType: "bug",
-          objectId: plan.bug.id,
-          eventVersion: "accepted",
-          dedupeKey: `${instanceId}:bug:${plan.bug.id}:${plan.account}:accepted`,
-          message: buildBugAcceptedMessage(plan.bug.id),
-          mode,
-        },
-        revalidateDelivery(context, productId),
-        context,
-      );
-      accepted += 1;
-      if (resultUndeliverable(result)) undeliverable += 1;
-    }
-    for (const candidate of releaseCandidates) {
-      const update = updates.get(candidate.bugId);
-      const text =
-        update === undefined ? null : feedbackText(update.feedbackBy);
-      if (text === null) continue;
-      const reporter = resolveBugFeedbackReporter(text, entries);
+    for (const update of pending) {
+      const reporter = resolveBugFeedbackReporter(update.feedbackBy, entries);
       if (reporter.status !== "resolved") continue;
-      const { bugId, verdict } = candidate;
-      const version = `released:build=${verdict.resolvedBuildId}:rel=${verdict.releaseId}`;
+      const recipientAccount = reporter.account;
+      // 每轮直接查映射，避免重复生成同一条拒绝审计。
+      const mapping = hub.mappingStatus(instanceId, recipientAccount);
+      if (mapping === "missing" || mapping === "pending") {
+        undeliverable += 1;
+        continue;
+      }
+      const bugId = update.bugId;
+      const verdict = releaseCandidates.get(bugId);
+      // 正式发布已经可以验收时，跳过尚未发出的旧受理事件。
+      const eventVersion = verdict
+        ? `released:build=${verdict.resolvedBuildId}:rel=${verdict.releaseId}`
+        : "accepted";
       const result = await notify(
         {
-          scenario: "bug_released",
+          scenario: verdict ? "bug_released" : "bug_accepted",
           instanceId,
-          recipientAccount: reporter.account,
+          recipientAccount,
           objectType: "bug",
           objectId: bugId,
-          eventVersion: version,
-          dedupeKey: `${instanceId}:bug:${bugId}:${reporter.account}:${version}`,
-          message: buildBugReleasedMessage(bugId, verdict.releaseName),
+          eventVersion,
+          dedupeKey: `${instanceId}:bug:${bugId}:${recipientAccount}:${eventVersion}`,
+          message: verdict
+            ? buildBugReleasedMessage(bugId, verdict.releaseName)
+            : buildBugAcceptedMessage(bugId),
           mode,
         },
         revalidateDelivery(context, productId),
         context,
       );
-      released += 1;
       if (resultUndeliverable(result)) undeliverable += 1;
+      if (!consumed(result)) continue;
+      update.acceptedNotified = true;
+      if (verdict) {
+        update.releasedNotified = true;
+        update.releaseId = verdict.releaseId;
+        released += 1;
+      } else {
+        accepted += 1;
+      }
     }
     ensureReadable(context);
-    // feedbackBy 是任意自由文本，只有本轮在内存中使用，不能进入 SQLite。
+    // feedbackBy 仅在本轮内存中使用。
     const changed: BugLifecycleTrackUpdate[] = [];
     for (const update of updates.values()) {
       const row = { ...update, feedbackBy: null };

@@ -78,6 +78,25 @@ describe("resolveBugFeedbackReporter（反馈人只认结构化文本）", () =>
 });
 
 describe("extractHistoricalFeedbackHint（离线提示，永不发送）", () => {
+  it("普通括号只采用有效目录唯一实名且保留显式反馈标记优先级", () => {
+    const people = [
+      { account: "alice", realname: "爱丽丝" },
+      { account: "bob", realname: "同名" },
+      { account: "carol", realname: "同名" },
+    ];
+    expect(
+      extractHistoricalFeedbackHint("【同名】【闲聊】 [爱丽丝] 示例", people),
+    ).toEqual({ status: "needs_manual_confirm", candidateText: "爱丽丝" });
+    expect(
+      extractHistoricalFeedbackHint("【爱丽丝】 反馈人: bob", people),
+    ).toMatchObject({ candidateText: "bob" });
+    expect(extractHistoricalFeedbackHint("【同名】【alice】", people)).toEqual({
+      status: "none",
+    });
+    expect(extractHistoricalFeedbackHint("【爱丽丝】")).toEqual({
+      status: "none",
+    });
+  });
   it.each([
     ["【反馈人：张三】页面异常", "张三"],
     ["[反馈:张三] 导出失败", "张三"],
@@ -247,7 +266,8 @@ describe("通知模板只含编号与版本名", () => {
   it("发布模板只出现 Bug 编号与发布名称", () => {
     expect(buildBugReleasedMessage(7002, "示例版本甲")).toEqual({
       type: "text",
-      content: "Bug #7002 已在版本「示例版本甲」正式发布。",
+      content:
+        "Bug #7002 已在版本「示例版本甲」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
     });
   });
 

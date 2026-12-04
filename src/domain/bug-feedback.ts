@@ -47,16 +47,29 @@ export type HistoricalFeedbackHint =
 const bracketFeedback =
   /[【[]\s*(?:反馈人|反馈)\s*[：:]\s*([^】\]\r\n]+?)\s*[】\]]/u;
 const plainFeedback = /反馈人\s*[：:]\s*([^】\]\s,，;；。\r\n]+)/u;
+const identityBrackets = /【([^【】\r\n]+)】|\[([^\[\]\r\n]+)\]/gu;
 
 /** 历史标题约定只作离线回填提示，调用方必须人工确认，永不自动通知。 */
 export function extractHistoricalFeedbackHint(
   title: string,
+  directory?: readonly FeedbackDirectoryEntry[],
 ): HistoricalFeedbackHint {
   const bracket = bracketFeedback.exec(title)?.[1]?.trim();
   const plain = bracket || plainFeedback.exec(title)?.[1]?.trim();
-  return plain
-    ? { status: "needs_manual_confirm", candidateText: plain }
-    : { status: "none" };
+  if (plain) return { status: "needs_manual_confirm", candidateText: plain };
+  if (directory) {
+    for (const [, fullWidth, square] of title.matchAll(identityBrackets)) {
+      const candidate = (fullWidth ?? square ?? "").trim();
+      if (!candidate || [...candidate].length > 30) continue;
+      const named = directory.filter(
+        ({ realname, account }) =>
+          realname.trim() === candidate && account.trim() !== "",
+      );
+      if (new Set(named.map(({ account }) => account.trim())).size === 1)
+        return { status: "needs_manual_confirm", candidateText: candidate };
+    }
+  }
+  return { status: "none" };
 }
 
 export type AcceptanceBug = Pick<
@@ -77,6 +90,21 @@ export type BugReleaseAcceptance =
       readonly resolvedBuildId: number;
     }
   | { readonly eligible: false; readonly reason: string };
+
+export function isFormallyPublishedRelease(
+  {
+    status,
+    deleted,
+    releasedDate,
+  }: Pick<AcceptanceRelease, "status" | "deleted" | "releasedDate">,
+  today?: string,
+): boolean {
+  return (
+    status === "normal" &&
+    !deleted &&
+    (!today || !releasedDate || releasedDate <= today)
+  );
+}
 
 /**
  * 四道门：未删除且已修复；构建为正整数；同产品未删除的发布包含该构建；
@@ -103,13 +131,7 @@ export function evaluateBugReleaseAcceptance(
     return { eligible: false, reason: "release_not_found" };
   let chosen: AcceptanceRelease | undefined;
   for (const release of matches) {
-    if (
-      release.status !== "normal" ||
-      (today !== undefined &&
-        release.releasedDate &&
-        release.releasedDate > today)
-    )
-      continue;
+    if (!isFormallyPublishedRelease(release, today)) continue;
     if (chosen === undefined || release.id < chosen.id) chosen = release;
   }
   if (chosen === undefined)
@@ -138,6 +160,6 @@ export function buildBugReleasedMessage(
 ): BugNotificationMessage {
   return {
     type: "text",
-    content: `Bug #${bugId} 已在版本「${releaseName.trim()}」正式发布。`,
+    content: `Bug #${bugId} 已在版本「${releaseName.trim()}」正式发布，请协助验收；如仍有问题请按原渠道反馈。`,
   };
 }

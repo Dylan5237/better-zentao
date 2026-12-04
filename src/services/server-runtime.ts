@@ -35,6 +35,7 @@ import {
   type BugLifecycleScanResult,
 } from "./bug-lifecycle-notify.ts";
 import { createNotificationHub } from "./notification-hub.ts";
+import { buildNotificationPreview } from "./notification-preview.ts";
 import {
   createTaskDeadlineAdjustService,
   type TaskDeadlineAdjustScope,
@@ -732,13 +733,51 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     const online = [...sessions.values()].sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
     );
-    const seen = new Set<string>();
-    for (const session of online) {
+    const record = (result: BugLifecycleScanResult) => {
+      results.push(result);
+      if (result.gaps.length > 0)
+        emitServerEvent({
+          event: "notification_scan",
+          instanceId: result.instanceId,
+          scenario: "bug_lifecycle",
+          completeness: "partial",
+          gaps: result.gaps.map(({ source, reasonCode }) => ({
+            source,
+            reasonCode,
+          })),
+        });
+    };
+    const onlineInstances = new Set(online.map(({ instanceId }) => instanceId));
+    for (const instanceId of onlineInstances) {
       if (closed || roundTimer.aborted || clock() >= roundDeadline) break;
-      if (seen.has(session.instanceId)) continue;
+      const session = online.find(
+        (candidate) =>
+          candidate.instanceId === instanceId &&
+          (bugSettings.scannerAccounts?.includes(candidate.account) ?? true) &&
+          !candidate.revoked &&
+          !sessionExpiryReason(candidate, clock()),
+      );
+      if (!session) {
+        record({
+          instanceId,
+          mode: bugSettings.mode,
+          completeness: "partial",
+          gaps: [
+            {
+              source: "bugs",
+              reasonCode: "scanner_session_unavailable",
+              reason: "等待配置中扫描账号的有效会话。",
+            },
+          ],
+          baselineEstablished: false,
+          acceptedNotified: 0,
+          releasedNotified: 0,
+          undeliverable: 0,
+        });
+        continue;
+      }
       const reader = sessionReadScope(session);
       if (!reader.isAuthorized()) continue;
-      seen.add(session.instanceId);
       const boundary = {
         roundDeadline,
         isAuthorized: reader.isAuthorized,
@@ -768,18 +807,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       activeBugNotifier = notifier;
       try {
         const result = await notifier.scan(boundary);
-        results.push(result);
-        if (result.gaps.length > 0)
-          emitServerEvent({
-            event: "notification_scan",
-            instanceId: session.instanceId,
-            scenario: "bug_lifecycle",
-            completeness: "partial",
-            gaps: result.gaps.map(({ source, reasonCode }) => ({
-              source,
-              reasonCode,
-            })),
-          });
+        record(result);
         if (!closed) await notifier.flushPending(boundary, result.gaps);
       } finally {
         notifier.close();
@@ -814,6 +842,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       displayName: session.displayName,
       csrfToken: session.csrfToken,
       readOnly: config.readOnly,
+      ...(config.notify.enabled ? { notificationPreview: true } : {}),
       ...(deadlineAllowed(session.instanceId, session.account)
         ? { taskDeadlineAdjust: true }
         : {}),
@@ -1071,6 +1100,43 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         bugScheduling = undefined;
       });
       return bugScheduling;
+    },
+
+    async getNotificationPreview(sessionId: string) {
+      const session = getActiveSession(sessionId, false);
+      if (!config.notify.enabled)
+        throw new BztError("PERMISSION_DENIED", "管理员尚未启用通知预览。");
+      session.busy += 1;
+      try {
+        const team = await loadInstanceTeamConfig(session.instanceId);
+        const scope = deadlineScope(session, team.config);
+        if (!scope.isAuthorized())
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const preview = await buildNotificationPreview(scope, {
+          bug: bugSettings,
+          identities,
+          adjustEnabled: deadlineAllowed(session.instanceId, session.account),
+          workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+        });
+        if (!scope.isAuthorized())
+          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        return {
+          ...preview,
+          recentOutbox: notification?.hub.summary() ?? {
+            pending: 0,
+            sending: 0,
+            accepted: 0,
+            failed: 0,
+            unknown: 0,
+            cancelled: 0,
+            simulated: 0,
+          },
+        };
+      } finally {
+        session.busy -= 1;
+        if (session.busy === 0 && session.revoked)
+          releaseUserContext(session.userContext);
+      }
     },
 
     async readIdentity(sessionId: string) {

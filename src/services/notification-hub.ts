@@ -33,6 +33,7 @@ import {
 import {
   wecomUserIdSchema,
   type WecomIdentityResolver,
+  type WecomIdentityResolution,
 } from "../core/wecom-identity.ts";
 
 export type {
@@ -134,6 +135,10 @@ export interface NotificationHub {
     dedupeKey: string,
   ): NotificationDeliveryResult | undefined;
   summary(): Record<NotificationState, number>;
+  mappingStatus(
+    instanceId: string,
+    account: string,
+  ): WecomIdentityResolution["status"];
   close(): void;
 }
 
@@ -589,6 +594,8 @@ export function createNotificationHub(
       return row && resultOf(row);
     },
     summary: store.countsByState,
+    mappingStatus: (instanceId, account) =>
+      identityResolver.resolve(instanceId, account).status,
     close() {
       if (stopping.signal.aborted) return;
       stopping.abort();

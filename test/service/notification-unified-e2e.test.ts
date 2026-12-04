@@ -60,6 +60,7 @@ async function setup(
   options: {
     quiet?: boolean;
     bugMode?: "send" | "off";
+    scannerAccounts?: string[];
     taskMode?: "send" | "off";
     adjustment?: boolean;
     managers?: "missing" | "ambiguous" | "unapproved";
@@ -303,9 +304,19 @@ async function setup(
       bugLifecycleNotify:
         options.bugMode === "off"
           ? { mode: "off" }
-          : { mode: "send", products: [29] },
+          : {
+              mode: "send",
+              products: [29],
+              scannerAccounts: options.scannerAccounts,
+            },
     },
-    taskDeadlineAdjust: { enabled: options.adjustment ?? true },
+    taskDeadlineAdjust: {
+      enabled: options.adjustment ?? options.taskMode !== "off",
+      authorizedManagers: [
+        { instanceId: "instanceA", managerAccount: "manager", products: [29] },
+        { instanceId: "instanceA", managerAccount: "alice", products: [30] },
+      ],
+    },
     instances: {
       instanceA: {
         name: "离线上游",
@@ -452,7 +463,7 @@ it("02 员工在同一企微应用接收提醒、Bug 受理和发布、主管改
   expect(f.contents()).toEqual([
     expect.stringContaining("#31"),
     "Bug #101 已受理。",
-    "Bug #101 已在版本「离线版本 91」正式发布。",
+    "Bug #101 已在版本「离线版本 91」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
     expect.stringContaining("任务截止日期已调整"),
   ]);
   expect(f.sent.map(({ touser, agentid }) => [touser, agentid])).toEqual(
@@ -661,7 +672,7 @@ it("11 已跟踪的 Bug 离开列表后继续读详情，正式发布仅通知�
   await f.tick();
   expect(f.contents()).toEqual([
     "Bug #101 已受理。",
-    "Bug #101 已在版本「离线版本 91」正式发布。",
+    "Bug #101 已在版本「离线版本 91」正式发布，请协助验收；如仍有问题请按原渠道反馈。",
   ]);
   expect(f.requests).toContainEqual(
     expect.objectContaining({ path: "/api.php/v1/releases/91" }),
@@ -929,6 +940,40 @@ it("默认关闭 Bug 通知时不读取 Bug 或创建生命周期库", async () 
   await expect(
     readFile(join(f.dataDir, "bug-lifecycle.db")),
   ).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("B1 白名单扫描会话未登录时不读 Bug、不建立基线，授权会话出现后才扫描", async () => {
+  const f = await setup({ taskMode: "off", scannerAccounts: ["alice"] });
+  await f.login("bob");
+  f.showBug();
+  expect(await f.tick()).toMatchObject([
+    {
+      completeness: "partial",
+      baselineEstablished: false,
+      gaps: [{ source: "bugs", reasonCode: "scanner_session_unavailable" }],
+    },
+  ]);
+  expect(f.requests.some(({ path }) => path === bugListPath)).toBe(false);
+  await expect(
+    readFile(join(f.dataDir, "bug-lifecycle.db")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+  expect(
+    f.logs.some((line) =>
+      line.includes('"reasonCode":"scanner_session_unavailable"'),
+    ),
+  ).toBe(true);
+  await f.login();
+  f.advance(1000);
+  await f.login("bob");
+  expect(await f.tick()).toMatchObject([
+    { completeness: "complete", baselineEstablished: true },
+  ]);
+  expect(
+    f.requests
+      .filter(({ path }) => path === bugListPath)
+      .map(({ account }) => account),
+  ).toEqual(["alice"]);
+  expect(f.sent).toEqual([]);
 });
 
 it("反馈人字段含任意正文时不写入账本或 Bug 跟踪库", async () => {
