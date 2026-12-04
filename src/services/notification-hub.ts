@@ -139,6 +139,12 @@ export interface NotificationHub {
     instanceId: string,
     account: string,
   ): WecomIdentityResolution["status"];
+  mappingMatches(
+    instanceId: string,
+    account: string,
+    wecomUserId: string,
+  ): boolean;
+  deliveryResult(outboxId: number): NotificationDeliveryResult | undefined;
   close(): void;
 }
 
@@ -596,6 +602,17 @@ export function createNotificationHub(
     summary: store.countsByState,
     mappingStatus: (instanceId, account) =>
       identityResolver.resolve(instanceId, account).status,
+    mappingMatches(instanceId, account, wecomUserId) {
+      const identity = identityResolver.resolve(instanceId, account);
+      return (
+        identity.status === "approved" &&
+        identity.mapping.wecomUserId === wecomUserId
+      );
+    },
+    deliveryResult(outboxId) {
+      const row = store.findOutbox(outboxId);
+      return row && resultOf(row);
+    },
     close() {
       if (stopping.signal.aborted) return;
       stopping.abort();

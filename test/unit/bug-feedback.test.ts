@@ -6,6 +6,7 @@ import {
   evaluateBugReleaseAcceptance,
   extractHistoricalFeedbackHint,
   resolveBugFeedbackReporter,
+  resolveBugFeedbackReporters,
 } from "../../src/domain/bug-feedback.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -321,6 +322,7 @@ describe("Bug 通知标题与 Markdown", () => {
         "> 问题：#7001 导出失败",
         "> 模块：日报 列表",
         '> 状态：<font color="info">已受理</font>',
+        "您反馈的问题已确认为 BUG，已受理。",
         '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
       ].join("\n"),
     });
@@ -330,6 +332,7 @@ describe("Bug 通知标题与 Markdown", () => {
         "**【Bug 已受理】反馈进度更新**",
         "> 编号：Bug #7001",
         '> 状态：<font color="info">已受理</font>',
+        "您反馈的问题已确认为 BUG，已受理。",
         '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
       ].join("\n"),
     });
@@ -375,5 +378,24 @@ describe("Bug 通知标题与 Markdown", () => {
     expect(combined).not.toContain("患者");
     expect(combined).not.toContain("张三");
     assertNoSensitiveData(messages);
+  });
+});
+
+it("多人反馈处理账号、实名、重复、歧义与未知项，互不污染", () => {
+  expect(
+    resolveBugFeedbackReporters("alice、离线甲;同名；未登记/bob\n bob,alice", [
+      { account: "alice", realname: "离线甲" },
+      { account: "bob", realname: "同名" },
+      { account: "charlie", realname: "同名" },
+    ]),
+  ).toEqual({
+    resolved: [
+      { token: "alice", account: "alice" },
+      { token: "bob", account: "bob" },
+    ],
+    unresolved: [
+      { token: "同名", reason: "ambiguous", candidates: ["bob", "charlie"] },
+      { token: "未登记", reason: "unresolved" },
+    ],
   });
 });

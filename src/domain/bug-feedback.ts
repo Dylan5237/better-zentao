@@ -40,6 +40,47 @@ export function resolveBugFeedbackReporter(
   return { status: "unresolved" };
 }
 
+export function resolveBugFeedbackReporters(
+  feedbackBy: string | null | undefined,
+  directory: readonly FeedbackDirectoryEntry[],
+): {
+  readonly resolved: readonly { token: string; account: string }[];
+  readonly unresolved: readonly {
+    token: string;
+    reason: "ambiguous" | "unresolved";
+    candidates?: readonly string[];
+  }[];
+} {
+  const tokens = new Set(
+    (feedbackBy ?? "")
+      .split(/[,，、;；/\r\n]+/u)
+      .map((token) => token.trim())
+      .filter(Boolean),
+  );
+  const resolved = new Map<string, { token: string; account: string }>();
+  const unresolved: {
+    token: string;
+    reason: "ambiguous" | "unresolved";
+    candidates?: readonly string[];
+  }[] = [];
+  for (const token of tokens) {
+    const result = resolveBugFeedbackReporter(token, directory);
+    if (result.status === "resolved") {
+      if (!resolved.has(result.account))
+        resolved.set(result.account, { token, account: result.account });
+    } else if (result.status === "ambiguous") {
+      unresolved.push({
+        token,
+        reason: "ambiguous",
+        candidates: result.candidates,
+      });
+    } else {
+      unresolved.push({ token, reason: "unresolved" });
+    }
+  }
+  return { resolved: [...resolved.values()], unresolved };
+}
+
 export type HistoricalFeedbackHint =
   | { readonly status: "needs_manual_confirm"; readonly candidateText: string }
   | { readonly status: "none" };
@@ -281,6 +322,7 @@ export function buildBugAcceptedMessage(
       `**【Bug 已受理】${product || "反馈进度更新"}**`,
       ...lines,
       '> 状态：<font color="info">已受理</font>',
+      "您反馈的问题已确认为 BUG，已受理。",
       '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
     ].join("\n"),
   };

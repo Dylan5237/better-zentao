@@ -47,11 +47,13 @@ export function bugLifecycleDtoFor(timezone: string) {
     .pick({
       id: true,
       product: true,
+      project: true,
       status: true,
       module: true,
       feedbackBy: true,
       deleted: true,
       resolvedDate: true,
+      openedDate: true,
       closedDate: true,
     })
     .extend({
@@ -110,6 +112,7 @@ export function bugDetailDtoFor(timezone: string) {
     .object({
       id: zId,
       product: zId,
+      project: zNullableId.optional(),
       title: z.string().optional(),
       module: zNullableId.optional(),
       status: z.string().min(1),
@@ -125,7 +128,7 @@ export function bugDetailDtoFor(timezone: string) {
       deleted: zBool.optional(),
     })
     .transform((bug) => {
-      const { title, module } = bug;
+      const { title, module, project } = bug;
       const build = projectResolvedBuild(bug.resolvedBuild ?? null);
       return brandDto(
         {
@@ -133,6 +136,7 @@ export function bugDetailDtoFor(timezone: string) {
           product: bug.product,
           ...(title !== undefined && { title }),
           ...(module !== undefined && { module }),
+          ...(project !== undefined && { project }),
           status: bug.status,
           resolution: bug.resolution,
           resolvedBuildId: build.resolvedBuildId,

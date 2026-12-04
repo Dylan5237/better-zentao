@@ -36,10 +36,6 @@ const identities = ["alice", "bob", "manager"].map((account) => ({
 const cleanups: (() => Promise<void>)[] = [];
 const acceptedBug = (id: number) =>
   expect.stringContaining(`> 问题：#${id}（标题含敏感信息，请到工作台查看）`);
-const releasedBug = expect.stringContaining(
-  '> 版本：<font color="info">离线版本 91</font>',
-);
-
 afterEach(async () => {
   try {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -117,6 +113,7 @@ async function setup(
     id: 101,
     product: 29,
     module: 4,
+    openedDate: "2026-12-03T02:00:01Z",
     title: titleMarker,
     steps: stepsMarker,
     description: privateMarker,
@@ -411,6 +408,7 @@ async function setup(
       bugListGate = until;
     },
     showBug: () => {
+      if (!showBug) bug.openedDate = new Date(now + 1000).toISOString();
       showBug = true;
     },
     hideBug: () => {
@@ -452,7 +450,7 @@ it("01 同一员工收到两个产品、两个执行的个人任务提醒", asyn
   );
 });
 
-it("02 员工在同一企微应用接收提醒、Bug 受理和发布、主管改期通知", async () => {
+it("02 员工在同一企微应用接收提醒、Bug 受理、主管改期通知", async () => {
   const f = await setup();
   const owner = f.taskApi.tasks.get(32);
   if (!owner) throw new Error("missing task");
@@ -469,14 +467,13 @@ it("02 员工在同一企微应用接收提醒、Bug 受理和发布、主管改
   expect(f.contents()).toEqual([
     expect.stringContaining("#31"),
     acceptedBug(101),
-    releasedBug,
     expect.stringContaining("**【任务改期】截止日期已调整**"),
   ]);
   expect(f.contents()[1]).toContain(
     "**【Bug 已受理】离线产品一**\n> 问题：#101（标题含敏感信息，请到工作台查看）\n> 模块：模块一",
   );
   expect(f.sent.map(({ touser, agentid }) => [touser, agentid])).toEqual(
-    Array(4).fill(["wx-alice", 17]),
+    Array(3).fill(["wx-alice", 17]),
   );
   expect(f.wecomReads.token).toBe(1);
 });
@@ -637,7 +634,7 @@ it("09 Bug 已修复但没有正式关联发布，仅发送受理通知", async 
   await f.tick();
   f.fixBug();
   await f.tick();
-  expect(f.requests.some(({ path }) => path === releaseListPath)).toBe(true);
+  expect(f.requests.some(({ path }) => path === releaseListPath)).toBe(false);
   expect(f.contents()).toEqual([acceptedBug(101)]);
 });
 
@@ -662,7 +659,7 @@ it("10 正式发布未含修复构建，含构建的非正式发布也不触发"
   ).toBe(false);
 });
 
-it("11 已跟踪的 Bug 离开列表后继续读详情，正式发布仅通知一次", async () => {
+it("11 已跟踪的 Bug 离开列表后继续读详情，D1 未确定时只发送受理", async () => {
   const f = await setup({ taskMode: "off" });
   await f.login();
   await f.tick();
@@ -679,8 +676,8 @@ it("11 已跟踪的 Bug 离开列表后继续读详情，正式发布仅通知�
   f.releases.set(91, release(91, "normal", 501));
   await f.tick();
   await f.tick();
-  expect(f.contents()).toEqual([acceptedBug(101), releasedBug]);
-  expect(f.requests).toContainEqual(
+  expect(f.contents()).toEqual([acceptedBug(101)]);
+  expect(f.requests).not.toContainEqual(
     expect.objectContaining({ path: "/api.php/v1/releases/91" }),
   );
 });
@@ -894,20 +891,16 @@ it.each(["dry-run", "off"] as const)(
     await f.tick();
     expect(f.readOutbox()).toMatchObject([
       { scenario: "bug_accepted", state: "pending" },
-      { scenario: "bug_released", state: "pending" },
     ]);
     f.restart(otherMode);
     expect(
       f.readOutbox().map(({ state, reasonCode }) => [state, reasonCode]),
-    ).toEqual(Array(2).fill(["cancelled", "notification_mode_changed"]));
+    ).toEqual([["cancelled", "notification_mode_changed"]]);
     f.restart("send");
     await f.login();
     f.advance(hour);
     await f.tick();
-    expect(f.readOutbox().map(({ state }) => state)).toEqual([
-      "cancelled",
-      "cancelled",
-    ]);
+    expect(f.readOutbox().map(({ state }) => state)).toEqual(["cancelled"]);
     expect(f.sent).toEqual([]);
   },
 );

@@ -1,0 +1,239 @@
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  getBugDetail,
+  listProductBugsForLifecycle,
+} from "../../src/api/bug.ts";
+import { listProjects } from "../../src/api/execution.ts";
+import {
+  createTask,
+  getTaskProjectProducts,
+} from "../../src/api/task-write.ts";
+import {
+  createBackgroundCollectorAuth,
+  loadCollectorCredentials,
+} from "../../src/services/collector-auth.ts";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("连续认证失败按退避恢复，五次后锁定直到轮换", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn<typeof fetch>(
+    async () => new Response(null, { status: 401 }),
+  );
+  vi.stubGlobal("fetch", request);
+  const auth = createBackgroundCollectorAuth({
+    baseUrl: "https://collector.invalid",
+    instanceId: "primary",
+    clock: () => Date.now(),
+    credentials: {
+      kind: "env_secret",
+      env: {
+        BZT_COLLECTOR_ACCOUNT: "collector",
+        BZT_COLLECTOR_PASSWORD: "fixture-value",
+      },
+    },
+    scope: { products: [42], projects: [] },
+    logSink: () => {},
+  });
+  try {
+    await auth.start();
+    await auth.start();
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(auth.status()).toMatchObject({
+      state: "auth_failed",
+      errorCode: "AUTH_FAILED",
+    });
+    expect(request).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await auth.start();
+    expect(request).toHaveBeenCalledTimes(5);
+    await auth.rotate();
+    expect(request).toHaveBeenCalledTimes(6);
+  } finally {
+    auth.revoke();
+    vi.useRealTimers();
+  }
+});
+
+it("OS 凭据文件从运维路径读取，权限和格式错误脱敏", async () => {
+  const root = await mkdtemp(join(tmpdir(), "bzt-collector-file-"));
+  try {
+    const path = join(root, "collector-auth.json");
+    await writeFile(
+      path,
+      JSON.stringify({ account: "collector", password: "fixture-value" }),
+      { mode: 0o600 },
+    );
+    const source = {
+      kind: "os_credential_file" as const,
+      env: { CREDENTIALS_DIRECTORY: root },
+    };
+    expect(await loadCollectorCredentials(source)).toEqual({
+      account: "collector",
+      password: "fixture-value",
+    });
+    if (process.platform !== "win32") {
+      await chmod(path, 0o644);
+      await expect(loadCollectorCredentials(source)).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+      });
+      await chmod(path, 0o600);
+    }
+    await writeFile(path, "{invalid-fixture-value");
+    await expect(loadCollectorCredentials(source)).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("认证复核区分对象 401 与会话失效，重登恢复，并隔离产品、项目与未知详情", async () => {
+  let exchanges = 0;
+  let invalid = false;
+  let objectDenied = false;
+  let moved = false;
+  const paths: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      paths.push(url.pathname);
+      if (url.pathname === "/api.php/v1/tokens") {
+        expect(init?.method).toBe("POST");
+        return Response.json({ token: "fixture-token-" + ++exchanges });
+      }
+      expect(init?.method).toBe("GET");
+      const token = new Headers(init?.headers).get("Token");
+      if (invalid && token === "fixture-token-1")
+        return new Response(null, { status: 401 });
+      if (url.pathname === "/api.php/v1/user")
+        return Response.json({
+          profile: {
+            id: 1,
+            account: "collector",
+            realname: "采集服务",
+            dept: 0,
+            role: "",
+          },
+        });
+      if (url.pathname === "/api.php/v2/project/view")
+        return Response.json({
+          project: {
+            id: 9,
+            status: "doing",
+            multiple: true,
+            deleted: false,
+            products: [42],
+          },
+        });
+      if (objectDenied) return new Response(null, { status: 401 });
+      const row = { id: 51, product: moved ? 43 : 42, status: "active" };
+      return Response.json(
+        url.pathname.endsWith("/51") ? row : { bugs: [row], total: 1 },
+      );
+    }),
+  );
+  const audit = vi.fn();
+  const options = {
+    baseUrl: "https://collector.invalid",
+    instanceId: "primary",
+    clock: () => 100,
+    credentials: {
+      kind: "env_secret" as const,
+      env: {
+        BZT_COLLECTOR_ACCOUNT: "collector",
+        BZT_COLLECTOR_PASSWORD: "fixture-value",
+      },
+    },
+    scope: { products: [42], projects: [9] },
+    audit,
+    logSink: () => {},
+  };
+  const auth = createBackgroundCollectorAuth(options);
+  try {
+    await auth.start();
+    expect(auth.status(), paths.join(", ")).toMatchObject({
+      state: "ready",
+      lastAuthenticatedAt: 100,
+      errorCode: null,
+    });
+    const client = auth.client();
+    const requests = paths.length;
+    await expect(listProjects(client)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    await expect(listProductBugsForLifecycle(client, 43)).rejects.toMatchObject(
+      { code: "PERMISSION_DENIED" },
+    );
+    await expect(getBugDetail(client, 51)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    await expect(getTaskProjectProducts(client, 10)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    await expect(
+      createTask(client, 9, {
+        execution: 9,
+        module: 1,
+        story: 1,
+        name: "离线任务",
+        type: "devel",
+        assignedTo: "alice",
+        pri: 3,
+        estStarted: "2026-12-03",
+        deadline: "2026-12-04",
+        desc: "离线任务正文",
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(paths).toHaveLength(requests);
+    await expect(
+      getTaskProjectProducts(client, 9, { includeClosed: true }),
+    ).resolves.toEqual([42]);
+    await listProductBugsForLifecycle(client, 42);
+    await expect(getBugDetail(client, 51)).resolves.toMatchObject({
+      product: 42,
+    });
+    moved = true;
+    await expect(getBugDetail(client, 51)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    moved = false;
+    objectDenied = true;
+    await expect(listProductBugsForLifecycle(client, 42)).rejects.toMatchObject(
+      { code: "PERMISSION_DENIED" },
+    );
+    expect(exchanges).toBe(1);
+    objectDenied = false;
+    invalid = true;
+    await expect(listProductBugsForLifecycle(client, 42)).rejects.toMatchObject(
+      { code: "AUTH_FAILED" },
+    );
+    await auth.start();
+    expect(auth.status().state).toBe("ready");
+    expect(exchanges).toBe(2);
+    await expect(listProductBugsForLifecycle(client, 42)).rejects.toMatchObject(
+      { code: "AUTH_FAILED" },
+    );
+    auth.revoke();
+    expect(auth.status().state).toBe("revoked");
+    expect(() => auth.client()).toThrow();
+    expect(JSON.stringify(audit.mock.calls)).not.toMatch(
+      /fixture-value|fixture-token|collector.invalid/u,
+    );
+    const restarted = createBackgroundCollectorAuth(options);
+    try {
+      await restarted.start();
+      expect(restarted.status().state).toBe("ready");
+      expect(exchanges).toBe(3);
+    } finally {
+      restarted.revoke();
+    }
+  } finally {
+    auth.revoke();
+  }
+});

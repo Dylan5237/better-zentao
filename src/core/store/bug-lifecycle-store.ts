@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Clock } from "../clock.ts";
 import { BztError } from "../errors.ts";
+import { notificationStateSchema } from "../notification-contract.ts";
 import {
   execSql,
   execute,
@@ -59,6 +60,7 @@ const updateSchema = z.strictObject({
   terminalReason: terminalReason.default(null),
   listFingerprint: fingerprint.default(null),
   releaseFingerprint: fingerprint.default(null),
+  preLaunchExcluded: z.boolean().default(false),
 });
 
 const storedSchema = z
@@ -75,6 +77,7 @@ const storedSchema = z
     releaseId: bugIdSchema.nullable(),
     terminalClosed: flagSchema,
     updatedAt: timestampSchema,
+    preLaunchExcluded: flagSchema,
     ...stateFields,
   })
   .transform((row) => ({
@@ -83,6 +86,7 @@ const storedSchema = z
     acceptedNotified: row.acceptedNotified === 1,
     releasedNotified: row.releasedNotified === 1,
     terminalClosed: row.terminalClosed === 1,
+    preLaunchExcluded: row.preLaunchExcluded === 1,
   }));
 
 export type BugLifecycleTrack = z.output<typeof storedSchema>;
@@ -106,6 +110,8 @@ const trackMigrations = {
   terminal_reason: "TEXT",
   list_fingerprint: "TEXT",
   release_fingerprint: "TEXT",
+  pre_launch_excluded:
+    "INTEGER NOT NULL DEFAULT 0 CHECK (pre_launch_excluded IN (0,1))",
 };
 const trackMigrationColumns = Object.entries(trackMigrations).map(
   ([name, type]) => `${name} ${type}`,
@@ -132,6 +138,26 @@ CREATE TABLE IF NOT EXISTS bug_lifecycle_baselines (
   scope_key TEXT PRIMARY KEY,
   established_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS bug_launch_boundaries (
+  scope_key TEXT PRIMARY KEY,
+  enabled_at INTEGER NOT NULL CHECK (enabled_at >= 0),
+  baseline_completed_at INTEGER CHECK (baseline_completed_at >= enabled_at),
+  max_historical_bug_id INTEGER CHECK (max_historical_bug_id >= 0),
+  CHECK ((baseline_completed_at IS NULL) = (max_historical_bug_id IS NULL))
+) STRICT;
+CREATE TABLE IF NOT EXISTS bug_reporter_notifications (
+  scope_key TEXT NOT NULL,
+  bug_id INTEGER NOT NULL CHECK (bug_id > 0),
+  recipient_account TEXT NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('accepted', 'released')),
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','accepted','failed','unknown','cancelled','simulated')),
+  outbox_id INTEGER,
+  release_id INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_key, bug_id, recipient_account, event_type)
+) STRICT;
+CREATE INDEX IF NOT EXISTS bug_reporter_outbox
+  ON bug_reporter_notifications (outbox_id) WHERE outbox_id IS NOT NULL;
 `;
 
 const trackColumns = `scope_key AS scopeKey, bug_id AS bugId, product_id AS productId,
@@ -139,7 +165,28 @@ const trackColumns = `scope_key AS scopeKey, bug_id AS bugId, product_id AS prod
   accepted_notified AS acceptedNotified, released_notified AS releasedNotified,
   release_id AS releaseId, terminal_closed AS terminalClosed, updated_at AS updatedAt,
   detail_fail_count AS detailFailCount, terminal_reason AS terminalReason,
-  list_fingerprint AS listFingerprint, release_fingerprint AS releaseFingerprint`;
+  list_fingerprint AS listFingerprint, release_fingerprint AS releaseFingerprint,
+  pre_launch_excluded AS preLaunchExcluded`;
+const launchBoundary = z.strictObject({
+  enabledAt: timestampSchema,
+  baselineCompletedAt: timestampSchema.nullable(),
+  maxHistoricalBugId: z.int().nonnegative().nullable(),
+});
+const reporterSchema = z.strictObject({
+  scopeKey: scopeKeySchema,
+  bugId: bugIdSchema,
+  recipientAccount: z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+  eventType: z.enum(["accepted", "released"]),
+  state: notificationStateSchema,
+  outboxId: bugIdSchema.nullable(),
+  releaseId: bugIdSchema.nullable(),
+});
+const reporterRow = reporterSchema.extend({ updatedAt: timestampSchema });
+export type BugLaunchBoundary = z.output<typeof launchBoundary>;
 
 export function openBugLifecycleStore(config: {
   readonly dataDir: string;
@@ -213,6 +260,7 @@ export function openBugLifecycleStore(config: {
   function upsertTracks(
     inputs: readonly BugLifecycleTrackUpdate[],
     baselineScope?: string,
+    establishLaunch = false,
   ): void {
     if (inputs.length === 0 && baselineScope === undefined) return;
     const tracks = inputs.map((input) => validate(updateSchema, input));
@@ -221,8 +269,8 @@ export function openBugLifecycleStore(config: {
       const save = db.prepare(
         `INSERT INTO bug_lifecycle_tracks (scope_key, bug_id, product_id, feedback_by, status,
         resolution, resolved_build_id, accepted_notified, released_notified, release_id,
-        terminal_closed, updated_at, detail_fail_count, terminal_reason, list_fingerprint, release_fingerprint)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        terminal_closed, updated_at, detail_fail_count, terminal_reason, list_fingerprint, release_fingerprint, pre_launch_excluded)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(scope_key, bug_id) DO UPDATE SET
         product_id = excluded.product_id, feedback_by = excluded.feedback_by,
         status = excluded.status, resolution = excluded.resolution,
@@ -232,7 +280,8 @@ export function openBugLifecycleStore(config: {
         release_id = excluded.release_id, terminal_closed = excluded.terminal_closed,
         updated_at = excluded.updated_at, detail_fail_count = excluded.detail_fail_count,
         terminal_reason = excluded.terminal_reason, list_fingerprint = excluded.list_fingerprint,
-        release_fingerprint = excluded.release_fingerprint`,
+        release_fingerprint = excluded.release_fingerprint,
+        pre_launch_excluded = MAX(bug_lifecycle_tracks.pre_launch_excluded, excluded.pre_launch_excluded)`,
       );
       for (const track of tracks)
         save.run(
@@ -252,8 +301,32 @@ export function openBugLifecycleStore(config: {
           track.terminalReason,
           track.listFingerprint,
           track.releaseFingerprint,
+          track.preLaunchExcluded ? 1 : 0,
         );
-      if (baselineScope !== undefined) markBaseline(baselineScope);
+      if (baselineScope !== undefined) {
+        markBaseline(baselineScope);
+        if (establishLaunch) {
+          // 旧版未记录正式启用边界，任何已跟踪记录都保守归入历史。
+          db.prepare(
+            `UPDATE bug_lifecycle_tracks SET
+            pre_launch_excluded = 1, feedback_by = NULL, accepted_notified = 1, released_notified = 1
+            WHERE scope_key = ?`,
+          ).run(baselineScope);
+          const completed = db
+            .prepare(
+              `UPDATE bug_launch_boundaries SET
+            baseline_completed_at = ?, max_historical_bug_id =
+              (SELECT COALESCE(MAX(bug_id), 0) FROM bug_lifecycle_tracks WHERE scope_key = ?)
+            WHERE scope_key = ? AND baseline_completed_at IS NULL`,
+            )
+            .run(now, baselineScope, baselineScope);
+          if (!completed.changes)
+            throw new BztError(
+              "INVALID_INPUT",
+              "Bug 正式基线缺少启用边界或已经完成。",
+            );
+        }
+      }
     });
   }
 
@@ -286,6 +359,86 @@ export function openBugLifecycleStore(config: {
     );
   }
 
+  function getLaunchBoundary(scopeKey: string): BugLaunchBoundary | undefined {
+    return queryOne(
+      db,
+      `SELECT enabled_at AS enabledAt, baseline_completed_at AS baselineCompletedAt,
+      max_historical_bug_id AS maxHistoricalBugId FROM bug_launch_boundaries WHERE scope_key = ?`,
+      [validate(scopeKeySchema, scopeKey)],
+      launchBoundary,
+      "读取 Bug 启用边界",
+    );
+  }
+
+  function beginLaunch(scopeKey: string): BugLaunchBoundary {
+    const existing = getLaunchBoundary(scopeKey);
+    if (existing) return existing;
+    execute(
+      db,
+      `INSERT INTO bug_launch_boundaries (scope_key, enabled_at) VALUES (?, ?)
+      ON CONFLICT(scope_key) DO NOTHING`,
+      [scopeKey, clock()],
+      "写入 Bug 启用边界",
+    );
+    const boundary = getLaunchBoundary(scopeKey);
+    if (!boundary) throw new BztError("NOT_FOUND", "未找到 Bug 启用边界。");
+    return boundary;
+  }
+
+  function listReporterNotifications(scopeKey: string) {
+    return queryAll(
+      db,
+      `SELECT scope_key AS scopeKey, bug_id AS bugId,
+      recipient_account AS recipientAccount, event_type AS eventType, state,
+      outbox_id AS outboxId, release_id AS releaseId, updated_at AS updatedAt
+      FROM bug_reporter_notifications WHERE scope_key = ?`,
+      [validate(scopeKeySchema, scopeKey)],
+      reporterRow,
+      "读取 Bug 逐人通知",
+    );
+  }
+
+  function saveReporterNotification(
+    input: z.input<typeof reporterSchema>,
+  ): void {
+    const row = validate(reporterSchema, input);
+    execute(
+      db,
+      `INSERT INTO bug_reporter_notifications
+      (scope_key, bug_id, recipient_account, event_type, state, outbox_id, release_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(scope_key, bug_id, recipient_account, event_type) DO UPDATE SET
+      state=excluded.state, outbox_id=excluded.outbox_id, release_id=excluded.release_id, updated_at=excluded.updated_at
+      WHERE (excluded.outbox_id >= bug_reporter_notifications.outbox_id OR bug_reporter_notifications.outbox_id IS NULL)
+      AND (excluded.state <> bug_reporter_notifications.state OR excluded.outbox_id IS NOT bug_reporter_notifications.outbox_id)`,
+      [
+        row.scopeKey,
+        row.bugId,
+        row.recipientAccount,
+        row.eventType,
+        row.state,
+        row.outboxId,
+        row.releaseId,
+        clock(),
+      ],
+      "写入 Bug 逐人通知",
+    );
+  }
+
+  function updateReporterState(
+    outboxId: number,
+    state: z.input<typeof notificationStateSchema>,
+  ): void {
+    const next = validate(notificationStateSchema, state);
+    execute(
+      db,
+      `UPDATE bug_reporter_notifications SET state = ?, updated_at = ?
+      WHERE outbox_id = ? AND state <> ?`,
+      [next, clock(), validate(bugIdSchema, outboxId), next],
+      "同步 Bug 通知回执",
+    );
+  }
+
   return {
     get,
     list,
@@ -293,6 +446,11 @@ export function openBugLifecycleStore(config: {
     upsertTracks,
     hasBaseline,
     markBaseline,
+    getLaunchBoundary,
+    beginLaunch,
+    listReporterNotifications,
+    saveReporterNotification,
+    updateReporterState,
     close: (): void => db.close(),
   };
 }

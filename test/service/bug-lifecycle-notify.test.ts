@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WecomApplicationChannel } from "../../src/api/wecom-application.ts";
+import { createScopedCollectorClient } from "../../src/api/client.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
+import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import {
+  createRecipientAuthorization,
+  type RecipientAuthorizationDecision,
+  type RecipientDeliveryInput,
+} from "../../src/services/recipient-authorization.ts";
 import type { BugLifecycleNotifyConfig } from "../../src/core/server-config.ts";
 import {
   createBugLifecycleNotifier,
@@ -38,6 +45,7 @@ interface FakeBug {
   readonly feedbackBy?: string | null;
   readonly deleted?: boolean;
   readonly listBuild?: string;
+  readonly openedDate?: string;
   readonly detail?: FakeDetail;
 }
 
@@ -191,6 +199,7 @@ function router(state: FakeState) {
               feedbackBy: entry.feedbackBy,
               deleted: entry.deleted ?? false,
               resolvedBuild: entry.listBuild,
+              openedDate: entry.openedDate ?? "2026-12-03 10:00:01",
             })),
         },
         { status: 200 },
@@ -292,6 +301,9 @@ interface SetupInput {
   readonly productNames?: Readonly<Record<string, string>>;
   readonly moduleNames?: Readonly<Record<string, string>>;
   readonly send?: WecomApplicationChannel["send"];
+  readonly authorizeRecipient?: (
+    input: RecipientDeliveryInput,
+  ) => RecipientAuthorizationDecision;
 }
 
 interface Harness {
@@ -367,7 +379,13 @@ function setup(input: SetupInput = {}): Harness {
     });
     notifier = createBugLifecycleNotifier({
       instanceId: "primary",
-      client,
+      client: input.authorizeRecipient
+        ? createScopedCollectorClient(client, {
+            products: [42],
+            projects: [],
+            allowDirectory: true,
+          })
+        : client,
       hub,
       dataDir,
       config,
@@ -375,6 +393,12 @@ function setup(input: SetupInput = {}): Harness {
       env: { BZT_WECOM_APP_SECRET: "fixture-app-secret" },
       productNames: input.productNames,
       moduleNames: input.moduleNames,
+      authorizeRecipient: input.authorizeRecipient,
+      ...(input.authorizeRecipient && {
+        recipientScope: () => {
+          throw new Error("禁止使用员工会话");
+        },
+      }),
     });
   };
   open();
@@ -453,7 +477,7 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).not.toHaveBeenCalled();
     expect(fx.audit).toEqual([]);
     expect(trackRows(fx.dataDir)).toEqual([
-      { bugId: 9, accepted: 1, released: 0 },
+      { bugId: 9, accepted: 1, released: 1 },
       { bugId: 10, accepted: 1, released: 1 },
     ]);
     const second = await fx.scan();
@@ -487,28 +511,56 @@ describe("Bug 生命周期通知服务", () => {
     expect(trackRows(fx.dataDir).map(({ bugId }) => bugId)).toContain(11);
   });
 
-  it("Bug 离开列表后仍读详情并在正式发布时通知", async () => {
-    const fx = setup({ bugs: [bug(20, "active", "爱丽丝")] });
+  it("历史 Bug 跨重启、补录、离开列表和补入旧编号均静默", async () => {
+    const fx = setup({ bugs: [bug(20, "active", null)] });
     await fx.scan();
-    fx.state.bugs = [];
-    fx.state.details = [
-      bug(20, "resolved", "爱丽丝", {
-        status: "resolved",
+    fx.restart();
+    fx.state.bugs = [
+      bug(20, "resolved", "alice", {
         resolution: "fixed",
-        resolvedBuild: { id: "3001", title: "构建" },
+        resolvedBuild: { id: "3001" },
+      }),
+      bug(19, "active", "alice"),
+      bug(90, "active", "alice", undefined, {
+        openedDate: "2026-12-02 09:00:00",
       }),
     ];
-    fx.state.releases = [release(601, "normal", [3001], { name: "版本甲" })];
-    const scan = await fx.scan();
-    expect(scan.completeness).toBe("complete");
-    expect(scan.releasedNotified).toBe(1);
-    expect(fx.send).toHaveBeenCalledTimes(1);
-    expect(fx.send.mock.calls[0]?.[1]).toEqual({
-      type: "markdown",
-      content: expect.stringContaining(
-        '> 版本：<font color="info">版本甲</font>',
-      ),
+    fx.state.releases = [release(601, "normal", [3001])];
+    expect(await fx.scan()).toMatchObject({
+      acceptedNotified: 0,
+      releasedNotified: 0,
     });
+    fx.state.bugs = [];
+    fx.restart();
+    expect(await fx.scan()).toMatchObject({
+      completeness: "complete",
+      acceptedNotified: 0,
+    });
+    expect(fx.send).not.toHaveBeenCalled();
+    const db = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"), {
+      readOnly: true,
+    });
+    try {
+      expect(
+        db
+          .prepare(
+            "SELECT max_historical_bug_id AS max FROM bug_launch_boundaries",
+          )
+          .get(),
+      ).toEqual({ max: 20 });
+      expect(
+        db
+          .prepare(
+            "SELECT bug_id AS id FROM bug_lifecycle_tracks WHERE pre_launch_excluded = 1 ORDER BY id",
+          )
+          .all(),
+      ).toEqual([{ id: 19 }, { id: 20 }, { id: 90 }]);
+      expect(
+        db.prepare("SELECT * FROM bug_reporter_notifications").all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 
   it.each([
@@ -556,26 +608,27 @@ describe("Bug 生命周期通知服务", () => {
     expect(fx.send).not.toHaveBeenCalled();
   });
 
-  it("四道门全部成立后发发布通知", async () => {
-    const fx = setup({ bugs: [bug(22, "active", "爱丽丝")] });
+  it("候选四道门全部成立也只向上线后新增 Bug 发受理", async () => {
+    const fx = setup();
     await fx.scan();
-    fx.state.bugs = [
-      bug(22, "resolved", "爱丽丝", {
-        status: "resolved",
+    fx.state.bugs.push(
+      bug(22, "resolved", "alice", {
         resolution: "fixed",
-        resolvedBuild: { id: "3001", title: "构建" },
+        resolvedBuild: { id: "3001" },
       }),
-    ];
+    );
     fx.state.releases = [release(702, "normal", [3001], { name: "版本乙" })];
-    const scan = await fx.scan();
-    expect(scan.releasedNotified).toBe(1);
-    expect(fx.send).toHaveBeenCalledTimes(1);
-    expect(fx.send.mock.calls[0]?.[1]).toEqual({
-      type: "markdown",
-      content: expect.stringContaining(
-        '> 版本：<font color="info">版本乙</font>',
-      ),
+    expect(await fx.scan()).toMatchObject({
+      acceptedNotified: 1,
+      releasedNotified: 0,
     });
+    expect(fx.send).toHaveBeenCalledTimes(1);
+    expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
+      content: expect.stringContaining("您反馈的问题已确认为 BUG，已受理。"),
+    });
+    expect(
+      fx.fetch.mock.calls.some(([url]) => String(url).includes("/releases")),
+    ).toBe(false);
   });
 
   it("反馈人失败企微可见性时不回落群消息，只记录不可投递", async () => {
@@ -634,7 +687,7 @@ describe("Bug 生命周期通知服务", () => {
     });
   });
 
-  it("映射批准后补发一次正式发布验收，省略过期受理和历史已发布事件", async () => {
+  it("映射批准后补发一次受理，D1 发布仍关闭", async () => {
     const fixed = (id: number) =>
       bug(
         id,
@@ -662,72 +715,22 @@ describe("Bug 生命周期通知服务", () => {
     fx.setMappings(defaultMappings);
     fx.restart();
     expect(await fx.scan()).toMatchObject({
-      acceptedNotified: 0,
-      releasedNotified: 1,
+      acceptedNotified: 1,
+      releasedNotified: 0,
     });
     await fx.scan();
     expect(fx.send).toHaveBeenCalledTimes(1);
     expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
-      content: expect.stringMatching(
-        /> 问题：#30 [^\n]+\n[\s\S]*请协助验收；如仍有问题请按原渠道反馈。<\/font>$/u,
-      ),
+      content: expect.stringContaining("> 问题：#30 示例标题"),
     });
   });
 
-  it.each([
-    ["患者姓名：SYNTHETIC_RELEASE_MARKER", "版本名称请到工作台查看"],
-    ["😀".repeat(520), "😀"],
-  ] as const)(
-    "不安全或超长版本名称清洗后仍只发送一次",
-    async (name, expectedVersion) => {
-      const fx = setup({ bugs: [bug(9, "active", "alice")] });
-      await fx.scan();
-      fx.state.bugs = [
-        bug(9, "resolved", "alice", {
-          resolution: "fixed",
-          resolvedBuild: { id: "3001" },
-        }),
-      ];
-      fx.state.releases = [release(703, "normal", [3001], { name })];
-      expect(await fx.scan()).toMatchObject({
-        completeness: "complete",
-        releasedNotified: 1,
-        undeliverable: 0,
-      });
-      expect(trackRows(fx.dataDir)).toMatchObject([{ bugId: 9, released: 1 }]);
-      fx.restart();
-      fx.advance(60_000);
-      expect(await fx.scan()).toMatchObject({
-        completeness: "complete",
-        undeliverable: 0,
-      });
-      expect(fx.audit.map((line) => JSON.parse(line))).toEqual([
-        {
-          event: "notification",
-          scenario: "bug_released",
-          instanceId: "primary",
-          objectType: "bug",
-          objectId: 9,
-          state: "accepted",
-        },
-      ]);
-      expect(fx.send).toHaveBeenCalledTimes(1);
-      const message = fx.send.mock.calls[0]?.[1];
-      expect(message).toMatchObject({
-        type: "markdown",
-        content: expect.stringContaining(
-          '> 版本：<font color="info">' + expectedVersion,
-        ),
-      });
-      expect(JSON.stringify(message)).not.toContain(name);
-      expect(fx.audit.join("\n")).not.toContain(name);
-    },
-  );
-
   it("详情读取失败时整轮保持 partial，修复后才发送", async () => {
     const fx = setup({
-      bugs: [bug(9, "active", "爱丽丝"), bug(40, "active", "爱丽丝")],
+      bugs: [bug(9, "active", "爱丽丝")],
     });
+    await fx.scan();
+    fx.state.bugs.push(bug(40, "active", null));
     await fx.scan();
     fx.state.bugs = [bug(9, "active", "爱丽丝")];
     fx.state.details = [
@@ -747,12 +750,15 @@ describe("Bug 生命周期通知服务", () => {
     delete fx.state.faults.bugDetail;
     const resumed = await fx.scan();
     expect(resumed.completeness).toBe("complete");
-    expect(resumed.releasedNotified).toBe(1);
+    expect(resumed.acceptedNotified).toBe(1);
+    expect(resumed.releasedNotified).toBe(0);
     expect(fx.send).toHaveBeenCalledTimes(1);
   });
 
   it("P1-1 持久化连续失败次数，成功清零，三次失败后停止读取", async () => {
-    const fx = setup({ bugs: [bug(1, "active", "alice")] });
+    const fx = setup();
+    await fx.scan();
+    fx.state.bugs = [bug(1, "active", "alice")];
     await fx.scan();
     fx.state.bugs = [];
     fx.state.details = [bug(1, "resolved", "alice")];
@@ -797,7 +803,7 @@ describe("Bug 生命周期通知服务", () => {
     ).toBe(false);
   });
 
-  it("P2-1 320 条轨道单事务建基线，稳定轮次零重写，发布与列表变化触发复核", async () => {
+  it("P2-1 320 条历史轨道单事务建基线，状态与发布变化均不重新读取或推送", async () => {
     const entries = Array.from({ length: 320 }, (_, i) =>
       bug(
         i + 1,
@@ -822,7 +828,7 @@ describe("Bug 生命周期通知服务", () => {
         baselineEstablished: true,
         completeness: "complete",
       });
-      expect(detailReads()).toBe(320);
+      expect(detailReads()).toBe(0);
       expect(transactions()).toBe(1);
       fx.restart();
       fx.fetch.mockClear();
@@ -839,15 +845,13 @@ describe("Bug 生命周期通知服务", () => {
         detail: { resolution: "fixed", resolvedBuild: { id: "9999" } },
       };
       await fx.scan();
-      expect(detailReads()).toBe(1);
-      expect(transactions()).toBe(1);
-      fx.fetch.mockClear();
-      writes.mockClear();
+      expect(detailReads()).toBe(0);
+      expect(transactions()).toBe(0);
       fx.state.releases = [release(501, "normal", [9999])];
-      expect(await fx.scan()).toMatchObject({ releasedNotified: 1 });
-      expect(detailReads()).toBe(321);
-      expect(transactions()).toBe(1);
-      expect(fx.send).toHaveBeenCalledTimes(1);
+      expect(await fx.scan()).toMatchObject({ releasedNotified: 0 });
+      expect(detailReads()).toBe(0);
+      expect(transactions()).toBe(0);
+      expect(fx.send).not.toHaveBeenCalled();
     } finally {
       writes.mockRestore();
     }
@@ -885,6 +889,110 @@ describe("Bug 生命周期通知服务", () => {
 });
 
 describe("隐私与模式边界", () => {
+  it("零员工会话按授权独立处理多人反馈、补批和撤销", async () => {
+    let authorization:
+      ReturnType<typeof createRecipientAuthorization> | undefined;
+    const directory = defaultUsers.map((entry) => ({
+      ...entry,
+      deleted: false,
+    }));
+    const candidates = defaultUsers.map(({ account, realname }) => ({
+      account,
+      realname,
+      userId: "wx-" + account,
+    }));
+    const fx = setup({
+      productNames: { "42": "离线内部产品" },
+      authorizeRecipient(input) {
+        if (!authorization) throw new Error("missing authorization fixture");
+        return authorization.authorizeDelivery(input);
+      },
+    });
+    const grants = openRecipientGrantStore({
+      dataDir: fx.dataDir,
+      clock: () => 100,
+    });
+    try {
+      authorization = createRecipientAuthorization({
+        store: grants,
+        cancelPending: vi.fn(),
+      });
+      const approve = (account: string, allowedProducts: number[]) =>
+        authorization?.confirmRecipientGrants(
+          "primary",
+          "admin",
+          [
+            {
+              account,
+              wecomUserId: "wx-" + account,
+              allowedProducts,
+              taskNotifyAuthorized: false,
+              managerNotifyAuthorized: false,
+              bugNotifyAuthorized: true,
+              bugMinimalDisclosureApproved: true,
+            },
+          ],
+          directory,
+          candidates,
+        );
+      approve("alice", [42]);
+      approve("bob", [43]);
+      await fx.scan();
+      fx.state.bugs.push(
+        bug(12, "active", "爱丽丝 / bob、alice；待确认", undefined, {
+          title: "离线内部标题",
+        }),
+      );
+      expect(await fx.scan()).toMatchObject({
+        acceptedNotified: 1,
+        undeliverable: 2,
+      });
+      expect(fx.send.mock.calls.map(([id]) => id)).toEqual(["wx-alice"]);
+      expect(JSON.stringify(fx.send.mock.calls)).toContain("> 编号：Bug #12");
+      expect(JSON.stringify(fx.send.mock.calls)).not.toMatch(
+        /离线内部|待确认|爱丽丝/u,
+      );
+      approve("bob", [42]);
+      fx.restart();
+      expect(await fx.scan()).toMatchObject({ acceptedNotified: 1 });
+      expect(fx.send.mock.calls.map(([id]) => id)).toEqual([
+        "wx-alice",
+        "wx-bob",
+      ]);
+      await authorization.revokeRecipientGrant("primary", "admin", "bob");
+      fx.state.bugs.push(bug(13, "active", "alice;bob"));
+      expect(await fx.scan()).toMatchObject({
+        acceptedNotified: 1,
+        undeliverable: 2,
+      });
+      expect(fx.send.mock.calls.map(([id]) => id)).toEqual([
+        "wx-alice",
+        "wx-bob",
+        "wx-alice",
+      ]);
+      const db = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"), {
+        readOnly: true,
+      });
+      try {
+        expect(
+          db
+            .prepare(
+              "SELECT bug_id AS id, recipient_account AS account FROM bug_reporter_notifications ORDER BY id, account",
+            )
+            .all(),
+        ).toEqual([
+          { id: 12, account: "alice" },
+          { id: 12, account: "bob" },
+          { id: 13, account: "alice" },
+        ]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      grants.close();
+    }
+  });
+
   it("安全标题和配置名称只进入已清洗文案，患者资料与环境凭据降级", async () => {
     const fx = setup({
       bugs: [bug(9, "active", "爱丽丝")],
