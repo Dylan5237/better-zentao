@@ -275,9 +275,11 @@ export function createWecomApplicationChannel(
     if (userIssue) return userIssue;
     const code = user.data?.errcode;
     if (code === 60011 || code === 81013) return failed("not_visible");
+    const parsedUser = userReceipt.safeParse(user.raw);
     if (
       code !== 0 ||
-      userReceipt.safeParse(user.raw).data?.userid !== recipient
+      !parsedUser.success ||
+      parsedUser.data.userid.toLowerCase() !== recipient.toLowerCase()
     )
       return failed("invalid_user");
   }

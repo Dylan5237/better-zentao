@@ -32,7 +32,10 @@ export const wecomIdentityMappingsSchema = z
         mapping.instanceId,
         mapping.zentaoAccount,
       ]);
-      const user = JSON.stringify([mapping.instanceId, mapping.wecomUserId]);
+      const user = JSON.stringify([
+        mapping.instanceId,
+        mapping.wecomUserId.toLowerCase(),
+      ]);
       if (accounts.has(account))
         ctx.addIssue({
           code: "custom",

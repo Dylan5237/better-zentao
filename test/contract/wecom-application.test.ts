@@ -62,6 +62,47 @@ describe("企微应用离线发送契约", () => {
       retryable: false,
     });
   });
+
+  it("企微回传不同大小写的成员 ID 时，预检通过且发送保留配置值", async () => {
+    const { channel, transport } = setup();
+    const recipient = "Wx-Alice";
+    await expect
+      .soft(channel.checkRecipientVisible(recipient))
+      .resolves.toEqual({
+        visible: true,
+      });
+    await expect.soft(channel.send(recipient, message)).resolves.toEqual({
+      status: "accepted",
+      retryable: false,
+    });
+    const sends = transport.mock.calls.filter(
+      ([{ url }]) => new URL(url).pathname === "/cgi-bin/message/send",
+    );
+    expect(sends).toHaveLength(1);
+    expect(JSON.parse(sends[0]?.[0].body ?? "{}")).toMatchObject({
+      touser: recipient,
+    });
+  });
+
+  it("企微回传不同成员 ID 时，预检和发送均拒绝且不派发", async () => {
+    const { channel, transport } = setup();
+    expect(await channel.checkRecipientVisible("wx-bob")).toEqual({
+      visible: false,
+      reasonCode: "invalid_user",
+      retryable: false,
+    });
+    expect(await channel.send("wx-bob", message)).toEqual({
+      status: "failed",
+      reasonCode: "invalid_user",
+      retryable: false,
+    });
+    expect(
+      transport.mock.calls.some(
+        ([{ url }]) => new URL(url).pathname === "/cgi-bin/message/send",
+      ),
+    ).toBe(false);
+  });
+
   it("按顺序核对应用和可见性，逐人发送文本和 Markdown，复用 token", async () => {
     const { channel, transport } = setup();
     for (const type of ["text", "markdown"] as const) {

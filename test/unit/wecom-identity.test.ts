@@ -65,6 +65,24 @@ describe("企微应用独立身份映射", () => {
     ).toThrow(/duplicate_wecom_user/u);
   });
 
+  it("同一实例的企微成员按大小写无关去重，禅道账号仍精确匹配", () => {
+    const variant = {
+      ...approved,
+      zentaoAccount: "Alice",
+      wecomUserId: "WX-Alice",
+    };
+    expect(() => createWecomIdentityResolver([approved, variant])).toThrow(
+      /duplicate_wecom_user/u,
+    );
+    const backup = { ...variant, instanceId: "backup" };
+    const resolver = createWecomIdentityResolver([approved, backup]);
+    expect(resolver.resolve("backup", "Alice")).toEqual({
+      status: "approved",
+      mapping: backup,
+    });
+    expect(resolver.resolve("backup", "alice")).toEqual({ status: "missing" });
+  });
+
   it.each([
     "@all",
     "all",
