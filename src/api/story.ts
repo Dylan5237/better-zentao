@@ -9,6 +9,7 @@ import { paginate } from "./internal/paginate.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { pageSchema } from "./internal/read-page.ts";
 import { readStoryDetail } from "./internal/story-response.ts";
+import type { TaskReadBoundary } from "./task.ts";
 
 const storyStatusFilter = z.enum([
   "all",
@@ -64,8 +65,9 @@ export async function listProductStories(
 export function getStoryDetail(
   client: ZentaoReadClient,
   storyId: number,
+  boundary?: TaskReadBoundary,
 ): Promise<StoryDetail> {
-  return readStoryDetail(client, storyId);
+  return readStoryDetail(client, storyId, boundary);
 }
 
 export function getStoryDetailV2(

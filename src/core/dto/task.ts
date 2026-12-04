@@ -102,3 +102,11 @@ export function taskDetailDtoFor(timezone: string) {
 }
 
 export type TaskDetail = z.output<ReturnType<typeof taskDetailDtoFor>>;
+
+export function taskDetailWithProduct(
+  task: TaskDetail,
+  product: number,
+): TaskDetail {
+  // The DTO brand is non-enumerable and must be restored on the copy.
+  return brandDto({ ...task, product }, taskDetailBrand);
+}

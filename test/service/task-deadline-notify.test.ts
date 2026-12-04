@@ -142,6 +142,23 @@ it("同一执行夹有空状态时，扫描保持完整且只发已知状态任�
   expect(result.results).toHaveLength(2);
 });
 
+it("任务详情省略产品时沿用同一执行列表的产品，无需再读禅道", async () => {
+  const fx = fixture();
+  fx.omitDetailProduct();
+  const scan = await scanResponsibleTasks(fx.scope);
+  expect(scan).toMatchObject({
+    completeness: "complete",
+    tasks: expect.arrayContaining([
+      expect.objectContaining({ id: 31, product: 29 }),
+      expect.objectContaining({ id: 32, product: 30 }),
+    ]),
+  });
+  expect(fx.paths.filter((path) => path.endsWith("/tasks")).sort()).toEqual([
+    "/api.php/v1/executions/7/tasks",
+    "/api.php/v1/executions/8/tasks",
+  ]);
+});
+
 it("四次分钟 tick 只扫描一次，冷却到期后重新读取并恢复", async () => {
   const fx = fixture();
   fx.fall.set("/api.php/v1/executions/8/tasks", 403);

@@ -65,6 +65,7 @@ export function fakeDeadlineApi() {
   const paths: string[] = [];
   let putStatus = 200;
   let applyPut = true;
+  let includeDetailProduct = true;
   let afterPutReadFailure: number | undefined;
   const handler = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
@@ -117,7 +118,9 @@ export function fakeDeadlineApi() {
       if (afterPutReadFailure) fall.set(url.pathname, afterPutReadFailure);
       return Response.json({ id: task.id }, { status: putStatus });
     }
-    return Response.json(task);
+    return Response.json(
+      includeDetailProduct ? task : { ...task, product: undefined },
+    );
   });
   const team = teamConfigSchema.parse({
     products: { "29": { name: "离线产品", state: "runtime" } },
@@ -130,6 +133,9 @@ export function fakeDeadlineApi() {
     paths,
     fall,
     team,
+    omitDetailProduct: () => {
+      includeDetailProduct = false;
+    },
     setPut: (status: number, apply: boolean) => {
       putStatus = status;
       applyPut = apply;
@@ -137,10 +143,10 @@ export function fakeDeadlineApi() {
     failReadback: (status: number) => {
       afterPutReadFailure = status;
     },
-    client: (account = "alice") =>
+    client: (account = "alice", token = "offline-token") =>
       createZentaoReadClient({
         account,
-        token: "offline-token",
+        token,
         baseUrl: "https://zentao.invalid",
         clock: () => taskNow,
         logSink: () => {},

@@ -37,6 +37,7 @@ import type {
   NotificationMessage,
   RevalidateDelivery,
 } from "./notification-hub.ts";
+import { resolveTaskDetailProduct } from "./task-product.ts";
 
 export const taskRiskScenarios = [
   "task_due_soon",
@@ -217,7 +218,15 @@ export async function scanResponsibleTasks(
           "ZENTAO_SCHEMA_MISMATCH",
           "任务详情与执行列表不一致。",
         );
-      if (isResponsibleForTask(detail, scope.account)) result.push(detail);
+      if (isResponsibleForTask(detail, scope.account))
+        result.push(
+          await resolveTaskDetailProduct(
+            scope.client,
+            detail,
+            boundary,
+            task.product,
+          ),
+        );
     }
     return result;
   }

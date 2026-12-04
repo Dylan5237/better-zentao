@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ZentaoReadClient } from "../../src/api/client.ts";
 import type { WecomApplicationWithVisibility } from "../../src/api/wecom-application.ts";
+import { teamConfigSchema } from "../../src/core/config.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import { createTaskDeadlineAdjustService } from "../../src/services/task-deadline-adjust.ts";
@@ -130,6 +132,103 @@ it.each([
   },
 );
 
+function productDefaults(team: ReturnType<typeof fakeDeadlineApi>["team"]) {
+  return teamConfigSchema.parse({
+    ...team,
+    products: {
+      ...team.products,
+      "42": { name: "另一个离线产品", state: "runtime" },
+    },
+    modules: {},
+    moduleDefaults: {
+      "29": { devLead: "manager" },
+      "42": { devLead: "manager" },
+    },
+  });
+}
+
+it.each([29, 42])(
+  "详情省略产品时按产品 #%i 核验离线主管授权",
+  async (product) => {
+    const fx = fixture();
+    fx.omitDetailProduct();
+    const task = fx.tasks.get(31);
+    if (!task) throw new Error("缺少离线任务");
+    task.product = product;
+    const scope = { ...fx.scope, team: productDefaults(fx.scope.team) };
+    if (product === 42) {
+      await expect(
+        fx.service.change(scope, changeRequest),
+      ).rejects.toMatchObject({
+        code: "RULE_VIOLATION",
+        details: { reasonCode: "manager_authorization_unverified" },
+      });
+      expect(fx.puts).toEqual([]);
+      expect(fx.send).not.toHaveBeenCalled();
+      return;
+    }
+    await expect(
+      fx.service.change(scope, changeRequest),
+    ).resolves.toMatchObject({
+      writeState: "confirmed",
+      notifyState: "accepted",
+    });
+    expect(fx.puts).toHaveLength(1);
+    expect(fx.send).toHaveBeenCalledExactlyOnceWith(
+      "wx-manager",
+      { type: "text", content: expect.stringContaining("产品 #29") },
+      expect.any(AbortSignal),
+    );
+  },
+);
+
+it.each([undefined, "/api.php/v1/tasks/31", "/api.php/v1/executions/7/tasks"])(
+  "使用主管会话独立核对缺失产品，拒绝路径 %s",
+  async (deniedPath) => {
+    const fx = fixture({
+      managerScope: () => ({ client: managerClient, isAuthorized: () => true }),
+    });
+    const managerToken = "offline-manager-fixture";
+    fx.omitDetailProduct();
+    const managerReads: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>((url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (new Headers(init?.headers).get("Token") === managerToken) {
+          managerReads.push(path);
+          if (path === deniedPath)
+            return Promise.resolve(new Response(null, { status: 403 }));
+        }
+        return fx.handler(url, init);
+      }),
+    );
+    const managerClient: ZentaoReadClient = fx.client("manager", managerToken);
+    const scope = { ...fx.scope, team: productDefaults(fx.scope.team) };
+    if (deniedPath) {
+      await expect(
+        fx.service.change(scope, changeRequest),
+      ).rejects.toMatchObject({
+        code: "RULE_VIOLATION",
+        details: { reasonCode: "manager_acl_denied" },
+      });
+      expect(managerReads).toContain(deniedPath);
+      expect(fx.puts).toHaveLength(0);
+      expect(fx.send).not.toHaveBeenCalled();
+    } else {
+      await expect(
+        fx.service.change(scope, changeRequest),
+      ).resolves.toMatchObject({
+        writeState: "confirmed",
+        notifyState: "accepted",
+      });
+      expect(managerReads).toContain("/api.php/v1/tasks/31");
+      expect(managerReads).toContain("/api.php/v1/executions/7/tasks");
+      expect(fx.puts).toHaveLength(1);
+    }
+  },
+);
+
 it("同一请求并发只写及通知一次，保留原始改期原因", async () => {
   const fx = fixture();
   const results = await Promise.all([
@@ -202,6 +301,7 @@ it("不可见主管阻止写入，写确认后的通知失败保留独立状态"
 
 it("未确认回执反查成功再通知，不重复 PUT", async () => {
   const fx = fixture();
+  fx.omitDetailProduct();
   fx.setPut(503, false);
   expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
     writeState: "unknown",
@@ -219,6 +319,10 @@ it("未确认回执反查成功再通知，不重复 PUT", async () => {
   });
   expect(fx.puts).toHaveLength(1);
   expect(fx.send).toHaveBeenCalledTimes(1);
+  expect(fx.send.mock.calls[0]?.[1]).toMatchObject({
+    type: "text",
+    content: expect.stringContaining("产品 #29"),
+  });
 });
 
 it("明确拒绝永久记录失败且停止通知", async () => {
