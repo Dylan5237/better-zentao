@@ -27,6 +27,7 @@ import {
 } from "./install-agent.ts";
 import {
   credentialReferences,
+  isFullyQualifiedPath,
   type CredentialReference,
   type SetupAgentName,
   type SetupRegistration,
@@ -147,7 +148,6 @@ type SetupResult =
       dryRun: true;
       status: "planned";
       plan: SetupPlan;
-      next: string;
       warnings?: SetupWarning[];
     }
   | {
@@ -305,7 +305,10 @@ async function prepareCredentials(
   target: string | undefined,
   registration: SetupRegistration,
 ): Promise<CredentialSelection> {
-  const refs = credentialReferences(registration.args ?? [], registration.cwd);
+  const { resolved: refs, hasUnresolved } = credentialReferences(
+    registration.args ?? [],
+    registration.cwd,
+  );
   if (
     target &&
     [registration.setupTarget, registration.registeredBaseUrl].some(
@@ -314,6 +317,10 @@ async function prepareCredentials(
     )
   )
     throw instanceMismatch();
+  if (hasUnresolved && options.credentials === undefined)
+    throw invalidInput(
+      "无法确定旧 MCP 注册的凭据路径。请核对宿主启动目录，并用 --credentials 指定原凭据文件的绝对路径。",
+    );
   if (!target) {
     if (options.relogin)
       throw invalidInput(
@@ -331,7 +338,7 @@ async function prepareCredentials(
     "credentials.env",
   );
   if (options.credentials !== undefined) {
-    if (!isAbsolute(options.credentials))
+    if (!isFullyQualifiedPath(options.credentials))
       throw invalidInput("--credentials 必须是绝对路径。");
     let candidate;
     try {
@@ -615,7 +622,7 @@ export async function setupAgent(
       ...(reference &&
         (credentials.warning ||
           registration.cwdIsStable ||
-          credentialReferences(reference.args).length > 0) && {
+          credentialReferences(reference.args).resolved.length > 0) && {
           existingEnvFile: { args: reference.args, cwd: registration.cwd },
         }),
     };
@@ -656,7 +663,6 @@ export async function setupAgent(
         status: "planned",
         plan,
         ...(warnings && { warnings }),
-        next: setupNext,
       };
     options.onPlan?.(plan);
     let installation = await checkedInstall(installOptions);

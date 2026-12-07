@@ -15,7 +15,12 @@ export async function resolveMcpCredentialEnvironment({
   execArgs?: string[];
   cwd?: string;
 }) {
-  const refs = credentialReferences(execArgs ?? [], cwd, true);
+  const { resolved: refs, hasUnresolved } = credentialReferences(
+    execArgs ?? [],
+    cwd,
+    true,
+  );
+  if (hasUnresolved) return invalidSource();
   try {
     const target = env.BZT_SETUP_TARGET;
     const validationTarget = target && normalizeCredentialInstance(target);
