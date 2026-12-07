@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -140,53 +140,94 @@ it("FX1-F1 WorkBuddy upgrades with its own account while Codex has a different a
   ).toEqual([paths[1], command, "mcp"]);
 }, 80_000);
 
-it("WorkBuddy stops before changing accounts when its credential path has no known base", () => {
-  const fallback = join(homeDir, ".better-zentao", "credentials.env");
-  const old = join(homeDir, "old.env");
-  mkdirSync(dirname(fallback));
-  for (const [path, account] of [
-    [fallback, "default"],
-    [old, "original"],
-  ] as const) {
+it.each([
+  "relative",
+  ...(process.platform === "win32" ? ["drive-less rooted"] : []),
+])(
+  "WorkBuddy keeps its account with a %s credential path",
+  (kind) => {
+    const fallback = join(homeDir, ".better-zentao", "credentials.env");
+    const old = join(homeDir, "old.env");
+    mkdirSync(dirname(fallback));
+    for (const [path, account] of [
+      [fallback, "default"],
+      [old, "original"],
+    ] as const) {
+      writeFileSync(
+        path,
+        `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=${account}\nZENTAO_PASSWORD=${secret}\n`,
+      );
+      protectFixture(path);
+    }
+    const host = join(homeDir, ".workbuddy");
+    mkdirSync(host);
+    const path = join(host, "mcp.json");
+    const reference =
+      kind === "relative" ? "old.env" : old.slice(parse(old).root.length - 1);
+    const entry = {
+      command: "node",
+      args: ["--env-file", reference, oldEntry, "mcp"],
+    };
+    const original = JSON.stringify({ mcpServers: { "better-zentao": entry } });
+    const installerCwd =
+      [process.cwd(), process.env.SystemRoot].find(
+        (dir) =>
+          dir &&
+          parse(dir).root.toLowerCase() !== parse(old).root.toLowerCase(),
+      ) ?? process.cwd();
+    writeFileSync(path, original);
+    const args = ["--agent", "workbuddy", "--config", config];
+    for (const flags of [
+      ["--dry-run"],
+      ["--skip-credentials"],
+      ["--relogin", "--dry-run"],
+    ]) {
+      const result = run([...args, ...flags], false, "", { cwd: installerCwd });
+      expect(result.status).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: false,
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("--credentials"),
+      });
+      expect(readFileSync(path, "utf8")).toBe(original);
+      expect(readdirSync(host)).toEqual(["mcp.json"]);
+    }
+    const preview = run([...args, "--credentials", old, "--dry-run"]);
+    expect(preview.status, preview.stdout).toBe(0);
+    expect(JSON.parse(preview.stdout).plan.credentialSource).toBe("explicit");
+    expect(JSON.parse(preview.stdout)).not.toHaveProperty("next");
+    if (kind === "drive-less rooted") {
+      const ambiguous = run(
+        [...args, "--credentials", reference, "--dry-run"],
+        false,
+        "",
+        { cwd: homeDir },
+      );
+      expect(ambiguous.status, ambiguous.stdout).toBe(2);
+      expect(JSON.parse(ambiguous.stdout).code).toBe("INVALID_INPUT");
+    }
     writeFileSync(
       path,
-      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=${account}\nZENTAO_PASSWORD=${secret}\n`,
+      JSON.stringify({
+        mcpServers: { "better-zentao": { ...entry, cwd: homeDir } },
+      }),
     );
-    protectFixture(path);
-  }
-  const host = join(homeDir, ".workbuddy");
-  mkdirSync(host);
-  const path = join(host, "mcp.json");
-  const original = JSON.stringify({
-    mcpServers: {
-      "better-zentao": {
-        command: "node",
-        args: ["--env-file", "old.env", oldEntry, "mcp"],
-      },
-    },
-  });
-  writeFileSync(path, original);
-  const args = ["--agent", "workbuddy", "--config", config];
-  for (const flags of [
-    ["--dry-run"],
-    ["--skip-credentials"],
-    ["--relogin", "--dry-run"],
-  ]) {
-    const result = run([...args, ...flags], false, "", { cwd: homeDir });
-    expect(result.status).toBe(2);
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      ok: false,
-      code: "INVALID_INPUT",
-      message: expect.stringContaining("--credentials"),
+    for (const flag of ["--dry-run", "--skip-credentials"]) {
+      const result = run([...args, flag], false, "", { cwd: installerCwd });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout).plan.credentialSource).toBe(
+        "mcp-env-file",
+      );
+    }
+    expect(
+      JSON.parse(readFileSync(path, "utf8")).mcpServers["better-zentao"],
+    ).toMatchObject({
+      args: ["--env-file", reference, command, "mcp"],
+      cwd: homeDir,
     });
-    expect(readFileSync(path, "utf8")).toBe(original);
-    expect(readdirSync(host)).toEqual(["mcp.json"]);
-  }
-  const preview = run([...args, "--credentials", old, "--dry-run"]);
-  expect(preview.status, preview.stdout).toBe(0);
-  expect(JSON.parse(preview.stdout).plan.credentialSource).toBe("explicit");
-  expect(JSON.parse(preview.stdout)).not.toHaveProperty("next");
-}, 100_000);
+  },
+  100_000,
+);
 
 it("FX1-F1 Codex reuses an env file relative to its configured cwd", () => {
   const cwd = join(homeDir, ".codex", "workspace");

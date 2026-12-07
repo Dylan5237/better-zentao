@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, parse, resolve, sep } from "node:path";
 import { z } from "zod";
 import { readCodexSetupRegistration } from "./install-agent-toml.ts";
 
@@ -18,6 +18,23 @@ export interface SetupRegistration {
 export interface CredentialReference {
   path: string;
   args: string[];
+}
+
+export function isFullyQualifiedPath(path: string) {
+  return isAbsolute(path) && (sep !== "\\" || parse(path).root.length > 1);
+}
+
+function resolveHostPath(path: string, cwd?: string) {
+  if (isFullyQualifiedPath(path)) return resolve(path);
+  if (!cwd || !isFullyQualifiedPath(cwd)) return undefined;
+  // Windows 的 D:file 依赖 D 盘的工作目录；安装进程的每盘工作目录不属于宿主。
+  if (
+    sep === "\\" &&
+    /^[a-z]:/iu.test(path) &&
+    path.slice(0, 2).toLowerCase() !== cwd.slice(0, 2).toLowerCase()
+  )
+    return undefined;
+  return resolve(cwd, path);
 }
 
 export function credentialReferences(
@@ -40,11 +57,7 @@ export function credentialReferences(
       hasUnresolved = true;
       continue;
     }
-    const path = isAbsolute(value)
-      ? resolve(value)
-      : cwd && isAbsolute(cwd)
-        ? resolve(cwd, value)
-        : undefined;
+    const path = resolveHostPath(value, cwd);
     if (!path) {
       hasUnresolved = true;
       continue;
@@ -97,7 +110,7 @@ export function parseSetupRegistration(
           ? runtimeCwd
           : /^~(?:[/\\]|$)/u.test(cwd)
             ? resolve(home, "." + cwd.slice(1))
-            : resolve(dirname(path), cwd),
+            : resolveHostPath(cwd, dirname(path)),
       cwdIsStable: cwd !== undefined,
     };
   }
@@ -106,13 +119,13 @@ export function parseSetupRegistration(
   ];
   const cwd =
     agent === "claude" && runtimeCwd
-      ? resolve(runtimeCwd, entry?.cwd ?? ".")
+      ? resolveHostPath(entry?.cwd ?? ".", runtimeCwd)
       : entry?.cwd;
   return {
     registered: entry !== undefined,
     args: entry?.args,
     cwd,
-    cwdIsStable: isAbsolute(cwd ?? ""),
+    cwdIsStable: isFullyQualifiedPath(cwd ?? ""),
     config: entry?.env?.BZT_CONFIG,
     setupTarget: entry?.env?.BZT_SETUP_TARGET,
     registeredBaseUrl: entry?.env?.ZENTAO_BASE_URL,

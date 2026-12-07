@@ -33,6 +33,7 @@ import {
 } from "./credential-file-access.ts";
 import {
   credentialReferences,
+  isFullyQualifiedPath,
   parseSetupRegistration,
 } from "./setup-registration.ts";
 import {
@@ -899,7 +900,9 @@ export async function installAgent(
   if (
     !parsed.success ||
     (inputConfig !== undefined && !safePath(inputConfig, env)) ||
-    [entry, envFilePath, inputSkillDir].some(
+    (envFilePath !== undefined &&
+      (!isFullyQualifiedPath(envFilePath) || !safePath(envFilePath, env))) ||
+    [entry, inputSkillDir].some(
       (path) =>
         path !== undefined && (!isAbsolute(path) || !safePath(path, env)),
     ) ||

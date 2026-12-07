@@ -27,6 +27,7 @@ import {
 } from "./install-agent.ts";
 import {
   credentialReferences,
+  isFullyQualifiedPath,
   type CredentialReference,
   type SetupAgentName,
   type SetupRegistration,
@@ -337,7 +338,7 @@ async function prepareCredentials(
     "credentials.env",
   );
   if (options.credentials !== undefined) {
-    if (!isAbsolute(options.credentials))
+    if (!isFullyQualifiedPath(options.credentials))
       throw invalidInput("--credentials 必须是绝对路径。");
     let candidate;
     try {
