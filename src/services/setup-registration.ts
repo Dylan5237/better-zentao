@@ -24,8 +24,9 @@ export function credentialReferences(
   args: string[],
   cwd?: string,
   nodeOptionsOnly = false,
-): CredentialReference[] {
-  const references: CredentialReference[] = [];
+) {
+  const resolved: CredentialReference[] = [];
+  let hasUnresolved = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (!arg?.startsWith("-") || arg === "--" || arg === "-") {
@@ -35,19 +36,22 @@ export function credentialReferences(
     const flag = /^--env-file(?:-if-exists)?(?:=(.*))?$/u.exec(arg);
     if (!flag) continue;
     const value = flag[1] ?? args[++index];
-    if (!value || /[\p{Cc}\u2028\u2029]/u.test(value)) continue;
+    if (!value || /[\p{Cc}\u2028\u2029]/u.test(value)) {
+      hasUnresolved = true;
+      continue;
+    }
     const path = isAbsolute(value)
       ? resolve(value)
       : cwd && isAbsolute(cwd)
         ? resolve(cwd, value)
         : undefined;
-    if (path)
-      references.push({
-        path,
-        args: flag[1] === undefined ? [arg, value] : [arg],
-      });
+    if (!path) {
+      hasUnresolved = true;
+      continue;
+    }
+    resolved.push({ path, args: flag[1] === undefined ? [arg, value] : [arg] });
   }
-  return references;
+  return { resolved, hasUnresolved };
 }
 
 const jsonRegistration = z.object({

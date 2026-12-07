@@ -140,6 +140,54 @@ it("FX1-F1 WorkBuddy upgrades with its own account while Codex has a different a
   ).toEqual([paths[1], command, "mcp"]);
 }, 80_000);
 
+it("WorkBuddy stops before changing accounts when its credential path has no known base", () => {
+  const fallback = join(homeDir, ".better-zentao", "credentials.env");
+  const old = join(homeDir, "old.env");
+  mkdirSync(dirname(fallback));
+  for (const [path, account] of [
+    [fallback, "default"],
+    [old, "original"],
+  ] as const) {
+    writeFileSync(
+      path,
+      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=${account}\nZENTAO_PASSWORD=${secret}\n`,
+    );
+    protectFixture(path);
+  }
+  const host = join(homeDir, ".workbuddy");
+  mkdirSync(host);
+  const path = join(host, "mcp.json");
+  const original = JSON.stringify({
+    mcpServers: {
+      "better-zentao": {
+        command: "node",
+        args: ["--env-file", "old.env", oldEntry, "mcp"],
+      },
+    },
+  });
+  writeFileSync(path, original);
+  const args = ["--agent", "workbuddy", "--config", config];
+  for (const flags of [
+    ["--dry-run"],
+    ["--skip-credentials"],
+    ["--relogin", "--dry-run"],
+  ]) {
+    const result = run([...args, ...flags], false, "", { cwd: homeDir });
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: false,
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("--credentials"),
+    });
+    expect(readFileSync(path, "utf8")).toBe(original);
+    expect(readdirSync(host)).toEqual(["mcp.json"]);
+  }
+  const preview = run([...args, "--credentials", old, "--dry-run"]);
+  expect(preview.status, preview.stdout).toBe(0);
+  expect(JSON.parse(preview.stdout).plan.credentialSource).toBe("explicit");
+  expect(JSON.parse(preview.stdout)).not.toHaveProperty("next");
+}, 100_000);
+
 it("FX1-F1 Codex reuses an env file relative to its configured cwd", () => {
   const cwd = join(homeDir, ".codex", "workspace");
   mkdirSync(cwd, { recursive: true });

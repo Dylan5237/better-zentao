@@ -906,7 +906,10 @@ export async function installAgent(
     (existingEnvFile !== undefined &&
       (inputSkillDir === undefined ||
         !envFilePath ||
-        credentialReferences(existingEnvFile.args, existingEnvFile.cwd).some(
+        credentialReferences(
+          existingEnvFile.args,
+          existingEnvFile.cwd,
+        ).resolved.some(
           (ref) =>
             ref.path === envFilePath &&
             ref.args.length === existingEnvFile.args.length &&
