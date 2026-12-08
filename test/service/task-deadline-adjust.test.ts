@@ -35,6 +35,7 @@ function fixture(
   overrides: Partial<
     Parameters<typeof createTaskDeadlineAdjustService>[0]
   > = {},
+  clock: () => number = () => taskNow,
 ) {
   const fake = fakeDeadlineApi();
   vi.stubGlobal("fetch", fake.handler);
@@ -58,7 +59,7 @@ function fixture(
   >(async () => ({ visible: true }));
   const hub = createNotificationHub({
     dataDir,
-    clock: () => taskNow,
+    clock,
     identityResolver: identities,
     channel: { send },
     logSink: () => {},
@@ -67,7 +68,7 @@ function fixture(
   const invalidate = vi.fn();
   const scope = {
     client: fake.client(),
-    clock: () => taskNow,
+    clock,
     team: fake.team,
     instanceId: "instanceA",
     instanceHash: "offline",
@@ -1083,4 +1084,93 @@ it("P2-1 历史确认改期被后续改期覆盖后再改回原日期时，仍�
     commentState: "skipped",
   });
   expect(fx.comments).toHaveLength(1);
+});
+
+it("P2-1b 详情未返回 parent/children 时，重放补写备注前复用执行列表检查仍拦截父任务", async () => {
+  const fx = fixture();
+  fx.failReadback(500);
+  await fx.service.change(fx.scope, changeRequest);
+  fx.failReadback(0);
+  fx.fall.delete("/api.php/v1/tasks/31");
+  await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
+    recent: [
+      expect.objectContaining({
+        requestId: changeRequest.requestId,
+        writeState: "confirmed",
+        commentState: "skipped",
+      }),
+    ],
+  });
+
+  // 详情仍不标 isParent/children，但执行任务列表中已出现归属任务 #31 的子任务。
+  fx.tasks.set(39, {
+    ...fx.tasks.get(31)!,
+    id: 39,
+    parent: 31,
+    assignedTo: "bob",
+  });
+  const replayed = await fx.service.change(fx.scope, changeRequest);
+  expect(replayed).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+    commentState: "failed",
+  });
+  expect(fx.comments).toHaveLength(0);
+});
+
+it("P2-1c 后台出箱重试前若任务已被后续确认改期覆盖，即便截止日又被改回仍取消重试且不发送企微", async () => {
+  let now = taskNow;
+  const fx = fixture({}, () => now);
+  fx.send.mockResolvedValueOnce({
+    status: "failed",
+    reasonCode: "rate_limited",
+    retryable: true,
+  });
+  const first = await fx.service.change(fx.scope, changeRequest);
+  expect(first).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+    notifyState: "pending",
+  });
+  expect(fx.send).toHaveBeenCalledTimes(1);
+
+  now += 1000;
+  const secondRequest = {
+    ...changeRequest,
+    requestId: "req-deadline-supersede-outbox-2",
+    expectedOldDeadline: "2026-12-08",
+    newDeadline: "2026-12-12",
+    reason: "二次延后",
+  };
+  const second = await fx.service.change(fx.scope, secondRequest);
+  expect(second).toMatchObject({
+    requestId: secondRequest.requestId,
+    writeState: "confirmed",
+    notifyState: "accepted",
+  });
+  expect(fx.send).toHaveBeenCalledTimes(2);
+
+  // 任务截止日被外部改回首次改期目标日，确保后台 flushPending 仍按后续确认改期拦截。
+  fx.tasks.set(31, { ...fx.tasks.get(31)!, deadline: "2026-12-08" });
+  const receiptA = fx.hub.findDeadlineChangeByRequestId(
+    changeRequest.requestId,
+  )!;
+  const key = `deadline-change:${changeRequest.requestId}:31:manager`;
+  expect(fx.hub.findDelivery("send", key)?.state).toBe("pending");
+  now += 120_000;
+  const flushed = await fx.hub.flushPending({
+    scenarios: ["task_deadline_changed"],
+    revalidate: fx.service.revalidateAdjustment(fx.scope, receiptA),
+  });
+  expect(flushed).toEqual([
+    expect.objectContaining({
+      state: "cancelled",
+      reasonCode: "manager_or_deadline_changed",
+    }),
+  ]);
+  expect(fx.hub.findDelivery("send", key)).toMatchObject({
+    state: "cancelled",
+    reasonCode: "manager_or_deadline_changed",
+  });
+  expect(fx.send).toHaveBeenCalledTimes(2);
 });

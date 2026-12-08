@@ -487,6 +487,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         quietHours: config.notify.quietHours,
         identityResolver: identities,
         channel,
+        sendQuotaLimit: stores
+          ? (instanceId) => {
+              const pilot = pilotScope(instanceId);
+              return pilot?.enabled && typeof pilot.maxSendCount === "number"
+                ? pilot.maxSendCount
+                : undefined;
+            }
+          : undefined,
         grantFingerprint: stores
           ? ({ instanceId, recipientAccount, scenario, eventVersion }) => {
               const grant = stores.grants.get(instanceId, recipientAccount);

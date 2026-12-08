@@ -43,7 +43,11 @@ afterEach(() => {
   expect(blockedFetch).not.toHaveBeenCalled();
 });
 
-function setup(quiet = false, logLevel?: string) {
+function setup(
+  quiet = false,
+  logLevel?: string,
+  sendQuotaLimit?: (instanceId: string) => number | undefined,
+) {
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-notify-"));
   dirs.push(dataDir);
   let now = Date.parse("2026-12-03T15:01:22Z");
@@ -60,6 +64,7 @@ function setup(quiet = false, logLevel?: string) {
       clock: () => now,
       timezone: "Asia/Shanghai",
       quietHours: quiet ? ["22:00", "08:00"] : undefined,
+      sendQuotaLimit,
       identityResolver: createWecomIdentityResolver([
         {
           instanceId: "primary",
@@ -386,5 +391,115 @@ describe("通知中台离线验收", () => {
     expect(
       restarted.listDeadlineChangesForOperator("primary", "alice"),
     ).toHaveLength(1);
+  });
+
+  it("试点累计真发上限原子限制并发、unknown 与 dry-run 豁免", async () => {
+    let cap = 2;
+    const fx = setup(false, undefined, () => cap);
+    const makeReq = (key: string, mode: "send" | "dry-run" = "send") => ({
+      ...request,
+      dedupeKey: key,
+      mode,
+    });
+
+    // dry-run 不计入也不受真发上限拦截
+    expect(
+      await fx.hub.enqueueAndDeliver(makeReq("sim-1", "dry-run"), {
+        revalidate: allow,
+      }),
+    ).toMatchObject({ state: "simulated" });
+    expect(fx.send).not.toHaveBeenCalled();
+
+    // 1 条 unknown + 并发 3 条 send，总共最多放行 2 次真实通道调用
+    fx.send
+      .mockResolvedValueOnce({
+        status: "unknown",
+        reasonCode: "transport_error",
+        retryable: false,
+      })
+      .mockResolvedValue({ status: "accepted", retryable: false });
+
+    const r1 = await fx.hub.enqueueAndDeliver(makeReq("s-unknown"), {
+      revalidate: allow,
+    });
+    expect(r1.state).toBe("unknown");
+
+    const burst = await Promise.all([
+      fx.hub.enqueueAndDeliver(makeReq("s-2"), { revalidate: allow }),
+      fx.hub.enqueueAndDeliver(makeReq("s-3"), { revalidate: allow }),
+      fx.hub.enqueueAndDeliver(makeReq("s-4"), { revalidate: allow }),
+    ]);
+    expect(burst.filter((r) => r.state === "accepted")).toHaveLength(1);
+    expect(
+      burst.filter(
+        (r) =>
+          r.state === "cancelled" &&
+          r.reasonCode === "pilot_send_quota_reached",
+      ),
+    ).toHaveLength(2);
+    expect(fx.send).toHaveBeenCalledTimes(2);
+
+    // 上限设为 0 时，首条即被原子拦截
+    cap = 0;
+    const zeroFx = setup(false, undefined, () => cap);
+    expect(
+      await zeroFx.hub.enqueueAndDeliver(
+        { ...request, dedupeKey: "zero-1" },
+        { revalidate: allow },
+      ),
+    ).toMatchObject({
+      state: "cancelled",
+      reasonCode: "pilot_send_quota_reached",
+    });
+    expect(zeroFx.send).not.toHaveBeenCalled();
+  });
+
+  it("后台退避重试和静默延后唤醒在累计上限已满时一律取消且不外发", async () => {
+    const fx = setup(true, undefined, () => 1);
+    // 1. 静默期间进入 defer 队列
+    expect(
+      await fx.hub.enqueueAndDeliver(
+        { ...request, dedupeKey: "quiet-deferred" },
+        { revalidate: allow },
+      ),
+    ).toMatchObject({ state: "pending", reasonCode: "quiet_hours" });
+
+    // 2. 另一条允许立即外发的通知在退避前先占满配额 1
+    fx.send
+      .mockResolvedValueOnce({
+        status: "failed",
+        reasonCode: "rate_limited",
+        retryable: true,
+      })
+      .mockResolvedValueOnce({ status: "accepted", retryable: false });
+    expect(
+      await fx.hub.enqueueAndDeliver(
+        { ...request, dedupeKey: "retry-loser", quietHoursPolicy: "immediate" },
+        { revalidate: allow },
+      ),
+    ).toMatchObject({ state: "pending", attemptCount: 1 });
+    expect(
+      await fx.hub.enqueueAndDeliver(
+        {
+          ...request,
+          dedupeKey: "quota-filler",
+          quietHoursPolicy: "immediate",
+        },
+        { revalidate: allow },
+      ),
+    ).toMatchObject({ state: "accepted" });
+    expect(fx.send).toHaveBeenCalledTimes(2);
+
+    // 3. 推进时钟过退避与静默结束时刻，两条 pending 均在 flushPending 中被配额原子取消
+    fx.advance(10 * 60 * 60_000);
+    const flushed = await fx.hub.flushPending({ revalidate: allow });
+    expect(flushed).toHaveLength(2);
+    for (const item of flushed) {
+      expect(item).toMatchObject({
+        state: "cancelled",
+        reasonCode: "pilot_send_quota_reached",
+      });
+    }
+    expect(fx.send).toHaveBeenCalledTimes(2);
   });
 });

@@ -183,6 +183,7 @@ export interface NotificationHubOptions {
   readonly grantFingerprint?: (
     record: NotificationDeliveryRecord,
   ) => string | undefined;
+  readonly sendQuotaLimit?: (instanceId: string) => number | undefined;
 }
 
 const requestSchema = deliveryRecordSchema
@@ -409,8 +410,15 @@ export function createNotificationHub(
       return current(row, store.postpone(row.id, until, "quiet_hours"));
     if (!revalidate)
       return current(row, store.postpone(row.id, now, "revalidation_required"));
-    const [claim] = store.claimDue(now, 1, { id: row.id });
-    if (!claim) return current(row, undefined);
+    const quota =
+      row.payload.mode === "send"
+        ? options.sendQuotaLimit?.(row.instanceId)
+        : undefined;
+    const claimed = store.claimForDelivery(row.id, now, quota);
+    if (claimed.status === "missed") return current(row, undefined);
+    if (claimed.status === "quota_exceeded")
+      return audit(row, current(row, claimed.row));
+    const claim = claimed.row;
     if (claim.wecomUserId !== identity.wecomUserId)
       return audit(
         row,
@@ -525,6 +533,14 @@ export function createNotificationHub(
               revalidationDeferred = true;
               return signal.aborted ? "aborted" : "revalidation_unavailable";
             }
+          }
+          const liveQuota = options.sendQuotaLimit?.(row.instanceId);
+          if (
+            liveQuota !== undefined &&
+            !store.isWithinSendQuota(row.instanceId, liveQuota, row.id)
+          ) {
+            abortedReason = "pilot_send_quota_reached";
+            return abortedReason;
           }
           return undefined;
         },

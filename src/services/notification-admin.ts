@@ -542,6 +542,9 @@ export function createNotificationAdmin(options: {
           accounts: [...new Set(pilotScope.accounts)],
           products: [...new Set(pilotScope.products)].sort((a, b) => a - b),
           includeParentTasks: pilotScope.includeParentTasks,
+          ...(typeof pilotScope.maxSendCount === "number"
+            ? { maxSendCount: pilotScope.maxSendCount }
+            : {}),
         };
         settings.savePilotScope(instanceId, account, normalized);
         return {

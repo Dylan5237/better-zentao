@@ -649,6 +649,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
       }
       if (
         options.authorizeAdjustmentNotice?.(receipt, detail) === false ||
+        hub.hasLaterConfirmedTaskChange(
+          receipt.instanceId,
+          receipt.taskId,
+          receipt.changedAt,
+          receipt.requestId,
+        ) ||
         detail.id !== receipt.taskId ||
         detail.deleted !== false ||
         detail.assignedTo !== receipt.operatorAccount ||
@@ -897,6 +903,14 @@ export function createTaskDeadlineAdjustService(options: Options) {
               }
               commentProduct = (await authorizeTaskProduct(scope, current))
                 .product;
+              // 详情接口可能省略 parent/children 字段，备注派发前复用执行任务列表门禁防误写父任务（P2-1b）。
+              await verifyNotExecutionParent(scope, current, {
+                signal: scope.signal,
+                isAuthorized: () =>
+                  isActive(scope) &&
+                  scope.isAccountAllowed?.() !== false &&
+                  scope.canAdjustTask?.(commentProduct) !== false,
+              });
             },
             instanceVersion:
               instanceVersion ?? (await verifiedInstanceVersion(scope)),
