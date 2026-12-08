@@ -1014,3 +1014,81 @@ it("P1-3 企微预检等待期间管理员撤销主管路由规则后，派发�
   });
   expect(fx.sends).toHaveLength(0);
 });
+
+it("P1-3 企微预检等待期间同一账号从第二会话以新部门重登后，按实时部门触发重查取消且零外发", async () => {
+  const fx = await setup(() => {}, ["alice", "bob"], "manager", true, [], {
+    managerScopes: [
+      {
+        id: "dept-route",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [10] },
+      },
+    ],
+  });
+  const baseFetch = vi.mocked(globalThis.fetch).getMockImplementation()!;
+  let aliceDept = 10;
+  const preflightGate = Promise.withResolvers<void>();
+  const preflightReached = Promise.withResolvers<void>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (url, init) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === "/api.php/v1/user") {
+        const res = await baseFetch(url, init);
+        const body: unknown = await res.json();
+        if (
+          typeof body === "object" &&
+          body !== null &&
+          "profile" in body &&
+          typeof body.profile === "object" &&
+          body.profile !== null &&
+          "account" in body.profile &&
+          body.profile.account === "alice"
+        ) {
+          return Response.json(
+            {
+              ...body,
+              profile: { ...body.profile, dept: aliceDept },
+            },
+            { status: res.status },
+          );
+        }
+        return Response.json(body, { status: res.status });
+      }
+      if (
+        parsed.hostname === "qyapi.weixin.qq.com" &&
+        parsed.pathname === "/cgi-bin/user/get"
+      ) {
+        preflightReached.resolve();
+        await preflightGate.promise;
+      }
+      return baseFetch(url, init);
+    }),
+  );
+
+  await login(fx.client);
+  const submitPromise = fx.client.send(change, changeRequest);
+  try {
+    await preflightReached.promise;
+    aliceDept = 20;
+    const secondClient = browser(fx.server);
+    await login(secondClient, "instanceA", "alice");
+  } finally {
+    preflightGate.resolve();
+  }
+  const receipt = await submitPromise;
+  expect(receipt.status).toBe(200);
+  expect(receipt.body).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "failed",
+    notifications: [
+      expect.objectContaining({
+        state: "failed",
+        reasonCode: "manager_or_deadline_changed",
+      }),
+    ],
+  });
+  expect(fx.sends).toHaveLength(0);
+});

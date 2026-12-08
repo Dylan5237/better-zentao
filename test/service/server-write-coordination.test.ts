@@ -320,6 +320,25 @@ describe("SRV-CONC-01 跨账号目标写协调", () => {
       coordinator.withTargets("inst", [targetB], async () => "got-b"),
     ).resolves.toBe("got-b");
   });
+
+  it("P2-3 获取锁后若在回调执行前信号已中止，则直接拒绝并释放锁且不执行回调", async () => {
+    const coordinator = await newCoordinator();
+    const targetA = { type: "task", id: 1 } as const;
+    const ac = new AbortController();
+    const callback = vi.fn(async () => "should-not-run");
+
+    const raced = coordinator.withTargets("inst", [targetA], callback, {
+      signal: ac.signal,
+    });
+    // acquire 对空闲目标同步登记占用并挂起在 await acquire，紧随其后的同步 abort 必须在 fn 执行前被拦截
+    ac.abort();
+
+    await expect(raced).rejects.toMatchObject({ code: "ZENTAO_UNAVAILABLE" });
+    expect(callback).not.toHaveBeenCalled();
+    await expect(
+      coordinator.withTargets("inst", [targetA], async () => "released"),
+    ).resolves.toBe("released");
+  });
 });
 
 describe("SRV-OP-04 写入阶段与持久化检查点", () => {

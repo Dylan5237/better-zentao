@@ -826,6 +826,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   function onlineSession(instanceId: string, account: string) {
     const now = clock();
     const session = [...sessions.values()]
+      .reverse()
       .filter(
         (entry) =>
           entry.instanceId === instanceId &&

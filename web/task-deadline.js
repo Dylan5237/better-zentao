@@ -216,6 +216,29 @@ export async function renderTaskDeadline(
     }
 
     const preferredTask = data.tasks.find(({ id }) => id === preferredTaskId);
+    const seenConfirmedTasks = new Set();
+    const replayableIds = new Set();
+    for (const row of recent) {
+      const isLatestConfirmedForTask =
+        row.writeState === "confirmed" && !seenConfirmedTasks.has(row.taskId);
+      if (row.writeState === "confirmed") seenConfirmedTasks.add(row.taskId);
+      const matchedTask = data.tasks.find((t) => t.id === row.taskId);
+      if (
+        needsCommentReplay(row) &&
+        isLatestConfirmedForTask &&
+        Boolean(
+          matchedTask &&
+          !matchedTask.blockedReason &&
+          matchedTask.deadline === row.newDeadline,
+        ) &&
+        row.requestId
+      ) {
+        replayableIds.add(row.requestId);
+      }
+    }
+    const canOfferCommentReplay = (row) =>
+      Boolean(row?.requestId && replayableIds.has(row.requestId));
+
     content.replaceChildren();
     announce(
       [
@@ -224,8 +247,7 @@ export async function renderTaskDeadline(
         preferredTaskId != null &&
           !preferredTask &&
           "该任务不在当前可调整的本人任务范围内。",
-        resolved &&
-          needsCommentReplay(resolved) &&
+        canOfferCommentReplay(resolved) &&
           "本次截止日期已确认，请在近期改期中点击“补写禅道备注”记录原因。",
       ]
         .filter(Boolean)
@@ -241,7 +263,6 @@ export async function renderTaskDeadline(
     if (recent.length) {
       add(content, "h2", "近期改期");
       const history = add(content, "ul", undefined, "task-deadline-history");
-      const seenConfirmedByTask = new Set();
       for (const row of recent) {
         const line = add(history, "li");
         add(
@@ -264,11 +285,6 @@ export async function renderTaskDeadline(
         if (!announcedId || row.requestId !== announcedId)
           add(line, "div", deadlineReceiptMessage(row), "task-deadline-muted");
         add(line, "div", row.reason, "task-deadline-muted");
-        const isLatestConfirmedForTask =
-          row.writeState === "confirmed" &&
-          !seenConfirmedByTask.has(row.taskId);
-        if (row.writeState === "confirmed") seenConfirmedByTask.add(row.taskId);
-        const matchedTask = data.tasks.find((t) => t.id === row.taskId);
         if (
           row.writeState === "unknown" &&
           row.requestId &&
@@ -280,11 +296,7 @@ export async function renderTaskDeadline(
             "核对状态",
             "正在反查禅道… 提交编号 " + row.requestId,
           );
-        } else if (
-          needsCommentReplay(row) &&
-          isLatestConfirmedForTask &&
-          (!matchedTask || matchedTask.deadline === row.newDeadline)
-        ) {
+        } else if (canOfferCommentReplay(row)) {
           addReplayAction(
             line,
             row,

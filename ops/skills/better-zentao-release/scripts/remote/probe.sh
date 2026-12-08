@@ -110,15 +110,21 @@ from pathlib import Path
 app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg_path = app_root / "config" / "server.json"
+has_data_dir = False
 raw = None
 if cfg_path.is_symlink():
     sys.exit(1)
 if cfg_path.is_file():
     try:
-        raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            sys.exit(1)
+        has_data_dir = "dataDir" in cfg
+        raw = cfg.get("dataDir")
     except Exception:
         sys.exit(1)
-if raw is None:
+if not has_data_dir:
     target = base_data
 elif not isinstance(raw, str) or not raw.strip():
     sys.exit(1)

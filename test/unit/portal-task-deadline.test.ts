@@ -200,3 +200,49 @@ it("P2-1 若任务在禅道已被再次改期偏离历史目标日期，则不�
   );
   expect(() => root.find("button", "补写禅道备注")).toThrow();
 });
+
+it("P2-1 若历史已确认任务缺失于当前候选列表或带有阻塞原因，则隐藏“补写禅道备注”与引导横幅", async () => {
+  for (const tasks of [
+    [],
+    [
+      {
+        id: 31,
+        name: "工作项",
+        deadline: "2026-12-08",
+        estStarted: "2026-12-01",
+        timeState: "normal",
+        blockedReason: "存在未闭合子任务或无编辑权限",
+      },
+    ],
+  ]) {
+    const root = deadlineDocument();
+    await renderTaskDeadline(
+      root,
+      {
+        current,
+        candidates: async () => ({
+          completeness: "complete",
+          writeAvailable: true,
+          tasks,
+          recent: [
+            {
+              requestId: "req-hidden-comment-replay",
+              taskId: 31,
+              oldDeadline: "2026-12-03",
+              newDeadline: "2026-12-08",
+              reason: "环境联调",
+              writeState: "confirmed",
+              commentState: "skipped",
+              notifyState: "skipped",
+              changedAt: Date.UTC(2026, 11, 8, 9),
+            },
+          ],
+        }),
+        submit: async () => ({}),
+      },
+      31,
+    );
+    expect(() => root.find("button", "补写禅道备注")).toThrow();
+    expect(root.text).not.toContain("点击“补写禅道备注”");
+  }
+});

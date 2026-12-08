@@ -845,10 +845,10 @@ export function openNotificationStore(config: {
       `INSERT INTO task_deadline_change_scopes
       (request_id, product_id, module_id, project_id, execution_id) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(request_id) DO UPDATE SET
-        product_id = COALESCE(excluded.product_id, task_deadline_change_scopes.product_id),
-        module_id = COALESCE(excluded.module_id, task_deadline_change_scopes.module_id),
-        project_id = COALESCE(excluded.project_id, task_deadline_change_scopes.project_id),
-        execution_id = COALESCE(excluded.execution_id, task_deadline_change_scopes.execution_id)`,
+        product_id = COALESCE(task_deadline_change_scopes.product_id, excluded.product_id),
+        module_id = COALESCE(task_deadline_change_scopes.module_id, excluded.module_id),
+        project_id = COALESCE(task_deadline_change_scopes.project_id, excluded.project_id),
+        execution_id = COALESCE(task_deadline_change_scopes.execution_id, excluded.execution_id)`,
     ).run(
       requestId,
       scope.product ?? null,
@@ -908,6 +908,33 @@ export function openNotificationStore(config: {
           taskId,
           operatorAccount,
           newDeadline,
+          excludeRequestId,
+          afterChangedAt,
+          afterChangedAt,
+          excludeRequestId,
+        ) !== undefined
+    );
+  }
+
+  function hasLaterConfirmedTaskChange(
+    instanceId: string,
+    taskId: number,
+    afterChangedAt: number,
+    excludeRequestId: string,
+  ) {
+    return (
+      db
+        .prepare(
+          `SELECT 1 FROM task_deadline_changes
+      WHERE instance_id = ? AND task_id = ? AND write_state = 'confirmed'
+        AND request_id <> ?
+        AND (changed_at > ? OR (changed_at = ? AND id >
+          (SELECT id FROM task_deadline_changes WHERE request_id = ?)))
+      LIMIT 1`,
+        )
+        .get(
+          instanceId,
+          taskId,
           excludeRequestId,
           afterChangedAt,
           afterChangedAt,
@@ -1131,6 +1158,7 @@ export function openNotificationStore(config: {
     listOutbox,
     recordOutboxReview,
     hasLaterConfirmedDeadlineChange,
+    hasLaterConfirmedTaskChange,
     recordDeadlineChangeScope,
     listDeadlineChangeProducts,
     close: () => db.close(),

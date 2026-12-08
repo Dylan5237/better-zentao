@@ -155,6 +155,9 @@ export interface NotificationHub {
   hasLaterConfirmedDeadlineChange: ReturnType<
     typeof openNotificationStore
   >["hasLaterConfirmedDeadlineChange"];
+  hasLaterConfirmedTaskChange: ReturnType<
+    typeof openNotificationStore
+  >["hasLaterConfirmedTaskChange"];
   mappingStatus(
     instanceId: string,
     account: string,
@@ -690,6 +693,7 @@ export function createNotificationHub(
     listOutbox: store.listOutbox,
     recordOutboxReview: store.recordOutboxReview,
     hasLaterConfirmedDeadlineChange: store.hasLaterConfirmedDeadlineChange,
+    hasLaterConfirmedTaskChange: store.hasLaterConfirmedTaskChange,
     recordDeadlineChangeScope: store.recordDeadlineChangeScope,
     listDeadlineChangeProducts: store.listDeadlineChangeProducts,
     mappingStatus: (instanceId, account) =>

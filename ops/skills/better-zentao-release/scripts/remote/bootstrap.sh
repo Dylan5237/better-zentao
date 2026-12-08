@@ -52,8 +52,11 @@ from pathlib import Path
 app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+if not isinstance(cfg, dict):
+    sys.exit("ERROR: invalid server.json")
+has_data_dir = "dataDir" in cfg
 raw = cfg.get("dataDir")
-if raw is None:
+if not has_data_dir:
     target = base_data
 elif not isinstance(raw, str) or not raw.strip():
     sys.exit("ERROR: invalid dataDir in server.json")

@@ -271,10 +271,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
           )
           .map(([key]) => key),
         deptIds:
-          task.assignedTo === scope.account
-            ? scope.membership?.deptIds
-            : assigneeDept
+          options.departmentForAccount && task.assignedTo
+            ? typeof assigneeDept === "number" && assigneeDept > 0
               ? [assigneeDept]
+              : []
+            : task.assignedTo === scope.account
+              ? scope.membership?.deptIds
               : undefined,
       },
     );
@@ -880,11 +882,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
                 current.deleted !== false ||
                 current.assignedTo !== receipt.operatorAccount ||
                 current.deadline !== receipt.newDeadline ||
-                hub.hasLaterConfirmedDeadlineChange(
+                hub.hasLaterConfirmedTaskChange(
                   receipt.instanceId,
                   receipt.taskId,
-                  receipt.operatorAccount,
-                  receipt.newDeadline,
                   receipt.changedAt,
                   receipt.requestId,
                 )
@@ -960,11 +960,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
         [{ type: "task", id: receipt.taskId }],
         async () => {
           if (
-            hub.hasLaterConfirmedDeadlineChange(
+            hub.hasLaterConfirmedTaskChange(
               receipt.instanceId,
               receipt.taskId,
-              receipt.operatorAccount,
-              receipt.newDeadline,
               receipt.changedAt,
               receipt.requestId,
             )
@@ -1137,11 +1135,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
             if (existing.writeState === "confirmed") {
               if (
                 existing.commentState !== "skipped" ||
-                hub.hasLaterConfirmedDeadlineChange(
+                hub.hasLaterConfirmedTaskChange(
                   existing.instanceId,
                   existing.taskId,
-                  existing.operatorAccount,
-                  existing.newDeadline,
                   existing.changedAt,
                   existing.requestId,
                 ) ||

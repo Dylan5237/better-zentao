@@ -937,6 +937,7 @@ it("P2-1 重放补写备注前若禅道任务截止日已被其他会话修改�
   const fx = fixture();
   fx.failReadback(500);
   await fx.service.change(fx.scope, changeRequest);
+  fx.failReadback(0);
   fx.fall.delete("/api.php/v1/tasks/31");
   await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
     recent: [
@@ -1015,4 +1016,71 @@ it("P2-3 任务写锁持续被占用时候选 GET 在 roundBudgetMs 内中止锁
     holder.resolve();
     await lockPromise;
   }
+});
+
+it("P1-1 unknown 回读确认前若任务被转挂至其他产品，保留初次派发时的产品归属记录", async () => {
+  const fx = fixture();
+  fx.failReadback(500);
+  const unknown = await fx.service.change(fx.scope, changeRequest);
+  expect(unknown.writeState).toBe("unknown");
+  expect(
+    fx.hub
+      .listDeadlineChangeProducts([changeRequest.requestId])
+      .get(changeRequest.requestId),
+  ).toBe(29);
+
+  fx.fall.delete("/api.php/v1/tasks/31");
+  fx.tasks.set(31, { ...fx.tasks.get(31)!, product: 42 });
+  const scope = { ...fx.scope, team: productDefaults(fx.scope.team) };
+  const reconciled = await fx.service.candidates(scope);
+  expect(reconciled.recent[0]).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+  });
+  expect(
+    fx.hub
+      .listDeadlineChangeProducts([changeRequest.requestId])
+      .get(changeRequest.requestId),
+  ).toBe(29);
+});
+
+it("P2-1 历史确认改期被后续改期覆盖后再改回原日期时，仍禁止补写被覆盖的备注", async () => {
+  const fx = fixture();
+  fx.failReadback(500);
+  await fx.service.change(fx.scope, changeRequest);
+  fx.failReadback(0);
+  fx.fall.delete("/api.php/v1/tasks/31");
+  const initial = await fx.service.candidates(fx.scope);
+  expect(initial.recent[0]).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+    commentState: "skipped",
+  });
+  expect(fx.comments).toHaveLength(0);
+
+  const secondRequest = {
+    ...changeRequest,
+    requestId: "req-deadline-supersede-2",
+    expectedOldDeadline: "2026-12-08",
+    newDeadline: "2026-12-12",
+    reason: "二次延后",
+  };
+  await expect(
+    fx.service.change(fx.scope, secondRequest),
+  ).resolves.toMatchObject({
+    requestId: secondRequest.requestId,
+    writeState: "confirmed",
+    commentState: "confirmed",
+  });
+  expect(fx.comments).toHaveLength(1);
+
+  fx.tasks.set(31, { ...fx.tasks.get(31)!, deadline: "2026-12-08" });
+
+  const replayed = await fx.service.change(fx.scope, changeRequest);
+  expect(replayed).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+    commentState: "skipped",
+  });
+  expect(fx.comments).toHaveLength(1);
 });

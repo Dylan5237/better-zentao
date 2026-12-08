@@ -56,6 +56,12 @@ export function createTargetWriteCoordinator(options: CoordinatorOptions = {}) {
       for (const key of keys) {
         await acquire(key, signal);
         acquired.push(key);
+        if (signal?.aborted) {
+          throw new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。");
+        }
+      }
+      if (signal?.aborted) {
+        throw new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。");
       }
       return await fn();
     } finally {

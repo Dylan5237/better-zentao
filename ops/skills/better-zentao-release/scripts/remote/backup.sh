@@ -54,12 +54,18 @@ from pathlib import Path
 app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg_path = app_root / "config" / "server.json"
+has_data_dir = False
 raw = None
 if cfg_path.is_symlink():
     sys.exit(f"ERROR: symlink not allowed at {cfg_path}")
 if cfg_path.is_file():
-    raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
-if raw is None:
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        sys.exit("ERROR: invalid server.json")
+    has_data_dir = "dataDir" in cfg
+    raw = cfg.get("dataDir")
+if not has_data_dir:
     target = base_data
 elif not isinstance(raw, str) or not raw.strip():
     sys.exit("ERROR: invalid dataDir in server.json")
