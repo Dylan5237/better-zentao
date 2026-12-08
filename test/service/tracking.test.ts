@@ -118,6 +118,7 @@ function setup({
   requirements = [req],
   localStore = store,
   useCache = false,
+  fresh = false,
   detailStatus = {},
   taskDetails = {},
   currentExecution = execution,
@@ -147,6 +148,7 @@ function setup({
   requirements?: (typeof req)[];
   localStore?: typeof store;
   useCache?: boolean;
+  fresh?: boolean;
   detailStatus?: Record<number, number>;
   taskDetails?: Record<number, unknown>;
   currentExecution?: typeof execution;
@@ -217,6 +219,7 @@ function setup({
   return {
     service: new TrackingService({
       client,
+      fresh,
       clock: queryClock,
       config: teamConfig,
       baseUrl,
@@ -650,6 +653,36 @@ it("B3 只读取未关闭的候选详情，命中统一缓存键，缓存失效�
   } finally {
     for (const key of ["stories:29", "story:31", "story:32"])
       store.cache.delete(key);
+  }
+});
+
+it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", async () => {
+  const localStore = openLocalStore({
+    baseUrl,
+    account: "dev",
+    clock,
+    dbPath: ":memory:",
+  });
+  const { service: freshTracking, fetch } = setup({
+    fresh: true,
+    useCache: true,
+    localStore,
+  });
+  const readCache = vi.spyOn(localStore.cache, "get");
+  try {
+    expect((await freshTracking.getMyWork({})).completeness).toBe("complete");
+    expect(paths(fetch)).toEqual(
+      expect.arrayContaining([
+        "/api.php/v1/products/29/stories",
+        "/api.php/v1/stories/31",
+      ]),
+    );
+    expect(readCache).not.toHaveBeenCalled();
+    expect(localStore.cache.get("stories:29")).toBeUndefined();
+    expect(localStore.cache.get("story:31")).toBeUndefined();
+    expect(localStore.cache.get("story:32")).toBeUndefined();
+  } finally {
+    localStore.close();
   }
 });
 

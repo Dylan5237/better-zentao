@@ -132,10 +132,14 @@ export interface ServerWorkbenchOptions {
   readonly logSink?: (line: string) => void;
   readonly writeCoordinator?: TargetWriteCoordinator;
   readonly assertBeforeDispatch?: () => void;
+  readonly freshReads?: boolean;
 }
 
 export function createServerWorkbench(options: ServerWorkbenchOptions) {
-  return assembleFromParts(options);
+  return assembleFromParts({
+    ...options,
+    freshReads: options.freshReads ?? true,
+  });
 }
 
 function assembleFromParts({
@@ -151,12 +155,14 @@ function assembleFromParts({
   logSink,
   writeCoordinator,
   assertBeforeDispatch,
+  freshReads = false,
 }: ServerWorkbenchOptions) {
   const latestConfig = async () =>
     reloadConfig ? await reloadConfig() : config;
   const common = { client, config, clock, baseUrl, store };
   const directory = new DirectoryService({
     ...common,
+    fresh: freshReads,
     cache: {
       get(key): unknown {
         const value = store.cache.get(key);
@@ -166,7 +172,7 @@ function assembleFromParts({
         store.cache.set(key, JSON.stringify(value), ttlMs),
     },
   });
-  const tracking = new TrackingService(common);
+  const tracking = new TrackingService({ ...common, fresh: freshReads });
   const freshTracking = new TrackingService({ ...common, fresh: true });
   const risk = new RiskService(common);
   const schedule = new ScheduleService(common);

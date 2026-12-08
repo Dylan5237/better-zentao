@@ -67,6 +67,7 @@ const config = teamConfigSchema.parse({
 function setup(
   overrides: Readonly<Record<string, () => Response>> = {},
   cache?: ConstructorParameters<typeof DirectoryService>[0]["cache"],
+  fresh = false,
 ) {
   const bodies: Record<string, unknown> = {
     "/api.php/v1/user": { profile: me },
@@ -128,6 +129,7 @@ function setup(
     config,
     clock: () => Date.UTC(2026, 10, 30, 17),
     cache,
+    fresh,
   });
   return { service, fetch };
 }
@@ -259,6 +261,36 @@ it("只缓存通过输出契约的完整结果，并使用配置有效期", asyn
     first,
     30 * 60_000,
   );
+});
+
+it("O-11 实时目录读取绕开旧映射，并且不写回缓存", async () => {
+  const input = { product: "42" };
+  const stale = await setup().service.resolveContext(input);
+  const cache = { get: vi.fn(() => stale), set: vi.fn() };
+  const { service, fetch } = setup(
+    {
+      "/api.php/v1/products": () =>
+        Response.json({
+          products: [
+            {
+              id: 42,
+              name: "上游更新后的产品",
+              status: "normal",
+              deleted: false,
+            },
+          ],
+        }),
+    },
+    cache,
+    true,
+  );
+
+  await expect(service.resolveContext(input)).resolves.toMatchObject({
+    data: { product: { id: 42, name: "上游更新后的产品" } },
+  });
+  expect(fetch).toHaveBeenCalled();
+  expect(cache.get).not.toHaveBeenCalled();
+  expect(cache.set).not.toHaveBeenCalled();
 });
 
 it("工具拒绝未知字段、数字 ID、无效月份和带额外字段的输出", async () => {

@@ -79,6 +79,7 @@ export const userDto = z
     ...directoryIdentity,
     pinyin: nullableText.default(null),
     deleted: zBool,
+    enabled: zBool.optional(),
   })
   .transform((user) => brandDto(user, userBrand));
 

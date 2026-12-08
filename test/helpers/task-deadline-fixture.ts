@@ -62,6 +62,7 @@ export function fakeDeadlineApi() {
   ]);
   const fall = new Map<string, number>();
   const puts: string[] = [];
+  const comments: string[] = [];
   const paths: string[] = [];
   let putStatus = 200;
   let applyPut = true;
@@ -73,6 +74,23 @@ export function fakeDeadlineApi() {
     const fault = fall.get(url.pathname);
     if (fault)
       return Response.json({ error: "offline refusal" }, { status: fault });
+    if (
+      url.pathname === "/index.php" &&
+      url.searchParams.get("mode") === "getconfig"
+    )
+      return Response.json({ version: "22.6", URAndSR: true });
+    if (
+      url.pathname === "/api.php/v2/action/comment" &&
+      init?.method === "POST"
+    ) {
+      if (
+        url.searchParams.get("objectType") !== "task" ||
+        !tasks.has(Number(url.searchParams.get("objectID")))
+      )
+        return new Response(null, { status: 400 });
+      comments.push(String(init.body));
+      return Response.json({ status: "success", data: 900 + comments.length });
+    }
     if (url.pathname === "/api.php/v2/executions") {
       const executions = [7, 8].map((id) => ({
         id,
@@ -130,6 +148,7 @@ export function fakeDeadlineApi() {
     tasks,
     handler,
     puts,
+    comments,
     paths,
     fall,
     team,

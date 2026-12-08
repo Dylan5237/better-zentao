@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/meridian-shell.css" />
     <link rel="stylesheet" href="/workbench-page.css" />
     <link rel="stylesheet" href="/task-deadline.css" />
+    <link rel="stylesheet" href="/notification-admin.css" />
     <link rel="stylesheet" href="/daily-pages.css" />
     <link rel="stylesheet" href="/management-pages.css" />
     <link rel="stylesheet" href="/skeleton.css" />
@@ -181,6 +182,22 @@
           aria-label="当前账号的角色视角"
         ></nav>
         <div class="bzt-topbar-actions">
+          <button
+            type="button"
+            id="notification-admin-button"
+            class="btn-secondary btn-sm"
+            hidden
+          >
+            通知配置管理
+          </button>
+          <button
+            type="button"
+            id="notification-preview-button"
+            class="btn-secondary btn-sm"
+            hidden
+          >
+            通知预览
+          </button>
           <div id="toolbar-data-group" class="toolbar-data-group" hidden>
             <div id="report-period" class="report-period" hidden>
               <label for="report-month">工作月份</label>
@@ -310,6 +327,12 @@
           <div class="sidebar-scroll">
             <div class="nav-group-label" id="nav-heading">工作导航</div>
             <nav id="role-nav" aria-labelledby="nav-heading"></nav>
+            <div id="notify-nav-section" class="notify-nav-section" hidden>
+              <div class="nav-group-label" id="notify-nav-heading">
+                <span>通知管理</span><span class="nav-ro-tag">仅管理员</span>
+              </div>
+              <nav id="notify-nav" aria-labelledby="notify-nav-heading"></nav>
+            </div>
             <div id="fb-perm-note" class="sidebar-perm-note" hidden>
               已按业务反馈者权限隐藏内部研发与管理菜单
             </div>

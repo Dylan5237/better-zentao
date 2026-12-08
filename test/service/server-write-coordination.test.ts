@@ -281,6 +281,64 @@ describe("SRV-CONC-01 跨账号目标写协调", () => {
     expect(a.snapshot().assignedTo).toBe(accountB);
     expect(b.snapshot().assignedTo).toBe("acct_other");
   });
+
+  it("P2-3 AbortSignal 可及时中止等待中的任务写锁并安全释放已持有的多目标前置锁", async () => {
+    const coordinator = await newCoordinator();
+    const targetA = { type: "task", id: 1 } as const;
+    const targetB = { type: "task", id: 2 } as const;
+    const holdB = Promise.withResolvers<void>();
+    const bEntered = Promise.withResolvers<void>();
+    const holder = coordinator.withTargets("inst", [targetB], async () => {
+      bEntered.resolve();
+      await holdB.promise;
+      return "holder";
+    });
+    try {
+      await bEntered.promise;
+      const ac = new AbortController();
+      const abortedWait = coordinator.withTargets(
+        "inst",
+        [targetA, targetB],
+        async () => "should-not-run",
+        { signal: ac.signal },
+      );
+      await nextTurn();
+      ac.abort();
+      await expect(abortedWait).rejects.toMatchObject({
+        code: "ZENTAO_UNAVAILABLE",
+      });
+
+      // 若 A 未释放，此处申请 A 将挂起；应立即成功获锁。
+      await expect(
+        coordinator.withTargets("inst", [targetA], async () => "got-a"),
+      ).resolves.toBe("got-a");
+    } finally {
+      holdB.resolve();
+      await expect(holder).resolves.toBe("holder");
+    }
+    await expect(
+      coordinator.withTargets("inst", [targetB], async () => "got-b"),
+    ).resolves.toBe("got-b");
+  });
+
+  it("P2-3 获取锁后若在回调执行前信号已中止，则直接拒绝并释放锁且不执行回调", async () => {
+    const coordinator = await newCoordinator();
+    const targetA = { type: "task", id: 1 } as const;
+    const ac = new AbortController();
+    const callback = vi.fn(async () => "should-not-run");
+
+    const raced = coordinator.withTargets("inst", [targetA], callback, {
+      signal: ac.signal,
+    });
+    // acquire 对空闲目标同步登记占用并挂起在 await acquire，紧随其后的同步 abort 必须在 fn 执行前被拦截
+    ac.abort();
+
+    await expect(raced).rejects.toMatchObject({ code: "ZENTAO_UNAVAILABLE" });
+    expect(callback).not.toHaveBeenCalled();
+    await expect(
+      coordinator.withTargets("inst", [targetA], async () => "released"),
+    ).resolves.toBe("released");
+  });
 });
 
 describe("SRV-OP-04 写入阶段与持久化检查点", () => {

@@ -40,8 +40,47 @@ if d.get("readOnly") is not True:
     sys.exit("ERROR: server.json must have readOnly=true by default (pass --allow-write-mode if explicitly authorized)")
 if (d.get("notify") or {}).get("enabled") is True:
     sys.exit("ERROR: server.json must have notify.enabled=false by default")
+if (d.get("taskDeadlineAdjust") or {}).get("enabled") is True:
+    sys.exit("ERROR: server.json must have taskDeadlineAdjust.enabled=false by default")
 PY
 fi
+
+DATA_DIR="$(python3 - "$APP_ROOT" "$SERVER_CONFIG_SRC" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+app_root = Path(os.path.abspath(sys.argv[1]))
+base_data = app_root / "data"
+cfg = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+if not isinstance(cfg, dict):
+    sys.exit("ERROR: invalid server.json")
+has_data_dir = "dataDir" in cfg
+raw = cfg.get("dataDir")
+if not has_data_dir:
+    target = base_data
+elif not isinstance(raw, str) or not raw.strip():
+    sys.exit("ERROR: invalid dataDir in server.json")
+else:
+    cand = Path(raw.strip())
+    if not cand.is_absolute():
+        sys.exit(f"ERROR: dataDir must be an absolute path under {base_data}: {raw!r}")
+    target = Path(os.path.abspath(str(cand)))
+try:
+    rel = target.relative_to(base_data)
+except ValueError:
+    sys.exit(f"ERROR: dataDir must stay under {base_data}: {target}")
+if ".." in rel.parts:
+    sys.exit(f"ERROR: unsafe dataDir: {target}")
+cursor = base_data
+if cursor.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {cursor}")
+for part in rel.parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        sys.exit(f"ERROR: symlink not allowed at {cursor}")
+print(str(target))
+PY
+)"
 
 echo "[bootstrap] ensuring system user better-zentao..."
 if ! id -u better-zentao >/dev/null 2>&1; then
@@ -55,6 +94,9 @@ chmod 0755 "$APP_ROOT" "$APP_ROOT/releases" "$APP_ROOT/runtime"
 chmod 0750 "$APP_ROOT/config"
 chown better-zentao:better-zentao "$APP_ROOT/data"
 chmod 0700 "$APP_ROOT/data"
+mkdir -p "$DATA_DIR"
+chown -R better-zentao:better-zentao "$DATA_DIR"
+chmod 0700 "$DATA_DIR"
 chown root:root "$APP_ROOT/certs" "$APP_ROOT/incoming" "$APP_ROOT/backups"
 chmod 0700 "$APP_ROOT/certs" "$APP_ROOT/incoming" "$APP_ROOT/backups"
 
@@ -155,16 +197,21 @@ server {
     access_log /var/log/nginx/${NGINX_SITE}.access.log;
     error_log  /var/log/nginx/${NGINX_SITE}.error.log;
 
+    proxy_http_version 1.1;
+    proxy_set_header Host ${HOST_IP}:${HTTPS_PORT};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_connect_timeout 10s;
+
+    # Collector and deadline candidate scans can use up to 300 seconds of upstream time.
+    location ~ ^/api/(admin/notifications/|call\$|notifications/preview\$|tasks/deadline-candidates\$) {
+        proxy_pass http://127.0.0.1:${BACKEND_PORT};
+        proxy_read_timeout 310s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:${BACKEND_PORT};
-        proxy_http_version 1.1;
-
-        proxy_set_header Host ${HOST_IP}:${HTTPS_PORT};
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For \$remote_addr;
-
         proxy_read_timeout 35s;
-        proxy_connect_timeout 10s;
     }
 }
 EOF

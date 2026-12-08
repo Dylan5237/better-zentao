@@ -1,0 +1,20 @@
+{
+  "endpoint": "bug-detail",
+  "status": 200,
+  "body": {
+    "id": 7001,
+    "product": 42,
+    "status": "resolved",
+    "title": "示例文本",
+    "resolution": "fixed",
+    "resolvedBuild": {
+      "id": "3001",
+      "title": "示例文本"
+    },
+    "feedbackBy": "人员010",
+    "resolvedBy": "acct_017",
+    "closedBy": null,
+    "lastEditedDate": "2026-12-01T10:00:00Z",
+    "deleted": false
+  }
+}

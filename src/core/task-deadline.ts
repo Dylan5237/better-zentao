@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { civilDate } from "./calendar.ts";
 
-export const taskDeadlineReason = z
+const singleLineReason = z
   .string()
+  .trim()
   .refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value))
-  .transform((value) => value.trim())
-  // 保留既有最小长度校验，使旧请求可以使用原始原因反查。
-  .refine((value) => value.length >= 2 && [...value].length <= 500);
+  .refine((value) => [...value].length <= 500);
+export const taskDeadlineReason = singleLineReason.refine(
+  (value) => !/[\p{Zl}\p{Zp}]/u.test(value) && [...value].length >= 2,
+);
 
 export const taskDeadlineAdjustInput = z.strictObject({
   taskId: z.int().positive(),
@@ -18,3 +20,8 @@ export const taskDeadlineAdjustInput = z.strictObject({
 });
 
 export type TaskDeadlineAdjustInput = z.infer<typeof taskDeadlineAdjustInput>;
+
+// Early receipts accepted one supplementary character. Only use this shape for replay.
+export const taskDeadlineAdjustReplayInput = taskDeadlineAdjustInput.extend({
+  reason: singleLineReason.refine((value) => value.length >= 2),
+});

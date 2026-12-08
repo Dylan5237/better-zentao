@@ -30,8 +30,9 @@ export async function listExecutions(
   client: ZentaoReadClient,
   boundary?: TaskReadBoundary & { readonly maxPages?: number },
 ): Promise<{ items: Execution[]; truncated: boolean }> {
-  return paginate(
-    getReadClient(client).http,
+  const { http, collectorProjectAllowed } = getReadClient(client);
+  const result = await paginate(
+    http,
     {
       pathTemplate: "/api.php/v2/executions",
       signal: boundary?.signal,
@@ -46,6 +47,15 @@ export async function listExecutions(
       maxPages: boundary?.maxPages,
     },
   );
+  return !collectorProjectAllowed
+    ? result
+    : {
+        ...result,
+        items: result.items.filter(
+          ({ project }) =>
+            typeof project === "number" && collectorProjectAllowed(project),
+        ),
+      };
 }
 
 export async function listExecutionsIncludingClosed(

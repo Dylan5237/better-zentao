@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { zId } from "../core/dto/common.ts";
 import { BztError } from "../core/errors.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import {
@@ -14,16 +15,33 @@ export function assertTaskDeadlineEditable(
   task: TaskDetail,
   account: string,
 ): void {
-  if (task.deleted !== false || task.assignedTo !== account)
+  const multi =
+    task.mode === "linear" || task.mode === "multi" || task.team.length > 0;
+  const parent = task.isParent || task.children.length > 0;
+  const responsibleMember =
+    task.mode !== "linear" &&
+    task.team.some(
+      (member) =>
+        member.account === account &&
+        member.status != null &&
+        ["wait", "doing", "pause", "changed"].includes(member.status),
+    );
+  if (
+    task.deleted !== false ||
+    (task.assignedTo !== account && !responsibleMember)
+  )
     throw new BztError("PERMISSION_DENIED", "只能调整本人可见且未删除的任务。");
-  if (task.mode === "linear" || task.mode === "multi" || task.team.length > 0)
+  if (parent)
+    throw new BztError("RULE_VIOLATION", "父任务请在禅道页面调整。", {
+      reasonCode: "parent_task_blocked",
+    });
+  if (multi)
     throw new BztError(
       "CAPABILITY_UNVERIFIED",
       "多人任务改期后的团队记录保留尚未在 #29 验证，请在禅道页面调整。",
+      { reasonCode: "multi_person_blocked" },
     );
   if (
-    task.isParent ||
-    task.children.length > 0 ||
     !["wait", "doing", "pause", "changed"].includes(task.status) ||
     (["doing", "pause"].includes(task.status) && task.left === 0)
   )
@@ -31,6 +49,86 @@ export function assertTaskDeadlineEditable(
       "RULE_VIOLATION",
       "仅可调整可继续执行的未完成叶子任务。",
     );
+}
+
+const taskCommentReceipt = z.object({
+  status: z.literal("success"),
+  data: zId,
+});
+
+export type TaskCommentResult =
+  { state: "confirmed"; actionId: number } | { state: "failed" | "unknown" };
+
+export async function commentTask(
+  client: ZentaoReadClient,
+  taskId: number,
+  comment: string,
+  options: TaskReadBoundary & {
+    readonly instanceVersion?: string;
+    readonly beforeDispatch?: (task: TaskDetail) => Promise<void>;
+  } = {},
+): Promise<TaskCommentResult> {
+  assertCapabilityExecutable("task.comment", {
+    instanceVersion: options.instanceVersion,
+  });
+  const { account } = getReadClient(client);
+  const { http } = getReadClient(client, "write");
+  let previousActionIds: Set<number> | undefined;
+  try {
+    const receipt = await http.write(
+      {
+        method: "POST",
+        pathTemplate: "/api.php/v2/action/comment",
+        query: { objectType: "task", objectID: taskId },
+        objectId: taskId,
+        body: { comment },
+        signal: options.signal,
+        isAuthorized: options.isAuthorized,
+        beforeSend: async () => {
+          const task = await getTaskDetail(client, taskId, options);
+          if (task.id !== taskId)
+            throw new BztError("NOT_FOUND", "任务回读编号不一致。");
+          assertTaskDeadlineEditable(task, account);
+          await options.beforeDispatch?.(task);
+          previousActionIds = new Set(task.actions.map(({ id }) => id));
+        },
+      },
+      taskCommentReceipt,
+    );
+    if (receipt.status === "accepted")
+      return { state: "confirmed", actionId: receipt.data.data };
+  } catch (error) {
+    if (
+      !previousActionIds ||
+      (error instanceof BztError &&
+        (error.details?.phase === "pre_send" ||
+          ["PERMISSION_DENIED", "NOT_FOUND", "ZENTAO_BUSINESS_ERROR"].includes(
+            error.code,
+          )))
+    )
+      return { state: "failed" };
+  }
+  try {
+    const task = await getTaskDetail(client, taskId, options);
+    const matches = task.actions.filter(
+      (action) =>
+        !previousActionIds?.has(action.id) &&
+        action.action === "commented" &&
+        action.actor === account &&
+        action.comment === comment,
+    );
+    const [match] = matches;
+    if (
+      task.id === taskId &&
+      previousActionIds?.size &&
+      matches.length === 1 &&
+      match
+    )
+      return { state: "confirmed", actionId: match.id };
+  } catch {
+    // 回执不明时只读对账，不重试 POST。
+  }
+  return { state: "unknown" };
 }
 
 export function assertTaskDeadlineChange(

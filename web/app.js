@@ -1,11 +1,25 @@
 import { icon } from "./meridian-icons.js";
-import { createMeridianShell } from "./meridian-shell.js";
+import {
+  createMeridianShell,
+  notificationAdminSections,
+} from "./meridian-shell.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
 const sectionsFor = (role, readOnly = false) =>
   prototypeSections(role, readOnly).filter(({ id }) => id !== "review-board");
+const notificationSectionIds = new Set(
+  notificationAdminSections.map(({ id }) => id),
+);
+
+function notificationSectionFromLocation() {
+  const location = new URL(window.location.href);
+  const id = location.hash.slice(1) || location.searchParams.get("view");
+  if (id === "notification-admin") return "notify-overview";
+  return notificationSectionIds.has(id) ? id : undefined;
+}
+
 const roleHome = {
   FB: {
     title: "我提出的需求",
@@ -418,14 +432,14 @@ class StalePortalRequest extends Error {
 async function requestJson(
   send,
   url,
-  { body, account, launch, csrfToken, signal } = {},
+  { body, account, launch, csrfToken, signal, json = false } = {},
 ) {
   const headers = { Accept: "application/json" };
   if (account !== undefined)
     headers["X-Bzt-Account"] = encodeURIComponent(account);
   if (launch) headers["X-Bzt-Launch"] = launch;
   if (csrfToken) headers["X-Bzt-Csrf"] = csrfToken;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined || json) headers["Content-Type"] = "application/json";
   const response = await send(url, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
@@ -456,6 +470,62 @@ export function takeLaunchFragment(location, history) {
   url.hash = "";
   history.replaceState(history.state, "", url.href);
   return launch;
+}
+
+export function resolveDeadlineLocationAction(location, identity) {
+  const isDeadlineHash = location.hash === "#task-deadline";
+  const isDeadlineQuery = location.searchParams.get("view") === "task-deadline";
+  if ((!isDeadlineHash && !isDeadlineQuery) || !identity) {
+    return { kind: "none" };
+  }
+  if (!identity.taskDeadlineAdjust) {
+    return { kind: "denied", message: "当前账号或环境未开通改期入口。" };
+  }
+  const rawId = location.searchParams.get("taskId");
+  const taskId =
+    rawId &&
+    /^[1-9]\d{0,9}$/u.test(rawId) &&
+    Number.isSafeInteger(Number(rawId))
+      ? Number(rawId)
+      : undefined;
+  return { kind: "open", taskId };
+}
+
+export function clearDeadlineLocation(location, history) {
+  const url = new URL(location.href);
+  let changed = false;
+  if (url.hash === "#task-deadline") {
+    url.hash = "";
+    url.searchParams.delete("taskId");
+    changed = true;
+  }
+  if (url.searchParams.get("view") === "task-deadline") {
+    url.searchParams.delete("view");
+    url.searchParams.delete("taskId");
+    changed = true;
+  }
+  if (changed && history?.replaceState) {
+    history.replaceState(history.state, "", url.href);
+  }
+  return changed;
+}
+
+export function aboutModeText(identity) {
+  if (identity.readOnly) return "集中只读工作台";
+  if (identity.instanceId) return "团队集中工作台";
+  return "本机门户（已冻结新功能，请迁移至团队集中工作台）";
+}
+
+export function loginModeNoteText(info, canSetBaseUrl, needsBaseUrl) {
+  if (Array.isArray(info?.instances)) {
+    return info.readOnly
+      ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
+      : "当前为团队集中工作台，请使用本人禅道账号登录。";
+  }
+  if (canSetBaseUrl || !needsBaseUrl) {
+    return "本机门户（已冻结新功能，仅作兼容过渡）；凭据仅用于连接当前禅道实例，请逐步迁移至团队集中工作台。";
+  }
+  return undefined;
 }
 
 export function watchLaunchFragment(browser, onLaunch) {
@@ -720,6 +790,46 @@ export function createPortalSession(send = fetch) {
         submit: (body) => request("/api/tasks/deadline-adjust", body),
       };
     },
+    notificationAdminScope(signal) {
+      const initial = identity;
+      const current = () =>
+        identity === initial &&
+        initial?.notificationAdmin === true &&
+        !signal.aborted;
+      return {
+        current,
+        request(action, body) {
+          if (!current()) throw new Error("管理会话已结束。");
+          return requestJson(send, "/api/admin/notifications/" + action, {
+            body,
+            json: true,
+            csrfToken: initial.csrfToken,
+            signal,
+          });
+        },
+      };
+    },
+    notificationPreviewScope(signal) {
+      const initial = identity;
+      const current = () =>
+        identity === initial &&
+        Boolean(initial?.notificationPreview) &&
+        !signal.aborted;
+      return {
+        signal,
+        current,
+        notificationAdmin: initial?.notificationAdmin === true,
+        async preview() {
+          if (!current()) throw new StalePortalRequest();
+          const result = await requestJson(send, "/api/notifications/preview", {
+            csrfToken: initial.csrfToken,
+            signal,
+          });
+          if (!current()) throw new StalePortalRequest();
+          return result;
+        },
+      };
+    },
   };
 }
 
@@ -862,6 +972,7 @@ function mountPortal(
     renderSchedule,
     renderReleaseRisks,
     renderTaskDeadline,
+    deadlineReceiptMessage,
   },
   launch,
 ) {
@@ -883,6 +994,9 @@ function mountPortal(
   const accountDisplay = byId("session-account");
   const roleTabs = byId("role-tabs");
   const toolbarDataGroup = byId("toolbar-data-group");
+  const notificationPreview = byId("notification-preview-button");
+  const notificationAdmin = byId("notification-admin-button");
+  if (notificationPreview) notificationPreview.textContent = "我的通知预览";
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
@@ -981,7 +1095,8 @@ function mountPortal(
   function syncToolbarGroup() {
     if (toolbarDataGroup)
       toolbarDataGroup.hidden =
-        reportPeriod.hidden && syncButton.hidden && updateLabel.hidden;
+        notificationSectionIds.has(currentSection) ||
+        (reportPeriod.hidden && syncButton.hidden && updateLabel.hidden);
   }
 
   function showDataStatus() {
@@ -1177,6 +1292,11 @@ function mountPortal(
     startup.hidden = true;
     loginPage.hidden = Boolean(identity);
     portal.hidden = !identity;
+    if (notificationPreview)
+      notificationPreview.hidden = !identity?.notificationPreview;
+    if (notificationAdmin)
+      notificationAdmin.hidden =
+        identity?.notificationAdmin !== true || Boolean(role);
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1194,6 +1314,7 @@ function mountPortal(
       periodAccount = nextPeriodKey;
     }
     if (!identity) {
+      openedPreviewLocation = undefined;
       closeAccountMenu();
       accountDisplay.textContent = "";
       if (aboutMode) aboutMode.textContent = "禅道协作工作台";
@@ -1203,31 +1324,32 @@ function mountPortal(
     }
     accountDisplay.textContent = "当前账号 · " + identity.account;
     if (aboutMode) {
-      aboutMode.textContent = identity.readOnly
-        ? "集中只读工作台"
-        : identity.instanceId
-          ? "团队集中工作台"
-          : "本机门户";
+      aboutMode.textContent = aboutModeText(identity);
     }
     passwordInput.value = "";
     showRoleOptions(identity, role);
     showPeriod();
     sidebar.hidden = !role;
     nav.hidden = !role;
+    const requestedAdminSection = notificationSectionFromLocation();
     if (role) {
       shell.drawSidebar(identity, role);
       const saved = readSavedSection();
       const restored =
         saved?.id &&
-        sectionsFor(role, Boolean(identity.readOnly)).some(
-          (s) => s.id === saved.id && s.enabled,
-        )
+        (notificationSectionIds.has(saved.id) ||
+          sectionsFor(role, Boolean(identity.readOnly)).some(
+            (s) => s.id === saved.id && s.enabled,
+          ))
           ? saved
           : { id: "workbench" };
-      openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
+      if (requestedAdminSection) openSection(requestedAdminSection);
+      else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
       activityScope = session.scope();
       activityTimer = setInterval(() => void checkActivity(), 5 * 60_000);
+    } else if (requestedAdminSection && identity.notificationAdmin === true) {
+      openSection(requestedAdminSection);
     } else if (identity.roleSetup) {
       showRoleSetup();
     } else {
@@ -1237,29 +1359,73 @@ function mountPortal(
       );
     }
     openDeadlineFromLocation();
+    openPreviewFromLocation();
   }
 
-  let openedDeadlineLocation;
-  function openDeadlineFromLocation() {
+  let openedPreviewLocation;
+  function openPreviewFromLocation() {
     const location = new URL(window.location.href);
     if (
-      location.hash !== "#task-deadline" &&
-      location.searchParams.get("view") !== "task-deadline"
+      location.hash !== "#notifications-preview" &&
+      location.searchParams.get("view") !== "notifications-preview"
     ) {
-      openedDeadlineLocation = undefined;
+      openedPreviewLocation = undefined;
       return;
     }
     const identity = session.identity;
-    if (!identity?.taskDeadlineAdjust) return;
+    if (!identity?.notificationPreview) return;
     const marker = JSON.stringify([
       identity.instanceId,
       identity.account,
       location.href,
     ]);
+    if (openedPreviewLocation === marker) return;
+    openedPreviewLocation = marker;
+    openNotificationPreview();
+  }
+
+  function openNotificationPreview() {
+    if (!session.identity?.notificationPreview) return;
+    openOverlay(
+      "我的通知预览",
+      true,
+      async (content, scope) => {
+        content.classList.add("notification-preview-body");
+        const { renderNotificationPreview } =
+          await import("./notification-preview.js");
+        if (scope.current()) await renderNotificationPreview(content, scope);
+      },
+      { createContext: session.notificationPreviewScope },
+    );
+  }
+
+  let openedDeadlineLocation;
+  function openDeadlineFromLocation() {
+    const location = new URL(window.location.href);
+    const action = resolveDeadlineLocationAction(location, session.identity);
+    if (action.kind === "none") {
+      openedDeadlineLocation = undefined;
+      return;
+    }
+    const marker = JSON.stringify([
+      session.identity.instanceId,
+      session.identity.account,
+      location.href,
+    ]);
     if (marker === openedDeadlineLocation) return;
     openedDeadlineLocation = marker;
-    const id = Number(location.searchParams.get("taskId"));
-    openDeadlineAdjust(Number.isSafeInteger(id) && id > 0 ? id : undefined);
+    if (action.kind === "denied") {
+      clearDeadlineLocation(window.location, window.history);
+      openedDeadlineLocation = undefined;
+      shell.toast(action.message, "warning");
+      return;
+    }
+    openDeadlineAdjust(action.taskId);
+  }
+
+  function finishDeadlineModal() {
+    clearDeadlineLocation(window.location, window.history);
+    openedDeadlineLocation = undefined;
   }
 
   function openDeadlineAdjust(taskId) {
@@ -1273,18 +1439,37 @@ function mountPortal(
     dialog.setAttribute("aria-label", "调整任务截止日期");
     const controller = new AbortController();
     overlay = { dialog, controller };
-    const close = make("button", "关闭", "btn-secondary");
-    close.type = "button";
-    close.addEventListener("click", () => closeOverlay());
     dialog.addEventListener("close", () => {
       if (overlay?.dialog === dialog) closeOverlay();
+      finishDeadlineModal();
     });
     const body = make("div", undefined, "task-deadline-body");
-    dialog.append(close, body);
+    dialog.append(body);
     portal.append(dialog);
     dialog.showModal();
     const scope = session.deadlineScope(controller.signal);
-    void runView(renderTaskDeadline, body, scope, taskId);
+    void runView(
+      (content, ctx) =>
+        renderTaskDeadline(content, ctx, taskId, {
+          onClose: () => {
+            closeOverlay();
+            finishDeadlineModal();
+          },
+          onAdjusted(receipt) {
+            needsSectionRefresh = true;
+            closeOverlay({ readMode: "sync" });
+            finishDeadlineModal();
+            shell.toast(
+              deadlineReceiptMessage(receipt),
+              ["accepted", "simulated"].includes(receipt.notifyState)
+                ? "success"
+                : "warning",
+            );
+          },
+        }),
+      body,
+      scope,
+    );
   }
 
   function showRoleSetup({ changes = new Map(), message = "" } = {}) {
@@ -1480,13 +1665,9 @@ function mountPortal(
       launchRequired.hidden = isServer || !needsBaseUrl || canSetBaseUrl;
       loginForm.hidden = !launchRequired.hidden;
       if (loginModeNote) {
-        if (isServer) {
-          loginModeNote.textContent = info.readOnly
-            ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
-            : "当前为团队集中工作台，请使用本人禅道账号登录。";
-          loginModeNote.hidden = false;
-        } else if (canSetBaseUrl || !needsBaseUrl) {
-          loginModeNote.textContent = "本机门户，凭据仅用于连接当前禅道实例。";
+        const noteText = loginModeNoteText(info, canSetBaseUrl, needsBaseUrl);
+        if (noteText) {
+          loginModeNote.textContent = noteText;
           loginModeNote.hidden = false;
         } else {
           loginModeNote.hidden = true;
@@ -1634,7 +1815,7 @@ function mountPortal(
     }
   }
 
-  function closeOverlay({ preserveReturn = false } = {}) {
+  function closeOverlay({ preserveReturn = false, readMode } = {}) {
     const active = overlay;
     if (!active) return;
     overlay = undefined;
@@ -1648,7 +1829,7 @@ function mountPortal(
       pendingReturnStory = undefined;
       needsSectionRefresh = false;
       if (shouldRefresh && session.role) {
-        openSection(currentSection, currentInitial);
+        openSection(currentSection, currentInitial, { readMode });
       }
       if (returnStory && session.role) {
         openStory(returnStory.id, returnStory.tab);
@@ -1656,8 +1837,13 @@ function mountPortal(
     }
   }
 
-  function openOverlay(label, drawer, render, provideHeader = true) {
-    if (!session.role) return;
+  function openOverlay(
+    label,
+    drawer,
+    render,
+    { provideHeader = true, createContext = viewContext } = {},
+  ) {
+    if (!session.role && createContext === viewContext) return;
     closeOverlay({ preserveReturn: true });
     const dialog = make(
       "dialog",
@@ -1709,7 +1895,7 @@ function mountPortal(
     }
     portal.append(dialog);
     dialog.showModal();
-    runView(render, content, viewContext(controller.signal));
+    runView(render, content, createContext(controller.signal));
   }
 
   function runView(render, content, ctx, initial) {
@@ -1732,7 +1918,7 @@ function mountPortal(
       "需求详情",
       true,
       (content, ctx) => renderStoryDrawer(content, ctx, id, tab),
-      false,
+      { provideHeader: false },
     );
     activeStory = { id, tab };
   }
@@ -1874,12 +2060,21 @@ function mountPortal(
     };
   }
 
-  function openSection(id, initial = {}) {
+  function openSection(id, initial = {}, { readMode } = {}) {
     if (
-      !session.role ||
-      !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
-        (section) => section.id === id,
-      )?.enabled
+      notificationSectionIds.has(id) &&
+      session.identity?.notificationAdmin !== true
+    ) {
+      id = "workbench";
+      initial = {};
+    }
+    const adminPage = notificationSectionIds.has(id);
+    if (
+      !adminPage &&
+      (!session.role ||
+        !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
+          (section) => section.id === id,
+        )?.enabled)
     )
       return;
     discardPage();
@@ -1893,8 +2088,31 @@ function mountPortal(
       if (active) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
     }
+    shell.setActiveSection(id);
+    if (adminPage) {
+      showDataStatus();
+      const adminScope = session.notificationAdminScope(page.signal);
+      return runView(
+        async (content, scope) => {
+          const { renderNotificationAdminPage } =
+            await import("./notification-admin.js");
+          if (scope.current())
+            await renderNotificationAdminPage(content, scope, id, initial, {
+              navigatePage: (targetId, opts) => openSection(targetId, opts),
+              updateNotifyBadges: (badges) => {
+                if (scope.current()) shell.updateNotifyBadges(badges);
+              },
+              toast: (message, tone) => {
+                if (scope.current()) shell.toast(message, tone);
+              },
+            });
+        },
+        workspace,
+        adminScope,
+      );
+    }
     const renderer = {
-      workbench: renderWorkbench,
+      workbench: (content, ctx) => renderWorkbench(content, ctx, readMode),
       intake: renderIntake,
       stories: renderStories,
       schedule: renderSchedule,
@@ -2087,6 +2305,15 @@ function mountPortal(
     openPendingLaunch();
   });
   window.addEventListener("hashchange", openDeadlineFromLocation);
+  window.addEventListener("hashchange", openPreviewFromLocation);
+  notificationPreview?.addEventListener("click", openNotificationPreview);
+  window.addEventListener("hashchange", () => {
+    const id = notificationSectionFromLocation();
+    if (session.identity && id) openSection(id);
+  });
+  notificationAdmin?.addEventListener("click", () =>
+    openSection("notify-overview"),
+  );
   void restore("", true);
 }
 

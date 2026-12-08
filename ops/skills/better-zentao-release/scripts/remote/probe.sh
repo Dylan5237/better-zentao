@@ -55,11 +55,31 @@ systemctl show "$SERVICE_NAME" -p MainPID,ActiveState,SubState,WorkingDirectory,
 
 echo "=== CONFIG (NON-SECRET ALLOWLIST) ==="
 if [[ -f "$APP_ROOT/config/server.json" ]]; then
-  python3 - "$APP_ROOT/config/server.json" <<'PY'
-import json, sys
+  python3 - "$APP_ROOT/config/server.json" "$SERVICE_NAME" <<'PY'
+import json, subprocess, sys
+
+def load_credential_configured(service):
+    # Older systemctl versions do not print the structured LoadCredential property.
+    bus = ["busctl", "--json=short"]
+    manager = "org.freedesktop.systemd1"
+    try:
+        unit = json.loads(subprocess.check_output(bus + [
+            "call", manager, "/org/freedesktop/systemd1", manager + ".Manager",
+            "GetUnit", "s", service,
+        ], stderr=subprocess.DEVNULL, timeout=5))["data"][0]
+        credentials = json.loads(subprocess.check_output(bus + [
+            "get-property", manager, unit, manager + ".Service", "LoadCredential",
+        ], stderr=subprocess.DEVNULL, timeout=5))["data"]
+        return any(name == "collector-auth.json" for name, _ in credentials)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+        return False
+
 p = sys.argv[1]
 with open(p, "r", encoding="utf-8") as f:
     d = json.load(f)
+notify = d.get("notify") or {}
+collector = notify.get("collectorAuth")
+bug_mode = (notify.get("bugLifecycleNotify") or {}).get("mode")
 summary = {
     "version": d.get("version"),
     "host": d.get("host"),
@@ -69,7 +89,11 @@ summary = {
     "trustedProxies": d.get("trustedProxies"),
     "dataDir": d.get("dataDir"),
     "readOnly": d.get("readOnly"),
-    "notifyEnabled": (d.get("notify") or {}).get("enabled"),
+    "notifyEnabled": notify.get("enabled"),
+    "collectorAuthConfigured": isinstance(collector, dict) and collector.get("enabled", True) is True,
+    "taskDeadlineAdjustEnabled": (d.get("taskDeadlineAdjust") or {}).get("enabled") is True,
+    "bugLifecycleMode": bug_mode if bug_mode in ("dry-run", "send") else "off",
+    "loadCredentialConfigured": load_credential_configured(sys.argv[2]),
     "instances": {k: {"enabled": v.get("enabled", True)} for k, v in (d.get("instances") or {}).items()},
 }
 print(json.dumps(summary, ensure_ascii=False))
@@ -79,12 +103,69 @@ else
 fi
 
 echo "=== DATA ==="
-if [[ -d "$APP_ROOT/data" ]]; then
-  du -sh "$APP_ROOT/data" 2>/dev/null || true
-  echo "state_db_count=$(find "$APP_ROOT/data" -name 'state.db' 2>/dev/null | wc -l)"
-  echo "lock_present=$([[ -f "$APP_ROOT/data/.server.lock" ]] && echo yes || echo no)"
+ACTIVE_DATA_DIR="$(python3 - "$APP_ROOT" <<'PY' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+
+app_root = Path(os.path.abspath(sys.argv[1]))
+base_data = app_root / "data"
+cfg_path = app_root / "config" / "server.json"
+has_data_dir = False
+raw = None
+if cfg_path.is_symlink():
+    sys.exit(1)
+if cfg_path.is_file():
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            sys.exit(1)
+        has_data_dir = "dataDir" in cfg
+        raw = cfg.get("dataDir")
+    except Exception:
+        sys.exit(1)
+if not has_data_dir:
+    target = base_data
+elif not isinstance(raw, str) or not raw.strip():
+    sys.exit(1)
+else:
+    cand = Path(raw.strip())
+    if not cand.is_absolute():
+        sys.exit(1)
+    target = Path(os.path.abspath(str(cand)))
+try:
+    rel = target.relative_to(base_data)
+except ValueError:
+    sys.exit(1)
+if ".." in rel.parts:
+    sys.exit(1)
+cursor = base_data
+if cursor.is_symlink():
+    sys.exit(1)
+for part in rel.parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        sys.exit(1)
+print(str(target))
+PY
+)"
+if [[ -z "$ACTIVE_DATA_DIR" ]]; then
+  echo "data_dir_error=OUTSIDE_APP_ROOT_DATA"
+  echo "active_data_dir=INVALID"
 else
-  echo "data_dir=MISSING"
+  echo "active_data_dir=$ACTIVE_DATA_DIR"
+  if [[ -d "$ACTIVE_DATA_DIR" ]]; then
+    du -sh "$ACTIVE_DATA_DIR" 2>/dev/null || true
+    for db in state notifications bug-lifecycle; do
+      depth=()
+      if [[ "$db" != "state" ]]; then depth=(-maxdepth 1); fi
+      find "$ACTIVE_DATA_DIR" "${depth[@]}" -type f -name "$db.db" -printf '%s\n' 2>/dev/null \
+        | awk -v label="${db//-/_}" '{ bytes += $1 } END { printf "%s_db_count=%d\n%s_db_bytes=%.0f\n", label, NR, label, bytes }'
+    done
+    echo "lock_present=$([[ -f "$ACTIVE_DATA_DIR/.server.lock" ]] && echo yes || echo no)"
+  else
+    echo "data_dir=MISSING"
+  fi
 fi
 
 echo "=== NGINX ==="

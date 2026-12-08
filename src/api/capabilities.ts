@@ -90,7 +90,7 @@ const registrations = [
   {
     id: "release.read",
     state: "unverified",
-    note: "v1/products/{id}/releases 仅实测空列表，非空结构待验证",
+    note: "发布展开行已有脱敏契约，通用发布读取能力仍待现场验收",
   },
   {
     id: "task.deadline.update",

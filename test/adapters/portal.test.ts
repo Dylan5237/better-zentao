@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { describe, it, expect, vi } from "vitest";
 import { startPortal } from "../../src/adapters/web/server.ts";
 import { runWebCommand } from "../../src/adapters/web/command.ts";
@@ -191,4 +192,40 @@ describe("CR-002 WEB-02/05 本地 HTTP 门户", () => {
       await portal.close();
     }
   });
+});
+
+it("serves every local JS and CSS dependency of the portal before login", async () => {
+  const portal = await startPortal({
+    port: 0,
+    clock: () => 100,
+    login: async () => {
+      throw new Error("unexpected login");
+    },
+  });
+  try {
+    const root = new URL(portal.url);
+    const visited = new Set<string>();
+    async function visit(url: URL) {
+      if (url.origin !== root.origin || visited.has(url.pathname)) return;
+      visited.add(url.pathname);
+      const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+      const response = await fetch(url);
+      expect(response.status, file).toBe(200);
+      await response.text();
+      const source = await readFile(
+        new URL("../../web/" + file, import.meta.url),
+        "utf8",
+      );
+      const references = file.endsWith(".html")
+        ? /\b(?:src|href)="([^"]+\.(?:js|css))"/gu
+        : /(?:\bfrom\s+|\bimport\s*\(?\s*|@import\s+)["']([^"']+\.(?:js|css))["']/gu;
+      for (const [, path] of source.matchAll(references))
+        if (path) await visit(new URL(path, url));
+    }
+    await visit(root);
+    await visit(new URL("/app.js", root));
+    expect(visited.has("/notification-admin-shared.js")).toBe(true);
+  } finally {
+    await portal.close();
+  }
 });

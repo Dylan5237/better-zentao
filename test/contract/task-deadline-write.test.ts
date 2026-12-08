@@ -1,7 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { assertSanitizedJson } from "../../src/api/internal/fixture-sensitivity.ts";
-import { updateTaskDeadline } from "../../src/api/task-deadline-write.ts";
+import {
+  commentTask,
+  updateTaskDeadline,
+} from "../../src/api/task-deadline-write.ts";
 import { taskDetailDtoFor } from "../../src/core/dto/task.ts";
 import { BztError } from "../../src/core/errors.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
@@ -73,6 +76,49 @@ it("实采 #5274 回读通过脱敏扫描并保留截止日期、缺省产品和
     expect.arrayContaining([expect.objectContaining({ action: "commented" })]),
   );
 });
+
+it.each([true, false])(
+  "备注回执不明时只确认新增的同人同文动作 (%s)",
+  async (applied) => {
+    const fx = client();
+    let dispatched = false;
+    const previous = {
+      id: 120,
+      action: "commented",
+      actor: "alice",
+      date: "2026-12-08 09:00:00",
+      comment: input.reason,
+    };
+    fx.fetcher.mockImplementation(async (url, init) => {
+      if (init?.method === "POST") {
+        dispatched = true;
+        expect(new URL(String(url)).search).toBe(
+          "?objectType=task&objectID=33",
+        );
+        expect(init.body).toBe(JSON.stringify({ comment: input.reason }));
+        // 禅道可能已应用写入，但响应缺少动作编号。
+        return Response.json({ status: "success" });
+      }
+      return Response.json({
+        ...task,
+        actions:
+          dispatched && applied
+            ? [previous, { ...previous, id: 121 }]
+            : [previous],
+      });
+    });
+    await expect(
+      commentTask(fx.client, task.id, input.reason, {
+        instanceVersion: "22.6",
+      }),
+    ).resolves.toEqual(
+      applied ? { state: "confirmed", actionId: 121 } : { state: "unknown" },
+    );
+    expect(
+      fx.fetcher.mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(1);
+  },
+);
 
 it.each([
   {

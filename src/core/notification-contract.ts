@@ -1,4 +1,8 @@
 import { z } from "zod";
+export {
+  notificationTimeSchema,
+  quietHoursSchema,
+} from "./dto/notification.ts";
 
 export const notificationScenarioSchema = z.enum([
   "task_due_soon",
@@ -28,14 +32,6 @@ export const notificationReasonCodeSchema = z
   .regex(/^[a-z][a-z0-9_]{0,63}$/u);
 export const notificationModeSchema = z.enum(["dry-run", "send"]);
 export const quietHoursPolicySchema = z.enum(["defer", "immediate", "skip"]);
-export const notificationTimeSchema = z
-  .string()
-  .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
-export const quietHoursSchema = z.tuple([
-  notificationTimeSchema,
-  notificationTimeSchema,
-]);
-
 export const taskRiskGapSchema = z.object({
   source: z.string().regex(/^(?:执行|轮次|(?:执行|任务) #[1-9]\d{0,15})$/u),
   reasonCode: z.enum([
@@ -48,10 +44,33 @@ export const taskRiskGapSchema = z.object({
     "round_ended",
     "pre_delivery_acl_denied",
     "task_policy_conflict",
+    "execution_mismatch",
     "recipient_acl_denied",
+    "parent_task_unassigned",
   ]),
 });
 export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;
+
+export const bugLifecycleGapSchema = z.strictObject({
+  source: z
+    .string()
+    .regex(/^(?:(?:bug|bugs|releases|product):[1-9]\d{0,15}|bugs)$/u),
+  reasonCode: z.enum([
+    "not_found",
+    "permission_denied",
+    "schema_mismatch",
+    "read_timeout",
+    "read_failed",
+    "page_truncated",
+    "product_mismatch",
+    "bug_product_mismatch",
+    "round_aborted",
+    "detail_budget",
+    "scanner_session_unavailable",
+  ]),
+});
+
+export type BugLifecycleGapAudit = z.infer<typeof bugLifecycleGapSchema>;
 
 export const notificationByteLimits = {
   text: 2048,
@@ -126,11 +145,19 @@ export const notificationMessageSchema = z.discriminatedUnion("type", [
 
 export type NotificationMessage = z.infer<typeof notificationMessageSchema>;
 
-function workbenchUrl(value: string): URL | undefined {
-  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\?#]/u.test(value))
+const allowedWorkbenchSearch =
+  /^(?:\?view=task-deadline(?:&taskId=[1-9]\d{0,9})?|\?view=notifications-preview)$/u;
+
+function parseWorkbenchUrl(
+  value: string,
+  allowQuery: boolean,
+): URL | undefined {
+  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\#%]/u.test(value))
     return undefined;
+  if (!allowQuery && /\?/u.test(value)) return undefined;
   const url = URL.parse(value);
-  if (!url || url.username || url.password || /%/u.test(url.pathname))
+  if (!url || url.username || url.password) return undefined;
+  if (value.includes("?") && !allowedWorkbenchSearch.test(url.search))
     return undefined;
   const host = url.hostname.replace(/\.$/u, "");
   if (host === "erp.zoesoft.com.cn" || host.endsWith(".erp.zoesoft.com.cn"))
@@ -152,7 +179,7 @@ export function isVerifiedWorkbenchBase(
   value: string,
   allowInsecureHttp: boolean,
 ): boolean {
-  const url = workbenchUrl(value);
+  const url = parseWorkbenchUrl(value, false);
   return (
     url !== undefined &&
     (url.protocol === "https:" ||
@@ -166,9 +193,38 @@ export function isVerifiedWorkbenchLink(
   allowInsecureHttp: boolean,
 ): boolean {
   if (!base || !isVerifiedWorkbenchBase(base, allowInsecureHttp)) return false;
-  const root = workbenchUrl(base);
-  const link = workbenchUrl(value);
+  const root = parseWorkbenchUrl(base, false);
+  const link = parseWorkbenchUrl(value, true);
   if (!root || !link || root.origin !== link.origin) return false;
   const prefix = root.pathname.replace(/\/$/u, "");
   return link.pathname === prefix || link.pathname.startsWith(prefix + "/");
+}
+
+export type WorkbenchDeepLinkTarget =
+  | { view: "task-deadline"; taskId?: number }
+  | { view: "notifications-preview" };
+
+/** 构造经白名单校验的工作台直达链接；基准地址不合法时返回空。 */
+export function buildVerifiedWorkbenchLink(
+  base: string | undefined,
+  target?: WorkbenchDeepLinkTarget,
+  allowInsecureHttp = false,
+): string | undefined {
+  if (!base || !isVerifiedWorkbenchBase(base, allowInsecureHttp))
+    return undefined;
+  const url = parseWorkbenchUrl(base, false);
+  if (!url) return undefined;
+  if (!target) return url.href;
+  url.searchParams.set("view", target.view);
+  if (
+    target.view === "task-deadline" &&
+    target.taskId !== undefined &&
+    Number.isSafeInteger(target.taskId) &&
+    target.taskId > 0
+  ) {
+    url.searchParams.set("taskId", String(target.taskId));
+  }
+  return isVerifiedWorkbenchLink(url.href, base, allowInsecureHttp)
+    ? url.href
+    : undefined;
 }

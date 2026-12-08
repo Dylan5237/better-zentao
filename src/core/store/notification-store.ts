@@ -16,7 +16,11 @@ import {
   quietHoursPolicySchema,
   quietHoursSchema,
 } from "../notification-contract.ts";
-import { assertSafeNotificationData } from "../notification-privacy.ts";
+import {
+  assertSafeNotificationData,
+  sanitizeReviewEvidenceNote,
+} from "../notification-privacy.ts";
+import { ensureNotificationAdminAudit } from "./recipient-grant-store.ts";
 import { wecomUserIdSchema } from "../wecom-identity.ts";
 
 const account = z
@@ -76,6 +80,15 @@ export type OutboxRow = Omit<z.infer<typeof outboxRowSchema>, "payloadJson"> & {
 };
 
 const deadlineWrite = z.enum(["pending", "confirmed", "failed", "unknown"]);
+const deadlineComment = z.enum([
+  "pending",
+  "confirmed",
+  "failed",
+  "unknown",
+  "skipped",
+]);
+const commentStateColumn =
+  "comment_state TEXT NOT NULL DEFAULT 'skipped' CHECK (comment_state IN ('pending','confirmed','failed','unknown','skipped'))";
 const deadlineNotify = z.enum([
   "pending",
   "accepted",
@@ -102,12 +115,18 @@ const deadlineInput = z.strictObject({
     .refine((value) => [...value].length <= 512),
   changedAt: timestamp,
   writeState: deadlineWrite,
+  commentState: deadlineComment.optional(),
+  commentActionId: id.nullable().optional(),
+  zentaoActionId: id.nullable().optional(),
   notifyState: deadlineNotify,
   outboxId: id.nullable().optional(),
 });
 const deadlinePatch = deadlineInput
   .pick({
     writeState: true,
+    commentState: true,
+    commentActionId: true,
+    zentaoActionId: true,
     notifyState: true,
     outboxId: true,
     managerAccount: true,
@@ -115,6 +134,9 @@ const deadlinePatch = deadlineInput
   .partial();
 const deadlineRow = deadlineInput.extend({
   id,
+  commentState: deadlineComment,
+  commentActionId: id.nullable(),
+  zentaoActionId: id.nullable(),
   outboxId: id.nullable(),
   updatedAt: timestamp,
 });
@@ -201,6 +223,12 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
 CREATE INDEX IF NOT EXISTS notification_due ON notification_outbox(state, next_attempt_at, id);
 CREATE INDEX IF NOT EXISTS notification_recipient ON notification_outbox(instance_id, recipient_account, state);
 CREATE INDEX IF NOT EXISTS notification_object ON notification_outbox(instance_id, object_type, object_id, state);
+CREATE TABLE IF NOT EXISTS notification_receipt_confirmations (
+  outbox_id INTEGER PRIMARY KEY REFERENCES notification_outbox(id),
+  confirmed_by TEXT NOT NULL,
+  confirmed_at INTEGER NOT NULL,
+  note TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS notification_baselines (
   scope_key TEXT PRIMARY KEY,
   snapshot_json TEXT NOT NULL,
@@ -218,11 +246,21 @@ CREATE TABLE IF NOT EXISTS task_deadline_changes (
   reason TEXT NOT NULL,
   changed_at INTEGER NOT NULL,
   write_state TEXT NOT NULL CHECK (write_state IN ('pending','confirmed','failed','unknown')),
+  ${commentStateColumn},
+  comment_action_id INTEGER,
+  zentao_action_id INTEGER,
   notify_state TEXT NOT NULL CHECK (notify_state IN ('pending','accepted','failed','unknown','cancelled','simulated','skipped')),
   outbox_id INTEGER REFERENCES notification_outbox(id),
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS deadline_operator ON task_deadline_changes(instance_id, operator_account, changed_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS task_deadline_change_scopes (
+  request_id TEXT PRIMARY KEY REFERENCES task_deadline_changes(request_id),
+  product_id INTEGER,
+  module_id INTEGER,
+  project_id INTEGER,
+  execution_id INTEGER
+) STRICT;
 CREATE TABLE IF NOT EXISTS task_deadline_change_notifications (
   request_id TEXT NOT NULL REFERENCES task_deadline_changes(request_id),
   recipient_key TEXT NOT NULL,
@@ -250,6 +288,13 @@ INSERT OR IGNORE INTO task_deadline_change_notifications
 SELECT request_id, '__unrouted__', instance_id, task_id, '[]', 'unrouted',
   'routing_unfinished', changed_at, updated_at
 FROM task_deadline_changes c WHERE c.write_state = 'confirmed'
+  AND NOT (c.notify_state = 'skipped' AND EXISTS (
+    SELECT 1 FROM task_deadline_changes later
+    WHERE later.instance_id = c.instance_id AND later.task_id = c.task_id
+      AND later.operator_account = c.operator_account AND later.new_deadline = c.new_deadline
+      AND later.write_state = 'confirmed' AND
+        (later.changed_at > c.changed_at OR (later.changed_at = c.changed_at AND later.id > c.id))
+  ))
   AND NOT EXISTS (SELECT 1 FROM task_deadline_change_notifications n WHERE n.request_id = c.request_id);
 `;
 
@@ -262,7 +307,8 @@ const outboxColumns = `id, dedupe_key AS dedupeKey, scenario, instance_id AS ins
 const deadlineColumns = `id, request_id AS requestId, instance_id AS instanceId, task_id AS taskId,
   operator_account AS operatorAccount, manager_account AS managerAccount, old_deadline AS oldDeadline,
   new_deadline AS newDeadline, reason, changed_at AS changedAt, write_state AS writeState,
-  notify_state AS notifyState, outbox_id AS outboxId, updated_at AS updatedAt`;
+  comment_state AS commentState, comment_action_id AS commentActionId,
+  zentao_action_id AS zentaoActionId, notify_state AS notifyState, outbox_id AS outboxId, updated_at AS updatedAt`;
 
 function validate<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -279,6 +325,8 @@ function decodeOutbox(input: unknown): OutboxRow {
 interface ClaimFilter {
   readonly id?: number;
   readonly scenarios?: readonly z.infer<typeof notificationScenarioSchema>[];
+  readonly instanceId?: string;
+  readonly mode?: z.infer<typeof notificationModeSchema>;
 }
 
 export function openNotificationStore(config: {
@@ -293,6 +341,35 @@ export function openNotificationStore(config: {
   });
   try {
     db.exec(schemaSql);
+    ensureNotificationAdminAudit(db);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const column = db.prepare(
+        "SELECT 1 FROM pragma_table_info('task_deadline_changes') WHERE name = ?",
+      );
+      for (const [name, definition] of [
+        ["comment_state", commentStateColumn],
+        ["comment_action_id", "comment_action_id INTEGER"],
+        ["zentao_action_id", "zentao_action_id INTEGER"],
+      ] as const) {
+        if (!column.get(name))
+          db.exec("ALTER TABLE task_deadline_changes ADD COLUMN " + definition);
+      }
+      // 中断可能发生在 POST 派发后，重启时保留未决回执。
+      db.prepare(
+        "UPDATE task_deadline_changes SET comment_state = 'unknown', updated_at = ? WHERE comment_state = 'pending'",
+      ).run(clock());
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    db.exec("PRAGMA secure_delete = ON");
+    // Wave 1 可能存过渲染后的题目。保留去重键和回执，仅替换旧 Bug 文案。
+    db.exec(`UPDATE notification_outbox SET payload_json = json_set(
+      payload_json, '$.message', json_object('type', 'markdown', 'content', 'Bug #' || object_id))
+      WHERE scenario IN ('bug_accepted','bug_released')
+        AND instr(json_extract(payload_json, '$.message.content'), '> 问题：') > 0`);
     db.prepare(
       "UPDATE notification_outbox SET state = 'unknown', reason_code = COALESCE(reason_code, 'interrupted_sending'), updated_at = ? WHERE state = 'sending'",
     ).run(clock());
@@ -387,6 +464,14 @@ export function openNotificationStore(config: {
           ")";
         args.push(...filter.scenarios);
       }
+    }
+    if (filter.instanceId !== undefined) {
+      where += " AND instance_id = ?";
+      args.push(filter.instanceId);
+    }
+    if (filter.mode !== undefined) {
+      where += " AND json_extract(payload_json, '$.mode') = ?";
+      args.push(filter.mode);
     }
     args.push(validate(z.int().min(1).max(1000), limit));
     return { where: where + " ORDER BY next_attempt_at, id LIMIT ?", args };
@@ -571,8 +656,9 @@ export function openNotificationStore(config: {
     const result = db
       .prepare(
         `INSERT INTO task_deadline_changes(request_id, instance_id, task_id, operator_account, manager_account,
-      old_deadline, new_deadline, reason, changed_at, write_state, notify_state, outbox_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING`,
+      old_deadline, new_deadline, reason, changed_at, write_state, comment_state, comment_action_id,
+      zentao_action_id, notify_state, outbox_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING`,
       )
       .run(
         record.requestId,
@@ -585,6 +671,9 @@ export function openNotificationStore(config: {
         record.reason,
         record.changedAt,
         record.writeState,
+        record.commentState ?? "skipped",
+        record.commentActionId ?? null,
+        record.zentaoActionId ?? null,
         record.notifyState,
         record.outboxId ?? null,
         clock(),
@@ -602,12 +691,20 @@ export function openNotificationStore(config: {
     const row = db
       .prepare(
         `UPDATE task_deadline_changes SET write_state = COALESCE(?, write_state),
+      comment_state = COALESCE(?, comment_state),
+      comment_action_id = CASE WHEN ? THEN ? ELSE comment_action_id END,
+      zentao_action_id = CASE WHEN ? THEN ? ELSE zentao_action_id END,
       notify_state = COALESCE(?, notify_state), manager_account = COALESCE(?, manager_account),
       outbox_id = CASE WHEN ? THEN ? ELSE outbox_id END, updated_at = ?
       WHERE request_id = ? RETURNING ` + deadlineColumns,
       )
       .get(
         data.writeState ?? null,
+        data.commentState ?? null,
+        Number(data.commentActionId !== undefined),
+        data.commentActionId ?? null,
+        Number(data.zentaoActionId !== undefined),
+        data.zentaoActionId ?? null,
         data.notifyState ?? null,
         data.managerAccount ?? null,
         Number(data.outboxId !== undefined),
@@ -616,6 +713,17 @@ export function openNotificationStore(config: {
         requestId,
       );
     return row && validate(deadlineRow, row);
+  }
+
+  function claimDeadlineComment(requestId: string): boolean {
+    const result = db
+      .prepare(
+        `UPDATE task_deadline_changes
+        SET comment_state = 'pending', updated_at = ?
+        WHERE request_id = ? AND write_state = 'confirmed' AND comment_state = 'skipped'`,
+      )
+      .run(clock(), requestId);
+    return Number(result.changes) > 0;
   }
 
   function decodeDeadlineNotification(input: unknown): DeadlineNotification {
@@ -724,7 +832,271 @@ export function openNotificationStore(config: {
       .map((row) => validate(deadlineRow, row));
   }
 
-  function countsByState(): Record<NotificationState, number> {
+  function recordDeadlineChangeScope(
+    requestId: string,
+    scope: {
+      product?: number | null;
+      module?: number | null;
+      project?: number | null;
+      execution?: number | null;
+    },
+  ) {
+    db.prepare(
+      `INSERT INTO task_deadline_change_scopes
+      (request_id, product_id, module_id, project_id, execution_id) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(request_id) DO UPDATE SET
+        product_id = COALESCE(task_deadline_change_scopes.product_id, excluded.product_id),
+        module_id = COALESCE(task_deadline_change_scopes.module_id, excluded.module_id),
+        project_id = COALESCE(task_deadline_change_scopes.project_id, excluded.project_id),
+        execution_id = COALESCE(task_deadline_change_scopes.execution_id, excluded.execution_id)`,
+    ).run(
+      requestId,
+      scope.product ?? null,
+      scope.module ?? null,
+      scope.project ?? null,
+      scope.execution ?? null,
+    );
+  }
+
+  function listDeadlineChangeProducts(
+    requestIds: readonly string[],
+  ): Map<string, number | null> {
+    const result = new Map<string, number | null>();
+    if (requestIds.length === 0) return result;
+    const rowSchema = z.object({
+      requestId: metadataKey,
+      productId: id.nullable(),
+    });
+    const unique = [...new Set(requestIds)];
+    for (let index = 0; index < unique.length; index += 500) {
+      const chunk = unique.slice(index, index + 500);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = db
+        .prepare(
+          `SELECT request_id AS requestId, product_id AS productId
+          FROM task_deadline_change_scopes WHERE request_id IN (${placeholders})`,
+        )
+        .all(...chunk);
+      for (const raw of rows) {
+        const row = validate(rowSchema, raw);
+        result.set(row.requestId, row.productId);
+      }
+    }
+    return result;
+  }
+
+  function hasLaterConfirmedDeadlineChange(
+    instanceId: string,
+    taskId: number,
+    operatorAccount: string,
+    newDeadline: string,
+    afterChangedAt: number,
+    excludeRequestId: string,
+  ) {
+    return (
+      db
+        .prepare(
+          `SELECT 1 FROM task_deadline_changes
+      WHERE instance_id = ? AND task_id = ? AND operator_account = ?
+        AND new_deadline = ? AND write_state = 'confirmed' AND request_id <> ?
+        AND (changed_at > ? OR (changed_at = ? AND id >
+          (SELECT id FROM task_deadline_changes WHERE request_id = ?)))
+      LIMIT 1`,
+        )
+        .get(
+          instanceId,
+          taskId,
+          operatorAccount,
+          newDeadline,
+          excludeRequestId,
+          afterChangedAt,
+          afterChangedAt,
+          excludeRequestId,
+        ) !== undefined
+    );
+  }
+
+  function hasLaterConfirmedTaskChange(
+    instanceId: string,
+    taskId: number,
+    afterChangedAt: number,
+    excludeRequestId: string,
+  ) {
+    return (
+      db
+        .prepare(
+          `SELECT 1 FROM task_deadline_changes
+      WHERE instance_id = ? AND task_id = ? AND write_state = 'confirmed'
+        AND request_id <> ?
+        AND (changed_at > ? OR (changed_at = ? AND id >
+          (SELECT id FROM task_deadline_changes WHERE request_id = ?)))
+      LIMIT 1`,
+        )
+        .get(
+          instanceId,
+          taskId,
+          excludeRequestId,
+          afterChangedAt,
+          afterChangedAt,
+          excludeRequestId,
+        ) !== undefined
+    );
+  }
+
+  function recordOutboxReview(
+    instanceId: string,
+    actor: string,
+    outboxId: number,
+    rawNote: string,
+    action: "receipt_confirm" | "unknown_ack",
+  ) {
+    const note = sanitizeReviewEvidenceNote(rawNote, env);
+    const now = clock();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = db
+        .prepare(
+          "SELECT state FROM notification_outbox WHERE instance_id = ? AND id = ?",
+        )
+        .get(instanceId, outboxId);
+      if (!row) throw new BztError("NOT_FOUND", "未找到当前实例的通知记录。");
+      const requiredState =
+        action === "receipt_confirm" ? "accepted" : "unknown";
+      if (row.state !== requiredState)
+        throw new BztError("RULE_VIOLATION", "当前通知状态不支持此操作。");
+      const alreadyReviewed = db
+        .prepare(
+          `SELECT 1 FROM notification_admin_audit
+        WHERE instance_id = ? AND action = ? AND target_key = ?`,
+        )
+        .get(instanceId, action, String(outboxId));
+      if (!alreadyReviewed) {
+        if (action === "receipt_confirm")
+          db.prepare(
+            "INSERT INTO notification_receipt_confirmations VALUES (?, ?, ?, ?)",
+          ).run(outboxId, actor, now, note);
+        db.prepare(
+          `INSERT INTO notification_admin_audit
+          (instance_id, actor_account, action, target_key, summary, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(
+          instanceId,
+          actor,
+          action,
+          String(outboxId),
+          JSON.stringify(action === "unknown_ack" ? { note } : {}),
+          now,
+        );
+      }
+      db.exec("COMMIT");
+      return { saved: true, outboxId };
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function listOutbox(
+    instanceId: string,
+    filters: {
+      state?: NotificationState;
+      scenario?: z.infer<typeof notificationScenarioSchema>;
+      query?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) {
+    const { state, scenario, query, limit = 50, offset = 0 } = filters;
+    const conditions = ["o.instance_id = ?"];
+    const values: (string | number)[] = [instanceId];
+    if (state) {
+      conditions.push("o.state = ?");
+      values.push(state);
+    }
+    if (scenario) {
+      conditions.push("o.scenario = ?");
+      values.push(scenario);
+    }
+    if (query) {
+      conditions.push(
+        "(instr(lower(o.recipient_account), lower(?)) > 0 OR instr(lower(coalesce(o.wecom_user_id, '')), lower(?)) > 0 OR cast(o.object_id AS text) = ? OR o.event_version = ?)",
+      );
+      values.push(query, query, query.replace(/^#/, ""), query);
+    }
+    const where = conditions.join(" AND ");
+    const total = Number(
+      db
+        .prepare(
+          "SELECT count(*) AS count FROM notification_outbox o WHERE " + where,
+        )
+        .get(...values)?.count,
+    );
+    const acceptedConfirmed = Number(
+      db
+        .prepare(
+          `SELECT count(*) AS count FROM notification_outbox o
+      JOIN notification_receipt_confirmations r ON r.outbox_id = o.id WHERE o.instance_id = ? AND o.state = 'accepted'`,
+        )
+        .get(instanceId)?.count,
+    );
+    const counts = countsByState(instanceId);
+    const items = db
+      .prepare(
+        `SELECT o.id, o.created_at AS createdAt, o.updated_at AS updatedAt,
+      o.sent_at AS sentAt, o.scenario, o.object_type AS objectType, o.object_id AS objectId,
+      o.recipient_account AS recipientAccount, o.wecom_user_id AS wecomUserId, o.state,
+      o.reason_code AS reasonCode, o.attempt_count AS attemptCount, o.max_attempts AS maxAttempts,
+      o.next_attempt_at AS nextAttemptAt, d.request_id AS requestId, n.recipient_key AS recipientKey,
+      r.confirmed_by AS receiptConfirmedBy, r.confirmed_at AS receiptConfirmedAt, r.note AS receiptConfirmNote,
+      json_extract(a.summary, '$.note') AS unknownAckNote,
+      CASE WHEN d.request_id IS NOT NULL THEN '#' || o.object_id || ' · ' ||
+        coalesce(nullif(d.old_deadline, ''), '未设置') || ' → ' || d.new_deadline || ' · ' ||
+        CASE WHEN ds.request_id IS NULL THEN '归属未记录' ELSE trim(
+          coalesce('产品 #' || ds.product_id || ' ', '') || coalesce('模块 #' || ds.module_id || ' ', '') ||
+          coalesce('项目 #' || ds.project_id || ' ', '') || coalesce('执行 #' || ds.execution_id, '')) END
+        WHEN o.object_type = 'bug' THEN '#' || o.object_id || ' · ' || o.state || ' · 已确认 ' ||
+          (SELECT count(DISTINCT ob.recipient_account) FROM notification_receipt_confirmations rb
+            JOIN notification_outbox ob ON ob.id = rb.outbox_id
+            WHERE ob.instance_id = o.instance_id AND ob.object_type = 'bug' AND ob.object_id = o.object_id) || ' 人'
+        ELSE '#' || o.object_id END AS objectSummary
+      FROM notification_outbox o
+      LEFT JOIN notification_receipt_confirmations r ON r.outbox_id = o.id
+      LEFT JOIN notification_admin_audit a ON a.id = (
+        SELECT max(id) FROM notification_admin_audit
+          WHERE instance_id = o.instance_id AND action = 'unknown_ack' AND target_key = cast(o.id AS text))
+      LEFT JOIN task_deadline_changes d ON o.scenario = 'task_deadline_changed'
+        AND d.instance_id = o.instance_id AND d.request_id = o.event_version
+      LEFT JOIN task_deadline_change_notifications n ON n.request_id = d.request_id AND n.recipient_key = o.recipient_account
+      LEFT JOIN task_deadline_change_scopes ds ON ds.request_id = d.request_id
+      WHERE ${where} ORDER BY o.created_at DESC, o.id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...values, limit, offset)
+      .map((row) => ({
+        ...row,
+        receiptConfirmed: row.receiptConfirmedAt != null,
+        unknownAcked: row.unknownAckNote != null,
+        canConfirmReceipt:
+          row.state === "accepted" && row.receiptConfirmedAt == null,
+        canAckUnknown: row.state === "unknown" && row.unknownAckNote == null,
+        canRemediate:
+          row.state === "failed" &&
+          row.requestId != null &&
+          row.recipientKey != null,
+      }));
+    return {
+      total,
+      counts: {
+        ...counts,
+        acceptedConfirmed,
+        acceptedUnconfirmed: counts.accepted - acceptedConfirmed,
+      },
+      items,
+    };
+  }
+
+  function countsByState(
+    instanceId?: string,
+    recipientAccount?: string,
+  ): Record<NotificationState, number> {
     const counts = {
       pending: 0,
       sending: 0,
@@ -736,9 +1108,20 @@ export function openNotificationStore(config: {
     };
     for (const row of db
       .prepare(
-        "SELECT state, COUNT(*) AS count FROM notification_outbox GROUP BY state",
+        "SELECT state, COUNT(*) AS count FROM notification_outbox" +
+          (instanceId === undefined ? "" : " WHERE instance_id = ?") +
+          (recipientAccount === undefined
+            ? ""
+            : instanceId === undefined
+              ? " WHERE recipient_account = ?"
+              : " AND recipient_account = ?") +
+          " GROUP BY state",
       )
-      .all()) {
+      .all(
+        ...[instanceId, recipientAccount].filter(
+          (value) => value !== undefined,
+        ),
+      )) {
       counts[validate(notificationStateSchema, row.state)] = validate(
         timestamp,
         row.count,
@@ -765,12 +1148,19 @@ export function openNotificationStore(config: {
     recordDeadlineChange,
     findDeadlineChangeByRequestId,
     updateDeadlineChange,
+    claimDeadlineComment,
     listDeadlineChangesForOperator,
     listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation,
     saveDeadlineChangeNotification,
     finishDeadlineNotificationRouting,
     countsByState,
+    listOutbox,
+    recordOutboxReview,
+    hasLaterConfirmedDeadlineChange,
+    hasLaterConfirmedTaskChange,
+    recordDeadlineChangeScope,
+    listDeadlineChangeProducts,
     close: () => db.close(),
   };
 }

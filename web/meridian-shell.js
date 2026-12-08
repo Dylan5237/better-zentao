@@ -1,4 +1,4 @@
-﻿import { icon } from "./meridian-icons.js";
+import { icon } from "./meridian-icons.js";
 import { roleGuide } from "./review-content.js";
 import { beginSkeleton } from "./skeleton.js";
 import { commandSkeleton } from "./portal-skeleton.js";
@@ -22,6 +22,17 @@ const navIcons = {
   "release-risks": "ShieldAlert",
   "review-board": "SquareCheckBig",
 };
+
+export const notificationAdminSections = Object.freeze(
+  [
+    ["notify-overview", "运行概览", "LayoutDashboard"],
+    ["notify-people", "人员与授权", "Users"],
+    ["notify-scopes", "管理范围", "GitBranch"],
+    ["notify-policy", "通知策略", "Clock"],
+    ["notify-bugs", "BUG 反馈", "ShieldAlert"],
+    ["notify-records", "通知记录", "SquareCheckBig"],
+  ].map(([id, label, icon]) => Object.freeze({ id, label, icon })),
+);
 
 function el(tag, cls, text) {
   const element = document.createElement(tag);
@@ -67,6 +78,12 @@ export function createMeridianShell({
     tabs = byId("role-tabs"),
     nav = byId("role-nav");
   const sideModes = byId("side-modes");
+  const notifySection = byId("notify-nav-section"),
+    notifyNav = byId("notify-nav");
+  const isNotificationAdmin = () =>
+    session.identity?.notificationAdmin === true;
+  let notifyBadges = {};
+  let notifyAccount;
   const modeKey = () =>
     "bzt.portal.mode/" +
     encodeURIComponent(session.identity?.account ?? "") +
@@ -82,7 +99,7 @@ export function createMeridianShell({
     if (!session.role || !modes.some(([id]) => id === value)) return;
     setPreference(modeKey(), value);
     drawModes();
-    if (getCurrent() === "workbench") openSection("workbench");
+    if (getCurrent() === "workbench") navigateSection("workbench");
   }
   let toastTimer;
   function toast(message, tone = "info") {
@@ -111,7 +128,12 @@ export function createMeridianShell({
         15,
       ),
     );
-    item.append(sym, el("span", "toast-message", message));
+    const dismiss = btn("toast-close-btn", "×", () => {
+      clearTimeout(toastTimer);
+      item.remove();
+    });
+    dismiss.setAttribute("aria-label", "关闭提示");
+    item.append(sym, el("span", "toast-message", message), dismiss);
     stack.append(item);
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => stack.replaceChildren(), 3200);
@@ -280,7 +302,88 @@ export function createMeridianShell({
     const brandSub = byId("brand-sub");
     if (brandSub) brandSub.textContent = baseBrandSub;
   }
+  function navigateSection(id) {
+    if (
+      notificationAdminSections.some((section) => section.id === id) &&
+      !isNotificationAdmin()
+    )
+      return;
+    openSection(id);
+    setActiveSection(getCurrent());
+  }
+  function roleSections(role) {
+    return sectionsFor(role).filter(
+      (section) =>
+        !notificationAdminSections.some((admin) => admin.id === section.id),
+    );
+  }
+  function setActiveSection(id) {
+    for (const item of notifyNav?.querySelectorAll("[data-view]") ?? []) {
+      const active = item.dataset.view === id && isNotificationAdmin();
+      item.classList.toggle("is-active", active);
+      if (active) item.setAttribute("aria-current", "page");
+      else item.removeAttribute("aria-current");
+    }
+  }
+  function updateNotifyBadges(badges = {}) {
+    if (!isNotificationAdmin()) {
+      notifyBadges = {};
+      return;
+    }
+    notifyBadges = { ...badges };
+    const counts = {
+      "notify-people": badges.missingPeople,
+      "notify-policy": badges.conflicts,
+      "notify-records":
+        badges["notify-records"] ??
+        (badges.pendingRemediation ?? 0) + (badges.unknown ?? 0),
+    };
+    for (const item of notifyNav?.querySelectorAll("[data-view]") ?? []) {
+      const tag = item.querySelector(".nav-badge");
+      const count = badges[item.dataset.view] ?? counts[item.dataset.view];
+      const visible = Number.isSafeInteger(count) && count > 0;
+      tag.hidden = !visible;
+      tag.textContent = visible ? (count > 99 ? "99+" : String(count)) : "";
+      item.setAttribute(
+        "aria-label",
+        visible ? item.title + " · 待处理 " + count : item.title,
+      );
+    }
+  }
+  function drawNotifySidebar(identity = session.identity) {
+    if (!notifySection || !notifyNav) return;
+    notifySection.hidden =
+      identity?.notificationAdmin !== true || !isNotificationAdmin();
+    notifyNav.replaceChildren();
+    if (notifySection.hidden) {
+      notifyBadges = {};
+      return;
+    }
+    const account = JSON.stringify([identity.instanceId, identity.account]);
+    if (account !== notifyAccount) {
+      notifyAccount = account;
+      notifyBadges = {};
+    }
+    for (const section of notificationAdminSections) {
+      const control = btn("bzt-nav-item", null, () =>
+        navigateSection(section.id),
+      );
+      control.dataset.view = section.id;
+      control.title = section.label;
+      const ico = el("span", "nav-item-icon");
+      ico.append(icon(section.icon, 15));
+      control.append(
+        ico,
+        el("span", "nav-item-label truncate", section.label),
+        el("span", "nav-badge tone-danger"),
+      );
+      notifyNav.append(control);
+    }
+    updateNotifyBadges(notifyBadges);
+    setActiveSection(getCurrent());
+  }
   function drawSidebar(identity, role) {
+    drawNotifySidebar(identity);
     nav.replaceChildren();
     drawAccount(identity, role);
     byId("nav-heading").textContent =
@@ -289,12 +392,12 @@ export function createMeridianShell({
     const asOf = byId("as-of");
     if (asOf) asOf.textContent = "未读取";
     drawModes();
-    for (const [i, section] of sectionsFor(role).entries()) {
+    for (const [i, section] of roleSections(role).entries()) {
       if (section.id === "review-board") nav.append(el("div", "nav-divider"));
       const control = btn(
         "bzt-nav-item" + (section.recommended ? " is-recommended" : ""),
         null,
-        () => openSection(section.id),
+        () => navigateSection(section.id),
       );
       control.dataset.view = section.id;
       control.disabled = !section.enabled;
@@ -393,14 +496,22 @@ export function createMeridianShell({
       { once: true },
     );
     const collected = [
-      ...sectionsFor(session.role)
+      ...roleSections(session.role)
         .filter((s) => s.enabled)
         .map((s) => ({
           name: s.label,
           group: "页面",
           sym: navIcons[s.id],
-          run: () => openSection(s.id),
+          run: () => navigateSection(s.id),
         })),
+      ...(isNotificationAdmin()
+        ? notificationAdminSections.map((section) => ({
+            name: section.label,
+            group: "通知管理",
+            sym: section.icon,
+            run: () => navigateSection(section.id),
+          }))
+        : []),
       ...toolsFor(session.role, Boolean(session.identity?.readOnly))
         .filter((t) => t.tool !== "create_story")
         .map((t) => ({
@@ -425,7 +536,7 @@ export function createMeridianShell({
           sym: "LayoutDashboard",
           run: () => {
             setMode(id);
-            if (getCurrent() !== "workbench") openSection("workbench");
+            if (getCurrent() !== "workbench") navigateSection("workbench");
           },
         })),
       {
@@ -638,7 +749,7 @@ export function createMeridianShell({
     if (session.role) {
       setPreference(modeKey(), "meridian");
       drawModes();
-      openSection("workbench");
+      navigateSection("workbench");
     }
     toast("已恢复默认界面偏好", "success");
   };
@@ -684,11 +795,20 @@ export function createMeridianShell({
     drawRoles,
     drawAccount,
     drawSidebar,
+    drawNotifySidebar,
+    setActiveSection,
+    updateNotifyBadges,
     date,
     mode,
     setMode,
     toast,
     clear: () => {
+      if (!isNotificationAdmin() || !session.role) {
+        notifyAccount = undefined;
+        notifyBadges = {};
+        if (notifySection) notifySection.hidden = true;
+        notifyNav?.replaceChildren();
+      }
       closeRoleMenu?.();
       setPopover(false);
       aboutDialog?.close();

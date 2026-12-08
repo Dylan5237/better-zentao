@@ -2,7 +2,9 @@ import type { Clock } from "../core/clock.ts";
 import type { PartitionedReadPool } from "../core/http-policy.ts";
 import { exchangeZentaoToken } from "./internal/http.ts";
 import {
+  getReadClient,
   registerReadClient,
+  registerScopedCollectorReadClient,
   revokeReadClient,
 } from "./internal/read-client.ts";
 
@@ -54,6 +56,12 @@ export function exchangeZentaoSessionToken(
 export function createZentaoReadClient(
   config: ZentaoReadConfig,
 ): ZentaoReadClient {
+  const client = newReadClient();
+  registerReadClient(client, config);
+  return client;
+}
+
+function newReadClient(): ZentaoReadClient {
   const client: ZentaoReadClient = Object.freeze(
     Object.defineProperty(
       { [readClientBrand]: true as const },
@@ -61,8 +69,26 @@ export function createZentaoReadClient(
       { enumerable: false },
     ),
   );
-  registerReadClient(client, config);
   return client;
+}
+
+export interface CollectorReadScope {
+  readonly products: readonly number[];
+  readonly projects: readonly number[];
+  readonly allowDirectory?: boolean;
+}
+
+export function createScopedCollectorClient(
+  base: ZentaoReadClient,
+  scope: CollectorReadScope,
+): ZentaoReadClient {
+  const client = newReadClient();
+  registerScopedCollectorReadClient(client, base, scope);
+  return client;
+}
+
+export function isScopedCollectorClient(client: ZentaoReadClient): boolean {
+  return getReadClient(client).collector === true;
 }
 
 export function revokeZentaoReadClient(client: ZentaoReadClient): void {

@@ -28,6 +28,7 @@ export interface DirectoryCache {
 }
 
 interface DirectoryOptions {
+  readonly fresh?: boolean;
   readonly client: ZentaoReadClient;
   readonly config: TeamConfig;
   readonly clock: Clock;
@@ -254,7 +255,8 @@ export class DirectoryService {
       );
     }
     const input = parsed.data;
-    const { client, clock, config, cache } = this.options;
+    const { client, clock, config } = this.options;
+    const cache = this.options.fresh ? undefined : this.options.cache;
     const now = clock();
     const currentMonth = formatLocalDate(now, config.timezone).slice(0, 7);
     const month = input.month

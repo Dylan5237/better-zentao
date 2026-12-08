@@ -26,8 +26,9 @@ export function createTargetWriteCoordinator(options: CoordinatorOptions = {}) {
   const slots = options.perTargetSlots ?? 1;
   if (!Number.isSafeInteger(slots) || slots < 1)
     throw new BztError("INVALID_INPUT", "每目标写槽位数必须是正整数。");
+  type Waiter = { readonly wake: () => void };
   const inFlight = new Map<TargetKey, number>();
-  const queued = new Map<TargetKey, Array<() => void>>();
+  const queued = new Map<TargetKey, Array<Waiter>>();
 
   function canonicalKeys(
     instanceHash: string,
@@ -43,37 +44,73 @@ export function createTargetWriteCoordinator(options: CoordinatorOptions = {}) {
     instanceHash: string,
     targets: readonly WriteTarget[],
     fn: () => Promise<T>,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<T> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。");
+    }
     const keys = canonicalKeys(instanceHash, targets);
     const acquired: TargetKey[] = [];
     try {
-      for (const key of keys) await acquire(key);
-      acquired.push(...keys);
+      for (const key of keys) {
+        await acquire(key, signal);
+        acquired.push(key);
+        if (signal?.aborted) {
+          throw new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。");
+        }
+      }
+      if (signal?.aborted) {
+        throw new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。");
+      }
       return await fn();
     } finally {
       for (const key of acquired.reverse()) release(key);
     }
   }
 
-  function acquire(key: TargetKey): Promise<void> {
+  function acquire(key: TargetKey, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(
+        new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。"),
+      );
+    }
     const used = inFlight.get(key) ?? 0;
     if (used < slots) {
       inFlight.set(key, used + 1);
       return Promise.resolve();
     }
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
+      const entry: Waiter = {
+        wake() {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const waiters = queued.get(key);
+        if (waiters) {
+          const index = waiters.indexOf(entry);
+          if (index >= 0) waiters.splice(index, 1);
+          if (waiters.length === 0) queued.delete(key);
+        }
+        reject(new BztError("ZENTAO_UNAVAILABLE", "等待任务写锁已中止。"));
+      };
       const waiters = queued.get(key) ?? [];
-      waiters.push(resolve);
+      waiters.push(entry);
       queued.set(key, waiters);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   function release(key: TargetKey): void {
     const used = inFlight.get(key);
     if (used === undefined) return;
-    const next = queued.get(key)?.shift();
+    const waiters = queued.get(key);
+    const next = waiters?.shift();
+    if (waiters && waiters.length === 0) queued.delete(key);
     if (next) {
-      next();
+      next.wake();
       return;
     }
     if (used <= 1) inFlight.delete(key);

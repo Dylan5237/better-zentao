@@ -4,6 +4,15 @@ import { untilAbort } from "../core/abort.ts";
 import type { Clock } from "../core/clock.ts";
 import type { ConfigEnv } from "../core/config.ts";
 import {
+  wecomDirectoryDepartmentsSchema,
+  wecomDirectoryMemberSchema,
+  wecomDirectoryMembersSchema,
+  type WecomDirectoryDepartment,
+  type WecomDirectoryGap,
+  type WecomDirectoryMember,
+  type WecomDirectorySyncResult,
+} from "../core/dto/wecom-directory.ts";
+import {
   isVerifiedWorkbenchLink,
   notificationMessageSchema,
   type NotificationMessage,
@@ -37,6 +46,10 @@ export interface WecomApplicationChannel {
     wecomUserId: string,
     message: NotificationMessage,
     signal?: AbortSignal,
+    options?: {
+      readonly beforeDispatch?: () =>
+        string | undefined | Promise<string | undefined>;
+    },
   ): Promise<WecomDeliveryResult>;
 }
 
@@ -48,11 +61,15 @@ export type WecomRecipientVisibility =
       readonly retryable: boolean;
     };
 
+export type { WecomDirectorySyncResult } from "../core/dto/wecom-directory.ts";
+
 export interface WecomApplicationWithVisibility extends WecomApplicationChannel {
+  configured(): boolean;
   checkRecipientVisible(
     wecomUserId: string,
     signal?: AbortSignal,
   ): Promise<WecomRecipientVisibility>;
+  readVisibleDirectory(signal?: AbortSignal): Promise<WecomDirectorySyncResult>;
 }
 
 export interface WecomApplicationOptions {
@@ -95,6 +112,29 @@ const authCodes = new Set([40001, 40014, 42001]);
 const transientCodes = new Set([-1, 45009, 45011]);
 const authStatuses = new Set([401, 403]);
 type Failed = Extract<WecomDeliveryResult, { status: "failed" }>;
+type DirectoryFailure = Extract<WecomDirectorySyncResult, { ok: false }>;
+type DirectoryPath =
+  | "agent/get"
+  | "department/list"
+  | "user/list"
+  | "user/simplelist"
+  | "user/get";
+
+const scopeIds = z.array(z.int().positive());
+const directoryAgentReceipt = agentReceipt.extend({
+  allow_partys: z.object({ partyid: scopeIds }).optional(),
+  allow_userinfos: z
+    .object({ user: z.array(z.object({ userid: wecomUserIdSchema })) })
+    .optional(),
+  allow_tags: z.object({ tagid: scopeIds }).optional(),
+});
+
+function directoryFailure(
+  reasonCode: string,
+  retryable = false,
+): DirectoryFailure {
+  return { ok: false, reasonCode, retryable };
+}
 
 function failed(reasonCode: string, retryable = false): Failed {
   return { status: "failed", reasonCode, retryable };
@@ -143,7 +183,7 @@ export function createWecomApplicationChannel(
   let requestingToken: Promise<Session | Failed> | undefined;
 
   async function request(
-    path: "gettoken" | "agent/get" | "user/get" | "message/send",
+    path: "gettoken" | DirectoryPath | "message/send",
     query: Readonly<Record<string, string>>,
     outerSignal: AbortSignal | undefined,
     body?: object,
@@ -341,10 +381,162 @@ export function createWecomApplicationChannel(
       : { visible: true };
   }
 
+  async function readVisibleDirectory(
+    signal?: AbortSignal,
+  ): Promise<WecomDirectorySyncResult> {
+    if (!corpId || !agentId.success || !secret)
+      return directoryFailure("app_config_missing");
+
+    let authRetryAvailable = true;
+    let token = await getToken(corpId, secret, signal);
+    if (
+      "status" in token &&
+      token.reasonCode === "app_auth_failed" &&
+      token.retryable
+    ) {
+      authRetryAvailable = false;
+      token = await getToken(corpId, secret, signal);
+    }
+    if ("status" in token)
+      return directoryFailure(token.reasonCode, token.retryable);
+    let session = token;
+
+    // 整轮只允许一次刷新，仅重读鉴权被拒绝的端点。
+    const read = async (
+      path: DirectoryPath,
+      query: Readonly<Record<string, string>>,
+    ): Promise<Reply | DirectoryFailure> => {
+      for (;;) {
+        const reply = await request(
+          path,
+          { ...query, access_token: session.value },
+          signal,
+        );
+        const problem = preflightFailure(reply);
+        if (!problem) return reply;
+        if (problem.reasonCode === "app_auth_failed") {
+          invalidate(session);
+          if (problem.retryable && authRetryAvailable) {
+            authRetryAvailable = false;
+            const fresh = await getToken(corpId, secret, signal);
+            if ("status" in fresh)
+              return directoryFailure(fresh.reasonCode, fresh.retryable);
+            session = fresh;
+            continue;
+          }
+        }
+        return directoryFailure(problem.reasonCode, problem.retryable);
+      }
+    };
+
+    const agent = await read("agent/get", { agentid: String(agentId.data) });
+    if ("ok" in agent) return agent;
+    const scope = directoryAgentReceipt.safeParse(agent.raw);
+    if (
+      agent.data?.errcode !== 0 ||
+      !scope.success ||
+      scope.data.agentid !== agentId.data
+    )
+      return directoryFailure("invalid_agent");
+
+    const departments = new Map<number, WecomDirectoryDepartment>();
+    const members = new Map<string, WecomDirectoryMember>();
+    const gaps: WecomDirectoryGap[] = [];
+    if (scope.data.allow_tags?.tagid.length)
+      gaps.push({ source: "tags", reasonCode: "tag_scope_not_expanded" });
+    let usedSimplelist = false;
+
+    for (const partyId of new Set(scope.data.allow_partys?.partyid)) {
+      const id = String(partyId);
+      const tree = await read("department/list", { id });
+      if ("ok" in tree) return tree;
+      const parsedDepartments = wecomDirectoryDepartmentsSchema.safeParse(
+        tree.raw,
+      );
+      if (!parsedDepartments.success)
+        return directoryFailure("invalid_directory_receipt");
+      for (const department of parsedDepartments.data.department)
+        departments.set(department.id, department);
+
+      const query = { department_id: id, fetch_child: "1" };
+      let list = await read("user/list", query);
+      if ("ok" in list) return list;
+      if (list.data?.errcode === 60011 || list.data?.errcode === 48002) {
+        list = await read("user/simplelist", query);
+        if ("ok" in list) return list;
+        usedSimplelist = true;
+      }
+      const parsedMembers = wecomDirectoryMembersSchema.safeParse(list.raw);
+      if (!parsedMembers.success)
+        return directoryFailure("invalid_directory_receipt");
+      for (const member of parsedMembers.data.userlist) {
+        if (!wecomUserIdSchema.safeParse(member.userId).success)
+          return directoryFailure("invalid_user");
+        const key = member.userId.toLowerCase();
+        const previous = members.get(key);
+        if (!previous) {
+          members.set(key, member);
+          continue;
+        }
+        // 同一成员的记录冲突时，不能用启用或未知状态覆盖停用证据。
+        const status =
+          previous.status !== undefined && previous.status !== 1
+            ? previous.status
+            : (member.status ?? previous.status);
+        members.set(key, {
+          ...previous,
+          departmentIds: [
+            ...new Set([...previous.departmentIds, ...member.departmentIds]),
+          ],
+          mainDepartmentId:
+            previous.mainDepartmentId ?? member.mainDepartmentId,
+          ...(status === undefined ? {} : { status }),
+          enabled: previous.enabled && member.enabled,
+        });
+      }
+    }
+    if (usedSimplelist)
+      gaps.push({ source: "user_list", reasonCode: "simplelist_fallback" });
+
+    for (const { userid } of scope.data.allow_userinfos?.user ?? []) {
+      const key = userid.toLowerCase();
+      if (members.has(key)) continue;
+      const user = await read("user/get", { userid });
+      if ("ok" in user) return user;
+      const member = wecomDirectoryMemberSchema.safeParse(user.raw);
+      if (
+        user.data?.errcode !== 0 ||
+        !member.success ||
+        member.data.userId.toLowerCase() !== key
+      )
+        return directoryFailure("invalid_user");
+      members.set(key, member.data);
+    }
+
+    if (signal?.aborted) return directoryFailure("aborted", true);
+    return {
+      ok: true,
+      departments: [...departments.values()],
+      candidates: [...members.values()].map((member) => {
+        const id = member.mainDepartmentId ?? member.departmentIds[0];
+        const department = id === undefined ? undefined : departments.get(id);
+        return department
+          ? { ...member, departmentName: department.name }
+          : member;
+      }),
+      completeness: gaps.length ? "partial" : "complete",
+      gaps,
+    };
+  }
+
   async function send(
     wecomUserId: string,
     message: NotificationMessage,
     signal?: AbortSignal,
+    options?: {
+      readonly beforeDispatch?: () =>
+        string | undefined | Promise<string | undefined>;
+    },
   ): Promise<WecomDeliveryResult> {
     if (!wecomUserIdSchema.safeParse(wecomUserId).success)
       return failed("invalid_user");
@@ -375,6 +567,10 @@ export function createWecomApplicationChannel(
       signal,
     );
     if ("status" in token) return token;
+    if (signal?.aborted) return failed("aborted", true);
+
+    const reason = await options?.beforeDispatch?.();
+    if (reason) return failed(reason);
     if (signal?.aborted) return failed("aborted", true);
 
     const reply = await request(
@@ -425,5 +621,10 @@ export function createWecomApplicationChannel(
     return { status: "accepted", retryable: false };
   }
 
-  return { send, checkRecipientVisible };
+  return {
+    send,
+    checkRecipientVisible,
+    readVisibleDirectory,
+    configured: () => Boolean(corpId && agentId.success && secret),
+  };
 }

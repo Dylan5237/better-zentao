@@ -1,0 +1,159 @@
+import { renderBugsPage } from "./notification-admin-bugs.js";
+import { renderOverviewPage } from "./notification-admin-overview.js";
+import { renderPeoplePage } from "./notification-admin-people.js";
+import { renderPolicyPage } from "./notification-admin-policy.js";
+import { renderRecordsPage } from "./notification-admin-records.js";
+import { renderScopesPage } from "./notification-admin-scopes.js";
+import { el } from "./notification-admin-shared.js";
+
+const pages = new Map([
+  ["notify-overview", renderOverviewPage],
+  ["notify-people", renderPeoplePage],
+  ["notify-scopes", renderScopesPage],
+  ["notify-policy", renderPolicyPage],
+  ["notify-bugs", renderBugsPage],
+  ["notify-records", renderRecordsPage],
+]);
+const mounts = new WeakMap();
+
+function sidebarBadges(state, catalog) {
+  const approved = new Set(
+    (state.grants ?? [])
+      .filter((grant) => grant.mappingStatus === "approved")
+      .map((grant) => grant.account),
+  );
+  const unapprovedCount = (catalog.users ?? []).filter(
+    (user) =>
+      !user.deleted && user.enabled !== false && !approved.has(user.account),
+  ).length;
+  const conflictCount = state.conflicts?.length ?? 0;
+  const remediationOnly = (state.deadlineRemediation ?? []).filter(
+    (row) => !row.outboxId || !["failed", "unknown"].includes(row.state),
+  ).length;
+  const attentionCount =
+    (state.outbox?.failed ?? 0) +
+    (state.outbox?.unknown ?? 0) +
+    remediationOnly;
+  return {
+    "notify-people": unapprovedCount,
+    "notify-policy": conflictCount,
+    "notify-records": attentionCount,
+  };
+}
+
+export async function renderNotificationAdminPage(
+  container,
+  scope,
+  pageId,
+  initial = {},
+  helpers = {},
+) {
+  if (!scope.current()) return;
+  const render = pages.get(pageId) ?? renderOverviewPage;
+  const mount = {};
+  mounts.set(container, mount);
+  const current = () => mounts.get(container) === mount && scope.current();
+  let state;
+  let catalog;
+  let loads = 0;
+  const ctx = {
+    scope,
+    pageId,
+    initial,
+    helpers,
+    current,
+    get state() {
+      return state;
+    },
+    get catalog() {
+      return catalog;
+    },
+    async request(action, body) {
+      if (!current()) throw new Error("通知管理页面已切换。");
+      return body === undefined
+        ? scope.request(action)
+        : scope.request(action, body);
+    },
+    refresh,
+    toast(message, tone = "info") {
+      if (current()) helpers?.toast?.(message, tone);
+    },
+    navigatePage(nextPage, nextInitial = {}) {
+      if (!current()) return;
+      const navigate = helpers?.navigatePage ?? helpers?.navigate;
+      return navigate
+        ? navigate(nextPage, nextInitial)
+        : renderNotificationAdminPage(
+            container,
+            scope,
+            nextPage,
+            nextInitial,
+            helpers,
+          );
+    },
+  };
+
+  async function refresh({ render: redraw = true } = {}) {
+    if (!current()) return;
+    const load = ++loads;
+    const [nextState, nextCatalog] = await Promise.all([
+      scope.request("state"),
+      scope.request("catalog"),
+    ]);
+    if (!current() || load !== loads) return;
+    state = nextState;
+    catalog = nextCatalog;
+    helpers?.updateNotifyBadges?.(sidebarBadges(state, catalog));
+    if (redraw && current()) await render(container, ctx);
+    return { state, catalog };
+  }
+
+  async function mountPage() {
+    if (!current()) return;
+    container.replaceChildren(
+      el("p", { class: "na-muted", role: "status" }, "正在读取通知管理配置…"),
+    );
+    try {
+      await refresh();
+    } catch (error) {
+      if (!current()) return;
+      container.replaceChildren(
+        el(
+          "div",
+          { class: "na-card" },
+          el("p", { role: "alert" }, error.message || "无法读取通知管理配置。"),
+          el(
+            "div",
+            { class: "na-actions" },
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn-secondary",
+                onclick: () => void mountPage(),
+              },
+              "重试",
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  await mountPage();
+}
+
+export async function renderNotificationAdmin(
+  container,
+  scope,
+  initial = {},
+  helpers = {},
+) {
+  return renderNotificationAdminPage(
+    container,
+    scope,
+    "notify-overview",
+    initial,
+    helpers,
+  );
+}

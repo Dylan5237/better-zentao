@@ -13,6 +13,7 @@ import {
   notificationScenarioSchema,
   notificationStateSchema,
   taskRiskGapSchema,
+  bugLifecycleGapSchema,
 } from "./notification-contract.ts";
 
 const routeSegment = /^(?:[A-Za-z][A-Za-z0-9_-]*|\{[A-Za-z][A-Za-z0-9_]*\})$/u;
@@ -103,6 +104,20 @@ const sessionEndReason = z.enum([
 
 /** ADR-24：服务端审计事件。只接受白名单字段，未知字段被丢弃。 */
 const serverEventSchema = z.discriminatedUnion("event", [
+  z.strictObject({
+    event: z.literal("collector_auth"),
+    instanceId: notificationInstanceSchema,
+    state: z.enum([
+      "ready",
+      "recovering",
+      "auth_failed",
+      "suspended",
+      "revoked",
+      "unconfigured",
+    ]),
+    lastAuthenticatedAt: z.int().nonnegative().nullable(),
+    errorCode: logErrorCode.nullable(),
+  }),
   z.object({
     event: z.literal("login"),
     sessionTraceId,
@@ -155,13 +170,22 @@ const serverEventSchema = z.discriminatedUnion("event", [
     state: notificationStateSchema,
     reasonCode: notificationReasonCodeSchema.optional(),
   }),
-  z.object({
-    event: z.literal("notification_scan"),
-    scenario: z.literal("task_deadline"),
-    instanceId: notificationInstanceSchema,
-    completeness: z.enum(["complete", "partial"]),
-    gaps: z.array(taskRiskGapSchema).min(1),
-  }),
+  z.discriminatedUnion("scenario", [
+    z.object({
+      event: z.literal("notification_scan"),
+      scenario: z.literal("task_deadline"),
+      instanceId: notificationInstanceSchema,
+      completeness: z.enum(["complete", "partial"]),
+      gaps: z.array(taskRiskGapSchema).min(1),
+    }),
+    z.object({
+      event: z.literal("notification_scan"),
+      scenario: z.literal("bug_lifecycle"),
+      instanceId: notificationInstanceSchema,
+      completeness: z.literal("partial"),
+      gaps: z.array(bugLifecycleGapSchema).min(1),
+    }),
+  ]),
   z.object({
     event: z.literal("notification_rejected"),
     status: z.literal("invalid_request"),
@@ -175,6 +199,10 @@ export type ServerEvent = z.infer<typeof serverEventSchema>;
 
 function serverEventSeverity(event: ServerEvent): number {
   switch (event.event) {
+    case "collector_auth":
+      return event.state === "suspended" || event.state === "auth_failed"
+        ? logLevels.warn
+        : logLevels.info;
     case "login":
       return event.outcome === "failed" ? logLevels.warn : logLevels.info;
     case "session_end":
@@ -212,7 +240,8 @@ export function writeServerEvent(
   }
   if (
     event.data.event === "notification" ||
-    event.data.event === "notification_scan"
+    event.data.event === "notification_scan" ||
+    event.data.event === "collector_auth"
   )
     assertNoConfigCredentials(event.data, env);
   const minimum = logLevels[resolveLogLevel(env)];

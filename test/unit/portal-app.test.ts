@@ -3,11 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 import * as app from "../../web/app.js";
 
 const {
+  aboutModeText,
   buildReadInput,
+  clearDeadlineLocation,
   createPortalSession,
   initialAction,
   initializePortalSession,
+  loginModeNoteText,
   navigationFor,
+  resolveDeadlineLocationAction,
   takeLaunchFragment,
   watchLaunchFragment,
 } = app;
@@ -586,5 +590,88 @@ describe("本机门户首次登录与职责设置", () => {
         headers: expect.objectContaining({ "X-Bzt-Csrf": "csrf-b" }),
       }),
     ]);
+  });
+
+  it("M0.7 解析改期深链并在无权时给出提示，关闭后清理地址栏参数且保留其他参数", () => {
+    expect(
+      resolveDeadlineLocationAction(
+        new URL("https://work.internal/?view=task-deadline&taskId=37"),
+        undefined,
+      ),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveDeadlineLocationAction(
+        new URL("https://work.internal/?view=task-deadline&taskId=37"),
+        { account: "alice", taskDeadlineAdjust: false },
+      ),
+    ).toEqual({
+      kind: "denied",
+      message: "当前账号或环境未开通改期入口。",
+    });
+    expect(
+      resolveDeadlineLocationAction(
+        new URL("https://work.internal/?view=task-deadline&taskId=37"),
+        { account: "alice", taskDeadlineAdjust: true },
+      ),
+    ).toEqual({ kind: "open", taskId: 37 });
+    expect(
+      resolveDeadlineLocationAction(
+        new URL("https://work.internal/?foo=1#task-deadline"),
+        { account: "alice", taskDeadlineAdjust: true },
+      ),
+    ).toEqual({ kind: "open", taskId: undefined });
+
+    const history = { state: { s: 1 }, replaceState: vi.fn() };
+    expect(
+      clearDeadlineLocation(
+        new URL(
+          "https://work.internal/?view=task-deadline&taskId=37&keep=yes#other",
+        ),
+        history,
+      ),
+    ).toBe(true);
+    expect(history.replaceState).toHaveBeenCalledWith(
+      history.state,
+      "",
+      "https://work.internal/?keep=yes#other",
+    );
+    history.replaceState.mockClear();
+    expect(
+      clearDeadlineLocation(
+        new URL("https://work.internal/?keep=yes#task-deadline"),
+        history,
+      ),
+    ).toBe(true);
+    expect(history.replaceState).toHaveBeenCalledWith(
+      history.state,
+      "",
+      "https://work.internal/?keep=yes",
+    );
+    history.replaceState.mockClear();
+    expect(
+      clearDeadlineLocation(
+        new URL("https://work.internal/?keep=yes#work-area"),
+        history,
+      ),
+    ).toBe(false);
+    expect(history.replaceState).not.toHaveBeenCalled();
+  });
+
+  it("M2 预备：本机门户显示冻结与迁移至集中工作台提示", () => {
+    expect(loginModeNoteText({}, true, true)).toContain("已冻结新功能");
+    expect(loginModeNoteText({}, true, true)).toContain("团队集中工作台");
+    expect(
+      loginModeNoteText(
+        { instances: [{ id: "a" }], readOnly: true },
+        false,
+        false,
+      ),
+    ).toBe(
+      "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。",
+    );
+    expect(aboutModeText({ account: "alice" })).toContain("已冻结新功能");
+    expect(aboutModeText({ account: "alice", readOnly: true })).toBe(
+      "集中只读工作台",
+    );
   });
 });

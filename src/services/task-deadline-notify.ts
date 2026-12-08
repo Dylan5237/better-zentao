@@ -26,7 +26,11 @@ import {
   truncateNotificationText,
   type TaskRiskGap,
 } from "../core/notification-contract.ts";
-import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
+import {
+  escapeHtmlField,
+  escapeMarkdownField,
+  sanitizeNotificationInlineText,
+} from "../core/notification-privacy.ts";
 import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
 import {
   taskRiskBaselineKey,
@@ -37,13 +41,10 @@ import {
   selectLeafTasks,
   taskTimeStatus,
 } from "../domain/task.ts";
-import {
-  matchesTaskScope,
-  type TaskScopeMembership,
-} from "../domain/manager-routing.ts";
+import { type TaskScopeMembership } from "../domain/manager-routing.ts";
 import {
   resolveTaskPolicy,
-  validateTaskPolicyConfig,
+  summarizeTaskPolicyForMembers,
 } from "../domain/task-notify-policy.ts";
 import type {
   NotificationDeliveryResult,
@@ -83,6 +84,14 @@ export interface TaskDeadlineScope {
   readonly riskControl?: TaskRiskControl;
   readonly notificationPolicy?: TaskNotifyPolicyConfig;
   readonly membership?: TaskScopeMembership;
+  readonly inventory?: TaskScan;
+  readonly includeParentTasks?: boolean;
+  readonly includesProduct?: (product: TaskDetail["product"]) => boolean;
+  readonly authorizeEmptyDigest?: (signal: AbortSignal) => Promise<boolean>;
+  readonly filterRecipientTask?: (
+    task: TaskDetail,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
   readonly authorizeRecipientTask?: (
     task: TaskDetail,
     signal: AbortSignal,
@@ -117,24 +126,40 @@ function readBoundary(
 export function isResponsibleForTask(
   task: TaskDetail,
   account: string,
+  includeParentTasks = false,
 ): boolean {
+  const parent = task.isParent || task.children.length > 0;
   if (
     task.deleted ||
-    task.isParent ||
-    task.children.length > 0 ||
+    (parent && !includeParentTasks) ||
     task.status === "" ||
     isTaskFinished(task.status)
   )
     return false;
-  if (task.mode === "multi") {
-    return task.team.some(
-      (member) =>
-        member.account === account &&
-        member.status != null &&
-        !isTaskFinished(member.status),
-    );
+  return responsibleAccounts(task, parent).includes(account);
+}
+
+function responsibleAccounts(task: TaskDetail, parent: boolean): string[] {
+  const unfinished = task.team.filter(
+    ({ status }) => status && !isTaskFinished(status),
+  );
+  if (task.mode === "linear") {
+    const current = task.assignedTo;
+    return current &&
+      (task.team.length === 0 ||
+        unfinished.some(({ account }) => account === current))
+      ? [current]
+      : [];
   }
-  return task.assignedTo === account;
+  if (
+    task.mode === "multi" ||
+    (parent && !task.assignedTo && task.team.length > 0)
+  ) {
+    if (unfinished.length > 0) return unfinished.map(({ account }) => account);
+    if (!parent || task.team.some(({ account }) => account === task.assignedTo))
+      return [];
+  }
+  return task.assignedTo ? [task.assignedTo] : [];
 }
 
 const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
@@ -147,7 +172,9 @@ const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
   round_ended: "本次扫描轮次结束。",
   pre_delivery_acl_denied: "派发前无法确认任务读取权限。",
   task_policy_conflict: "个人汇总策略存在冲突。",
+  execution_mismatch: "禅道返回的任务不属于请求的执行。",
   recipient_acl_denied: "接收人无权查看任务。",
+  parent_task_unassigned: "父任务没有可核验的未完成负责人。",
 };
 
 function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
@@ -156,6 +183,8 @@ function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
 
 function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
   if (error instanceof BztError) {
+    if (error.details?.reasonCode === "execution_mismatch")
+      return "execution_mismatch";
     if (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
       return "acl_denied";
     if (error.code === "ZENTAO_SCHEMA_MISMATCH") return "schema_mismatch";
@@ -165,6 +194,21 @@ function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
 
 export async function scanResponsibleTasks(
   scope: TaskDeadlineScope,
+  boundary = readBoundary(scope),
+): Promise<TaskScan> {
+  if (scope.inventory)
+    return {
+      ...scope.inventory,
+      tasks: scope.inventory.tasks.filter((task) =>
+        isResponsibleForTask(task, scope.account, scope.includeParentTasks),
+      ),
+    };
+  return scanTaskInventory(scope, scope.account, boundary);
+}
+
+export async function scanTaskInventory(
+  scope: TaskDeadlineScope,
+  account?: string,
   boundary = readBoundary(scope),
 ): Promise<TaskScan> {
   let executions: Awaited<ReturnType<typeof listExecutions>>;
@@ -190,23 +234,24 @@ export async function scanResponsibleTasks(
   }
   const gaps: Gap[] = [];
   const tasks: TaskDetail[] = [];
-  const ids = [
-    ...new Set(
-      executions.items
-        .filter(
-          ({ status }) =>
-            !["done", "closed", "cancel", "suspended"].includes(status),
-        )
-        .map(({ id }) => id),
-    ),
-  ];
-  const jobs = ids.values();
+  const activeExecutions = new Map(
+    executions.items
+      .filter(
+        ({ status }) =>
+          !["done", "closed", "cancel", "suspended"].includes(status),
+      )
+      .map(({ id, project }) => [id, project]),
+  );
+  const jobs = activeExecutions.entries();
   const workers = Math.min(
-    ids.length,
+    activeExecutions.size,
     scope.settings?.maxConcurrency ?? riskConfig.maxConcurrency,
     16,
   );
-  async function readExecution(executionId: number): Promise<TaskDetail[]> {
+  async function readExecution(
+    executionId: number,
+    project: number,
+  ): Promise<TaskDetail[]> {
     const page = await listExecutionTasks(
       scope.client,
       executionId,
@@ -229,39 +274,74 @@ export async function scanResponsibleTasks(
       throw new BztError(
         "ZENTAO_SCHEMA_MISMATCH",
         "执行分页返回了其他执行的任务。",
+        { reasonCode: "execution_mismatch" },
       );
-    const eligible = selectLeafTasks(fromExecution).filter(
+    const leaves = selectLeafTasks(fromExecution);
+    const leafIds = new Set(leaves.map(({ id }) => id));
+    const eligible = (scope.includeParentTasks ? fromExecution : leaves).filter(
       (task) =>
+        !task.deleted &&
         task.status !== "" &&
         !isTaskFinished(task.status) &&
-        (task.mode === "multi" || task.assignedTo === scope.account),
+        (typeof task.product !== "number" ||
+          scope.includesProduct?.(task.product) !== false) &&
+        (account === undefined ||
+          (scope.includeParentTasks && !leafIds.has(task.id)) ||
+          task.mode === "multi" ||
+          task.assignedTo === account),
     );
     const result: TaskDetail[] = [];
     for (const task of eligible) {
-      const detail = await getTaskDetail(scope.client, task.id, boundary);
-      if (detail.execution !== executionId || detail.id !== task.id)
+      const raw = await getTaskDetail(scope.client, task.id, boundary);
+      const detail = leafIds.has(task.id) ? raw : { ...raw, isParent: true };
+      if (
+        detail.execution !== executionId ||
+        detail.id !== task.id ||
+        (detail.project != null && detail.project !== project)
+      )
         throw new BztError(
           "ZENTAO_SCHEMA_MISMATCH",
           "任务详情与执行列表不一致。",
+          { reasonCode: "execution_mismatch" },
         );
-      if (isResponsibleForTask(detail, scope.account))
-        result.push(
-          await resolveTaskDetailProduct(
-            scope.client,
-            detail,
-            boundary,
-            task.product,
-          ),
+      const parent = detail.isParent || detail.children.length > 0;
+      if (
+        detail.deleted ||
+        detail.status === "" ||
+        isTaskFinished(detail.status) ||
+        (parent && !scope.includeParentTasks)
+      )
+        continue;
+      const resolved = await resolveTaskDetailProduct(
+        scope.client,
+        { ...detail, project },
+        boundary,
+        task.product,
+      );
+      if (scope.includesProduct?.(resolved.product) === false) continue;
+      if (parent && responsibleAccounts(resolved, true).length === 0) {
+        gaps.push(
+          describeGap({
+            source: "任务 #" + task.id,
+            reasonCode: "parent_task_unassigned",
+          }),
         );
+        continue;
+      }
+      if (
+        account === undefined ||
+        isResponsibleForTask(resolved, account, scope.includeParentTasks)
+      )
+        result.push(resolved);
     }
     return result;
   }
   async function drain(): Promise<void> {
-    for (const id of jobs) {
+    for (const [id, project] of jobs) {
       try {
         if (boundary.signal.aborted || !scope.isAuthorized())
           throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
-        tasks.push(...(await readExecution(id)));
+        tasks.push(...(await readExecution(id, project)));
       } catch (error) {
         gaps.push(
           describeGap({
@@ -322,6 +402,7 @@ export function safeTaskNotificationText(
 export function taskNotificationProductLabel(
   product: TaskDetail["product"],
   scope: Pick<TaskDeadlineScope, "team" | "env">,
+  preserveMarkup = false,
 ): string | undefined {
   if (typeof product !== "number" || product <= 0) return;
   return (
@@ -329,6 +410,7 @@ export function taskNotificationProductLabel(
       scope.team.products[String(product)]?.name,
       40,
       scope.env,
+      preserveMarkup,
     ) ?? `产品 #${product}`
   );
 }
@@ -377,15 +459,20 @@ export function revalidateTaskRisk(
       throw new BztError("ZENTAO_UNAVAILABLE", "等待工作日再复核任务提醒。");
     try {
       const boundary = readBoundary(scope);
-      const task = await getTaskDetail(scope.client, record.objectId, {
+      const read = {
         ...boundary,
         signal: AbortSignal.any([signal, boundary.signal]),
-      });
+      };
+      const task = await getTaskDetail(scope.client, record.objectId, read);
       if (
         task.id !== record.objectId ||
-        !isResponsibleForTask(task, scope.account)
+        !isResponsibleForTask(task, scope.account, scope.includeParentTasks)
       )
         return { valid: false, reasonCode: "task_owner_changed" };
+      if (scope.authorizeRecipientTask) {
+        if (!(await scope.authorizeRecipientTask(task, read.signal)))
+          return { valid: false, reasonCode: "recipient_acl_denied" };
+      }
       if (
         task.deadline !== record.eventVersion ||
         riskOf(task, scope) !== record.scenario
@@ -436,15 +523,16 @@ export function buildTaskRiskReminderMessage(
   workbenchUrl?: string,
 ): NotificationMessage {
   const { header, tag, mdColor, cardClass, hint } = riskReminder[risk];
-  const product = taskNotificationProductLabel(task.product, scope);
+  const product = taskNotificationProductLabel(task.product, scope, true);
   const safeName = safeTaskNotificationText(task.name, scope.env);
   const date = `${task.deadline}（${tag}）`;
   if (workbenchUrl) {
+    const htmlProduct = product && escapeHtmlField(product, 240);
     const prefix = `<div class="normal">任务：#${task.id} `;
     const suffix =
       `</div><div class="${cardClass}">截止日：${date}</div>` +
-      `<div class="gray">${product ? `${product} · ` : ""}${hint}</div>`;
-    const name = truncateNotificationText(
+      `<div class="gray">${htmlProduct ? `${htmlProduct} · ` : ""}${hint}</div>`;
+    const name = escapeHtmlField(
       safeName,
       notificationByteLimits.cardDescription -
         Buffer.byteLength(prefix + suffix),
@@ -459,9 +547,9 @@ export function buildTaskRiskReminderMessage(
   }
   const prefix = `**${header}**\n> 任务：#${task.id} `;
   const suffix =
-    (product ? `\n> 产品：${product}` : "") +
+    (product ? `\n> 产品：${escapeMarkdownField(product, 240)}` : "") +
     `\n> 截止日：<font color="${mdColor}">${date}</font>\n<font color="comment">${hint}</font>`;
-  const name = truncateNotificationText(
+  const name = escapeMarkdownField(
     safeName,
     notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
   );
@@ -509,7 +597,7 @@ function membershipForScope(scope: TaskDeadlineScope): TaskScopeMembership {
   };
 }
 
-function policyForTask(
+export function policyForTask(
   scope: TaskDeadlineScope,
   policy: TaskNotifyPolicyConfig,
   task: TaskDetail,
@@ -523,6 +611,71 @@ function policyForTask(
     },
     membershipForScope(scope),
   );
+}
+
+export function summarizeTaskPreview(
+  scope: TaskDeadlineScope,
+  tasks: readonly TaskDetail[],
+) {
+  const policy = scope.notificationPolicy;
+  if (!policy) return;
+  const member = {
+    ...membershipForScope(scope),
+    account: scope.account,
+    instanceId: scope.instanceId,
+  };
+  const [summary] = summarizeTaskPolicyForMembers(
+    policy,
+    tasks.length ? tasks.map((task) => ({ ...task, ...member })) : [member],
+  );
+  return summary;
+}
+
+export function previewTaskDigest(
+  scope: TaskDeadlineScope,
+  tasks: readonly TaskDetail[],
+  workbenchUrl?: string,
+) {
+  const groups: Record<"overdue" | "due_today" | "due_soon", number[]> = {
+    overdue: [],
+    due_today: [],
+    due_soon: [],
+  };
+  const rows = tasks.flatMap((task) => {
+    const risk = riskOf(task, taskPreviewScope(scope, task));
+    if (!risk) return [];
+    const segment =
+      risk === "task_overdue"
+        ? "overdue"
+        : risk === "task_due_today"
+          ? "due_today"
+          : "due_soon";
+    groups[segment].push(task.id);
+    return [{ task, risk }];
+  });
+  return {
+    segments: groups,
+    previewMessage: buildTaskDailyDigestMessage(rows, scope, workbenchUrl),
+  };
+}
+
+export function taskPreviewScope(
+  scope: TaskDeadlineScope,
+  task: TaskDetail,
+): TaskDeadlineScope {
+  const config = scope.notificationPolicy;
+  if (!config?.enabled) return scope;
+  const policy = policyForTask(scope, config, task);
+  return {
+    ...scope,
+    settings: {
+      mode: scope.settings?.mode ?? "dry-run",
+      runAt: policy.digestRunAt,
+      workdaysOnly: policy.workdaysOnly,
+      overdueMaxPerWorkday: scope.settings?.overdueMaxPerWorkday ?? 1,
+      dueSoonWorkdays: policy.dueSoonWorkdays,
+    },
+  };
 }
 
 function riskForPolicy(
@@ -567,7 +720,7 @@ function digestMessage(
   const included: DigestRow[] = [];
   for (const [risk, label] of labels) {
     for (const row of rows.filter((item) => item.risk === risk)) {
-      const name = truncateNotificationText(
+      const name = (workbenchUrl ? escapeHtmlField : escapeMarkdownField)(
         safeTaskNotificationText(row.task.name, scope.env),
         72,
       );
@@ -606,12 +759,13 @@ export function buildTaskAssignedMessage(
   workbenchUrl?: string,
 ): NotificationMessage {
   const title = "【新任务】你有新的任务指派";
-  const label = taskNotificationProductLabel(task.product, scope);
+  const label = taskNotificationProductLabel(task.product, scope, true);
   const name = safeTaskNotificationText(task.name, scope.env);
   const hint = "请进入工作台查看并安排进度。";
   if (workbenchUrl) {
+    const htmlLabel = label && escapeHtmlField(label, 240);
     const start = `<div class="normal">任务：#${task.id} `;
-    const end = `</div><div class="gray">${label ? label + " · " : ""}${hint}</div>`;
+    const end = `</div><div class="gray">${htmlLabel ? htmlLabel + " · " : ""}${hint}</div>`;
     return {
       type: "textcard",
       title,
@@ -619,7 +773,7 @@ export function buildTaskAssignedMessage(
       btntxt: "打开工作台",
       description:
         start +
-        truncateNotificationText(
+        escapeHtmlField(
           name,
           notificationByteLimits.cardDescription -
             Buffer.byteLength(start + end),
@@ -627,9 +781,19 @@ export function buildTaskAssignedMessage(
         end,
     };
   }
+  const prefix = `**${title}**\n> 任务：#${task.id} `;
+  const suffix =
+    (label ? "\n> 产品：" + escapeMarkdownField(label, 240) : "") +
+    `\n<font color="comment">${hint}</font>`;
   return {
     type: "markdown",
-    content: `**${title}**\n> 任务：#${task.id} ${name}${label ? "\n> 产品：" + label : ""}\n<font color="comment">${hint}</font>`,
+    content:
+      prefix +
+      escapeMarkdownField(
+        name,
+        notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
+      ) +
+      suffix,
   };
 }
 
@@ -678,13 +842,6 @@ export function revalidatePolicyTaskNotification(
       : undefined;
     if (pendingDigest && (day !== record.eventVersion || !ledger))
       return { valid: false, reasonCode: "digest_expired" };
-    if (
-      pendingDigest &&
-      ledger?.length === 0 &&
-      config.global.workdaysOnly &&
-      !businessDay
-    )
-      return { valid: false, reasonCode: "digest_expired" };
     const expected = ledger ?? [{ id: record.objectId }];
     const boundary = readBoundary(scope);
     const read = {
@@ -692,11 +849,84 @@ export function revalidatePolicyTaskNotification(
       signal: AbortSignal.any([signal, boundary.signal]),
     };
     try {
+      if (pendingDigest && ledger?.length === 0) {
+        if (
+          scope.authorizeEmptyDigest &&
+          !(await scope.authorizeEmptyDigest(read.signal))
+        )
+          return { valid: false, reasonCode: "recipient_acl_denied" };
+        if (!businessDay) {
+          const member = {
+            instanceId: scope.instanceId,
+            account: scope.account,
+            ...membershipForScope(scope),
+          };
+          const needsTasks = config.scopedOverrides.some(
+            (rule) =>
+              rule.instanceId === scope.instanceId &&
+              rule.scope.type !== "team_or_department" &&
+              rule.policy.workdaysOnly !== undefined,
+          );
+          const scan = needsTasks
+            ? await scanResponsibleTasks(scope, read)
+            : undefined;
+          if (scan?.completeness === "partial")
+            throw new BztError(
+              "ZENTAO_UNAVAILABLE",
+              "任务范围不完整，等待复核汇总。",
+            );
+          const rawTasks = scan?.tasks ?? [];
+          const scoped: TaskDetail[] = [];
+          if (scope.filterRecipientTask) {
+            for (const task of rawTasks) {
+              if (await scope.filterRecipientTask(task, read.signal))
+                scoped.push(task);
+            }
+          } else {
+            scoped.push(...rawTasks);
+          }
+          const tasks = scoped.map((task) => ({ ...task, ...member }));
+          const [person] = summarizeTaskPolicyForMembers(
+            config,
+            tasks.length ? tasks : [member],
+          );
+          if (person?.schedule?.workdaysOnly !== false)
+            return { valid: false, reasonCode: "digest_expired" };
+        }
+      }
+      let executions: Awaited<ReturnType<typeof listExecutions>> | undefined;
       for (const item of expected) {
         const raw = await getTaskDetail(scope.client, item.id, read);
-        if (raw.id !== item.id || !isResponsibleForTask(raw, scope.account))
+        if (
+          raw.id !== item.id ||
+          !isResponsibleForTask(raw, scope.account, scope.includeParentTasks)
+        )
           return { valid: false, reasonCode: "task_owner_changed" };
-        const detail = await resolveTaskDetailProduct(scope.client, raw, read);
+        const knownProject = scope.inventory?.tasks.find(
+          ({ execution }) => execution === raw.execution,
+        )?.project;
+        let project = raw.project ?? knownProject;
+        if (
+          project == null &&
+          config.scopedOverrides.some(
+            ({ instanceId, scope: target }) =>
+              instanceId === scope.instanceId &&
+              target.type === "project_or_execution" &&
+              target.projectId !== undefined,
+          )
+        ) {
+          executions ??= await listExecutions(scope.client, read);
+          project = executions.items.find(
+            ({ id }) => id === raw.execution,
+          )?.project;
+          if (project == null || executions.truncated)
+            return { valid: false, reasonCode: "scope_changed" };
+        }
+        const detail = await resolveTaskDetailProduct(
+          scope.client,
+          { ...raw, project },
+          read,
+        );
         if (
           scope.authorizeRecipientTask &&
           !(await scope.authorizeRecipientTask(detail, read.signal))
@@ -793,60 +1023,53 @@ async function runTaskPolicyRound(
       scope.riskControl?.recordPartialRiskRound(key, day, round.revision, gaps);
     return { completeness: "partial" as const, gaps, results };
   };
-  if (scan.completeness === "partial") return partial(scan.gaps);
+  if (
+    scan.gaps.some(({ reasonCode }) => reasonCode !== "parent_task_unassigned")
+  )
+    return partial(scan.gaps);
+  let scopedTasks: TaskDetail[];
+  try {
+    if (scope.filterRecipientTask) {
+      scopedTasks = [];
+      for (const task of scan.tasks) {
+        if (await scope.filterRecipientTask(task, boundary.signal))
+          scopedTasks.push(task);
+      }
+    } else {
+      scopedTasks = scan.tasks;
+    }
+  } catch {
+    return partial([
+      describeGap({ source: "轮次", reasonCode: "read_unavailable" }),
+    ]);
+  }
   const membership = membershipForScope(scope);
-  const directory = scan.tasks.map((task) => ({
+  const directory = scopedTasks.map((task) => ({
     ...task,
     ...membership,
     instanceId: scope.instanceId,
     account: scope.account,
   }));
-  const overrides = config.scopedOverrides.filter(
-    (rule) => rule.instanceId === scope.instanceId,
+  const [person] = summarizeTaskPolicyForMembers(
+    config,
+    directory.length
+      ? directory
+      : [
+          {
+            account: scope.account,
+            instanceId: scope.instanceId,
+            ...membershipForScope(scope),
+          },
+        ],
   );
-  const matched = overrides.filter((rule) =>
-    directory.some((task) => matchesTaskScope(task, rule.scope, task)),
-  );
-  // 一个人的一份汇总只能使用同一调度、空报告和静默策略。
-  const shared = new Set([
-    "digestRunAt",
-    "workdaysOnly",
-    "emptyDigestBehavior",
-    "quietHours",
-    "quietHoursPolicy",
-  ]);
-  const conflicts = validateTaskPolicyConfig(
-    config.global,
-    overrides,
-    directory,
-  );
-  const sharedValues = new Map<string, string>();
-  for (const rule of matched) {
-    for (const [field, value] of Object.entries(rule.policy)) {
-      if (!shared.has(field) || value === undefined) continue;
-      const previous = sharedValues.get(field);
-      if (previous !== undefined && previous !== JSON.stringify(value))
-        return partial([
-          describeGap({ source: "轮次", reasonCode: "task_policy_conflict" }),
-        ]);
-      sharedValues.set(field, JSON.stringify(value));
-    }
-  }
-  if (conflicts.length)
+  const digestPolicy = person?.schedule;
+  if (!digestPolicy)
     return partial([
       describeGap({ source: "轮次", reasonCode: "task_policy_conflict" }),
     ]);
-  const digestPolicy = matched.reduce(
-    (policy, rule) => ({
-      ...policy,
-      ...rule.policy,
-      keyEvents: policy.keyEvents,
-    }),
-    config.global,
-  );
   const authorized: TaskDetail[] = [];
   try {
-    for (const task of scan.tasks) {
+    for (const task of scopedTasks) {
       if (
         !scope.authorizeRecipientTask ||
         (await scope.authorizeRecipientTask(task, boundary.signal))
@@ -911,7 +1134,12 @@ async function runTaskPolicyRound(
     const rows = classified.flatMap(({ task, risk }) =>
       risk ? [{ task, risk }] : [],
     );
-    if (rows.length || digestPolicy.emptyDigestBehavior === "send") {
+    if (
+      rows.length ||
+      (digestPolicy.emptyDigestBehavior === "send" &&
+        (!scope.authorizeEmptyDigest ||
+          (await scope.authorizeEmptyDigest(boundary.signal))))
+    ) {
       const { message, included } = digestMessage(rows, scope, workbenchUrl);
       const includedIds = new Set(included.map(({ task }) => task.id));
       hub.saveBaseline(
@@ -1010,13 +1238,30 @@ async function runTaskPolicyRound(
       overdueNoticeDay,
     });
   }
+  if (scan.completeness === "partial") return partial(scan.gaps);
   if (
     round &&
     scope.riskControl?.completeRiskRound(key, day, round.revision) === false
   )
     return empty;
   hub.saveBaseline(key, { revision, tasks: next });
-  return empty;
+  return { ...empty, results };
+}
+
+export function previewTaskDeadlineMessage(
+  task: TaskDetail,
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+): NotificationMessage | null {
+  const risk = riskOf(task, scope);
+  return risk && task.deadline
+    ? buildTaskRiskReminderMessage(
+        { ...task, deadline: task.deadline },
+        risk,
+        scope,
+        workbenchUrl,
+      )
+    : null;
 }
 
 export async function runTaskDeadlineNotifications(
@@ -1082,6 +1327,13 @@ export async function runTaskDeadlineNotifications(
     if (blockedExecutions.has(task.execution)) continue;
     const risk = riskOf(task, scope);
     if (!risk || !task.deadline) continue;
+    if (
+      (scope.filterRecipientTask &&
+        !(await scope.filterRecipientTask(task, boundary.signal))) ||
+      (scope.authorizeRecipientTask &&
+        !(await scope.authorizeRecipientTask(task, boundary.signal)))
+    )
+      continue;
     if (risk === "task_overdue" && settings.overdueMaxPerWorkday === 0)
       continue;
     const suffix =
