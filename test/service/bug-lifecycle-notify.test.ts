@@ -304,6 +304,9 @@ interface SetupInput {
   readonly authorizeRecipient?: (
     input: RecipientDeliveryInput,
   ) => RecipientAuthorizationDecision;
+  readonly externalPrincipals?: Parameters<
+    typeof createBugLifecycleNotifier
+  >[0]["externalPrincipals"];
 }
 
 interface Harness {
@@ -394,6 +397,7 @@ function setup(input: SetupInput = {}): Harness {
       productNames: input.productNames,
       moduleNames: input.moduleNames,
       authorizeRecipient: input.authorizeRecipient,
+      externalPrincipals: input.externalPrincipals,
       ...(input.authorizeRecipient && {
         recipientScope: () => {
           throw new Error("禁止使用员工会话");
@@ -889,6 +893,50 @@ describe("Bug 生命周期通知服务", () => {
 });
 
 describe("隐私与模式边界", () => {
+  it("M1-B requires a live complete ZenTao directory alongside the external registry", async () => {
+    const principal = {
+      principalKey: "wecom:wx-external",
+      displayName: "外部反馈者",
+      aliases: ["外部代号"],
+    };
+    const mappings = [
+      {
+        account: principal.principalKey,
+        wecomUserId: "wx-external",
+        status: "approved" as const,
+      },
+    ];
+    const unmanaged = setup({
+      mappings,
+      externalPrincipals: () => [principal],
+    });
+    await unmanaged.scan();
+    unmanaged.state.bugs.push(bug(1, "active", "外部代号"));
+    expect(await unmanaged.scan()).toMatchObject({ acceptedNotified: 0 });
+    expect(unmanaged.send).not.toHaveBeenCalled();
+    unmanaged.close();
+
+    const managed = setup({
+      mappings,
+      externalPrincipals: () => [principal],
+      authorizeRecipient: () => ({ valid: true, wecomUserId: "wx-external" }),
+    });
+    await managed.scan();
+    managed.state.bugs.push(bug(1, "active", "外部代号"));
+    managed.state.faults.users = 503;
+    expect(await managed.scan()).toMatchObject({
+      completeness: "partial",
+      acceptedNotified: 0,
+    });
+    expect(managed.send).not.toHaveBeenCalled();
+    delete managed.state.faults.users;
+    expect(await managed.scan()).toMatchObject({
+      completeness: "complete",
+      acceptedNotified: 1,
+    });
+    expect(managed.send).toHaveBeenCalledTimes(1);
+  });
+
   it("零员工会话按授权独立处理多人反馈、补批和撤销", async () => {
     let authorization:
       ReturnType<typeof createRecipientAuthorization> | undefined;

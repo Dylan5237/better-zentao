@@ -5,7 +5,16 @@ import { z } from "zod";
 import type { Clock } from "../clock.ts";
 import { assertNoConfigCredentials, type ConfigEnv } from "../config.ts";
 import { BztError } from "../errors.ts";
-import { wecomUserIdSchema } from "../wecom-identity.ts";
+import { assertSafeNotificationData } from "../notification-privacy.ts";
+import {
+  extractWecomUserIdFromPrincipalKey,
+  feedbackAliasesSchema,
+  isWecomOnlyPrincipalKey,
+  makeWecomOnlyPrincipalKey,
+  principalTypeSchema,
+  wecomOnlyPrincipalKeySchema,
+  wecomUserIdSchema,
+} from "../principal.ts";
 import {
   execSql,
   execute,
@@ -15,12 +24,13 @@ import {
 } from "./sqlite-support.ts";
 
 const instance = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
-export const recipientGrantAccountSchema = z
+const zentaoAccount = z
   .string()
   .min(1)
   .max(128)
   .regex(/^[^\s\p{Cc}\p{Cf}]+$/u);
-const account = recipientGrantAccountSchema;
+const account = z.union([zentaoAccount, wecomOnlyPrincipalKeySchema]);
+export const recipientGrantAccountSchema = account;
 const productIds = z.array(z.int().positive());
 export const recipientGrantProductsSchema = z.union([
   z.literal("*"),
@@ -38,36 +48,108 @@ const privileges = {
   managerNotifyAuthorized: z.boolean(),
   allowedProducts: recipientGrantProductsSchema,
 };
-const confirmation = z.strictObject({
-  account,
-  wecomUserId: wecomUserIdSchema,
-  ...privileges,
-  taskDeadlineAdjustAuthorized: z.boolean().default(false),
-});
-const grant = z.strictObject({
-  instanceId: instance,
-  account,
-  wecomUserId: wecomUserIdSchema.nullable(),
-  mappingStatus: z.enum(["pending", "approved", "revoked"]),
-  taskNotifyAuthorized: bit,
-  bugNotifyAuthorized: bit,
-  bugMinimalDisclosureApproved: bit,
-  managerNotifyAuthorized: bit,
-  taskDeadlineAdjustAuthorized: bit,
-  allowedProducts: z.string().transform((value, context) => {
-    try {
-      return storedProducts.parse(JSON.parse(value));
-    } catch {
-      context.addIssue({ code: "custom", message: "授权产品格式不合法。" });
-      return z.NEVER;
-    }
-  }),
-  matchState: z.enum(["matched", "ambiguous", "missing", "disabled"]),
-  approvedBy: account.nullable(),
-  approvedAt: timestamp.nullable(),
-  revokedAt: timestamp.nullable(),
-  updatedAt: timestamp,
-});
+const displayName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+const principal = {
+  principalType: principalTypeSchema.default("zentao"),
+  displayName: displayName.nullable().default(null),
+  feedbackAliases: feedbackAliasesSchema.default([]),
+};
+function validPrincipal(row: {
+  principalType: z.infer<typeof principalTypeSchema>;
+  account: string;
+  wecomUserId: string | null;
+  displayName: string | null;
+  taskNotifyAuthorized: boolean;
+  managerNotifyAuthorized: boolean;
+  taskDeadlineAdjustAuthorized: boolean;
+}): boolean {
+  if (row.principalType === "zentao")
+    return !isWecomOnlyPrincipalKey(row.account);
+  return (
+    row.wecomUserId !== null &&
+    extractWecomUserIdFromPrincipalKey(row.account) === row.wecomUserId &&
+    row.displayName !== null &&
+    !row.taskNotifyAuthorized &&
+    !row.managerNotifyAuthorized &&
+    !row.taskDeadlineAdjustAuthorized
+  );
+}
+const confirmation = z
+  .strictObject({
+    account,
+    wecomUserId: wecomUserIdSchema,
+    ...privileges,
+    ...principal,
+    taskDeadlineAdjustAuthorized: z.boolean().default(false),
+  })
+  .refine(validPrincipal, "接收授权与身份类型不符。");
+const disabledForExternal = z
+  .boolean()
+  .refine((enabled) => !enabled)
+  .default(false);
+export const wecomOnlyGrantConfirmationSchema = z
+  .strictObject({
+    account: wecomOnlyPrincipalKeySchema.optional(),
+    wecomUserId: wecomUserIdSchema,
+    displayName,
+    feedbackAliases: principal.feedbackAliases,
+    bugNotifyAuthorized: privileges.bugNotifyAuthorized,
+    bugMinimalDisclosureApproved: privileges.bugMinimalDisclosureApproved,
+    allowedProducts: privileges.allowedProducts,
+    taskNotifyAuthorized: disabledForExternal,
+    managerNotifyAuthorized: disabledForExternal,
+    taskDeadlineAdjustAuthorized: disabledForExternal,
+  })
+  .refine(
+    (row) =>
+      row.account === undefined ||
+      extractWecomUserIdFromPrincipalKey(row.account) === row.wecomUserId,
+    "纯企微身份须与成员 ID 一致。",
+  );
+const grant = z
+  .strictObject({
+    instanceId: instance,
+    account,
+    wecomUserId: wecomUserIdSchema.nullable(),
+    principalType: principalTypeSchema,
+    displayName: displayName.nullable(),
+    feedbackAliases: z
+      .string()
+      .transform((value, context): unknown => {
+        try {
+          return JSON.parse(value);
+        } catch {
+          context.addIssue({ code: "custom", message: "反馈别名格式不合法。" });
+          return z.NEVER;
+        }
+      })
+      .pipe(feedbackAliasesSchema),
+    mappingStatus: z.enum(["pending", "approved", "revoked"]),
+    taskNotifyAuthorized: bit,
+    bugNotifyAuthorized: bit,
+    bugMinimalDisclosureApproved: bit,
+    managerNotifyAuthorized: bit,
+    taskDeadlineAdjustAuthorized: bit,
+    allowedProducts: z.string().transform((value, context) => {
+      try {
+        return storedProducts.parse(JSON.parse(value));
+      } catch {
+        context.addIssue({ code: "custom", message: "授权产品格式不合法。" });
+        return z.NEVER;
+      }
+    }),
+    matchState: z.enum(["matched", "ambiguous", "missing", "disabled"]),
+    approvedBy: account.nullable(),
+    approvedAt: timestamp.nullable(),
+    revokedAt: timestamp.nullable(),
+    updatedAt: timestamp,
+  })
+  .refine(validPrincipal, "接收授权与身份类型不符。");
 export const notificationAdminActions = [
   "confirm",
   "revoke",
@@ -91,10 +173,20 @@ const auditRow = z.strictObject({
   createdAt: timestamp,
 });
 export type RecipientGrantConfirmation = z.input<typeof confirmation>;
+export type WecomOnlyGrantConfirmation = z.input<
+  typeof wecomOnlyGrantConfirmationSchema
+>;
 export type RecipientGrant = z.output<typeof grant>;
 
-const adjustGrantColumn =
-  "task_deadline_adjust_authorized INTEGER NOT NULL DEFAULT 0 CHECK (task_deadline_adjust_authorized IN (0,1))";
+const migratedColumns = {
+  task_deadline_adjust_authorized:
+    "INTEGER NOT NULL DEFAULT 0 CHECK (task_deadline_adjust_authorized IN (0,1))",
+  principal_type:
+    "TEXT NOT NULL DEFAULT 'zentao' CHECK (principal_type IN ('zentao', 'wecom_only'))",
+  display_name: "TEXT",
+  feedback_aliases_json:
+    "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(feedback_aliases_json) AND json_type(feedback_aliases_json) = 'array')",
+};
 
 const schema = `
 CREATE TABLE IF NOT EXISTS notification_recipient_grants (
@@ -106,7 +198,9 @@ CREATE TABLE IF NOT EXISTS notification_recipient_grants (
   bug_notify_authorized INTEGER NOT NULL CHECK (bug_notify_authorized IN (0,1)),
   bug_minimal_disclosure_approved INTEGER NOT NULL CHECK (bug_minimal_disclosure_approved IN (0,1)),
   manager_notify_authorized INTEGER NOT NULL CHECK (manager_notify_authorized IN (0,1)),
-  ${adjustGrantColumn},
+  ${Object.entries(migratedColumns)
+    .map(([name, declaration]) => `${name} ${declaration}`)
+    .join(",\n  ")},
   allowed_products_json TEXT NOT NULL CHECK (
     json_valid(allowed_products_json) AND
     (json_type(allowed_products_json) = 'array' OR allowed_products_json = '"*"')
@@ -171,6 +265,7 @@ export function ensureNotificationAdminAudit(db: DatabaseSync): void {
 
 const columns = `instance_id AS instanceId, zentao_account AS account,
   wecom_user_id AS wecomUserId, mapping_status AS mappingStatus,
+  principal_type AS principalType, display_name AS displayName, feedback_aliases_json AS feedbackAliases,
   task_notify_authorized AS taskNotifyAuthorized, bug_notify_authorized AS bugNotifyAuthorized,
   bug_minimal_disclosure_approved AS bugMinimalDisclosureApproved,
   manager_notify_authorized AS managerNotifyAuthorized,
@@ -196,21 +291,18 @@ export function openRecipientGrantStore(options: {
   });
   try {
     execSql(db, schema, "建立通知接收授权表");
-    execSql(db, "BEGIN IMMEDIATE", "检查改期授权列");
+    execSql(db, "BEGIN IMMEDIATE", "检查接收授权表版本");
     try {
-      if (
-        !db
-          .prepare(
-            "SELECT 1 FROM pragma_table_info('notification_recipient_grants') WHERE name = 'task_deadline_adjust_authorized'",
-          )
-          .get()
-      )
-        execSql(
-          db,
-          "ALTER TABLE notification_recipient_grants ADD COLUMN " +
-            adjustGrantColumn,
-          "迁移改期授权列",
-        );
+      const columnExists = db.prepare(
+        "SELECT 1 FROM pragma_table_info('notification_recipient_grants') WHERE name = ?",
+      );
+      for (const [name, declaration] of Object.entries(migratedColumns))
+        if (!columnExists.get(name))
+          execSql(
+            db,
+            `ALTER TABLE notification_recipient_grants ADD COLUMN ${name} ${declaration}`,
+            "迁移接收授权表",
+          );
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -252,7 +344,7 @@ export function openRecipientGrantStore(options: {
     );
   }
 
-  return {
+  const store = {
     hasGrants(instanceId: string): boolean {
       return (
         db
@@ -293,6 +385,11 @@ export function openRecipientGrantStore(options: {
       const scope = validate(instance, instanceId);
       const administrator = validate(account, actor);
       const rows = inputs.map((row) => validate(confirmation, row));
+      for (const row of rows)
+        assertSafeNotificationData(
+          [row.displayName, row.feedbackAliases],
+          options.env,
+        );
       if (new Set(rows.map((row) => row.account)).size !== rows.length)
         throw new BztError(
           "INVALID_INPUT",
@@ -320,25 +417,30 @@ export function openRecipientGrantStore(options: {
           owners.set(key, account);
         }
         const save = db.prepare(`INSERT INTO notification_recipient_grants (
-          instance_id, zentao_account, wecom_user_id, mapping_status,
-          task_notify_authorized, bug_notify_authorized, bug_minimal_disclosure_approved,
-          manager_notify_authorized, task_deadline_adjust_authorized, allowed_products_json, match_state,
-          approved_by, approved_at, updated_at)
-          VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, 'matched', ?, ?, ?)
-          ON CONFLICT(instance_id, zentao_account) DO UPDATE SET
-          wecom_user_id=excluded.wecom_user_id, mapping_status='approved',
-          task_notify_authorized=excluded.task_notify_authorized,
-          bug_notify_authorized=excluded.bug_notify_authorized,
-          bug_minimal_disclosure_approved=excluded.bug_minimal_disclosure_approved,
-          manager_notify_authorized=excluded.manager_notify_authorized,
-          task_deadline_adjust_authorized=excluded.task_deadline_adjust_authorized,
-          allowed_products_json=excluded.allowed_products_json, match_state='matched',
-          approved_by=excluded.approved_by, approved_at=excluded.approved_at,
-          revoked_at=NULL, updated_at=excluded.updated_at`);
+            instance_id, zentao_account, wecom_user_id, mapping_status,
+            task_notify_authorized, bug_notify_authorized, bug_minimal_disclosure_approved,
+            manager_notify_authorized, task_deadline_adjust_authorized, allowed_products_json, match_state,
+            approved_by, approved_at, updated_at, principal_type, display_name, feedback_aliases_json)
+            VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, 'matched', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instance_id, zentao_account) DO UPDATE SET
+            wecom_user_id=excluded.wecom_user_id, mapping_status='approved',
+            task_notify_authorized=excluded.task_notify_authorized,
+            bug_notify_authorized=excluded.bug_notify_authorized,
+            bug_minimal_disclosure_approved=excluded.bug_minimal_disclosure_approved,
+            manager_notify_authorized=excluded.manager_notify_authorized,
+            task_deadline_adjust_authorized=excluded.task_deadline_adjust_authorized,
+            allowed_products_json=excluded.allowed_products_json, match_state='matched',
+            approved_by=excluded.approved_by, approved_at=excluded.approved_at,
+            revoked_at=NULL, updated_at=excluded.updated_at,
+            principal_type=excluded.principal_type, display_name=excluded.display_name,
+            feedback_aliases_json=excluded.feedback_aliases_json`);
         for (const {
           account,
           wecomUserId,
           allowedProducts,
+          principalType,
+          displayName,
+          feedbackAliases,
           ...rights
         } of rows) {
           const scopeIds =
@@ -358,6 +460,9 @@ export function openRecipientGrantStore(options: {
             administrator,
             now,
             now,
+            principalType,
+            displayName,
+            JSON.stringify(feedbackAliases),
           );
           addAudit(
             scope,
@@ -372,6 +477,25 @@ export function openRecipientGrantStore(options: {
           );
         }
       });
+    },
+    confirmWecomOnly(
+      instanceId: string,
+      actor: string,
+      inputs: readonly WecomOnlyGrantConfirmation[],
+    ): void {
+      assertNoConfigCredentials(inputs, options.env);
+      store.confirm(
+        instanceId,
+        actor,
+        inputs.map((input) => {
+          const row = validate(wecomOnlyGrantConfirmationSchema, input);
+          return {
+            ...row,
+            account: makeWecomOnlyPrincipalKey(row.wecomUserId),
+            principalType: "wecom_only",
+          };
+        }),
+      );
     },
     revoke(instanceId: string, actor: string, target: string): void {
       assertNoConfigCredentials([instanceId, actor, target], options.env);
@@ -407,6 +531,7 @@ export function openRecipientGrantStore(options: {
     },
     close: (): void => db.close(),
   };
+  return store;
 }
 
 export type RecipientGrantStore = ReturnType<typeof openRecipientGrantStore>;

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createWecomApplicationChannel } from "../../src/api/wecom-application.ts";
 import { expect, it, vi } from "vitest";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
 import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
 import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
@@ -34,6 +35,23 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
     managerNotifyAuthorized: false,
     allowedProducts: [42],
   };
+  const legacyNotification = {
+    scenario: "bug_accepted" as const,
+    instanceId: "primary",
+    recipientAccount: "alice",
+    objectType: "bug" as const,
+    objectId: 91,
+    eventVersion: "accepted:minimal",
+    dedupeKey: "primary:bug:send:91:alice:accepted:minimal",
+    wecomUserId: "wx-alice",
+    maxAttempts: 3,
+    nextAttemptAt: 100,
+    payload: {
+      message: { type: "text" as const, content: "Bug #91" },
+      mode: "send" as const,
+      quietHoursPolicy: "defer" as const,
+    },
+  };
   try {
     const original = openRecipientGrantStore(options);
     try {
@@ -43,6 +61,21 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
     }
     const ledger = openNotificationStore(options);
     try {
+      const { row } = ledger.enqueue(legacyNotification);
+      const bugs = openBugLifecycleStore(options);
+      try {
+        bugs.saveReporterNotification({
+          scopeKey: "primary:product:42",
+          bugId: 91,
+          recipientAccount: "alice",
+          eventType: "accepted",
+          state: "pending",
+          outboxId: row.id,
+          releaseId: null,
+        });
+      } finally {
+        bugs.close();
+      }
       ledger.recordDeadlineChange({
         requestId: "existing",
         instanceId: "primary",
@@ -63,6 +96,9 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
       using legacy = new DatabaseSync(join(dataDir, "notifications.db"));
       legacy.exec(`
         ALTER TABLE notification_recipient_grants DROP COLUMN task_deadline_adjust_authorized;
+        ALTER TABLE notification_recipient_grants DROP COLUMN principal_type;
+        ALTER TABLE notification_recipient_grants DROP COLUMN display_name;
+        ALTER TABLE notification_recipient_grants DROP COLUMN feedback_aliases_json;
         ALTER TABLE task_deadline_changes DROP COLUMN comment_state;
         ALTER TABLE task_deadline_changes DROP COLUMN comment_action_id;
         ALTER TABLE task_deadline_changes DROP COLUMN zentao_action_id;
@@ -92,7 +128,27 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
       };
       expect(store.get("primary", "alice")).toMatchObject({
         taskDeadlineAdjustAuthorized: false,
+        principalType: "zentao",
+        displayName: null,
+        feedbackAliases: [],
       });
+      const { created, row } = migrated.enqueue(legacyNotification);
+      expect(created).toBe(false);
+      const bugs = openBugLifecycleStore(options);
+      try {
+        expect(
+          bugs.listReporterNotifications("primary:product:42"),
+        ).toMatchObject([
+          {
+            bugId: 91,
+            recipientAccount: "alice",
+            outboxId: row.id,
+            state: "pending",
+          },
+        ]);
+      } finally {
+        bugs.close();
+      }
       expect(service.authorizeTaskDeadlineAdjust(adjust)).toBe(false);
       store.confirm("primary", "admin", [
         { ...grant, taskDeadlineAdjustAuthorized: true },
@@ -350,6 +406,122 @@ const grantFlags = {
   managerNotifyAuthorized: false,
   allowedProducts: [42],
 };
+
+it("M1-B confines WeCom-only grants to authorized Bug notifications", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-wecom-only-"));
+  const store = openRecipientGrantStore({ dataDir, clock: () => 100 });
+  const cancelPending = vi.fn();
+  const service = createRecipientAuthorization({ store, cancelPending });
+  const account = "wecom:wx-alice";
+  const grant = {
+    ...grantFlags,
+    wecomUserId: "wx-alice",
+    displayName: alice.realname,
+    feedbackAliases: [" 外部甲 "],
+    taskNotifyAuthorized: false,
+  };
+  const delivery = {
+    instanceId: "primary",
+    recipientAccount: account,
+    productId: 42,
+  };
+  try {
+    for (const roster of [
+      [],
+      [{ ...candidates[0]!, enabled: false }],
+      [candidates[0]!, { ...candidates[0]!, userId: "WX-ALICE" }],
+    ]) {
+      expect(
+        service.confirmWecomOnlyGrants(
+          "primary",
+          "admin",
+          [grant],
+          directory,
+          roster,
+        ),
+      ).toMatchObject({ saved: false });
+    }
+    expect(
+      service.confirmWecomOnlyGrants(
+        "primary",
+        "admin",
+        [grant],
+        directory,
+        candidates,
+      ),
+    ).toMatchObject({ saved: true });
+    expect(store.get("primary", account)).toMatchObject({
+      principalType: "wecom_only",
+      feedbackAliases: ["外部甲"],
+      taskDeadlineAdjustAuthorized: false,
+    });
+    expect(
+      service.authorizeDelivery({ ...delivery, scenario: "bug_accepted" }),
+    ).toEqual({ valid: true, wecomUserId: "wx-alice" });
+    expect(
+      service.authorizeDelivery({ ...delivery, scenario: "bug_released" }),
+    ).toEqual({ valid: true, wecomUserId: "wx-alice" });
+    expect(
+      service.authorizeDelivery({
+        ...delivery,
+        scenario: "bug_accepted",
+        productId: 43,
+      }),
+    ).toMatchObject({ reasonCode: "recipient_product_denied" });
+    for (const scenario of [
+      "task_due_today",
+      "task_daily_digest",
+      "task_deadline_changed",
+    ] as const)
+      expect(service.authorizeDelivery({ ...delivery, scenario })).toEqual({
+        valid: false,
+        reasonCode: "recipient_scenario_denied",
+      });
+    expect(
+      service.authorizeTaskDeadlineAdjust({
+        ...delivery,
+        scenario: "task_deadline_adjust",
+      }),
+    ).toBe(false);
+    expect(() =>
+      store.confirm("primary", "admin", [
+        { ...grantFlags, account, wecomUserId: "wx-alice" },
+      ]),
+    ).toThrow();
+    expect(() =>
+      store.confirm("primary", "admin", [
+        { ...grantFlags, account: "alice", wecomUserId: "WX-ALICE" },
+      ]),
+    ).toThrow();
+    expect(() =>
+      store.confirmWecomOnly("primary", "admin", [
+        { ...grant, managerNotifyAuthorized: true },
+      ]),
+    ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    expect(() =>
+      store.confirmWecomOnly("primary", "admin", [
+        { ...grant, account: "wecom:other-member" },
+      ]),
+    ).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    expect(() =>
+      store.confirmWecomOnly("primary", "admin", [
+        { ...grant, feedbackAliases: ["患者姓名: 某某"] },
+      ]),
+    ).toThrow();
+    await service.revokeRecipientGrant("primary", "admin", account);
+    expect(cancelPending).toHaveBeenCalledWith(
+      "primary",
+      account,
+      "mapping_revoked",
+    );
+    expect(
+      service.authorizeDelivery({ ...delivery, scenario: "bug_accepted" }),
+    ).toMatchObject({ reasonCode: "recipient_not_approved" });
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("keeps the first SQLite receipt when a later row fails store validation", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "bzt-grant-partial-"));

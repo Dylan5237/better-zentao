@@ -20,6 +20,7 @@ import {
   assertSafeNotificationData,
   sanitizeReviewEvidenceNote,
 } from "../notification-privacy.ts";
+import { wecomOnlyPrincipalKeySchema } from "../principal.ts";
 import { ensureNotificationAdminAudit } from "./recipient-grant-store.ts";
 import { wecomUserIdSchema } from "../wecom-identity.ts";
 
@@ -39,7 +40,7 @@ const timestamp = z.int().nonnegative();
 export const deliveryRecordSchema = z.strictObject({
   scenario: notificationScenarioSchema,
   instanceId: notificationInstanceSchema,
-  recipientAccount: account,
+  recipientAccount: z.union([account, wecomOnlyPrincipalKeySchema]),
   objectType: notificationObjectTypeSchema,
   objectId: z.int().nonnegative(),
   eventVersion: metadataKey,

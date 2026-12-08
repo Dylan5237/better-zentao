@@ -7,6 +7,22 @@ export interface FeedbackDirectoryEntry {
   readonly realname: string;
 }
 
+export interface ExternalFeedbackPrincipal {
+  readonly principalKey: string;
+  readonly displayName: string;
+  readonly aliases: readonly string[];
+}
+
+function matchesExternalName(
+  token: string,
+  { displayName, aliases }: ExternalFeedbackPrincipal,
+): boolean {
+  return (
+    displayName.trim() === token ||
+    aliases.some((alias) => alias.trim() === token)
+  );
+}
+
 export type BugFeedbackReporter =
   | { readonly status: "resolved"; readonly account: string }
   | { readonly status: "missing" }
@@ -45,6 +61,7 @@ export function resolveBugFeedbackReporters(
   feedbackBy: string | null | undefined,
   directory: readonly FeedbackDirectoryEntry[],
   includeAliases = false,
+  externalPrincipals: readonly ExternalFeedbackPrincipal[] = [],
 ): {
   readonly resolved: readonly { token: string; account: string }[];
   readonly unresolved: readonly {
@@ -77,16 +94,29 @@ export function resolveBugFeedbackReporters(
       unresolved.push({ token, reason: "unresolved" });
       continue;
     }
-    const result = resolveBugFeedbackReporter(token, directory);
-    if (result.status === "resolved") {
-      const key = includeAliases ? token : result.account;
-      if (!resolved.has(key))
-        resolved.set(key, { token, account: result.account });
-    } else if (result.status === "ambiguous") {
+    const candidates = [
+      ...new Set([
+        ...directory
+          .filter(
+            ({ account, realname }) =>
+              account.trim() !== "" &&
+              (account === token || realname.trim() === token),
+          )
+          .map(({ account }) => account),
+        ...externalPrincipals
+          .filter((principal) => matchesExternalName(token, principal))
+          .map(({ principalKey }) => principalKey),
+      ]),
+    ].sort();
+    const account = candidates[0];
+    if (candidates.length === 1 && account !== undefined) {
+      const key = includeAliases ? token : account;
+      if (!resolved.has(key)) resolved.set(key, { token, account });
+    } else if (candidates.length > 1) {
       unresolved.push({
         token,
         reason: "ambiguous",
-        candidates: result.candidates,
+        candidates,
       });
     } else {
       unresolved.push({ token, reason: "unresolved" });
@@ -206,6 +236,7 @@ export interface BugNotificationMessage {
 
 interface BugTitleOptions {
   readonly directory?: readonly FeedbackDirectoryEntry[];
+  readonly externalPrincipals?: readonly ExternalFeedbackPrincipal[];
   readonly isUnsafe?: (text: string) => boolean;
 }
 
@@ -266,11 +297,14 @@ export function safeBugTitleForNotification(
     const name = (prefix[1] ?? prefix[2])?.trim();
     if (
       !name ||
-      !options?.directory?.some(
+      (!options?.directory?.some(
         ({ account, realname }) =>
           account.trim() !== "" &&
           (account.trim() === name || realname.trim() === name),
-      )
+      ) &&
+        !options?.externalPrincipals?.some((principal) =>
+          matchesExternalName(name, principal),
+        ))
     )
       break;
     remainder = remainder.slice(prefix[0].length);

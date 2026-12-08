@@ -528,6 +528,16 @@ export function createNotificationHub(
                 revalidationDeferred = true;
                 return "revalidation_unavailable";
               }
+              // The channel already holds the old Bug title. Rebuild it on a
+              // fresh attempt if a new identity changes the privacy filter.
+              if (
+                row.scenario === "bug_accepted" &&
+                verdict.message !== undefined &&
+                JSON.stringify(verdict.message) !== JSON.stringify(message)
+              ) {
+                revalidationDeferred = true;
+                return "revalidation_unavailable";
+              }
               grantBefore = nextGrant;
             } catch {
               revalidationDeferred = true;

@@ -12,6 +12,7 @@ import type { BugDetail, BugLifecycleRow } from "../core/dto/bug.ts";
 import { BztError } from "../core/errors.ts";
 import type { BugLifecycleGapAudit } from "../core/notification-contract.ts";
 import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
 import {
   openBugLifecycleStore,
@@ -22,6 +23,7 @@ import {
 import {
   buildBugAcceptedMessage,
   resolveBugFeedbackReporters,
+  type ExternalFeedbackPrincipal,
 } from "../domain/bug-feedback.ts";
 import type {
   RecipientAuthorizationDecision,
@@ -79,6 +81,7 @@ export interface BugLifecycleNotifierOptions {
     input: RecipientDeliveryInput,
   ) => RecipientAuthorizationDecision | undefined;
   readonly managedAuthorization?: boolean;
+  readonly externalPrincipals?: () => readonly ExternalFeedbackPrincipal[];
   readonly recipientScope?: (
     account: string,
   ) => (BugReadBoundary & { readonly client: ZentaoReadClient }) | undefined;
@@ -246,8 +249,9 @@ export function createBugLifecycleNotifier(
 
   async function directoryEntries(
     context: ScanContext,
+    state = context.directory,
+    signal = context.signal,
   ): Promise<readonly RecipientDirectoryEntry[]> {
-    const state = context.directory;
     if (state.loaded) {
       if (state.entries !== undefined) return state.entries;
       throw (
@@ -258,7 +262,7 @@ export function createBugLifecycleNotifier(
     ensureReadable(context);
     try {
       const result = await listUsers(client, {
-        signal: context.signal,
+        signal,
         isAuthorized: context.isAuthorized,
         roundDeadline: context.roundDeadline,
       });
@@ -267,7 +271,10 @@ export function createBugLifecycleNotifier(
       state.entries = result.items
         .filter(
           ({ account, deleted, enabled }) =>
-            account.trim() !== "" && !deleted && enabled !== false,
+            account.trim() !== "" &&
+            !isWecomOnlyPrincipalKey(account) &&
+            !deleted &&
+            enabled !== false,
         )
         .map(({ account, realname }) => ({
           account,
@@ -286,6 +293,8 @@ export function createBugLifecycleNotifier(
 
   const managedAuthorization =
     options.managedAuthorization ?? Boolean(options.authorizeRecipient);
+  const externalPrincipals = (): readonly ExternalFeedbackPrincipal[] =>
+    managedAuthorization ? (options.externalPrincipals?.() ?? []) : [];
   const eventVersion = managedAuthorization ? "accepted:minimal" : "accepted";
 
   function checkRecipient(
@@ -293,6 +302,11 @@ export function createBugLifecycleNotifier(
     productId: number,
     directoryEntry: RecipientDirectoryEntry | undefined,
   ): { valid: true } | { valid: false; reasonCode: string } {
+    if (
+      isWecomOnlyPrincipalKey(recipientAccount) &&
+      (!managedAuthorization || !options.authorizeRecipient)
+    )
+      return { valid: false, reasonCode: "recipient_scenario_denied" };
     if (!options.authorizeRecipient) return { valid: true };
     const verdict = options.authorizeRecipient({
       instanceId,
@@ -339,6 +353,11 @@ export function createBugLifecycleNotifier(
         return { valid: false, reasonCode: "bug_release_disabled" };
       if (record.eventVersion !== eventVersion)
         return { valid: false, reasonCode: "bug_delivery_policy_changed" };
+      if (
+        !managedAuthorization &&
+        isWecomOnlyPrincipalKey(record.recipientAccount)
+      )
+        return { valid: false, reasonCode: "recipient_scenario_denied" };
       const recipient =
         !managedAuthorization && options.recipientScope
           ? options.recipientScope(record.recipientAccount)
@@ -371,10 +390,32 @@ export function createBugLifecycleNotifier(
         )
           return { valid: false, reasonCode: "bug_pre_launch" };
         if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
-        const entries = await directoryEntries(context);
+        const entries = await (
+          managedAuthorization
+            ? directoryEntries(context, { loaded: false }, signal)
+            : directoryEntries(context)
+        ).catch((error: unknown) => {
+          const gap = readGap(
+            `bug:${record.objectId}`,
+            "复核反馈人目录",
+            error,
+          );
+          if (
+            !context.gaps.some(
+              (existing) =>
+                existing.source === gap.source &&
+                existing.reasonCode === gap.reasonCode,
+            )
+          )
+            context.gaps.push(gap);
+          throw new ProductGap(gap);
+        });
+        const external = externalPrincipals();
         const { resolved } = resolveBugFeedbackReporters(
           detail.feedbackBy,
           entries,
+          false,
+          external,
         );
         signal.throwIfAborted();
         ensureReadable(context);
@@ -401,6 +442,7 @@ export function createBugLifecycleNotifier(
                 : options.moduleNames?.[`${detail.product}:${moduleId}`],
             title: detail.title ?? fallback?.title,
             directory: entries,
+            externalPrincipals: external,
             isUnsafe: (text) =>
               sanitizeNotificationInlineText(text, 120, options.env) ===
               undefined,
@@ -633,6 +675,7 @@ export function createBugLifecycleNotifier(
         row.feedbackBy !== null,
     );
     const entries = pending.length > 0 ? await directoryEntries(context) : [];
+    const external = pending.length > 0 ? externalPrincipals() : [];
     const recipients = new Map(entries.map((entry) => [entry.account, entry]));
     const priorEvents = new Map(
       store
@@ -648,6 +691,8 @@ export function createBugLifecycleNotifier(
       const { resolved, unresolved } = resolveBugFeedbackReporters(
         update.feedbackBy,
         entries,
+        false,
+        external,
       );
       undeliverable += unresolved.length;
       const detail = detailDisplay.get(bugId);
