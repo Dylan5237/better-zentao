@@ -307,9 +307,12 @@ class TestRemoteScripts(unittest.TestCase):
         normalized = self.root / script
         bzt_release.normalize_shell_script(SCRIPT_PATH.parent / "remote" / script, normalized)
         fixture = "bzt-test-" + self.root.name
+        cmd = ["bash", str(normalized), "--app-root", str(self.root), "--service", fixture + ".service"]
+        if script != "rollback.sh":
+            cmd.extend(["--nginx-site", fixture])
+        cmd.extend(args)
         return subprocess.run(
-            ["bash", str(normalized), "--app-root", str(self.root),
-             "--service", fixture + ".service", "--nginx-site", fixture, *args],
+            cmd,
             env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}"),
             capture_output=True, text=True, timeout=20,
         )
@@ -431,6 +434,90 @@ esac""")
                 self.assertIn(expected, denied.stderr)
                 allowed = self.run_script("bootstrap.sh", *args, "--allow-write-mode")
                 self.assertEqual(allowed.returncode, 77)
+        server.write_text(json.dumps({"readOnly": True, "dataDir": "/tmp/outside-data"}), encoding="utf-8")
+        bad_dir = self.run_script("bootstrap.sh", *args)
+        self.assertNotEqual(bad_dir.returncode, 0)
+        self.assertIn("dataDir must stay under", bad_dir.stderr)
+
+    def test_backup_probe_and_rollback_resolve_custom_datadir_and_reconcile_outbox(self):
+        custom_data = self.data / "prod-v1"
+        custom_data.mkdir(parents=True)
+        (self.config / "server.json").write_text(
+            json.dumps({"dataDir": str(custom_data)}), encoding="utf-8"
+        )
+        notifications = custom_data / "notifications.db"
+        with sqlite3.connect(notifications) as db:
+            db.executescript(
+                """
+                CREATE TABLE notification_outbox (
+                  id INTEGER PRIMARY KEY,
+                  dedupe_key TEXT NOT NULL UNIQUE,
+                  payload_json TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  reason_code TEXT,
+                  attempt_count INTEGER NOT NULL DEFAULT 0,
+                  updated_at INTEGER NOT NULL,
+                  sent_at INTEGER
+                ) STRICT;
+                INSERT INTO notification_outbox (id, dedupe_key, payload_json, state, reason_code, attempt_count, updated_at, sent_at)
+                VALUES
+                  (1, 'k-cross-accepted', '{"mode":"send"}', 'pending', NULL, 0, 100, NULL),
+                  (2, 'k-still-pending', '{"mode":"send"}', 'pending', NULL, 0, 100, NULL),
+                  (3, 'k-dry-run', '{"mode":"dry-run"}', 'pending', NULL, 0, 100, NULL);
+                """
+            )
+        db.close()
+
+        target_release = self.root / "releases" / "v1"
+        target_release.mkdir(parents=True)
+        (self.root / "current").symlink_to(target_release, target_is_directory=True)
+
+        backup_res = self.run_script("backup.sh", "--tag", "custom")
+        self.assertEqual(backup_res.returncode, 0, backup_res.stderr)
+        manifest = json.loads((self.root / "backups" / "custom" / "data.manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["relativeDataDir"], "prod-v1")
+        self.assertEqual(manifest["databases"], ["notifications.db"])
+
+        # Snapshot taken while #1 was pending; live DB delivers #1 and creates+delivers #4 after backup.
+        with sqlite3.connect(notifications) as live_db:
+            live_db.execute(
+                "UPDATE notification_outbox SET state='accepted', attempt_count=1, sent_at=200, updated_at=200 WHERE dedupe_key='k-cross-accepted'"
+            )
+            live_db.execute(
+                "INSERT INTO notification_outbox (id, dedupe_key, payload_json, state, reason_code, attempt_count, updated_at, sent_at) "
+                "VALUES (4, 'k-post-backup-accepted', '{\"mode\":\"send\"}', 'accepted', NULL, 1, 250, 250)"
+            )
+            live_db.commit()
+        live_db.close()
+
+        self.stub("systemctl", "exit 0")
+        self.stub("chown", "exit 0")
+        self.stub("curl", 'printf \'{"ok":true,"mode":"server"}\'')
+
+        rollback_res = self.run_script(
+            "rollback.sh", "--backup-dir", str(self.root / "backups" / "custom"), "--restore-data"
+        )
+        self.assertEqual(rollback_res.returncode, 0, rollback_res.stderr)
+        with sqlite3.connect(notifications) as restored_db:
+            rows = dict(
+                restored_db.execute(
+                    "SELECT dedupe_key, state || ':' || COALESCE(reason_code, '') FROM notification_outbox"
+                ).fetchall()
+            )
+        restored_db.close()
+        self.assertEqual(rows["k-cross-accepted"], "accepted:")
+        self.assertEqual(rows["k-post-backup-accepted"], "accepted:")
+        self.assertEqual(rows["k-still-pending"], "unknown:rollback_pending_review")
+        self.assertEqual(rows["k-dry-run"], "pending:")
+
+        # Escaping dataDir fails closed during backup/probe/rollback.
+        (self.config / "server.json").write_text(json.dumps({"dataDir": str(self.root / "escape")}), encoding="utf-8")
+        self.assertNotEqual(self.run_script("backup.sh", "--tag", "bad").returncode, 0)
+        self.assertIn("data_dir_error=OUTSIDE_APP_ROOT_DATA", self.run_script("probe.sh").stdout)
+        self.assertNotEqual(
+            self.run_script("rollback.sh", "--backup-dir", str(self.root / "backups" / "custom"), "--restore-data").returncode,
+            0,
+        )
 
 
 class TestNginxTimeouts(unittest.TestCase):
@@ -442,7 +529,10 @@ class TestNginxTimeouts(unittest.TestCase):
                 self.assertIn("ssl_protocols       TLSv1.2 TLSv1.3;", content)
                 for header in ("Host", "X-Forwarded-Proto", "X-Forwarded-For"):
                     self.assertIn(f"proxy_set_header {header} ", content)
-                self.assertRegex(content, r"location ~ \^/api/[^\n]*admin/notifications/[^\n]*\{\s*proxy_pass [^\n]+\n\s*proxy_read_timeout 310s;")
+                self.assertRegex(
+                    content,
+                    r"location ~ \^/api/[^\n]*admin/notifications/[^\n]*tasks/deadline-candidates\\?\$[^\n]*\{\s*proxy_pass [^\n]+\n\s*proxy_read_timeout 310s;",
+                )
                 self.assertIn("proxy_read_timeout 35s;", content)
 
 

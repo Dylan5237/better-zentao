@@ -1029,6 +1029,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           ? scope
           : {
               ...scope,
+              isAccountAllowed: () =>
+                deadlineAllowed(session.instanceId, session.account),
               canAdjustTask: (product) =>
                 deadlineTaskAllowed(
                   session.instanceId,

@@ -45,6 +45,40 @@ if (d.get("taskDeadlineAdjust") or {}).get("enabled") is True:
 PY
 fi
 
+DATA_DIR="$(python3 - "$APP_ROOT" "$SERVER_CONFIG_SRC" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+app_root = Path(os.path.abspath(sys.argv[1]))
+base_data = app_root / "data"
+cfg = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+raw = cfg.get("dataDir")
+if raw is None:
+    target = base_data
+elif not isinstance(raw, str) or not raw.strip():
+    sys.exit("ERROR: invalid dataDir in server.json")
+else:
+    cand = Path(raw.strip())
+    if not cand.is_absolute():
+        cand = app_root / cand
+    target = Path(os.path.abspath(str(cand)))
+try:
+    rel = target.relative_to(base_data)
+except ValueError:
+    sys.exit(f"ERROR: dataDir must stay under {base_data}: {target}")
+if ".." in rel.parts:
+    sys.exit(f"ERROR: unsafe dataDir: {target}")
+cursor = base_data
+if cursor.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {cursor}")
+for part in rel.parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        sys.exit(f"ERROR: symlink not allowed at {cursor}")
+print(str(target))
+PY
+)"
+
 echo "[bootstrap] ensuring system user better-zentao..."
 if ! id -u better-zentao >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin better-zentao
@@ -57,6 +91,9 @@ chmod 0755 "$APP_ROOT" "$APP_ROOT/releases" "$APP_ROOT/runtime"
 chmod 0750 "$APP_ROOT/config"
 chown better-zentao:better-zentao "$APP_ROOT/data"
 chmod 0700 "$APP_ROOT/data"
+mkdir -p "$DATA_DIR"
+chown -R better-zentao:better-zentao "$DATA_DIR"
+chmod 0700 "$DATA_DIR"
 chown root:root "$APP_ROOT/certs" "$APP_ROOT/incoming" "$APP_ROOT/backups"
 chmod 0700 "$APP_ROOT/certs" "$APP_ROOT/incoming" "$APP_ROOT/backups"
 
@@ -163,8 +200,8 @@ server {
     proxy_set_header X-Forwarded-For \$remote_addr;
     proxy_connect_timeout 10s;
 
-    # Collector scans can use up to 300 seconds of upstream time.
-    location ~ ^/api/(admin/notifications/|call\$|notifications/preview\$) {
+    # Collector and deadline candidate scans can use up to 300 seconds of upstream time.
+    location ~ ^/api/(admin/notifications/|call\$|notifications/preview\$|tasks/deadline-candidates\$) {
         proxy_pass http://127.0.0.1:${BACKEND_PORT};
         proxy_read_timeout 310s;
     }

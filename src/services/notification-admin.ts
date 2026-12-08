@@ -418,18 +418,34 @@ export function createNotificationAdmin(options: {
             retryable: synced.retryable,
           };
         }
-        const candidates = synced.candidates.map(
-          ({ userId, realname, enabled, status }) => ({
-            userId,
-            realname,
-            enabled,
-            ...(status !== undefined ? { status } : {}),
-          }),
-        );
+        const candidates: Array<z.infer<typeof candidate>> = [];
+        let filteredCount = 0;
+        for (const member of synced.candidates) {
+          const checked = candidate.safeParse({
+            userId: member.userId,
+            realname: member.realname,
+            enabled: member.enabled,
+            ...(member.status !== undefined ? { status: member.status } : {}),
+          });
+          if (checked.success) candidates.push(checked.data);
+          else filteredCount += 1;
+        }
+        const gaps =
+          filteredCount > 0
+            ? [
+                ...synced.gaps,
+                {
+                  source: "user_list" as const,
+                  reasonCode: "invalid_candidate_filtered" as const,
+                },
+              ]
+            : synced.gaps;
         return {
           ok: true as const,
-          completeness: synced.completeness,
-          gaps: synced.gaps,
+          completeness: gaps.length
+            ? ("partial" as const)
+            : synced.completeness,
+          gaps,
           departments: synced.departments,
           candidates,
           matches: batchMatchRecipients(

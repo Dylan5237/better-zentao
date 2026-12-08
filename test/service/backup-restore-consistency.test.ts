@@ -255,3 +255,134 @@ it("CR-015 重放在线 SQLite 备份时保留通知去重、未知回执、接�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("P1-4 跨快照已受理的出箱沿用 accepted，未决发送队列回滚后转 unknown 并禁止重复外发", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bzt-rollback-reconcile-"));
+  const live = join(root, "live");
+  const snapshot = join(root, "snapshot");
+  const restored = join(root, "restored");
+  const crossAccepted = notification(61);
+  const unresolvedSend = notification(62);
+  const env = {};
+  try {
+    for (const dir of [live, snapshot, restored]) mkdirSync(dir);
+    {
+      using liveDb = new DatabaseSync(join(live, "notifications.db"));
+      const outbox = openNotificationStore({ dataDir: live, clock, env });
+      try {
+        const id1 = outbox.enqueue(crossAccepted).row.id;
+        outbox.enqueue(unresolvedSend);
+        await backup(liveDb, join(snapshot, "notifications.db"));
+        // 原库在快照之后完成第 61 条投递；第 62 条在回滚前未进入已终结状态。
+        expect(outbox.claimDue(now, 10, { id: id1 })).toHaveLength(1);
+        outbox.settleClaim(id1, now + 1000, "accepted");
+      } finally {
+        outbox.close();
+      }
+    }
+
+    copyFileSync(
+      join(snapshot, "notifications.db"),
+      join(restored, "notifications.db"),
+    );
+    // 复刻 rollback.sh 在重启服务前的确定性出箱对账语义。
+    {
+      using preDb = new DatabaseSync(join(live, "notifications.db"), {
+        readOnly: true,
+      });
+      using targetDb = new DatabaseSync(join(restored, "notifications.db"));
+      const settled = new Map(
+        (
+          preDb
+            .prepare(
+              "SELECT dedupe_key, state, reason_code, attempt_count, sent_at, updated_at " +
+                "FROM notification_outbox WHERE state IN ('accepted','cancelled','failed','unknown','simulated')",
+            )
+            .all() as Array<{
+            dedupe_key: string;
+            state: string;
+            reason_code: string | null;
+            attempt_count: number;
+            sent_at: number | null;
+            updated_at: number;
+          }>
+        ).map((row) => [row.dedupe_key, row]),
+      );
+      const pendingRows = targetDb
+        .prepare(
+          "SELECT id, dedupe_key, state, payload_json FROM notification_outbox WHERE state IN ('pending','sending')",
+        )
+        .all() as Array<{
+        id: number;
+        dedupe_key: string;
+        state: string;
+        payload_json: string;
+      }>;
+      for (const row of pendingRows) {
+        const prev = settled.get(row.dedupe_key);
+        if (prev) {
+          targetDb
+            .prepare(
+              "UPDATE notification_outbox SET state = ?, reason_code = ?, " +
+                "attempt_count = MAX(attempt_count, ?), sent_at = COALESCE(?, sent_at), " +
+                "updated_at = MAX(updated_at, ?) WHERE id = ?",
+            )
+            .run(
+              prev.state,
+              prev.reason_code,
+              prev.attempt_count,
+              prev.sent_at,
+              prev.updated_at,
+              row.id,
+            );
+        } else if (JSON.parse(row.payload_json).mode === "send") {
+          targetDb
+            .prepare(
+              "UPDATE notification_outbox SET state = 'unknown', " +
+                "reason_code = COALESCE(reason_code, 'rollback_pending_review'), updated_at = ? WHERE id = ?",
+            )
+            .run(now + 2000, row.id);
+        }
+      }
+    }
+
+    const send = vi.fn(
+      async () => ({ status: "accepted", retryable: false }) as const,
+    );
+    const hub = createNotificationHub({
+      dataDir: restored,
+      clock: () => now + 5000,
+      timezone: "Asia/Shanghai",
+      env,
+      identityResolver: createWecomIdentityResolver([
+        {
+          instanceId,
+          zentaoAccount: "alice",
+          wecomUserId: "wx-alice",
+          status: "approved",
+        },
+      ]),
+      channel: { send },
+    });
+    const outbox = openNotificationStore({ dataDir: restored, clock, env });
+    try {
+      await hub.flushPending({
+        revalidate: async () => ({ valid: true }),
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(outbox.enqueue(crossAccepted)).toMatchObject({
+        created: false,
+        row: { state: "accepted", sentAt: now + 1000 },
+      });
+      expect(outbox.enqueue(unresolvedSend)).toMatchObject({
+        created: false,
+        row: { state: "unknown", reasonCode: "rollback_pending_review" },
+      });
+    } finally {
+      outbox.close();
+      hub.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

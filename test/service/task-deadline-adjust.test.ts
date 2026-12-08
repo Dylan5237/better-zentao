@@ -695,3 +695,186 @@ it("replays an existing short Unicode receipt while rejecting a new one-characte
   });
   expect(fx.puts).toHaveLength(0);
 });
+
+it("P1-1 候选 GET 在能力检查 await 之后复核账号与产品授权，撤销后不再泄露旧候选", async () => {
+  let accountAllowed = true;
+  let allowedProducts = new Set([29, 30]);
+  const fx = fixture({
+    capabilityGuard: () => {
+      // 模拟 await 能力/读执行列表期间权限已变化（紧贴 deadlineCapability 检查时收紧）。
+      allowedProducts = new Set([29]);
+    },
+  });
+  const scoped = {
+    ...fx.scope,
+    isAccountAllowed: () => accountAllowed,
+    canAdjustTask: (product?: number | null) =>
+      typeof product === "number" && allowedProducts.has(product),
+  };
+  await expect(fx.service.candidates(scoped)).resolves.toMatchObject({
+    tasks: [expect.objectContaining({ id: 31, product: 29 })],
+  });
+
+  const fxDenied = fixture({
+    capabilityGuard: () => {
+      accountAllowed = false;
+    },
+  });
+  await expect(
+    fxDenied.service.candidates({
+      ...fxDenied.scope,
+      isAccountAllowed: () => accountAllowed,
+      canAdjustTask: () => true,
+    }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+});
+
+it("P1-2 执行列表存在子任务或列表截断时写入门禁与候选同样阻断且零 PUT", async () => {
+  const fx = fixture();
+  const baseFetch = fx.handler;
+  let truncated = false;
+  fx.tasks.set(36, { ...fx.tasks.get(31)!, id: 36, parent: 31, execution: 7 });
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "parent_task_blocked" },
+  });
+  expect(fx.puts).toHaveLength(0);
+
+  fx.tasks.delete(36);
+  vi.stubGlobal("fetch", (async (input, init) => {
+    const url = new URL(String(input));
+    if (truncated && url.pathname === "/api.php/v1/executions/7/tasks") {
+      return Response.json({
+        tasks: [fx.tasks.get(31)],
+        page: 1,
+        limit: 100,
+        total: 2,
+      });
+    }
+    return baseFetch(input, init);
+  }) satisfies typeof fetch);
+  truncated = true;
+  await expect(
+    fx.service.change(
+      {
+        ...fx.scope,
+        client: fx.client(),
+        settings: {
+          mode: "send",
+          runAt: "09:00",
+          workdaysOnly: true,
+          overdueMaxPerWorkday: 1,
+          maxPagesPerExecution: 1,
+        },
+      },
+      changeRequest,
+    ),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "parent_task_unverified" },
+  });
+  expect(fx.puts).toHaveLength(0);
+});
+
+it("P1-3 主管目录复核期间撤销操作人授权时终止通知派发且零外发", async () => {
+  let allowed = true;
+  const fx = fixture({
+    authorizeAdjustmentNotice: () => allowed,
+    authorizeManager: async () => {
+      allowed = false;
+      return true;
+    },
+  });
+  const receipt = await fx.service.change(fx.scope, changeRequest);
+  expect(receipt.writeState).toBe("confirmed");
+  expect(receipt.notifyState).toBe("failed");
+  expect(fx.send).not.toHaveBeenCalled();
+
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-hub-race-"));
+  resources.defer(() => rmSync(dataDir, { recursive: true, force: true }));
+  let fingerprint = "v1";
+  const send = vi.fn<WecomApplicationWithVisibility["send"]>(async () => ({
+    status: "accepted",
+    retryable: false,
+  }));
+  const hub = createNotificationHub({
+    dataDir,
+    clock: () => taskNow,
+    identityResolver: createWecomIdentityResolver([
+      {
+        instanceId: "instanceA",
+        zentaoAccount: "manager",
+        wecomUserId: "wx-manager",
+        status: "approved",
+      },
+    ]),
+    channel: { send },
+    grantFingerprint: () => fingerprint,
+  });
+  resources.defer(() => hub.close());
+  const revalidate = vi
+    .fn()
+    .mockImplementationOnce(async () => {
+      // 模拟首轮复核异步 I/O 期间发生权限变更，紧接着第二次复核发现被撤销。
+      fingerprint = "v2";
+      return { valid: true };
+    })
+    .mockResolvedValueOnce({ valid: false, reasonCode: "grant_revoked" });
+  const delivery = await hub.enqueueAndDeliver(
+    {
+      instanceId: "instanceA",
+      recipientAccount: "manager",
+      dedupeKey: "race-check-1",
+      scenario: "task_deadline_changed",
+      objectType: "task",
+      objectId: 31,
+      eventVersion: "req-1",
+      quietHoursPolicy: "immediate",
+      mode: "send",
+      message: { type: "markdown", content: "测试" },
+    },
+    { revalidate },
+  );
+  expect(delivery.state).toBe("cancelled");
+  expect(delivery.reasonCode).toBe("grant_revoked");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("P2-1 GET 候选先行确认改期后，同提交编号 POST 重放补写一次禅道历史备注且不重复 PUT", async () => {
+  const fx = fixture();
+  fx.failReadback(500);
+  const first = await fx.service.change(fx.scope, changeRequest);
+  expect(first).toMatchObject({
+    writeState: "unknown",
+    commentState: "skipped",
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.comments).toHaveLength(0);
+
+  fx.fall.delete("/api.php/v1/tasks/31");
+  const list = await fx.service.candidates(fx.scope);
+  expect(list.recent[0]).toMatchObject({
+    requestId: changeRequest.requestId,
+    writeState: "confirmed",
+    commentState: "skipped",
+  });
+  expect(fx.comments).toHaveLength(0);
+
+  const replayed = await fx.service.change(fx.scope, changeRequest);
+  expect(replayed).toMatchObject({
+    writeState: "confirmed",
+    commentState: "confirmed",
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.comments).toHaveLength(1);
+
+  const third = await fx.service.change(fx.scope, changeRequest);
+  expect(third).toMatchObject({
+    writeState: "confirmed",
+    commentState: "confirmed",
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.comments).toHaveLength(1);
+});

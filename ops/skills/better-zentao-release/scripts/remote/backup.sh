@@ -47,27 +47,76 @@ if [[ -d "$APP_ROOT/config" && ! -L "$APP_ROOT/config" ]]; then
   )
 fi
 
-if [[ -d "$APP_ROOT/data" && ! -L "$APP_ROOT/data" ]]; then
+DATA_INFO="$(python3 - "$APP_ROOT" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+app_root = Path(os.path.abspath(sys.argv[1]))
+base_data = app_root / "data"
+cfg_path = app_root / "config" / "server.json"
+raw = None
+if cfg_path.is_file() and not cfg_path.is_symlink():
+    raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
+if raw is None:
+    target = base_data
+elif not isinstance(raw, str) or not raw.strip():
+    sys.exit("ERROR: invalid dataDir in server.json")
+else:
+    cand = Path(raw.strip())
+    if not cand.is_absolute():
+        cand = app_root / cand
+    target = Path(os.path.abspath(str(cand)))
+try:
+    rel = target.relative_to(base_data)
+except ValueError:
+    sys.exit(f"ERROR: dataDir must stay under {base_data}: {target}")
+if ".." in rel.parts:
+    sys.exit(f"ERROR: unsafe dataDir: {target}")
+cursor = base_data
+if cursor.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {cursor}")
+for part in rel.parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        sys.exit(f"ERROR: symlink not allowed at {cursor}")
+print(f"{target}\n{rel.as_posix()}")
+PY
+)"
+DATA_DIR="$(printf '%s\n' "$DATA_INFO" | sed -n '1p')"
+REL_DATA_DIR="$(printf '%s\n' "$DATA_INFO" | sed -n '2p')"
+
+if [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then
   SNAP_TMP="$(mktemp -d)"
   trap 'rm -rf "$SNAP_TMP"' EXIT
   mkdir -p "$SNAP_TMP/data"
-  python3 - "$APP_ROOT/data" "$SNAP_TMP/data" <<'PY'
+  python3 - "$DATA_DIR" "$SNAP_TMP/data" "$REL_DATA_DIR" "$BACKUP_DIR/data.manifest.json" <<'PY'
 from contextlib import closing
+import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 
-src_root, dst_root = (Path(arg).absolute() for arg in sys.argv[1:])
-databases = [src_root / name for name in ("state.db", "notifications.db", "bug-lifecycle.db")]
-users = src_root / "users"
-if not users.is_symlink():
-    databases.extend(users.glob("*/*/state.db"))
+src_root = Path(os.path.abspath(sys.argv[1]))
+dst_root = Path(os.path.abspath(sys.argv[2]))
+rel_data_dir = sys.argv[3]
+manifest_path = Path(sys.argv[4])
+
+databases = []
+for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    current = Path(dirpath)
+    dirnames[:] = sorted(d for d in dirnames if not (current / d).is_symlink())
+    for name in sorted(filenames):
+        if not name.endswith(".db"):
+            continue
+        candidate = current / name
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        databases.append(candidate)
+
+backed_up = []
 for source in databases:
-    if not source.is_file() or source.is_symlink():
-        continue
     relative = source.relative_to(src_root)
-    if any(parent.is_symlink() for parent in source.parents if parent != src_root and src_root in parent.parents):
-        continue
     destination = dst_root / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
     # SQLite needs writable WAL/SHM access for recovery when sidecars are absent.
@@ -77,6 +126,20 @@ for source in databases:
         with closing(sqlite3.connect(destination)) as snapshot:
             reader.backup(snapshot)
             snapshot.execute("PRAGMA journal_mode = DELETE")
+            ok = snapshot.execute("PRAGMA quick_check").fetchone()
+            if not ok or ok[0] != "ok":
+                raise RuntimeError(f"backup integrity check failed for {relative.as_posix()}")
+    backed_up.append(relative.as_posix())
+
+manifest_path.write_text(
+    json.dumps(
+        {"relativeDataDir": rel_data_dir, "databases": sorted(backed_up)},
+        indent=2,
+        ensure_ascii=False,
+    )
+    + "\n",
+    encoding="utf-8",
+)
 PY
   tar -czf "$BACKUP_DIR/data.tar.gz" -C "$SNAP_TMP" data
 fi

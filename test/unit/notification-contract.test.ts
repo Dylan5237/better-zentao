@@ -83,6 +83,8 @@ it("工作台基准地址禁止查询参数，直达链接仅放行白名单深�
     `${base}?view=other`,
     `${base}?view=task-deadline%26foo%3D1`,
     `${base}?view=task-deadline#task-deadline`,
+    "https://work.internal.example/workbench/%2e%2e/admin",
+    "https://work.internal.example/workbench/%2e/",
     "https://work.internal.example/workbench-other/?view=task-deadline&taskId=37",
     "https://erp.zoesoft.com.cn/workbench/?view=task-deadline&taskId=37",
   ]) {
@@ -90,4 +92,10 @@ it("工作台基准地址禁止查询参数，直达链接仅放行白名单深�
       false,
     );
   }
+  expect(
+    isVerifiedWorkbenchBase(
+      "https://work.internal.example/workbench/%2e%2e/admin",
+      false,
+    ),
+  ).toBe(false);
 });

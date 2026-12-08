@@ -969,6 +969,18 @@ it("企微应用未配置时拒绝在线同步；已配置时同步可见目录�
                 email: "alice@sensitive.invalid",
                 qr_code: "https://evil.invalid/qr",
               },
+              {
+                userid: "wx-blank",
+                name: "   ",
+                department: [2],
+                status: 1,
+              },
+              {
+                userid: "wx-long",
+                name: "名".repeat(129),
+                department: [2],
+                status: 1,
+              },
             ],
           }),
         );
@@ -1014,8 +1026,8 @@ it("企微应用未配置时拒绝在线同步；已配置时同步可见目录�
   expect(synced.status).toBe(200);
   expect(synced.body).toMatchObject({
     ok: true,
-    completeness: "complete",
-    gaps: [],
+    completeness: "partial",
+    gaps: [{ source: "user_list", reasonCode: "invalid_candidate_filtered" }],
     candidates: [
       {
         userId: "wx-alice",

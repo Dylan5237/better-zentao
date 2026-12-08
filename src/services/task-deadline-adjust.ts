@@ -1,6 +1,10 @@
 import { assertCapabilityExecutable } from "../api/capabilities.ts";
 import { getInstanceConfig } from "../api/org.ts";
-import { getTaskDetail } from "../api/task.ts";
+import {
+  getTaskDetail,
+  listExecutionTasks,
+  type TaskReadBoundary,
+} from "../api/task.ts";
 import {
   assertTaskDeadlineChange,
   assertTaskDeadlineEditable,
@@ -34,6 +38,7 @@ import {
   resolveExplicitManagers,
   type ManagerScopeRule,
 } from "../domain/manager-routing.ts";
+import { selectLeafTasks } from "../domain/task.ts";
 import type {
   DeadlineChange,
   DeadlineNotification,
@@ -59,6 +64,7 @@ export interface TaskDeadlineAdjustScope extends TaskDeadlineScope {
   readonly instanceHash: string;
   readonly invalidate: () => void;
   readonly backgroundRead?: true;
+  readonly isAccountAllowed?: () => boolean;
   readonly canAdjustTask?: (product: TaskDetail["product"]) => boolean;
 }
 
@@ -177,6 +183,43 @@ async function authorizeTaskProduct(
   if (!scope.canAdjustTask(resolved.product))
     throw new BztError("PERMISSION_DENIED", "当前账号无权调整该产品的任务。");
   return resolved;
+}
+
+async function verifyNotExecutionParent(
+  scope: TaskDeadlineAdjustScope,
+  task: TaskDetail,
+  boundary: TaskReadBoundary,
+): Promise<void> {
+  if (task.isParent || task.children.length > 0) {
+    throw new BztError("RULE_VIOLATION", "父任务请在禅道页面调整。", {
+      reasonCode: "parent_task_blocked",
+    });
+  }
+  const page = await listExecutionTasks(scope.client, task.execution, "all", {
+    ...boundary,
+    maxPages: scope.settings?.maxPagesPerExecution ?? 20,
+  });
+  if (
+    page.truncated ||
+    page.items.some((row) => row.execution !== task.execution)
+  ) {
+    throw new BztError(
+      "RULE_VIOLATION",
+      "无法确认当前任务是否为父任务，请刷新后在禅道页面调整。",
+      { reasonCode: "parent_task_unverified" },
+    );
+  }
+  const leafIds = new Set(selectLeafTasks(page.items).map(({ id }) => id));
+  const hasChild = page.items.some(
+    (row) => !row.deleted && row.parent === task.id,
+  );
+  const inExecutionNotLeaf =
+    page.items.some((row) => row.id === task.id) && !leafIds.has(task.id);
+  if (hasChild || inExecutionNotLeaf) {
+    throw new BztError("RULE_VIOLATION", "父任务请在禅道页面调整。", {
+      reasonCode: "parent_task_blocked",
+    });
+  }
 }
 
 export function createTaskDeadlineAdjustService(options: Options) {
@@ -364,20 +407,38 @@ export function createTaskDeadlineAdjustService(options: Options) {
   }
 
   async function candidates(scope: TaskDeadlineAdjustScope) {
-    const scan = await scanResponsibleTasks({
+    const budgetMs = Math.min(scope.settings?.roundBudgetMs ?? 30_000, 300_000);
+    const requestDeadline = AbortSignal.timeout(budgetMs);
+    const requestSignal = scope.signal
+      ? AbortSignal.any([scope.signal, requestDeadline])
+      : requestDeadline;
+    const assertWithinBudget = () => {
+      // 超时中止与用户会话失效分开报错，避免前端误判为 401 登出。
+      if (requestDeadline.aborted && !scope.signal?.aborted)
+        throw new BztError("ZENTAO_UNAVAILABLE", "任务扫描超时，请稍后重试。");
+      assertActive(scope);
+    };
+    const boundedScope: TaskDeadlineAdjustScope = {
       ...scope,
+      signal: requestSignal,
+      settings: scope.settings
+        ? { ...scope.settings, roundBudgetMs: budgetMs }
+        : undefined,
+    };
+    const scan = await scanResponsibleTasks({
+      ...boundedScope,
       includeParentTasks: true,
     });
-    assertActive(scope);
-    await reconcileUnknown(scope, scan.tasks);
-    assertActive(scope);
+    assertWithinBudget();
+    await reconcileUnknown(boundedScope, scan.tasks);
+    assertWithinBudget();
     const tasks = [];
     for (const task of scan.tasks) {
-      if (scope.canAdjustTask?.(task.product) === false) continue;
+      if (boundedScope.canAdjustTask?.(task.product) === false) continue;
       let blockedReason: string | undefined;
       let blockedMessage: string | undefined;
       try {
-        assertTaskDeadlineEditable(task, scope.account);
+        assertTaskDeadlineEditable(task, boundedScope.account);
       } catch (error) {
         if (!(error instanceof BztError)) throw error;
         const reason = error.details?.reasonCode;
@@ -389,7 +450,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         blockedReason = reason;
         blockedMessage = error.message;
       }
-      const routes = managers(scope, task);
+      const routes = managers(boundedScope, task);
       const managerAccount = routes[0]?.managerAccount;
       const managerReasonCode = !managerAccount
         ? "manager_not_configured"
@@ -399,12 +460,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
             : "manager_notify_not_live"
           : routes.some(
                 ({ managerAccount }) =>
-                  identities.resolve(scope.instanceId, managerAccount)
+                  identities.resolve(boundedScope.instanceId, managerAccount)
                     .status !== "approved",
               )
             ? "manager_mapping_missing"
             : undefined;
-      assertActive(scope);
+      assertWithinBudget();
       tasks.push({
         id: task.id,
         name: task.name,
@@ -419,18 +480,30 @@ export function createTaskDeadlineAdjustService(options: Options) {
         managerReasonCode,
         blockedReason,
         blockedMessage,
-        timeState: taskDeadlineTimeState(task, taskPreviewScope(scope, task)),
+        timeState: taskDeadlineTimeState(
+          task,
+          taskPreviewScope(boundedScope, task),
+        ),
       });
     }
     let writeAvailable = true;
     try {
-      await deadlineCapability(scope);
+      await deadlineCapability(boundedScope);
     } catch {
       writeAvailable = false;
     }
-    assertActive(scope);
+    assertWithinBudget();
+    if (boundedScope.isAccountAllowed?.() === false)
+      throw new BztError(
+        "PERMISSION_DENIED",
+        "当前账号未开通任务截止日期调整。",
+      );
+    const authorizedTasks = tasks.filter(
+      (task) =>
+        boundedScope.canAdjustTask?.(task.product ?? undefined) !== false,
+    );
     return {
-      tasks,
+      tasks: authorizedTasks,
       completeness: scan.completeness,
       gaps: scan.gaps,
       writeAvailable,
@@ -560,6 +633,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
         false
       )
         return { valid: false, reasonCode: "manager_acl_denied" };
+      if (options.authorizeAdjustmentNotice?.(receipt, detail) === false)
+        return { valid: false, reasonCode: "manager_or_deadline_changed" };
       return { valid: true };
     };
   }
@@ -744,6 +819,46 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return summary(receipt, true);
   }
 
+  async function dispatchComment(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+    task: TaskDetail,
+    instanceVersion?: string,
+  ) {
+    let result: TaskCommentResult;
+    try {
+      const text = sanitizeNotificationInlineText(
+        receipt.reason,
+        512,
+        scope.env,
+      );
+      let commentProduct = task.product;
+      result = text
+        ? await commentTask(scope.client, task.id, text, {
+            signal: scope.signal,
+            isAuthorized: () =>
+              isActive(scope) &&
+              scope.isAccountAllowed?.() !== false &&
+              scope.canAdjustTask?.(commentProduct) !== false,
+            async beforeDispatch(current) {
+              commentProduct = (await authorizeTaskProduct(scope, current))
+                .product;
+            },
+            instanceVersion:
+              instanceVersion ?? (await verifiedInstanceVersion(scope)),
+          })
+        : { state: "failed" };
+    } catch {
+      result = { state: "failed" };
+    }
+    return (
+      hub.updateDeadlineChange(receipt.requestId, {
+        commentState: result.state,
+        commentActionId: result.state === "confirmed" ? result.actionId : null,
+      }) ?? receipt
+    );
+  }
+
   async function finish(
     scope: TaskDeadlineAdjustScope,
     receipt: DeadlineChange,
@@ -768,41 +883,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
     });
     options.cancelObsolete(scope.instanceId, task.id, receipt.oldDeadline);
     scope.invalidate();
-    let withComment = confirmed;
-    if (comment) {
-      let result: TaskCommentResult;
-      try {
-        const text = sanitizeNotificationInlineText(
-          receipt.reason,
-          512,
-          scope.env,
-        );
-        let commentProduct = task.product;
-        result = text
-          ? await commentTask(scope.client, task.id, text, {
-              signal: scope.signal,
-              isAuthorized: () =>
-                isActive(scope) &&
-                scope.canAdjustTask?.(commentProduct) !== false,
-              async beforeDispatch(current) {
-                commentProduct = (await authorizeTaskProduct(scope, current))
-                  .product;
-              },
-              instanceVersion:
-                comment.instanceVersion ??
-                (await verifiedInstanceVersion(scope)),
-            })
-          : { state: "failed" };
-      } catch {
-        result = { state: "failed" };
-      }
-      withComment =
-        hub.updateDeadlineChange(receipt.requestId, {
-          commentState: result.state,
-          commentActionId:
-            result.state === "confirmed" ? result.actionId : null,
-        }) ?? confirmed;
-    }
+    const withComment = comment
+      ? await dispatchComment(scope, confirmed, task, comment.instanceVersion)
+      : confirmed;
     return notifyManagers(scope, withComment, task);
   }
 
@@ -983,11 +1066,56 @@ export function createTaskDeadlineAdjustService(options: Options) {
               "PLAN_STALE",
               "提交编号已用于其他请求，请刷新后重试。",
             );
-          if (
-            existing.writeState === "confirmed" ||
-            existing.writeState === "failed"
-          )
-            return summary(existing);
+          if (existing.writeState === "failed") return summary(existing);
+          if (existing.writeState === "confirmed") {
+            if (
+              existing.commentState !== "skipped" ||
+              hub.hasLaterConfirmedDeadlineChange(
+                existing.instanceId,
+                existing.taskId,
+                existing.operatorAccount,
+                existing.newDeadline,
+                existing.changedAt,
+                existing.requestId,
+              ) ||
+              scope.isAccountAllowed?.() === false
+            )
+              return summary(existing);
+            const current = await getTaskDetail(
+              scope.client,
+              existing.taskId,
+              boundary,
+            ).catch(() => undefined);
+            if (
+              !current ||
+              current.id !== existing.taskId ||
+              current.deleted !== false ||
+              current.assignedTo !== scope.account ||
+              current.deadline !== existing.newDeadline
+            )
+              return summary(existing);
+            const resolved = await resolveTaskDetailProduct(
+              scope.client,
+              current,
+              boundary,
+            ).catch(() => current);
+            if (
+              scope.isAccountAllowed?.() === false ||
+              scope.canAdjustTask?.(resolved.product) === false ||
+              !hub.claimDeadlineComment(existing.requestId)
+            )
+              return summary(
+                hub.findDeadlineChangeByRequestId(existing.requestId) ??
+                  existing,
+              );
+            return summary(
+              await dispatchComment(
+                scope,
+                { ...existing, commentState: "pending" },
+                resolved,
+              ),
+            );
+          }
           const confirmed = await confirmReadback(scope, existing, {
             signal: scope.signal,
             requireAssignee: true,
@@ -1009,6 +1137,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         );
         assertTaskDeadlineChange(detail, scope.account, request);
         await authorizeTaskProduct(scope, detail);
+        await verifyNotExecutionParent(scope, detail, boundary);
         const capability = await deadlineCapability(scope);
         let record: DeadlineChange | undefined;
         let current: TaskDetail | undefined;
@@ -1018,10 +1147,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
             ...boundary,
             ...capability,
             isDispatchAuthorized: () =>
+              scope.isAccountAllowed?.() !== false &&
               scope.canAdjustTask?.(current?.product) !== false,
             async beforeDispatch(detailBeforeWrite) {
               assertActive(scope);
               current = await authorizeTaskProduct(scope, detailBeforeWrite);
+              await verifyNotExecutionParent(scope, current, boundary);
               assertActive(scope);
               const reservation = hub.recordDeadlineChange({
                 instanceId: scope.instanceId,

@@ -10,3 +10,9 @@
 | 验收 | 离线验证拒绝广播、精确身份、权限复核、跨重启去重、静默跨日、模拟零出站、令牌刷新和不确定回执。           |
 
 [业务规则](../specs/wecom-notification-and-collaboration.md) · [技术契约](../specs/wecom-application-channel.md)
+
+## M0 首批真实试用增量（Issue #17）
+
+- **企业微信只读目录同步**：管理员端通过 `agent/get` + `department/list` + `user/list`（缺失详表权限时显式降级 `user/simplelist` 与未展开标签缺口 `partial`）按 DTO 白名单投影应用可见成员，供“人员与授权”匹配预览与人工确认，同步过程不直接落盘自动审批且过滤非法/空白姓名候选。
+- **工作台直达深链校验**：`verifiedWorkbenchUrl` 基址保持严格禁止查询参数与片段；出站通知卡片 URL 额外仅放行受控深链 `?view=task-deadline`（可选正整数 `taskId`）与 `?view=notifications-preview`，在 `URL.parse()` 前拒绝 `%`、片段 `#`、开放重定向及公网域名 `erp.zoesoft.com.cn`。
+- **O-11 实时读与 TD-02 运维一致**：集中工作台默认开启实时目录与跟踪读取（不读写业务 `cache_kv`）；`backup.sh`/`rollback.sh`/`bootstrap.sh`/`probe.sh` 统一以受控 `${APP_ROOT}/data` 子目录为基准并生成在线库快照清单，回滚数据前核对跨快照已终结出箱记录并将未知 `pending` 转入 `rollback_pending_review`（`unknown`）防止重复外发。

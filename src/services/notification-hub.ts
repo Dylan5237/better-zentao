@@ -116,6 +116,7 @@ export interface NotificationHub {
     requestId: string,
     patch: DeadlineChangePatch,
   ): DeadlineChange | undefined;
+  claimDeadlineComment(requestId: string): boolean;
   listDeadlineChangesForOperator(
     instanceId: string,
     operatorAccount: string,
@@ -423,21 +424,34 @@ export function createNotificationHub(
         row,
         current(row, store.settleClaim(row.id, clock(), state, reason)),
       );
+    const recordFields = deliveryFields(row);
+    let grantBefore = options.grantFingerprint?.(recordFields);
     let message = claim.payload.message;
     try {
-      const verdict = revalidationSchema.parse(
-        await untilAbort(revalidate(deliveryFields(row), signal), signal),
-      );
-      if (signal.aborted) return defer(clock(), "aborted");
-      if (!verdict.valid)
-        return settle(
-          "cancelled",
-          safeReason(verdict.reasonCode, "revalidation_denied"),
+      let initialChecked = false;
+      for (let pass = 0; pass < 3; pass++) {
+        const verdict = revalidationSchema.parse(
+          await untilAbort(revalidate(recordFields, signal), signal),
         );
-      if (verdict.message !== undefined) {
-        assertSafeNotificationData(verdict.message, env);
-        message = verdict.message;
+        if (signal.aborted) return defer(clock(), "aborted");
+        if (!verdict.valid)
+          return settle(
+            "cancelled",
+            safeReason(verdict.reasonCode, "revalidation_denied"),
+          );
+        if (verdict.message !== undefined) {
+          assertSafeNotificationData(verdict.message, env);
+          message = verdict.message;
+        }
+        const grantAfter = options.grantFingerprint?.(recordFields);
+        if (!options.grantFingerprint || grantAfter === grantBefore) {
+          initialChecked = true;
+          break;
+        }
+        grantBefore = grantAfter;
       }
+      if (!initialChecked)
+        return defer(clock() + revalidationPauseMs, "revalidation_unavailable");
     } catch {
       return signal.aborted
         ? defer(clock(), "aborted")
@@ -466,8 +480,6 @@ export function createNotificationHub(
     if (!channel) return settle("failed", "app_config_missing");
 
     let receipt: WecomDeliveryResult;
-    const recordFields = deliveryFields(row);
-    const grantBefore = options.grantFingerprint?.(recordFields);
     let abortedReason: string | undefined;
     let revalidationDeferred = false;
     try {
@@ -482,6 +494,7 @@ export function createNotificationHub(
             options.grantFingerprint &&
             options.grantFingerprint(recordFields) !== grantBefore
           ) {
+            const nextGrant = options.grantFingerprint(recordFields);
             try {
               const verdict = revalidationSchema.parse(
                 await untilAbort(revalidate(recordFields, signal), signal),
@@ -497,6 +510,11 @@ export function createNotificationHub(
                 );
                 return abortedReason;
               }
+              if (options.grantFingerprint(recordFields) !== nextGrant) {
+                revalidationDeferred = true;
+                return "revalidation_unavailable";
+              }
+              grantBefore = nextGrant;
             } catch {
               revalidationDeferred = true;
               return signal.aborted ? "aborted" : "revalidation_unavailable";
@@ -652,6 +670,7 @@ export function createNotificationHub(
     recordDeadlineChange: store.recordDeadlineChange,
     findDeadlineChangeByRequestId: store.findDeadlineChangeByRequestId,
     updateDeadlineChange: store.updateDeadlineChange,
+    claimDeadlineComment: store.claimDeadlineComment,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,
     listDeadlineChangeNotifications: store.listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation:

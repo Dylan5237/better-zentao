@@ -715,6 +715,17 @@ export function openNotificationStore(config: {
     return row && validate(deadlineRow, row);
   }
 
+  function claimDeadlineComment(requestId: string): boolean {
+    const result = db
+      .prepare(
+        `UPDATE task_deadline_changes
+        SET comment_state = 'pending', updated_at = ?
+        WHERE request_id = ? AND write_state = 'confirmed' AND comment_state = 'skipped'`,
+      )
+      .run(clock(), requestId);
+    return Number(result.changes) > 0;
+  }
+
   function decodeDeadlineNotification(input: unknown): DeadlineNotification {
     const { matchedRuleIdsJson, reasonCode, outboxId, ...row } = validate(
       deadlineNotificationRow,
@@ -1079,6 +1090,7 @@ export function openNotificationStore(config: {
     recordDeadlineChange,
     findDeadlineChangeByRequestId,
     updateDeadlineChange,
+    claimDeadlineComment,
     listDeadlineChangesForOperator,
     listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation,

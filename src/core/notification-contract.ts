@@ -152,18 +152,11 @@ function parseWorkbenchUrl(
   value: string,
   allowQuery: boolean,
 ): URL | undefined {
-  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\#]/u.test(value))
+  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\#%]/u.test(value))
     return undefined;
   if (!allowQuery && /\?/u.test(value)) return undefined;
   const url = URL.parse(value);
-  if (
-    !url ||
-    url.username ||
-    url.password ||
-    /%/u.test(url.pathname) ||
-    /%/u.test(url.search)
-  )
-    return undefined;
+  if (!url || url.username || url.password) return undefined;
   if (value.includes("?") && !allowedWorkbenchSearch.test(url.search))
     return undefined;
   const host = url.hostname.replace(/\.$/u, "");

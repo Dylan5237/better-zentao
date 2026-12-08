@@ -109,6 +109,8 @@ const reasonCodeLabels = {
   invalid_user: "企微成员状态不可用",
   tag_scope_not_expanded: "部分应用可见标签未展开，仅同步部门与显式成员",
   simplelist_fallback: "当前应用未获部门成员详情权限，仅同步精简成员列表",
+  invalid_candidate_filtered: "部分企微成员姓名为空或超长，已自动过滤",
+  rollback_pending_review: "数据回滚后状态待人工核对，已暂停自动重发",
   app_config_missing: "尚未配置企微应用参数或应用密钥",
   app_auth_failed: "企微应用鉴权失败，请检查应用配置与密钥",
   invalid_agent: "无法核对企微应用可见范围，请检查 AgentId",

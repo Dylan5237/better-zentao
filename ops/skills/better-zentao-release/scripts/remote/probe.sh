@@ -103,15 +103,58 @@ else
 fi
 
 echo "=== DATA ==="
-if [[ -d "$APP_ROOT/data" ]]; then
-  du -sh "$APP_ROOT/data" 2>/dev/null || true
+ACTIVE_DATA_DIR="$(python3 - "$APP_ROOT" <<'PY' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+
+app_root = Path(os.path.abspath(sys.argv[1]))
+base_data = app_root / "data"
+cfg_path = app_root / "config" / "server.json"
+raw = None
+if cfg_path.is_file() and not cfg_path.is_symlink():
+    try:
+        raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
+    except Exception:
+        sys.exit(1)
+if raw is None:
+    target = base_data
+elif not isinstance(raw, str) or not raw.strip():
+    sys.exit(1)
+else:
+    cand = Path(raw.strip())
+    if not cand.is_absolute():
+        cand = app_root / cand
+    target = Path(os.path.abspath(str(cand)))
+try:
+    rel = target.relative_to(base_data)
+except ValueError:
+    sys.exit(1)
+if ".." in rel.parts:
+    sys.exit(1)
+cursor = base_data
+if cursor.is_symlink():
+    sys.exit(1)
+for part in rel.parts:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        sys.exit(1)
+print(str(target))
+PY
+)"
+if [[ -z "$ACTIVE_DATA_DIR" ]]; then
+  echo "data_dir_error=OUTSIDE_APP_ROOT_DATA"
+  ACTIVE_DATA_DIR="$APP_ROOT/data"
+fi
+echo "active_data_dir=$ACTIVE_DATA_DIR"
+if [[ -d "$ACTIVE_DATA_DIR" ]]; then
+  du -sh "$ACTIVE_DATA_DIR" 2>/dev/null || true
   for db in state notifications bug-lifecycle; do
     depth=()
     if [[ "$db" != "state" ]]; then depth=(-maxdepth 1); fi
-    find "$APP_ROOT/data" "${depth[@]}" -type f -name "$db.db" -printf '%s\n' 2>/dev/null \
+    find "$ACTIVE_DATA_DIR" "${depth[@]}" -type f -name "$db.db" -printf '%s\n' 2>/dev/null \
       | awk -v label="${db//-/_}" '{ bytes += $1 } END { printf "%s_db_count=%d\n%s_db_bytes=%.0f\n", label, NR, label, bytes }'
   done
-  echo "lock_present=$([[ -f "$APP_ROOT/data/.server.lock" ]] && echo yes || echo no)"
+  echo "lock_present=$([[ -f "$ACTIVE_DATA_DIR/.server.lock" ]] && echo yes || echo no)"
 else
   echo "data_dir=MISSING"
 fi
