@@ -7,7 +7,8 @@ import { openNotificationAdminConfigStore } from "../../src/core/store/notificat
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { deadlineDocument } from "../helpers/task-deadline-dom.ts";
 // @ts-expect-error Native browser module.
-import { renderTaskDeadline } from "../../web/task-deadline.js";
+import * as taskDeadline from "../../web/task-deadline.js";
+const { deadlineReceiptMessage, renderTaskDeadline } = taskDeadline;
 import {
   browser,
   externalOrigin,
@@ -888,4 +889,60 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
   } finally {
     runtime.close();
   }
+});
+
+it("前端弹窗显示父任务或服务端返回的阻断提示，回执提示区分备注写入结果", async () => {
+  const root = deadlineDocument();
+  await renderTaskDeadline(
+    root,
+    {
+      current: () => true,
+      candidates: async () => ({
+        completeness: "complete",
+        writeAvailable: true,
+        recent: [],
+        tasks: [
+          {
+            id: 35,
+            name: "父任务卡片",
+            deadline: "2026-12-03",
+            timeState: "due_today",
+            blockedReason: "parent_task_blocked",
+            blockedMessage: "父任务请在禅道页面调整。",
+          },
+        ],
+      }),
+      submit: async () => ({}),
+    },
+    35,
+  );
+  expect(root.text).toContain("父任务请在禅道页面调整。");
+  expect(
+    deadlineReceiptMessage({
+      writeState: "confirmed",
+      notifyState: "accepted",
+      commentState: "confirmed",
+    }),
+  ).toContain("改期原因已写入禅道历史。");
+  expect(
+    deadlineReceiptMessage({
+      writeState: "confirmed",
+      notifyState: "skipped",
+      commentState: "failed",
+    }),
+  ).toContain("改期原因写入禅道历史失败，不影响已确认的截止日期。");
+  expect(
+    deadlineReceiptMessage({
+      writeState: "confirmed",
+      notifyState: "skipped",
+      commentState: "unknown",
+    }),
+  ).toContain("改期原因写入结果待核对，不影响已确认的截止日期。");
+  expect(
+    deadlineReceiptMessage({
+      writeState: "confirmed",
+      notifyState: "skipped",
+      commentState: "skipped",
+    }),
+  ).toBe("禅道截止日期已更新。主管通知未发送。");
 });

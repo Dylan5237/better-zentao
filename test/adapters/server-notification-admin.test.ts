@@ -734,3 +734,157 @@ it("reuses collector evidence for admin catalog and keeps serialized collector c
   });
   expect(collectorTaskMaxInFlight).toBe(1);
 });
+
+it("试点范围配置可读写、按规范归一化并跨重启落账，接收确认独立持久化与撤销改期权限", async () => {
+  taskDirectory();
+  const server = await fixture.start({ notify: enabled });
+  const client = browser(server);
+  await login(client, "instanceA", "alice");
+
+  const initial = await client.send(
+    prefix + "state",
+    undefined,
+    adminGet(client),
+  );
+  expect(initial.status).toBe(200);
+  expect(initial.body).toMatchObject({
+    pilotScope: {
+      enabled: false,
+      accounts: [],
+      products: [],
+      includeParentTasks: false,
+    },
+  });
+
+  expect(
+    (
+      await client.send(prefix + "pilot-scope", {
+        pilotScope: {
+          enabled: true,
+          accounts: ["alice"],
+          products: [29],
+          includeParentTasks: true,
+          unexpected: true,
+        },
+      })
+    ).status,
+  ).toBe(400);
+
+  const savedPilot = await client.send(prefix + "pilot-scope", {
+    pilotScope: {
+      enabled: true,
+      accounts: ["alice", "bob", "alice"],
+      products: [30, 29, 30],
+      includeParentTasks: true,
+    },
+  });
+  expect(savedPilot.status).toBe(200);
+  expect(savedPilot.body).toEqual({
+    saved: true,
+    pilotScope: {
+      enabled: true,
+      accounts: ["alice", "bob"],
+      products: [29, 30],
+      includeParentTasks: true,
+    },
+  });
+
+  const baseCandidates = [
+    { userId: "wx-alice", account: "alice", realname: "成员甲", status: 1 },
+    { userId: "wx-bob", account: "bob", realname: "成员乙", status: 1 },
+  ];
+  const baseDirectory = [
+    { account: "alice", realname: "成员甲", deleted: false, enabled: true },
+    { account: "bob", realname: "成员乙", deleted: false, enabled: true },
+  ];
+  const matched = await client.send(prefix + "recipients/match", {
+    directory: baseDirectory,
+    candidates: baseCandidates,
+  });
+  expect(matched.status).toBe(200);
+
+  const confirmed = await client.send(prefix + "recipients/confirm", {
+    candidates: baseCandidates,
+    confirmations: [
+      {
+        account: "alice",
+        wecomUserId: "wx-alice",
+        taskNotifyAuthorized: true,
+        bugNotifyAuthorized: false,
+        bugMinimalDisclosureApproved: false,
+        managerNotifyAuthorized: false,
+        taskDeadlineAdjustAuthorized: true,
+        allowedProducts: [29],
+      },
+      {
+        account: "bob",
+        wecomUserId: "wx-bob",
+        taskNotifyAuthorized: true,
+        bugNotifyAuthorized: false,
+        bugMinimalDisclosureApproved: false,
+        managerNotifyAuthorized: false,
+        allowedProducts: [29],
+      },
+    ],
+  });
+  expect(confirmed.status).toBe(200);
+  expect(confirmed.body).toMatchObject({
+    saved: true,
+    summary: { succeeded: 2 },
+  });
+
+  await fixture.close(server);
+  const reopened = browser(await fixture.start({ notify: enabled }));
+  await login(reopened, "instanceA", "alice");
+  const reloadedState = (
+    await reopened.send(prefix + "state", undefined, adminGet(reopened))
+  ).body as {
+    pilotScope: unknown;
+    grants: Array<{ account: string; taskDeadlineAdjustAuthorized: boolean }>;
+    audit: Array<{ action: string; targetKey: string }>;
+  };
+  expect(reloadedState.pilotScope).toEqual({
+    enabled: true,
+    accounts: ["alice", "bob"],
+    products: [29, 30],
+    includeParentTasks: true,
+  });
+  expect(reloadedState.grants).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        account: "alice",
+        taskDeadlineAdjustAuthorized: true,
+      }),
+      expect.objectContaining({
+        account: "bob",
+        taskDeadlineAdjustAuthorized: false,
+      }),
+    ]),
+  );
+  expect(reloadedState.audit).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        action: "pilot_save",
+        targetKey: "pilot_scope",
+      }),
+    ]),
+  );
+
+  expect(
+    (await reopened.send(prefix + "recipients/revoke", { account: "alice" }))
+      .status,
+  ).toBe(200);
+  const afterRevoke = (
+    await reopened.send(prefix + "state", undefined, adminGet(reopened))
+  ).body as {
+    grants: Array<{ account: string; taskDeadlineAdjustAuthorized: boolean }>;
+  };
+  expect(afterRevoke.grants).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        account: "alice",
+        taskDeadlineAdjustAuthorized: false,
+      }),
+    ]),
+  );
+});

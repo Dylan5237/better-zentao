@@ -169,6 +169,7 @@ function effectivePolicy(policy) {
       ["Bug 受理", "bugNotifyAuthorized"],
       ["Bug 最小披露", "bugMinimalDisclosureApproved"],
       ["主管改期通知", "managerNotifyAuthorized"],
+      ["任务改期权限", "taskDeadlineAdjustAuthorized"],
     ];
     card.append(
       el("h3", {}, "场景授权"),

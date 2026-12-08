@@ -81,7 +81,13 @@ export function deadlineReceiptMessage(receipt) {
       simulated: "主管通知已完成模拟，实际投递为零。",
       skipped: "主管通知未发送。",
     }[receipt.notifyState] ?? "主管通知状态待核对。";
-  return "禅道截止日期已更新。" + notification;
+  const comment =
+    {
+      confirmed: "改期原因已写入禅道历史。",
+      failed: "改期原因写入禅道历史失败，不影响已确认的截止日期。",
+      unknown: "改期原因写入结果待核对，不影响已确认的截止日期。",
+    }[receipt.commentState] ?? "";
+  return "禅道截止日期已更新。" + notification + comment;
 }
 
 export async function renderTaskDeadline(
@@ -356,12 +362,16 @@ export async function renderTaskDeadline(
         (task.deadline || "未设置");
       routing.textContent = deadlineManagerHint(task);
       routing.hidden = !routing.textContent;
+      const blockedMessages = {
+        multi_person_blocked: "多人任务请在禅道页面调整。",
+        parent_task_blocked: "父任务请在禅道页面调整。",
+      };
       warning.textContent =
-        task.blockedReason === "multi_person_blocked"
-          ? "多人任务请在禅道页面调整。"
-          : !data.writeAvailable
-            ? "当前改期写入不可用。"
-            : "";
+        task.blockedMessage ||
+        (task.blockedReason &&
+          (blockedMessages[task.blockedReason] ??
+            "当前任务暂不支持自助改期。")) ||
+        (!data.writeAvailable ? "当前改期写入不可用。" : "");
       warning.hidden = !warning.textContent;
       date.value = submitted?.newDeadline ?? "";
       date.min = task.estStarted || "";

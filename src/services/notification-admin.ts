@@ -20,7 +20,10 @@ import {
   sanitizeNotificationInlineText,
   sanitizeReviewEvidenceNote,
 } from "../core/notification-privacy.ts";
-import type { NotificationAdminConfigStore } from "../core/store/notification-admin-config-store.ts";
+import {
+  notificationPilotScopeSchema,
+  type NotificationAdminConfigStore,
+} from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { wecomUserIdSchema } from "../core/wecom-identity.ts";
 import {
@@ -66,6 +69,7 @@ export const notificationAdminActions = [
   "recipients/revoke",
   "manager-scopes",
   "manager-scopes/preview",
+  "pilot-scope",
   "deadline-remediate",
   "policy",
   "policy/preview",
@@ -103,7 +107,11 @@ const confirmation = z.strictObject({
   bugNotifyAuthorized: z.boolean(),
   bugMinimalDisclosureApproved: z.boolean(),
   managerNotifyAuthorized: z.boolean(),
+  taskDeadlineAdjustAuthorized: z.boolean().default(false),
   allowedProducts: recipientGrantProductsSchema,
+});
+const pilotScopeInput = z.strictObject({
+  pilotScope: notificationPilotScopeSchema,
 });
 const sampleTask = z.strictObject({
   taskId: positive.optional(),
@@ -358,6 +366,7 @@ export function createNotificationAdmin(options: {
           gaps: context.recentGaps,
           grants: grants.list(instanceId),
           managerScopes: settings.listManagerScopes(instanceId),
+          pilotScope: settings.getPilotScope(instanceId),
           policy,
           conflicts: taskPolicyConflicts(policy, evidence?.members ?? []),
           directoryChecked: evidence?.inventory.completeness === "complete",
@@ -464,6 +473,20 @@ export function createNotificationAdmin(options: {
         return {
           saved: true,
           managerScopes: settings.listManagerScopes(instanceId),
+        };
+      }
+      case "pilot-scope": {
+        const { pilotScope } = parse(pilotScopeInput, body);
+        const normalized = {
+          enabled: pilotScope.enabled,
+          accounts: [...new Set(pilotScope.accounts)],
+          products: [...new Set(pilotScope.products)].sort((a, b) => a - b),
+          includeParentTasks: pilotScope.includeParentTasks,
+        };
+        settings.savePilotScope(instanceId, account, normalized);
+        return {
+          saved: true,
+          pilotScope: settings.getPilotScope(instanceId),
         };
       }
       case "manager-scopes/preview": {

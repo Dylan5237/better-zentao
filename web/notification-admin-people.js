@@ -17,6 +17,7 @@ const scenarios = [
   ["bugNotifyAuthorized", "Bug 受理"],
   ["bugMinimalDisclosureApproved", "Bug 最小披露"],
   ["managerNotifyAuthorized", "主管改期通知"],
+  ["taskDeadlineAdjustAuthorized", "任务改期权限"],
 ];
 
 const matches = {

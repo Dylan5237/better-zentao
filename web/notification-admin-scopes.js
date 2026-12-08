@@ -600,6 +600,97 @@ function simulator(ctx, rulesById, managerName) {
   );
 }
 
+function pilotScopeCard(ctx) {
+  const { catalog, state, refresh, request, toast } = ctx;
+  const current = state.pilotScope ?? {
+    enabled: false,
+    accounts: [],
+    products: [],
+    includeParentTasks: false,
+  };
+  const enabled = el("input", {
+    type: "checkbox",
+    role: "switch",
+    checked: Boolean(current.enabled),
+  });
+  const includeParentTasks = el("input", {
+    type: "checkbox",
+    role: "switch",
+    checked: Boolean(current.includeParentTasks),
+  });
+  const accounts = createSearchablePicker({
+    label: "指定试点人员",
+    placeholder: "搜索姓名、账号或部门",
+    multiple: true,
+    items: withCurrent(
+      memberItems(catalog.users),
+      current.accounts ?? [],
+      "当前试点人员（目录中未读取或已停用）",
+    ),
+    value: current.accounts ?? [],
+    emptyText: "当前没有可选成员。",
+  });
+  const products = createSearchablePicker({
+    label: "指定试点产品",
+    placeholder: "搜索产品名称",
+    multiple: true,
+    items: withCurrent(
+      namedItems(catalog.products),
+      current.products ?? [],
+      "已配置产品",
+    ),
+    value: current.products ?? [],
+    emptyText: "当前没有可选产品。",
+  });
+  const status = el("p", { class: "na-muted", role: "alert", hidden: true });
+  const save = button(
+    "保存试点范围",
+    async () => {
+      status.hidden = true;
+      save.disabled = true;
+      try {
+        await request("pilot-scope", {
+          pilotScope: {
+            enabled: enabled.checked,
+            accounts: accounts.getValue(),
+            products: products.getValue(),
+            includeParentTasks: includeParentTasks.checked,
+          },
+        });
+        await refresh();
+        toast?.("试点范围已保存", "success");
+      } catch (error) {
+        status.textContent = error.message || "保存试点范围失败，请稍后重试。";
+        status.hidden = false;
+      } finally {
+        save.disabled = false;
+      }
+    },
+    { class: "btn-primary" },
+  );
+  return el(
+    "section",
+    { class: "panel-card na-card na-form" },
+    el("h2", null, "首批试点范围"),
+    el(
+      "p",
+      { class: "na-muted" },
+      "启用后，仅试点名单内的员工与产品参与任务/Bug 通知与自助改期；未启用时沿用全局配置。",
+    ),
+    el("label", { class: "na-actions" }, enabled, "启用首批试点范围限制"),
+    el(
+      "label",
+      { class: "na-actions" },
+      includeParentTasks,
+      "允许父任务纳入提醒（仅提醒，不开放自助改期）",
+    ),
+    accounts.element,
+    products.element,
+    status,
+    el("div", { class: "na-actions" }, save),
+  );
+}
+
 export async function renderScopesPage(container, ctx) {
   const { state, catalog, request, refresh, toast } = ctx;
   const rules = state.managerScopes ?? [];
@@ -756,6 +847,7 @@ export async function renderScopesPage(container, ctx) {
     onFilterChange: draw,
   });
   draw(filter.getFilters());
+  const pilot = pilotScopeCard(ctx);
   container.replaceChildren(
     el(
       "section",
@@ -766,6 +858,7 @@ export async function renderScopesPage(container, ctx) {
         el("h1", null, "管理范围"),
         button("新增管理规则", () => editRule(ctx), { class: "btn-primary" }),
       ),
+      pilot,
       el(
         "div",
         { class: "na-kpi-grid" },

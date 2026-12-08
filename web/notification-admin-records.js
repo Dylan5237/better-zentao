@@ -46,6 +46,7 @@ const auditLabels = {
   manager_save: "保存主管规则",
   manager_revoke: "撤销主管规则",
   policy_save: "保存通知策略",
+  pilot_save: "保存试点范围",
   deadline_remediate: "补救改期通知",
   collector_rotate: "轮换采集凭据",
   collector_revoke: "撤销采集凭据",
