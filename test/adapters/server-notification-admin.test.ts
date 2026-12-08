@@ -888,3 +888,191 @@ it("试点范围配置可读写、按规范归一化并跨重启落账，接收�
     ]),
   );
 });
+
+it("企微应用未配置时拒绝在线同步；已配置时同步可见目录、剥离无关字段且不自动审批", async () => {
+  taskDirectory();
+  const unconfiguredServer = await fixture.start({ notify: enabled });
+  const unconfigured = browser(unconfiguredServer);
+  await login(unconfigured, "instanceA", "alice");
+  expect(
+    (
+      await unconfigured.send(
+        prefix + "state",
+        undefined,
+        adminGet(unconfigured),
+      )
+    ).body,
+  ).toMatchObject({
+    capabilities: { wecomDirectorySyncAvailable: false },
+  });
+  expect(
+    (await unconfigured.send(prefix + "recipients/wecom-sync", {})).status,
+  ).toBe(400);
+  await fixture.close(unconfiguredServer);
+
+  const initialFetch = globalThis.fetch;
+  let wecomMode: "ok" | "fail" = "ok";
+  const secret = "wecom-sync-fixture-secret";
+  vi.stubGlobal("fetch", ((url, init) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === "qyapi.weixin.qq.com") {
+      if (parsed.pathname === "/cgi-bin/gettoken") {
+        return Promise.resolve(
+          Response.json({
+            errcode: 0,
+            errmsg: "ok",
+            access_token: "wecom-sync-access-token",
+            expires_in: 7200,
+          }),
+        );
+      }
+      if (wecomMode === "fail") {
+        return Promise.resolve(
+          Response.json({
+            errcode: 48002,
+            errmsg: "api forbidden secret " + secret,
+          }),
+        );
+      }
+      if (parsed.pathname === "/cgi-bin/agent/get") {
+        return Promise.resolve(
+          Response.json({
+            errcode: 0,
+            agentid: 1001,
+            close: 0,
+            allow_partys: { partyid: [2] },
+            allow_tags: { tagid: [] },
+            allow_userinfos: { user: [] },
+          }),
+        );
+      }
+      if (parsed.pathname === "/cgi-bin/department/list") {
+        return Promise.resolve(
+          Response.json({
+            errcode: 0,
+            department: [{ id: 2, name: "离线部门", parentid: 1 }],
+          }),
+        );
+      }
+      if (parsed.pathname === "/cgi-bin/user/list") {
+        return Promise.resolve(
+          Response.json({
+            errcode: 0,
+            userlist: [
+              {
+                userid: "wx-alice",
+                name: "instanceA-alice",
+                department: [2],
+                main_department: 2,
+                status: 1,
+                mobile: "13800138000",
+                email: "alice@sensitive.invalid",
+                qr_code: "https://evil.invalid/qr",
+              },
+            ],
+          }),
+        );
+      }
+    }
+    if (parsed.pathname === "/api.php/v1/projects") {
+      return Promise.resolve(Response.json({ projects: [], total: 0 }));
+    }
+    if (parsed.pathname === "/api.php/v1/products/29") {
+      return Promise.resolve(Response.json({ id: 29, moduleOptionMenu: [] }));
+    }
+    return initialFetch(url, init);
+  }) satisfies typeof fetch);
+
+  const configured = browser(
+    await fixture.start(
+      {
+        notify: serverConfigSchema.shape.notify.parse({
+          ...enabled,
+          wecomApp: { corpId: "corp-sync", agentId: 1001 },
+        }),
+      },
+      undefined,
+      undefined,
+      { BZT_WECOM_APP_SECRET: secret },
+    ),
+  );
+  await login(configured, "instanceA", "alice");
+  expect(
+    (await configured.send(prefix + "state", undefined, adminGet(configured)))
+      .body,
+  ).toMatchObject({
+    capabilities: { wecomDirectorySyncAvailable: true },
+  });
+  expect(
+    (await configured.send(prefix + "catalog", undefined, adminGet(configured)))
+      .body,
+  ).toMatchObject({
+    capabilities: { wecomDirectorySyncAvailable: true },
+  });
+
+  const synced = await configured.send(prefix + "recipients/wecom-sync", {});
+  expect(synced.status).toBe(200);
+  expect(synced.body).toMatchObject({
+    ok: true,
+    completeness: "complete",
+    gaps: [],
+    candidates: [
+      {
+        userId: "wx-alice",
+        realname: "instanceA-alice",
+        enabled: true,
+        status: 1,
+      },
+    ],
+    matches: expect.arrayContaining([
+      expect.objectContaining({
+        account: "alice",
+        wecomUserId: "wx-alice",
+        matchState: "matched",
+      }),
+    ]),
+  });
+  const text = JSON.stringify(synced.body);
+  expect(text).not.toContain("13800138000");
+  expect(text).not.toContain("alice@sensitive.invalid");
+  expect(text).not.toContain("qr_code");
+
+  // 只同步草稿，禁止自动批准授权。
+  expect(
+    (await configured.send(prefix + "state", undefined, adminGet(configured)))
+      .body,
+  ).toMatchObject({ grants: [] });
+
+  const candidates = (synced.body as { candidates: unknown[] }).candidates;
+  const confirm = await configured.send(prefix + "recipients/confirm", {
+    candidates,
+    confirmations: [
+      {
+        account: "alice",
+        wecomUserId: "wx-alice",
+        taskNotifyAuthorized: true,
+        bugNotifyAuthorized: false,
+        bugMinimalDisclosureApproved: false,
+        managerNotifyAuthorized: false,
+        taskDeadlineAdjustAuthorized: true,
+        allowedProducts: [29],
+      },
+    ],
+  });
+  expect(confirm.status).toBe(200);
+  expect(confirm.body).toMatchObject({
+    saved: true,
+    summary: { succeeded: 1 },
+  });
+
+  wecomMode = "fail";
+  const failed = await configured.send(prefix + "recipients/wecom-sync", {});
+  expect(failed.status).toBe(200);
+  expect(failed.body).toEqual({
+    ok: false,
+    reasonCode: expect.any(String),
+    retryable: false,
+  });
+  expect(JSON.stringify(failed.body)).not.toContain(secret);
+  expect(JSON.stringify(failed.body)).not.toContain("wecom-sync-access-token");
+});

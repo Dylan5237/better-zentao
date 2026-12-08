@@ -9,6 +9,7 @@ import {
   openDrawer,
   parseWecomRosterFile,
   productNameOf,
+  reasonCodeLabel,
 } from "./notification-admin-shared.js";
 
 const rosterByScope = new WeakMap();
@@ -557,7 +558,23 @@ export async function renderPeoplePage(container, ctx) {
       stagedRows = new Map(
         roster.matches.map((match) => [match.account, match]),
       );
+      const syncNotice =
+        roster.completeness === "partial" || roster.gaps?.length
+          ? el(
+              "div",
+              { class: "panel-card na-card", role: "status" },
+              el(
+                "p",
+                null,
+                "目录同步仅部分完成，请人工核对匹配结果后再确认授权。",
+              ),
+              ...(roster.gaps ?? []).map((gap) =>
+                el("p", { class: "na-muted" }, reasonCodeLabel(gap.reasonCode)),
+              ),
+            )
+          : null;
       preview.replaceChildren(
+        syncNotice,
         el("h3", null, "匹配预览（" + stagedRows.size + "）"),
         filter.element,
         count,
@@ -802,10 +819,57 @@ export async function renderPeoplePage(container, ctx) {
     ],
     onFilterChange: draw,
   });
+  const onlineSyncAvailable =
+    state.capabilities?.wecomDirectorySyncAvailable === true ||
+    catalog.capabilities?.wecomDirectorySyncAvailable === true;
+  const syncButton = onlineSyncAvailable
+    ? button(
+        "从企微同步目录",
+        async () => {
+          syncButton.disabled = true;
+          try {
+            const response = await request("recipients/wecom-sync", {});
+            if (!response?.ok) {
+              toast?.(
+                "企微目录同步失败：" + reasonCodeLabel(response?.reasonCode),
+                "warning",
+              );
+              return;
+            }
+            roster = {
+              candidates: response.candidates ?? [],
+              matches: response.matches ?? [],
+              completeness: response.completeness,
+              gaps: response.gaps ?? [],
+            };
+            rosterByScope.set(scope, roster);
+            draw(filterBar.getFilters());
+            toast?.(
+              response.completeness === "partial"
+                ? "已同步企微可见目录（部分范围未展开或降级），请人工核对后确认授权"
+                : "已从企微同步可见目录，请核对后确认授权",
+              response.completeness === "partial" ? "warning" : "success",
+            );
+            openRoster();
+          } catch (error) {
+            toast?.(
+              error.message || "企微目录同步失败，请稍后重试。",
+              "warning",
+            );
+          } finally {
+            syncButton.disabled = false;
+          }
+        },
+        { class: "btn-primary" },
+      )
+    : null;
   const options = el(
     "div",
     { class: "na-actions" },
-    button("上传企微通讯录 (CSV/JSON)", openRoster, { class: "btn-primary" }),
+    syncButton,
+    button("上传企微通讯录 (CSV/JSON)", openRoster, {
+      class: syncButton ? "btn-secondary" : "btn-primary",
+    }),
     button("批量匹配目录", openRoster),
   );
   const directoryGaps = (catalog.gaps ?? []).filter(
@@ -817,8 +881,9 @@ export async function renderPeoplePage(container, ctx) {
       "section",
       { class: "na-page" },
       el("header", { class: "na-head" }, el("h1", null, "人员与授权"), options),
-      state.capabilities?.wecomDirectorySyncAvailable === false ||
-        catalog.capabilities?.wecomDirectorySyncAvailable === false
+      !onlineSyncAvailable &&
+        (state.capabilities?.wecomDirectorySyncAvailable === false ||
+          catalog.capabilities?.wecomDirectorySyncAvailable === false)
         ? el(
             "div",
             { class: "panel-card na-card", role: "status" },

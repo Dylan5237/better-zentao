@@ -829,7 +829,7 @@ it("管理员目录源自真实读取，试脱敏只生成预览且不触发投�
       expect.objectContaining({ id: 31, project: 107, product: 29 }),
     ]),
     capabilities: {
-      wecomDirectorySyncAvailable: false,
+      wecomDirectorySyncAvailable: true,
       bugReleaseNotifyEnabled: false,
       collectorCanRotate: false,
     },

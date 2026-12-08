@@ -1749,6 +1749,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               };
             })(),
             wecomChannelConfigured: channel.configured(),
+            readWecomDirectory: channel.configured()
+              ? () => channel.readVisibleDirectory(scope.signal)
+              : undefined,
             workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
             readDirectory: async () => {
               const { directory, departments } =

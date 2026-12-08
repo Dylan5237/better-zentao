@@ -9,6 +9,7 @@ import {
   type TaskNotifyPolicyConfig,
 } from "../core/dto/task-notification.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
+import type { WecomDirectorySyncResult } from "../core/dto/wecom-directory.ts";
 import { BztError } from "../core/errors.ts";
 import {
   notificationScenarioSchema,
@@ -65,6 +66,7 @@ export const notificationAdminActions = [
   "outbox/confirm-receipt",
   "outbox/acknowledge-unknown",
   "recipients/match",
+  "recipients/wecom-sync",
   "recipients/confirm",
   "recipients/revoke",
   "manager-scopes",
@@ -175,6 +177,7 @@ interface AdminContext {
     bugId: number,
   ) => ReporterNotifications;
   readonly wecomChannelConfigured: boolean;
+  readonly readWecomDirectory?: () => Promise<WecomDirectorySyncResult>;
   readonly workbenchUrl?: string;
   readonly readDirectory: () => Promise<readonly RecipientDirectoryEntry[]>;
   readonly evidence: (
@@ -218,7 +221,8 @@ export function createNotificationAdmin(options: {
       collectorCanRotate: (await context.collector?.canRotate()) ?? false,
       collectorCanRevoke: Boolean(context.collector),
       wecomChannelConfigured: context.wecomChannelConfigured,
-      wecomDirectorySyncAvailable: false,
+      wecomDirectorySyncAvailable:
+        context.wecomChannelConfigured && Boolean(context.readWecomDirectory),
       bugReleaseNotifyEnabled: false,
     });
     const managerScopes = () => settings.listManagerScopes(instanceId);
@@ -393,6 +397,46 @@ export function createNotificationAdmin(options: {
           releaseDisabled: true,
           outbox: hub.summary(instanceId),
           audit: grants.audit(instanceId).slice(-50).reverse(),
+        };
+      }
+      case "recipients/wecom-sync": {
+        parse(noInput, body);
+        if (!context.wecomChannelConfigured || !context.readWecomDirectory)
+          throw new BztError(
+            "CONFIG_MISSING",
+            "当前实例尚未配置企微应用目录同步。",
+          );
+        const [synced, users] = await Promise.all([
+          context.readWecomDirectory(),
+          context.readDirectory(),
+        ]);
+        assertAdmin();
+        if (!synced.ok) {
+          return {
+            ok: false as const,
+            reasonCode: synced.reasonCode,
+            retryable: synced.retryable,
+          };
+        }
+        const candidates = synced.candidates.map(
+          ({ userId, realname, enabled, status }) => ({
+            userId,
+            realname,
+            enabled,
+            ...(status !== undefined ? { status } : {}),
+          }),
+        );
+        return {
+          ok: true as const,
+          completeness: synced.completeness,
+          gaps: synced.gaps,
+          departments: synced.departments,
+          candidates,
+          matches: batchMatchRecipients(
+            users,
+            candidates,
+            grants.list(instanceId),
+          ),
         };
       }
       case "recipients/match":

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildVerifiedWorkbenchLink } from "../../src/core/notification-contract.ts";
 import {
   createWecomApplicationChannel,
   type WecomTransport,
@@ -163,6 +164,28 @@ describe("企微应用离线发送契约", () => {
     expect(await channel.send("wx-alice", card)).toMatchObject({
       status: "accepted",
     });
+    const deepLink = buildVerifiedWorkbenchLink(
+      "https://work.internal.example/workbench/",
+      { view: "task-deadline", taskId: 37 },
+    );
+    expect(deepLink).toBe(
+      "https://work.internal.example/workbench/?view=task-deadline&taskId=37",
+    );
+    expect(
+      await channel.send("wx-alice", { ...card, url: deepLink! }),
+    ).toMatchObject({ status: "accepted" });
+    transport.mockClear();
+    expect(
+      await channel.send("wx-alice", {
+        ...card,
+        url: "https://work.internal.example/workbench/?view=task-deadline&next=https://forged.example",
+      }),
+    ).toMatchObject({
+      status: "failed",
+      reasonCode: "invalid_workbench_url",
+      retryable: false,
+    });
+    expect(transport).not.toHaveBeenCalled();
     expect(await setup().channel.send("wx-alice", card)).toMatchObject({
       reasonCode: "invalid_workbench_url",
     });
