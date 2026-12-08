@@ -1075,6 +1075,10 @@ it("P1-3 企微预检等待期间同一账号从第二会话以新部门重登�
     aliceDept = 20;
     const secondClient = browser(fx.server);
     await login(secondClient, "instanceA", "alice");
+    fixture.advance(1000);
+    await expect(fx.client.send("/api/session")).resolves.toMatchObject({
+      status: 200,
+    });
   } finally {
     preflightGate.resolve();
   }

@@ -457,7 +457,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   ): number | null | undefined {
     const evidence = evidenceByInstance.get(instanceId);
     return (
-      onlineSession(instanceId, account)?.viewer.dept ??
+      latestVerifiedSession(instanceId, account)?.viewer.dept ??
       (evidence?.departmentDirectoryComplete
         ? evidence.directory.get(account)?.dept
         : undefined)
@@ -835,6 +835,21 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           !sessionExpiryReason(entry, now),
       )
       .sort((first, second) => second.lastUsedAt - first.lastUsedAt)[0];
+    return closed ? undefined : session;
+  }
+
+  function latestVerifiedSession(instanceId: string, account: string) {
+    const now = clock();
+    const session = [...sessions.values()]
+      .reverse()
+      .filter(
+        (entry) =>
+          entry.instanceId === instanceId &&
+          entry.account === account &&
+          !entry.revoked &&
+          !sessionExpiryReason(entry, now),
+      )
+      .sort((first, second) => second.createdAt - first.createdAt)[0];
     return closed ? undefined : session;
   }
 

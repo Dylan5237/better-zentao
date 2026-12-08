@@ -311,10 +311,11 @@ PY
   if [[ -f "${DATA_DIR}/notifications.db" && ! -f "$STAGE_DATA/data/notifications.db" ]]; then
     python3 - "${DATA_DIR}/notifications.db" "$STAGE_DATA/data/notifications.db" <<'PY'
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 import sys
 
-with closing(sqlite3.connect(sys.argv[1] + "?mode=rw", uri=True, timeout=10)) as src:
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=rw", uri=True, timeout=10)) as src:
     src.execute("PRAGMA query_only = ON")
     with closing(sqlite3.connect(sys.argv[2])) as dst:
         src.backup(dst)

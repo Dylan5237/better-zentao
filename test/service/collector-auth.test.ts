@@ -421,6 +421,7 @@ it("allows product-scoped bugs referencing unmanaged projects while blocking mis
         },
       },
     }),
+    { mode: 0o600 },
   );
   const auth = createBackgroundCollectorAuth({
     baseUrl: "https://zentao.invalid",
@@ -537,6 +538,7 @@ it("serializes collector reads through a default per-user read pool", async () =
         },
       },
     }),
+    { mode: 0o600 },
   );
   const auth = createBackgroundCollectorAuth({
     baseUrl: "https://zentao.invalid",

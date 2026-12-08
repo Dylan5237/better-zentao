@@ -451,6 +451,7 @@ it("reuses collector evidence for admin catalog and keeps serialized collector c
         },
       },
     }),
+    { mode: 0o600 },
   );
 
   const collectorToken = "synthetic-collector-token-admin";

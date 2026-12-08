@@ -904,6 +904,69 @@ esac""")
         self.assertEqual(scope_row, (29, 4))
         self.assertEqual(notif_row, ("accepted", None))
 
+    def test_rollback_preserves_full_live_notifications_db_when_snapshot_predates_it(self):
+        self.stub("chown", "exit 0")
+        self.stub("curl", 'printf \'{"ok":true,"mode":"server"}\'')
+        (self.config / "server.json").write_text(json.dumps({"dataDir": str(self.data)}), encoding="utf-8")
+        target_release = self.root / "releases" / "v1"
+        target_release.mkdir(parents=True)
+        (self.root / "current").symlink_to(target_release, target_is_directory=True)
+        state_db = self.data / "users" / "primary" / "alice" / "state.db"
+        state_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(state_db) as sdb:
+            sdb.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY);")
+            sdb.execute("INSERT INTO entries VALUES (1);")
+        sdb.close()
+
+        self.assertEqual(self.run_script("backup.sh", "--tag", "predates-notif").returncode, 0)
+        manifest = json.loads((self.root / "backups" / "predates-notif" / "data.manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["databases"], ["users/primary/alice/state.db"])
+
+        notifications = self.data / "notifications.db"
+        with sqlite3.connect(notifications) as live_db:
+            live_db.executescript(
+                """
+                CREATE TABLE notification_outbox (
+                  id INTEGER PRIMARY KEY,
+                  dedupe_key TEXT NOT NULL UNIQUE,
+                  payload_json TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  reason_code TEXT,
+                  attempt_count INTEGER NOT NULL DEFAULT 0,
+                  updated_at INTEGER NOT NULL,
+                  sent_at INTEGER
+                ) STRICT;
+                CREATE TABLE notification_receipt_confirmations (
+                  outbox_id INTEGER PRIMARY KEY REFERENCES notification_outbox(id),
+                  confirmed_by TEXT NOT NULL,
+                  confirmed_at INTEGER NOT NULL,
+                  note TEXT NOT NULL
+                ) STRICT;
+                CREATE TABLE notification_baselines (
+                  scope_key TEXT PRIMARY KEY,
+                  snapshot_json TEXT NOT NULL,
+                  updated_at INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO notification_outbox
+                VALUES (1, 'k-predates', '{"mode":"send"}', 'accepted', NULL, 1, 200, 200);
+                INSERT INTO notification_receipt_confirmations
+                VALUES (1, 'admin', 200, '已确认收悉');
+                INSERT INTO notification_baselines
+                VALUES ('task:primary', '{"tasks":[1]}', 200);
+                """
+            )
+        live_db.close()
+
+        self._stub_systemctl(stop_exit=0, final_state="inactive")
+        res = self.run_script("rollback.sh", "--backup-dir", str(self.root / "backups" / "predates-notif"), "--restore-data")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with sqlite3.connect(notifications) as restored_db:
+            conf = restored_db.execute("SELECT confirmed_by, note FROM notification_receipt_confirmations WHERE outbox_id=1").fetchone()
+            base = restored_db.execute("SELECT scope_key, snapshot_json FROM notification_baselines").fetchone()
+        restored_db.close()
+        self.assertEqual(conf, ("admin", "已确认收悉"))
+        self.assertEqual(base, ("task:primary", '{"tasks":[1]}'))
+
 
 class TestNginxTimeouts(unittest.TestCase):
     def test_long_scan_locations_keep_tls_and_forwarded_headers(self):
