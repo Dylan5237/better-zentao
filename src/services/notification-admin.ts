@@ -1,6 +1,7 @@
 import {
   recipientGrantAccountSchema,
   recipientGrantProductsSchema,
+  wecomOnlyGrantConfirmationSchema,
 } from "../core/store/recipient-grant-store.ts";
 import { z } from "zod";
 import {
@@ -49,6 +50,7 @@ import {
 import type { NotificationHub } from "./notification-hub.ts";
 import {
   batchMatchRecipients,
+  externalFeedbackPrincipals,
   type createRecipientAuthorization,
   type RecipientDirectoryEntry,
 } from "./recipient-authorization.ts";
@@ -68,6 +70,7 @@ export const notificationAdminActions = [
   "recipients/match",
   "recipients/wecom-sync",
   "recipients/confirm",
+  "recipients/wecom-only/confirm",
   "recipients/revoke",
   "manager-scopes",
   "manager-scopes/preview",
@@ -281,6 +284,9 @@ export function createNotificationAdmin(options: {
         assertAdmin();
         const options = {
           title,
+          externalPrincipals: externalFeedbackPrincipals(
+            grants.list(instanceId),
+          ),
           directory: (users ?? []).filter(
             ({ deleted, enabled }) => !deleted && enabled !== false,
           ),
@@ -516,9 +522,32 @@ export function createNotificationAdmin(options: {
           results,
         };
       }
+      case "recipients/wecom-only/confirm": {
+        const { candidates, confirmations } = parse(
+          z.strictObject({
+            candidates: matching.shape.candidates,
+            confirmations: z
+              .array(wecomOnlyGrantConfirmationSchema)
+              .min(1)
+              .max(200),
+          }),
+          body,
+        );
+        const users = await context.readDirectory();
+        assertAdmin();
+        return authorization.confirmWecomOnlyGrants(
+          instanceId,
+          account,
+          confirmations,
+          users,
+          candidates,
+        );
+      }
       case "recipients/revoke": {
         const { account: target } = parse(
-          z.strictObject({ account: text }),
+          z.strictObject({
+            account: z.string().trim().pipe(recipientGrantAccountSchema),
+          }),
           body,
         );
         await authorization.revokeRecipientGrant(instanceId, account, target);

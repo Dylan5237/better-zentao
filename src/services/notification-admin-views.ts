@@ -5,6 +5,7 @@ import { getProductModules, listProducts } from "../api/product.ts";
 import type { DepartmentNode } from "../core/dto/org.ts";
 import { BztError } from "../core/errors.ts";
 import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
 import type { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
@@ -17,6 +18,7 @@ import {
   scanTaskInventory,
   type TaskDeadlineScope,
 } from "./task-deadline-notify.ts";
+import { externalFeedbackPrincipals } from "./recipient-authorization.ts";
 
 type BugStore = ReturnType<typeof openBugLifecycleStore>;
 export type BugLaunches = ReturnType<BugStore["listLaunchBoundaries"]>;
@@ -217,14 +219,16 @@ export async function notificationBugDiagnostics(
     listUsers(scope.client, boundary(scope)),
   );
   if (users?.truncated) gap("users", "反馈人目录不完整，无法确认姓名唯一性。");
-  const directory = users?.truncated
-    ? []
-    : (users?.items ?? []).filter(
-        ({ deleted, enabled }) => !deleted && enabled !== false,
-      );
-  const allowedGrants = new Map(
-    grants.list(scope.instanceId).map((grant) => [grant.account, grant]),
+  const completeDirectory = users !== undefined && !users.truncated;
+  const directory = (completeDirectory ? users.items : []).filter(
+    ({ account, deleted, enabled }) =>
+      !deleted && enabled !== false && !isWecomOnlyPrincipalKey(account),
   );
+  const currentGrants = grants.list(scope.instanceId);
+  const allowedGrants = new Map(
+    currentGrants.map((grant) => [grant.account, grant]),
+  );
+  const external = externalFeedbackPrincipals(currentGrants);
   const products = [
     ...new Set(config.mode === "off" ? [] : config.products),
   ].map((id) => ({
@@ -262,6 +266,7 @@ export async function notificationBugDiagnostics(
         bug.feedbackBy,
         directory,
         true,
+        completeDirectory ? external : [],
       );
       const reports = new Map(
         delivery(productId, bug.id)
@@ -281,7 +286,8 @@ export async function notificationBugDiagnostics(
             grant?.allowedProducts === "*" ||
             (grant?.allowedProducts.includes(productId) ?? false);
           return {
-            rawToken: token,
+            rawToken:
+              sanitizeNotificationInlineText(token, 100, scope.env) ?? "已隐藏",
             status: "resolved",
             resolvedAccount: account,
             mappingStatus: grant?.mappingStatus ?? "missing",
@@ -307,6 +313,7 @@ export async function notificationBugDiagnostics(
 
       const title = safeBugTitleForNotification(bug.title, {
         directory,
+        externalPrincipals: external,
         isUnsafe: (value) =>
           !sanitizeNotificationInlineText(value, 100, scope.env),
       });

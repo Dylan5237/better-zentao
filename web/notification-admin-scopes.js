@@ -634,7 +634,18 @@ function pilotScopeCard(ctx) {
     placeholder: "搜索姓名、账号或部门",
     multiple: true,
     items: withCurrent(
-      memberItems(catalog.users),
+      [
+        ...memberItems(catalog.users),
+        ...(state.grants ?? [])
+          .filter(
+            ({ principalType, mappingStatus }) =>
+              principalType === "wecom_only" && mappingStatus === "approved",
+          )
+          .map(({ account, displayName }) => ({
+            value: account,
+            label: displayName + "（纯企微反馈者 · " + account + "）",
+          })),
+      ],
       current.accounts ?? [],
       "当前试点人员（目录中未读取或已停用）",
     ),

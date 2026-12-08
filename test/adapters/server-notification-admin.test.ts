@@ -926,6 +926,111 @@ it("试点范围配置可读写、按规范归一化并跨重启落账，接收�
   );
 });
 
+it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTTP", async () => {
+  taskDirectory();
+  const server = await fixture.start({ notify: enabled });
+  const client = browser(server);
+  await login(client, "instanceA", "alice");
+  const action = prefix + "recipients/wecom-only/confirm";
+  const member = { userId: "wx-feedback", realname: "外部反馈者", status: 1 };
+  const grant = {
+    wecomUserId: member.userId,
+    displayName: " 外部反馈者 ",
+    feedbackAliases: [" 反馈代号 ", "反馈代号"],
+    bugNotifyAuthorized: true,
+    bugMinimalDisclosureApproved: true,
+    allowedProducts: [29],
+  };
+  expect(
+    (
+      await client.send(action, {
+        candidates: [member],
+        confirmations: [{ ...grant, taskNotifyAuthorized: true }],
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await client.send(action, {
+        candidates: [{ ...member, status: 4 }],
+        confirmations: [grant],
+      })
+    ).body,
+  ).toMatchObject({ saved: false, summary: { failed: 1 } });
+  expect(
+    (
+      await client.send(action, {
+        candidates: [member],
+        confirmations: [grant],
+      })
+    ).body,
+  ).toMatchObject({ saved: true, summary: { succeeded: 1 } });
+  const account = "wecom:" + member.userId;
+  const reporter = browser(server);
+  const denied = await reporter.send("/api/login", {
+    instanceId: "instanceA",
+    account,
+    password,
+  });
+  expect(denied.status).toBe(401);
+  expect(denied.headers.getSetCookie()).toEqual([]);
+  expect((await reporter.send("/api/session")).status).toBe(401);
+  const state = async () =>
+    (await client.send(prefix + "state", undefined, adminGet(client))).body as {
+      capabilities: unknown;
+      grants: unknown[];
+    };
+  const approved = await state();
+  expect(approved.capabilities).toMatchObject({
+    bugReleaseNotifyEnabled: false,
+  });
+  expect(approved.grants[0]).toMatchObject({
+    account,
+    principalType: "wecom_only",
+    displayName: member.realname,
+    feedbackAliases: ["反馈代号"],
+    mappingStatus: "approved",
+  });
+  const ledger = openNotificationStore({
+    dataDir: join(fixture.root(), "data"),
+    clock: () => taskNow,
+  });
+  try {
+    ledger.enqueue({
+      scenario: "bug_accepted",
+      instanceId: "instanceA",
+      recipientAccount: account,
+      objectType: "bug",
+      objectId: 91,
+      eventVersion: "accepted:minimal",
+      dedupeKey: "fixture:bug:wecom-only",
+      wecomUserId: member.userId,
+      maxAttempts: 3,
+      nextAttemptAt: taskNow,
+      payload: {
+        message: { type: "text", content: "Bug #91 已受理" },
+        mode: "send",
+        quietHoursPolicy: "defer",
+      },
+    });
+    expect(ledger.countsByState("instanceA").pending).toBe(1);
+    expect(
+      (await client.send(prefix + "recipients/revoke", { account })).status,
+    ).toBe(200);
+    expect(ledger.countsByState("instanceA")).toMatchObject({
+      pending: 0,
+      cancelled: 1,
+    });
+  } finally {
+    ledger.close();
+  }
+  expect((await state()).grants[0]).toMatchObject({
+    account,
+    mappingStatus: "revoked",
+    bugNotifyAuthorized: false,
+  });
+});
+
 it("企微应用未配置时拒绝在线同步；已配置时同步可见目录、剥离无关字段且不自动审批", async () => {
   taskDirectory();
   const unconfiguredServer = await fixture.start({ notify: enabled });

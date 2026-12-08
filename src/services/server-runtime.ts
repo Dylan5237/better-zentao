@@ -29,6 +29,7 @@ import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 import { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
 import { openNotificationAdminConfigStore } from "../core/store/notification-admin-config-store.ts";
@@ -62,6 +63,7 @@ import {
 } from "./notification-admin.ts";
 import {
   createRecipientAuthorization,
+  externalFeedbackPrincipals,
   hasApprovedDeadlineAdjustGrant,
 } from "./recipient-authorization.ts";
 import { flattenDepartments } from "./notification-admin-views.ts";
@@ -394,6 +396,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       stores?.settings.listManagerScopes(instanceId) ?? configuredManagerScopes
     );
   }
+  function feedbackPrincipalsFor(instanceId: string) {
+    return externalFeedbackPrincipals(stores?.grants.list(instanceId) ?? []);
+  }
   function mappingsFor(instanceId: string): WecomIdentityMapping[] {
     const persisted = stores?.grants.list(instanceId) ?? [];
     const pilot = pilotScope(instanceId);
@@ -417,6 +422,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       ...(config.notify.identities ?? []).filter(
         (row) =>
           row.instanceId === instanceId &&
+          !isWecomOnlyPrincipalKey(row.zentaoAccount) &&
           !persisted.some((grant) => grant.account === row.zentaoAccount) &&
           !claimed.has(row.wecomUserId.toLowerCase()),
       ),
@@ -519,7 +525,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                         : null,
                     ]
                   : []),
+                ...(scenario === "bug_accepted" || scenario === "bug_released"
+                  ? [feedbackPrincipalsFor(instanceId)]
+                  : []),
                 grant && [
+                  grant.principalType,
+                  grant.feedbackAliases,
                   grant.mappingStatus,
                   grant.wecomUserId ?? null,
                   grant.taskNotifyAuthorized,
@@ -986,6 +997,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       collectorConfig?.instances[scope.instanceId]?.products ??
       Object.keys(scope.team.products).map(Number);
     return stores.grants.list(scope.instanceId).flatMap((grant) => {
+      if (grant.principalType === "wecom_only") return [];
       const account = grant.account;
       const user = evidence.directory.get(account);
       if (!user) return [];
@@ -1553,6 +1565,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             : undefined;
         },
         managedAuthorization: managed,
+        externalPrincipals: () => feedbackPrincipalsFor(instanceId),
         recipientScope: managed
           ? undefined
           : (account) => {
@@ -1659,6 +1672,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           clock,
           config: { mode: "dry-run", products },
           authorizeRecipient: notification.authorization.authorizeDelivery,
+          externalPrincipals: () => feedbackPrincipalsFor(scope.instanceId),
           timezone: config.notify.timezone,
           env: baseEnv,
         });
@@ -1992,6 +2006,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       let statusCode = 200;
       try {
         if (closed) throw new BztError("ZENTAO_UNAVAILABLE", "服务正在关闭。");
+        if (isWecomOnlyPrincipalKey(account))
+          throw new BztError("AUTH_FAILED", "请使用有效的禅道账号登录。");
         pruneExpiredSessions();
         if (input.previousSessionId) {
           const previous = sessions.get(input.previousSessionId);

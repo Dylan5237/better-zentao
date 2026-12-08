@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { Clock } from "../clock.ts";
 import { BztError } from "../errors.ts";
 import { notificationStateSchema } from "../notification-contract.ts";
+import { wecomOnlyPrincipalKeySchema } from "../principal.ts";
 import {
   execSql,
   execute,
@@ -175,11 +176,14 @@ const launchBoundary = z.strictObject({
 const reporterSchema = z.strictObject({
   scopeKey: scopeKeySchema,
   bugId: bugIdSchema,
-  recipientAccount: z
-    .string()
-    .min(1)
-    .max(256)
-    .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+  recipientAccount: z.union([
+    z
+      .string()
+      .min(1)
+      .max(256)
+      .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+    wecomOnlyPrincipalKeySchema,
+  ]),
   eventType: z.enum(["accepted", "released"]),
   state: notificationStateSchema,
   outboxId: bugIdSchema.nullable(),
