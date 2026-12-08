@@ -207,8 +207,9 @@ export async function updateTaskDeadline(
   const { account } = getReadClient(client);
   const { http } = getReadClient(client, "write");
   let before: TaskDetail | undefined;
+  let putAccepted = false;
   try {
-    await http.write(
+    const writeReceipt = await http.write(
       {
         method: "PUT",
         pathTemplate: "/api.php/v1/tasks/{id}",
@@ -229,6 +230,7 @@ export async function updateTaskDeadline(
       },
       z.object({}),
     );
+    putAccepted = writeReceipt.status === "accepted";
   } catch (error) {
     if (
       !before ||
@@ -261,6 +263,7 @@ export async function updateTaskDeadline(
       "deleted",
     ] as const;
     if (
+      putAccepted &&
       before &&
       task.id === taskId &&
       task.deleted === false &&

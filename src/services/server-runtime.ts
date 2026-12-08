@@ -1,4 +1,3 @@
-import { taskResponsibleAccounts } from "../domain/manager-routing.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -484,7 +483,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     departmentDirectories.set(instanceId, { ...directory, readAt: clock() });
   }
   const departmentAttempts = new Set<string>();
-  const nativeResponsibility = new Map<string, Map<number, string[]>>();
 
   function departmentRuleEnabled(instanceId: string): boolean {
     return managerRules(instanceId).some(
@@ -588,24 +586,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                       [...managerRules(instanceId)].sort((a, b) =>
                         a.id.localeCompare(b.id),
                       ),
-                      departmentDirectoryAvailable(
-                        instanceId,
-                        change?.source,
-                        change?.operatorAccount,
-                      ),
-                      (change?.source === "bzt_workbench"
-                        ? [change.operatorAccount]
-                        : (nativeResponsibility
-                            .get(instanceId)
-                            ?.get(change?.taskId ?? 0) ?? [])
-                      ).map((account) => [
-                        account,
-                        departmentForAccount(
-                          instanceId,
-                          account,
-                          change?.source ?? "zentao_native",
-                        ) ?? null,
-                      ]),
                     ]
                   : []),
                 ...(scenario === "bug_accepted" || scenario === "bug_released"
@@ -671,6 +651,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             adminAccounts: deadlineAdmins,
             managerScopesFor: managerRules,
             authorizeManager,
+            loadManagerDirectory,
             authorizeAdjustmentNotice: (receipt, task) =>
               receipt.source === "zentao_native"
                 ? pilotAllowsProduct(receipt.instanceId, task.product)
@@ -1042,12 +1023,32 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return pilot?.enabled === true && pilot.includeParentTasks;
   }
 
+  async function loadManagerDirectory(
+    scope: TaskDeadlineAdjustScope,
+    signal?: AbortSignal,
+  ): Promise<DepartmentDirectory> {
+    const reader =
+      !isManaged(scope.instanceId) || scope.backgroundRead
+        ? scope
+        : await collectorScope(scope.instanceId);
+    if (!reader)
+      throw new BztError("ZENTAO_UNAVAILABLE", "通知接收人目录暂不可读。");
+    return loadNotificationDirectory({
+      ...reader,
+      signal:
+        reader.signal && signal
+          ? AbortSignal.any([reader.signal, signal])
+          : (signal ?? reader.signal),
+      isAuthorized: () => reader.isAuthorized() && scope.isAuthorized(),
+    });
+  }
+
   async function authorizeManager(
     scope: TaskDeadlineAdjustScope,
     task: Awaited<ReturnType<typeof getTaskDetail>>,
     account: string,
+    fresh?: DepartmentDirectory,
   ) {
-    const managed = isManaged(scope.instanceId);
     if (
       !pilotAllowsAccount(scope.instanceId, account) ||
       !pilotAllowsProduct(scope.instanceId, task.product)
@@ -1056,12 +1057,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (!requiresRecipientGrant(scope.instanceId)) return undefined;
     if (typeof task.product !== "number" || !notification?.authorization)
       return false;
-    const reader =
-      !managed || scope.backgroundRead
-        ? scope
-        : await collectorScope(scope.instanceId);
-    if (!reader) return false;
-    const { directory } = await loadNotificationDirectory(reader);
+    const { directory } = fresh ?? (await loadManagerDirectory(scope));
     const decision = notification.authorization.authorizeDelivery({
       instanceId: scope.instanceId,
       recipientAccount: account,
@@ -1198,7 +1194,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     for (const instanceId of Object.keys(config.instances)) {
       if (departmentRuleEnabled(instanceId)) departmentAttempts.add(instanceId);
     }
-    nativeResponsibility.clear();
     const key = (instanceId: string, account: string) =>
       JSON.stringify([instanceId, account]);
     const scopes = new Map<string, TaskDeadlineScope>();
@@ -1396,23 +1391,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
     for (const [instanceId, scans] of nativeScans) {
       if (closed) return;
-      nativeResponsibility.set(
-        instanceId,
-        new Map(
-          scans.flatMap(({ inventory }) =>
-            inventory.tasks.map(
-              (task) =>
-                [
-                  task.id,
-                  taskResponsibleAccounts(
-                    task,
-                    task.isParent || task.children.length > 0,
-                  ),
-                ] as const,
-            ),
-          ),
-        ),
-      );
       const gaps = scans.flatMap(({ inventory }) =>
         inventory.gaps.map(({ source, reasonCode }) => ({
           source,

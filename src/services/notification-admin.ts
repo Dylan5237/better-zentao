@@ -644,13 +644,29 @@ export function createNotificationAdmin(options: {
               }),
             }
           : input;
+        const rules = managerScopes();
+        const incompleteDepartments = Boolean(
+          input.taskId &&
+          !evidence?.departmentDirectoryComplete &&
+          rules.some(
+            ({ enabled, revokedAt, scope }) =>
+              enabled &&
+              !revokedAt &&
+              scope.type === "team_or_department" &&
+              scope.deptIds?.length,
+          ),
+        );
         const routes = previewManagerRouting(
           { ...task, instanceId, responsibleAccounts },
-          managerScopes(),
+          rules,
           member,
         );
         return {
           ...routes,
+          completeness: incompleteDepartments ? "partial" : "complete",
+          gaps: incompleteDepartments
+            ? ["部门目录暂不可用，无法完整试算按部门配置的主管范围。"]
+            : [],
           managers: routes.managers.map((row) => {
             const grant = grants.get(instanceId, row.managerAccount);
             const product = task.product;

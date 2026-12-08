@@ -171,6 +171,8 @@ async function setup(
         });
       else if (path === "/api.php/v2/users" && method === "GET")
         reply = Response.json({ users: people, total: people.length });
+      else if (path === "/api.php/v1/departments" && method === "GET")
+        reply = Response.json([]);
       else if (path === bugListPath && method === "GET") {
         expect(url.searchParams.get("status")).toBe("all");
         await bugListGate;

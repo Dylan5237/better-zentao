@@ -9,15 +9,16 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "remote" / "rollback.sh"
+BUG_MERGE_MARKER = '"${DATA_DIR}/bug-lifecycle.db" \\'
 
 
 class TestRollbackState(unittest.TestCase):
-    def run_merge(self, name, restored, live):
+    def run_merge(self, name, restored, live, *extra):
         script = SCRIPT.read_text(encoding="utf-8")
         start = script.index("<<'PY'", script.index(name)) + len("<<'PY'")
         source = script[start:script.index("\nPY\n", start)]
         result = subprocess.run(
-            [sys.executable, "-", str(restored), str(live)], input=source,
+            [sys.executable, "-", str(restored), str(live), *map(str, extra)], input=source,
             capture_output=True, encoding="utf-8", check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -76,7 +77,8 @@ class TestRollbackState(unittest.TestCase):
                 UPDATE notification_recipient_grants SET allowed_products_json='[29]', bug_notify_authorized=0 WHERE zentao_account='alice';
                 DELETE FROM notification_recipient_grants WHERE zentao_account='removed';
                 INSERT INTO notification_recipient_grants VALUES
-                  ('one','wecom:ext','ext','revoked',0,0,0,0,'[29]',20,20,'wecom_only','External','["alias"]');
+                  ('one','wecom:ext','ext','revoked',0,0,0,0,'[29]',20,20,'wecom_only','External','["alias"]'),
+                  ('two','first','wx-first','approved',1,1,1,1,'[29]',NULL,20,'zentao',NULL,'[]');
                 INSERT INTO notification_admin_audit VALUES (1, 'one', 'admin', 'revoke', 'wecom:ext', '{}', 20);
                 """)
                 db.execute("INSERT INTO notification_baselines VALUES (?, ?, ?)", (
@@ -95,6 +97,7 @@ class TestRollbackState(unittest.TestCase):
                     FROM notification_recipient_grants ORDER BY zentao_account
                     """).fetchall(), [
                         ("alice", "zentao", "approved", 0, "[29]"),
+                        ("first", "zentao", "revoked", 0, "[]"),
                         ("removed", "zentao", "revoked", 0, "[29]"),
                         ("wecom:ext", "wecom_only", "revoked", 0, "[29]"),
                     ])
@@ -119,11 +122,130 @@ class TestRollbackState(unittest.TestCase):
                     );
                     """)
                     db.execute("INSERT INTO bug_launch_boundaries VALUES ('one', 10, ?, ?)",
-                               (20 if excluded else None, 31 if excluded else None))
+                               (20 if excluded else 15, 31 if excluded else 28))
                     db.execute("INSERT INTO bug_lifecycle_tracks VALUES ('one', 31, ?, ?, ?, ?)",
                                (excluded, excluded, 20 if excluded else 10, excluded))
             for target in (restored, missing):
-                self.run_merge('"${DATA_DIR}/bug-lifecycle.db" <<', target, live)
+                self.run_merge(BUG_MERGE_MARKER, target, live,
+                               Path(root, "missing-live-outbox"), Path(root, "missing-restored-outbox"))
                 with closing(sqlite3.connect(target)) as db, db:
                     self.assertEqual(db.execute("SELECT * FROM bug_launch_boundaries").fetchone(), ("one", 10, 20, 31))
                     self.assertEqual(db.execute("SELECT * FROM bug_lifecycle_tracks").fetchone(), ("one", 31, 1, 1, 20, 1))
+
+    def test_manager_revocations_and_most_restrictive_pilot_survive_rollback(self):
+        with tempfile.TemporaryDirectory() as root:
+            restored, live = (Path(root, name) for name in ("restored", "live"))
+            for path in (restored, live):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.executescript("""
+                      CREATE TABLE notification_manager_scopes (
+                        instance_id TEXT, rule_id TEXT, payload TEXT, PRIMARY KEY(instance_id, rule_id));
+                      CREATE TABLE notification_pilot_scopes (instance_id TEXT PRIMARY KEY, payload TEXT);
+                    """)
+                    rules = {"changed": (True, "alice" if path == restored else "bob"),
+                             "same": (True, "alice"),
+                             "disabled": (path == restored, "alice")}
+                    rules.update({"deleted": (True, "alice")} if path == restored
+                                 else {"new-disabled": (False, "bob"), "new-enabled": (True, "bob")})
+                    for key, (enabled, manager) in rules.items():
+                        db.execute("INSERT INTO notification_manager_scopes VALUES ('one', ?, ?)", (
+                            key, json.dumps({"id": key, "instanceId": "one", "enabled": enabled,
+                                             "managerAccount": manager, "scope": {"type": "product", "productId": 29}})))
+                    for instance, enabled in {"one": True, "saved": path == restored,
+                                              "live": path == live, "disabled": False}.items():
+                        db.execute("INSERT INTO notification_pilot_scopes VALUES (?, ?)", (
+                            instance, json.dumps({"enabled": enabled,
+                                                  "accounts": ["alice", "bob"] if path == restored else ["bob", "other"],
+                                                  "products": [29, 30] if path == restored else [29, 31],
+                                                  "includeParentTasks": path == restored,
+                                                  "maxSendCount": None if path == restored else 2})))
+            self.run_merge('"${DATA_DIR}/notifications.db" <<', restored, live)
+            with closing(sqlite3.connect(restored)) as db:
+                rules = {key: json.loads(value) for key, value in db.execute(
+                    "SELECT rule_id, payload FROM notification_manager_scopes")}
+                self.assertTrue(rules["same"]["enabled"])
+                for key in ("changed", "deleted", "disabled", "new-disabled"):
+                    self.assertFalse(rules[key]["enabled"])
+                    self.assertTrue(rules[key]["revokedAt"])
+                self.assertNotIn("new-enabled", rules)
+                pilot = {key: json.loads(value) for key, value in db.execute(
+                    "SELECT instance_id, payload FROM notification_pilot_scopes")}
+                self.assertEqual(pilot["one"], {"enabled": True, "accounts": ["bob"], "products": [29],
+                                               "includeParentTasks": False, "maxSendCount": 2})
+                self.assertEqual(pilot["saved"]["accounts"], ["alice", "bob"])
+                self.assertEqual(pilot["live"]["accounts"], ["bob", "other"])
+                self.assertTrue(pilot["saved"]["enabled"] and pilot["live"]["enabled"])
+                self.assertFalse(pilot["disabled"]["enabled"])
+
+    def test_reporter_receipts_remap_outbox_ids_and_preserve_uncertain_sends(self):
+        with tempfile.TemporaryDirectory() as root:
+            restored, live, restored_outbox, live_outbox = (
+                Path(root, name) for name in ("restored", "live", "reconciled-outbox", "live-outbox"))
+            for path, rows in (
+                (restored_outbox, [(1, "alice-accepted", "accepted"), (2, "unrelated", "accepted"),
+                                   (3, "bob-accepted", "unknown"), (4, "new-accepted", "accepted")]),
+                (live_outbox, [(1, "alice-accepted", "pending"), (2, "bob-accepted", "pending"),
+                               (3, "new-accepted", "accepted")]),
+            ):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE notification_outbox (id INTEGER PRIMARY KEY, dedupe_key TEXT, state TEXT)")
+                    db.executemany("INSERT INTO notification_outbox VALUES (?, ?, ?)", rows)
+            for path, rows in (
+                (restored, [("alice", "accepted", 1), ("bob", "sending", None)]),
+                (live, [("alice", "pending", 1), ("bob", "pending", 2), ("carol", "pending", 3)]),
+            ):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("""CREATE TABLE bug_reporter_notifications (
+                      scope_key TEXT, bug_id INTEGER, recipient_account TEXT, event_type TEXT,
+                      state TEXT, outbox_id INTEGER, release_id INTEGER, updated_at INTEGER,
+                      PRIMARY KEY (scope_key, bug_id, recipient_account, event_type))""")
+                    db.executemany("INSERT INTO bug_reporter_notifications VALUES ('one', 31, ?, 'accepted', ?, ?, NULL, 10)", rows)
+            self.run_merge(BUG_MERGE_MARKER, restored, live, live_outbox, restored_outbox)
+            with closing(sqlite3.connect(restored)) as db:
+                self.assertEqual(db.execute("""SELECT recipient_account, state, outbox_id
+                    FROM bug_reporter_notifications ORDER BY recipient_account""").fetchall(),
+                    [("alice", "accepted", 1), ("bob", "unknown", 3), ("carol", "accepted", 4)])
+                self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='bug_reporter_outbox'").fetchone())
+
+    def test_legacy_simulations_are_rekeyed_and_unproven_deliveries_require_review(self):
+        with tempfile.TemporaryDirectory() as root:
+            restored, live = (Path(root, name) for name in ("restored", "live"))
+            for path in (restored, live):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.executescript("""
+                      CREATE TABLE task_deadline_changes (
+                        id INTEGER PRIMARY KEY, request_id TEXT UNIQUE, instance_id TEXT,
+                        task_id INTEGER, changed_at INTEGER, updated_at INTEGER, source TEXT,
+                        zentao_action_id INTEGER, write_state TEXT, notify_state TEXT);
+                      CREATE TABLE task_deadline_change_scopes (request_id TEXT PRIMARY KEY, product_id INTEGER);
+                      CREATE TABLE notification_outbox (
+                        id INTEGER PRIMARY KEY, dedupe_key TEXT UNIQUE, instance_id TEXT, scenario TEXT,
+                        event_version TEXT, state TEXT, reason_code TEXT, payload_json TEXT,
+                        attempt_count INTEGER, sent_at INTEGER, updated_at INTEGER);
+                      CREATE TABLE notification_baselines (
+                        scope_key TEXT PRIMARY KEY, snapshot_json TEXT, updated_at INTEGER);
+                      INSERT INTO task_deadline_changes VALUES
+                        (1, 'zentao-action:one:99', 'one', 31, 10, 10, 'zentao_native', 99, 'confirmed', 'simulated'),
+                        (2, 'zentao-action:one:100', 'one', 31, 10, 10, 'zentao_native', 100, 'confirmed', 'unrouted'),
+                        (3, 'zentao-action:one:101', 'one', 31, 10, 10, 'zentao_native', 101, 'confirmed', 'skipped');
+                      INSERT INTO task_deadline_change_scopes VALUES ('zentao-action:one:99', 29);
+                      INSERT INTO notification_outbox VALUES
+                        (1, 'dry-run:simulated-99', 'one', 'task_deadline_changed', 'zentao-action:one:99',
+                          'simulated', NULL, '{"mode":"dry-run"}', 0, NULL, 10),
+                        (2, 'dry-run:simulated-101', 'one', 'task_deadline_changed', 'zentao-action:one:101',
+                          'simulated', NULL, '{"mode":"dry-run"}', 0, NULL, 10);
+                    """)
+            self.run_merge('"${DATA_DIR}/notifications.db" <<', restored, live)
+            with closing(sqlite3.connect(restored)) as db:
+                self.assertEqual(db.execute("""SELECT request_id, delivery_mode, action_link_state, notify_state
+                   FROM task_deadline_changes ORDER BY id""").fetchall(), [
+                    ("zentao-action:dry-run:one:99", "dry-run", "unlinked", "simulated"),
+                    ("zentao-action:one:100", "send", "needs_review", "skipped"),
+                    ("zentao-action:dry-run:one:101", "dry-run", "unlinked", "skipped"),
+                ])
+                self.assertEqual(db.execute("SELECT request_id FROM task_deadline_change_scopes").fetchone(),
+                                 ("zentao-action:dry-run:one:99",))
+                self.assertEqual(db.execute("SELECT event_version FROM notification_outbox ORDER BY id").fetchall(),
+                                 [("zentao-action:dry-run:one:99",), ("zentao-action:dry-run:one:101",)])
+                self.assertEqual(db.execute("SELECT request_id, recipient_key FROM task_deadline_change_notifications").fetchall(),
+                                 [("zentao-action:one:100", "__review__")])

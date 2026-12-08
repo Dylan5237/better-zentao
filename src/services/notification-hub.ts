@@ -119,6 +119,16 @@ export interface NotificationHub {
     actionId: number,
     deliveryMode?: DeadlineChange["deliveryMode"],
   ): DeadlineChange | undefined;
+  hasNativeDeadlineCoverage(
+    instanceId: string,
+    taskId: number,
+    mode: DeadlineChange["deliveryMode"],
+  ): boolean;
+  claimNativeReviewActionForWorkbench(
+    requestId: string,
+    ownerRequestId: string | undefined,
+    actionId: number,
+  ): DeadlineChange | undefined;
   listUnlinkedBztDeadlineChanges(
     instanceId: string,
     taskId: number,
@@ -719,6 +729,9 @@ export function createNotificationHub(
     recordDeadlineChange: store.recordDeadlineChange,
     findDeadlineChangeByRequestId: store.findDeadlineChangeByRequestId,
     findDeadlineChangeByZentaoAction: store.findDeadlineChangeByZentaoAction,
+    hasNativeDeadlineCoverage: store.hasNativeDeadlineCoverage,
+    claimNativeReviewActionForWorkbench:
+      store.claimNativeReviewActionForWorkbench,
     listUnlinkedBztDeadlineChanges: store.listUnlinkedBztDeadlineChanges,
     updateDeadlineChange: store.updateDeadlineChange,
     resolveDeadlineReview: store.resolveDeadlineReview,

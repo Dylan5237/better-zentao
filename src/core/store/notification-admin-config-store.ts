@@ -136,11 +136,12 @@ export function openNotificationAdminConfigStore(options: {
         pending.push(...Object.entries(item));
     }
   }
-  function saveRule(rule: ManagerScopeRule): void {
+  function saveRule(rule: ManagerScopeRule, preserveExisting = false): void {
     execute(
       db,
       `INSERT INTO notification_manager_scopes (instance_id, rule_id, payload) VALUES (?, ?, ?)
-      ON CONFLICT(instance_id, rule_id) DO UPDATE SET payload=excluded.payload`,
+      ON CONFLICT(instance_id, rule_id)
+        ${preserveExisting ? "DO NOTHING" : "DO UPDATE SET payload=excluded.payload"}`,
       [rule.instanceId, rule.id, JSON.stringify(rule)],
       "保存管理范围",
     );
@@ -199,7 +200,7 @@ export function openNotificationAdminConfigStore(options: {
             scope,
             label,
           });
-          saveRule(rule);
+          saveRule(validated(managerScopeRuleSchema, rule), true);
         }
         const seed = validated(legacyTaskNotifyPolicySchema, {
           ...policy,

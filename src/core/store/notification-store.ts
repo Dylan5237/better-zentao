@@ -183,6 +183,7 @@ const deadlineNotificationInput = z.strictObject({
     "simulated",
     "skipped",
     "remediated",
+    "cancelled",
   ]),
   reasonCode: notificationReasonCodeSchema.optional(),
   outboxId: id.optional(),
@@ -283,6 +284,9 @@ CREATE TABLE IF NOT EXISTS task_deadline_change_scopes (
   project_id INTEGER,
   execution_id INTEGER
 ) STRICT;
+`;
+
+const deadlineNotificationSchema = `
 CREATE TABLE IF NOT EXISTS task_deadline_change_notifications (
   request_id TEXT NOT NULL REFERENCES task_deadline_changes(request_id),
   recipient_key TEXT NOT NULL,
@@ -290,7 +294,7 @@ CREATE TABLE IF NOT EXISTS task_deadline_change_notifications (
   task_id INTEGER NOT NULL,
   manager_account TEXT,
   matched_rule_ids_json TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('unrouted','mapping_missing','unauthorized','pending','accepted','failed','unknown','simulated','skipped','remediated')),
+  state TEXT NOT NULL CHECK (state IN ('unrouted','mapping_missing','unauthorized','pending','accepted','failed','unknown','simulated','skipped','remediated','cancelled')),
   reason_code TEXT,
   outbox_id INTEGER UNIQUE REFERENCES notification_outbox(id),
   created_at INTEGER NOT NULL,
@@ -356,6 +360,130 @@ interface ClaimFilter {
   readonly mode?: z.infer<typeof notificationModeSchema>;
 }
 
+function migrateLegacyNativeDelivery(
+  db: DatabaseSync,
+  hadDeliveryModeColumn: boolean,
+  now: number,
+) {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (typeof version === "number" && version >= 1) return;
+
+  const oldRows = db
+    .prepare(
+      `
+    SELECT c.request_id AS requestId, c.instance_id AS instanceId,
+      c.zentao_action_id AS actionId, c.task_id AS taskId, c.changed_at AS changedAt,
+      c.notify_state AS notifyState, EXISTS (
+        SELECT 1 FROM notification_baselines b
+        WHERE b.scope_key = 'native-deadline-actions:' || c.instance_id || ':dry-run'
+      ) AS hasDryBaseline
+    FROM task_deadline_changes c
+    WHERE c.source = 'zentao_native' AND c.delivery_mode = 'send'
+  `,
+    )
+    .all();
+  const rowSchema = z.object({
+    requestId: metadataKey,
+    instanceId: notificationInstanceSchema,
+    actionId: id.nullable(),
+    taskId: id,
+    changedAt: timestamp,
+    notifyState: z.string(),
+    hasDryBaseline: z.literal([0, 1]),
+  });
+  const notices = db.prepare(
+    "SELECT state FROM task_deadline_change_notifications WHERE request_id = ?",
+  );
+  const dispatches = db.prepare(`
+    SELECT dedupe_key AS key FROM notification_outbox
+      WHERE instance_id = ? AND scenario = 'task_deadline_changed' AND event_version = ?
+  `);
+  // Both child tables still point at the old key until all changes in this transaction finish.
+  db.exec("PRAGMA defer_foreign_keys = ON");
+  for (const entry of oldRows) {
+    const row = validate(rowSchema, entry);
+    const states = new Set(
+      notices.all(row.requestId).map(({ state }) => state),
+    );
+    const keys = dispatches
+      .all(row.instanceId, row.requestId)
+      .map(({ key }) => String(key));
+    const hasSend = keys.some((key) => key.startsWith("send:"));
+    const hasDryRun = keys.some((key) => key.startsWith("dry-run:"));
+    if (
+      row.notifyState === "simulated" ||
+      states.has("simulated") ||
+      (hasDryRun && !hasSend)
+    ) {
+      const dryRequestId =
+        row.actionId === null
+          ? row.requestId
+          : `zentao-action:dry-run:${row.instanceId}:${row.actionId}`;
+      const existing = db
+        .prepare(
+          "SELECT request_id FROM task_deadline_changes WHERE request_id = ? OR (instance_id = ? AND delivery_mode = 'dry-run' AND zentao_action_id = ?)",
+        )
+        .get(dryRequestId, row.instanceId, row.actionId);
+      const duplicate =
+        existing !== undefined && existing.request_id !== row.requestId;
+      const nextRequestId = row.requestId.startsWith("zentao-action:dry-run:")
+        ? row.requestId
+        : duplicate
+          ? `${dryRequestId}:legacy:${row.requestId}`
+          : dryRequestId;
+      db.prepare(
+        `
+        UPDATE task_deadline_changes SET delivery_mode = 'dry-run', request_id = ?,
+          zentao_action_id = ?, action_link_state = CASE WHEN ? THEN 'unlinked' ELSE action_link_state END
+        WHERE request_id = ?
+      `,
+      ).run(
+        nextRequestId,
+        duplicate ? null : row.actionId,
+        Number(duplicate),
+        row.requestId,
+      );
+      if (nextRequestId !== row.requestId) {
+        db.prepare(
+          "UPDATE task_deadline_change_scopes SET request_id = ? WHERE request_id = ?",
+        ).run(nextRequestId, row.requestId);
+        db.prepare(
+          "UPDATE task_deadline_change_notifications SET request_id = ? WHERE request_id = ?",
+        ).run(nextRequestId, row.requestId);
+        db.prepare(
+          `UPDATE notification_outbox SET event_version = ?
+          WHERE instance_id = ? AND scenario = 'task_deadline_changed' AND event_version = ?`,
+        ).run(nextRequestId, row.instanceId, row.requestId);
+      }
+    } else if (
+      (!hadDeliveryModeColumn || row.hasDryBaseline) &&
+      ["unrouted", "skipped", "pending"].includes(row.notifyState) &&
+      !hasSend &&
+      !hasDryRun &&
+      !["accepted", "failed", "unknown", "cancelled", "remediated"].some(
+        (state) => states.has(state),
+      )
+    ) {
+      db.prepare(
+        `UPDATE task_deadline_changes
+        SET action_link_state = 'needs_review', notify_state = 'skipped', updated_at = ?
+        WHERE request_id = ?`,
+      ).run(now, row.requestId);
+      db.prepare(
+        "DELETE FROM task_deadline_change_notifications WHERE request_id = ? AND recipient_key = '__unrouted__'",
+      ).run(row.requestId);
+      db.prepare(
+        `INSERT INTO task_deadline_change_notifications
+        (request_id, recipient_key, instance_id, task_id, matched_rule_ids_json, state, reason_code, created_at, updated_at)
+        VALUES (?, '__review__', ?, ?, '[]', 'unrouted', 'legacy_delivery_mode_unverified', ?, ?)
+        ON CONFLICT(request_id, recipient_key) DO NOTHING
+      `,
+      ).run(row.requestId, row.instanceId, row.taskId, row.changedAt, now);
+    }
+  }
+  db.exec("PRAGMA user_version = 1");
+}
+
 export function openNotificationStore(config: {
   dataDir: string;
   clock: Clock;
@@ -368,12 +496,14 @@ export function openNotificationStore(config: {
   });
   try {
     db.exec(schemaSql);
+    db.exec(deadlineNotificationSchema);
     ensureNotificationAdminAudit(db);
     db.exec("BEGIN IMMEDIATE");
     try {
       const column = db.prepare(
         "SELECT 1 FROM pragma_table_info('task_deadline_changes') WHERE name = ?",
       );
+      const hadDeliveryModeColumn = Boolean(column.get("delivery_mode"));
       for (const [name, definition] of [
         ["comment_state", commentStateColumn],
         ["comment_action_id", "comment_action_id INTEGER"],
@@ -405,6 +535,21 @@ export function openNotificationStore(config: {
         db.exec("DROP INDEX deadline_change_zentao_action");
       db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS deadline_change_zentao_action
         ON task_deadline_changes(instance_id, delivery_mode, zentao_action_id) WHERE zentao_action_id IS NOT NULL`);
+      const notificationTable = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE name = 'task_deadline_change_notifications'",
+        )
+        .get();
+      if (!String(notificationTable?.sql).includes("'cancelled'")) {
+        db.exec(`
+          ALTER TABLE task_deadline_change_notifications RENAME TO old_deadline_notifications;
+          DROP INDEX IF EXISTS deadline_notification_instance;
+          ${deadlineNotificationSchema}
+          INSERT INTO task_deadline_change_notifications SELECT * FROM old_deadline_notifications;
+          DROP TABLE old_deadline_notifications;
+        `);
+      }
+      migrateLegacyNativeDelivery(db, hadDeliveryModeColumn, clock());
       const unsafeNativeReason =
         "source = 'zentao_native' AND reason NOT IN (?, ?)";
       const fixedReasons = [
@@ -440,6 +585,9 @@ export function openNotificationStore(config: {
       // 中断可能发生在 POST 派发后，重启时保留未决回执。
       db.prepare(
         "UPDATE task_deadline_changes SET comment_state = 'unknown', updated_at = ? WHERE comment_state = 'pending'",
+      ).run(clock());
+      db.prepare(
+        "UPDATE task_deadline_changes SET write_state = 'unknown', updated_at = ? WHERE write_state = 'pending'",
       ).run(clock());
       db.exec("COMMIT");
     } catch (error) {
@@ -814,11 +962,30 @@ export function openNotificationStore(config: {
     return row && validate(deadlineRow, row);
   }
 
+  function hasNativeDeadlineCoverage(
+    instanceId: string,
+    taskId: number,
+    mode: DeadlineChange["deliveryMode"],
+  ): boolean {
+    // Risk round baselines record a date for the account, so only task-specific ledger rows prove coverage.
+    return Boolean(
+      db
+        .prepare(
+          `
+      SELECT 1 FROM task_deadline_changes
+        WHERE instance_id = ? AND task_id = ? AND delivery_mode = ?
+      LIMIT 1
+    `,
+        )
+        .get(instanceId, taskId, mode),
+    );
+  }
+
   function listUnlinkedBztDeadlineChanges(instanceId: string, taskId: number) {
     return db
       .prepare(
         `SELECT ${deadlineColumns} FROM task_deadline_changes
-        WHERE instance_id = ? AND task_id = ? AND source = 'bzt_workbench'
+        WHERE instance_id = ? AND task_id = ? AND source = 'bzt_workbench' AND delivery_mode = 'send'
           AND zentao_action_id IS NULL AND write_state IN ('pending', 'unknown', 'confirmed')`,
       )
       .all(instanceId, taskId)
@@ -886,34 +1053,86 @@ export function openNotificationStore(config: {
           change.deliveryMode,
         );
       if (owner && owner.requestId !== requestId) {
-        if (
-          change?.source === "bzt_workbench" &&
-          owner.source === "zentao_native" &&
-          owner.actionLinkState === "needs_review" &&
-          owner.notifyState === "skipped" &&
-          owner.taskId === change.taskId &&
-          owner.operatorAccount === change.operatorAccount &&
-          owner.oldDeadline === change.oldDeadline &&
-          owner.newDeadline === change.newDeadline
-        ) {
-          // Native polling can encounter the action before an unknown PUT is reconciled.
-          applyDeadlineChangePatch(owner.requestId, {
-            zentaoActionId: null,
-            actionLinkState: "unlinked",
-          });
-          db.prepare(
-            `UPDATE task_deadline_change_notifications
-            SET state = 'remediated', reason_code = NULL, updated_at = ?
-            WHERE request_id = ? AND recipient_key = '__review__'`,
-          ).run(clock(), owner.requestId);
-        } else {
-          data.zentaoActionId = null;
-          data.actionLinkState = "needs_review";
-        }
+        data.zentaoActionId = null;
+        data.actionLinkState = "needs_review";
       }
       const updated = applyDeadlineChangePatch(requestId, data);
       db.exec("COMMIT");
       return updated;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function claimNativeReviewActionForWorkbench(
+    requestId: string,
+    ownerRequestId: string | undefined,
+    actionId: number,
+  ): DeadlineChange | undefined {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const change = findDeadlineChangeByRequestId(requestId);
+      if (
+        !change ||
+        change.source !== "bzt_workbench" ||
+        change.deliveryMode !== "send" ||
+        (change.writeState !== "pending" && change.writeState !== "unknown") ||
+        change.zentaoActionId !== null ||
+        change.previousMaxActionId === null ||
+        actionId <= change.previousMaxActionId
+      ) {
+        db.exec("COMMIT");
+        return;
+      }
+      const owner = findDeadlineChangeByZentaoAction(
+        change.instanceId,
+        actionId,
+        "send",
+      );
+      const matchesChange = (other: DeadlineChange) =>
+        other.taskId === change.taskId &&
+        other.operatorAccount === change.operatorAccount &&
+        other.oldDeadline === change.oldDeadline &&
+        other.newDeadline === change.newDeadline;
+      if (
+        owner?.requestId !== ownerRequestId ||
+        (owner &&
+          (owner.source !== "zentao_native" ||
+            owner.actionLinkState !== "needs_review" ||
+            owner.notifyState !== "skipped" ||
+            !matchesChange(owner))) ||
+        listUnlinkedBztDeadlineChanges(change.instanceId, change.taskId).some(
+          (other) =>
+            other.requestId !== requestId &&
+            matchesChange(other) &&
+            (other.previousMaxActionId === null ||
+              actionId > other.previousMaxActionId),
+        )
+      ) {
+        db.exec("COMMIT");
+        return;
+      }
+
+      if (owner) {
+        applyDeadlineChangePatch(owner.requestId, {
+          zentaoActionId: null,
+          actionLinkState: "unlinked",
+          notifyState: "cancelled",
+        });
+        db.prepare(
+          `UPDATE task_deadline_change_notifications
+          SET state = 'cancelled', reason_code = 'linked_to_workbench', updated_at = ?
+          WHERE request_id = ? AND recipient_key = '__review__'`,
+        ).run(clock(), owner.requestId);
+      }
+      const result = applyDeadlineChangePatch(requestId, {
+        writeState: "confirmed",
+        zentaoActionId: actionId,
+        actionLinkState: "linked",
+      });
+      db.exec("COMMIT");
+      return result;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
@@ -958,7 +1177,8 @@ export function openNotificationStore(config: {
           workbench.operatorAccount !== native.operatorAccount ||
           workbench.oldDeadline !== native.oldDeadline ||
           workbench.newDeadline !== native.newDeadline ||
-          native.zentaoActionId <= (workbench.previousMaxActionId ?? 0)
+          workbench.previousMaxActionId === null ||
+          native.zentaoActionId <= workbench.previousMaxActionId
         )
           throw new BztError(
             "RULE_VIOLATION",
@@ -1135,7 +1355,7 @@ export function openNotificationStore(config: {
         matched_rule_ids_json = excluded.matched_rule_ids_json, state = excluded.state,
         reason_code = excluded.reason_code, updated_at = excluded.updated_at,
         outbox_id = coalesce(excluded.outbox_id, task_deadline_change_notifications.outbox_id)
-      WHERE task_deadline_change_notifications.state NOT IN ('accepted', 'unknown', 'remediated')`,
+      WHERE task_deadline_change_notifications.state NOT IN ('accepted', 'unknown', 'remediated', 'cancelled')`,
     ).run(
       row.requestId,
       row.recipientKey,
@@ -1501,6 +1721,8 @@ export function openNotificationStore(config: {
     recordDeadlineChange,
     findDeadlineChangeByRequestId,
     findDeadlineChangeByZentaoAction,
+    hasNativeDeadlineCoverage,
+    claimNativeReviewActionForWorkbench,
     listUnlinkedBztDeadlineChanges,
     updateDeadlineChange,
     resolveDeadlineReview,

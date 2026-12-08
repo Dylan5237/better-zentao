@@ -24,13 +24,13 @@ const adminGet = (client: ReturnType<typeof browser>) => ({
   "X-Bzt-Csrf": client.csrf(),
 });
 
-function taskDirectory() {
+function taskDirectory(departmentStatus = 200) {
   const initial = fixture.upstream().fetcher;
   const tasks = fakeDeadlineApi();
   vi.stubGlobal("fetch", ((url, init) => {
     const { pathname } = new URL(String(url));
     if (pathname === "/api.php/v1/departments")
-      return Promise.resolve(Response.json([]));
+      return Promise.resolve(Response.json([], { status: departmentStatus }));
     if (
       pathname === "/api.php/v2/executions" ||
       /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(pathname)
@@ -88,7 +88,7 @@ it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理
         resolution: "confirm_native",
       })
     ).body,
-  ).toMatchObject({ code: "NOT_FOUND" });
+  ).toMatchObject({ code: "RULE_VIOLATION" });
   for (const asset of ["/notification-admin.js", "/notification-admin.css"]) {
     const response = await admin.send(asset);
     expect(response.status).toBe(200);
@@ -139,6 +139,8 @@ it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可�
       })
     ).body,
   ).toMatchObject({
+    completeness: "complete",
+    gaps: [],
     managers: [
       {
         managerAccount: "alice",
@@ -218,6 +220,30 @@ it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可�
         updatedBy: "alice",
       },
     ]),
+  });
+});
+
+it("shows the department directory gap when previewing a real task", async () => {
+  taskDirectory(500);
+  const client = browser(await fixture.start({ notify: enabled }));
+  await login(client);
+  const rules = [
+    {
+      id: "department-only",
+      instanceId: "instanceA",
+      managerAccount: "bob",
+      enabled: true,
+      scope: { type: "team_or_department", deptIds: [2] },
+    },
+  ];
+  expect((await client.send(prefix + "manager-scopes", { rules })).status).toBe(
+    200,
+  );
+  expect(
+    (await client.send(prefix + "manager-scopes/preview", { taskId: 31 })).body,
+  ).toMatchObject({
+    completeness: "partial",
+    gaps: [expect.stringContaining("部门目录")],
   });
 });
 

@@ -73,6 +73,7 @@ interface Faults {
 }
 
 interface FakeState {
+  omitBugDescription?: boolean;
   bugs: FakeBug[];
   details: FakeBug[];
   releases: FakeRelease[];
@@ -223,8 +224,12 @@ function router(state: FakeState) {
           id: entry.id,
           product: detail.product ?? entry.product,
           status: detail.status ?? entry.status,
-          title: detail.title ?? entry.title,
-          module: detail.module ?? entry.module,
+          title: state.omitBugDescription
+            ? undefined
+            : (detail.title ?? entry.title),
+          module: state.omitBugDescription
+            ? null
+            : (detail.module ?? entry.module),
           resolution: detail.resolution ?? "",
           resolvedBuild: detail.resolvedBuild ?? null,
           feedbackBy:
@@ -1042,6 +1047,41 @@ describe("隐私与模式边界", () => {
     } finally {
       grants.close();
     }
+  });
+
+  it("uses only the latest Bug description for managed acceptance delivery", async () => {
+    const fx = setup({
+      moduleNames: { "42:7": "已移除模块" },
+      authorizeRecipient: () => {
+        fx.state.omitBugDescription = true;
+        return { valid: true, wecomUserId: "wx-alice" };
+      },
+    });
+    await fx.scan();
+    fx.state.bugs.push(
+      bug(
+        53,
+        "active",
+        null,
+        {
+          title: "已移除详情标题",
+          module: 7,
+          feedbackBy: "alice",
+        },
+        { title: "已移除列表标题", module: 7, feedbackBy: undefined },
+      ),
+    );
+    await expect(fx.scan()).resolves.toMatchObject({ acceptedNotified: 1 });
+    expect(fx.send).toHaveBeenCalledTimes(1);
+    expect(
+      fx.fetch.mock.calls.filter(([url]) => String(url).endsWith("/bugs/53")),
+    ).toHaveLength(2);
+    const message = fx.send.mock.calls[0]?.[1];
+    expect(message).toMatchObject({
+      type: "markdown",
+      content: expect.stringContaining("#53"),
+    });
+    expect(JSON.stringify(message)).not.toContain("已移除");
   });
 
   it("安全标题和配置名称只进入已清洗文案，患者资料与环境凭据降级", async () => {

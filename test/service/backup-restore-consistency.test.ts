@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
+import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
+import { taskNotifyPolicySchema } from "../../src/core/dto/task-notification.ts";
 import {
   openNotificationStore,
   type OutboxInput,
@@ -40,6 +42,32 @@ const historicalBug = {
   terminalClosed: false,
 };
 
+it("rejects a WeCom-only manager in startup seed data", () => {
+  const root = mkdtempSync(join(tmpdir(), "bzt-manager-seed-"));
+  const settings = openNotificationAdminConfigStore({ dataDir: root, clock });
+  try {
+    expect(() =>
+      settings.seed(
+        instanceId,
+        [
+          {
+            id: "bad-rule",
+            instanceId,
+            managerAccount: "wecom:external",
+            scope: { type: "product", productId: 29 },
+            enabled: true,
+          },
+        ],
+        taskNotifyPolicySchema.parse({}),
+      ),
+    ).toThrow();
+    expect(settings.listManagerScopes(instanceId)).toEqual([]);
+  } finally {
+    settings.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("reopens rollback databases with the transferred deadline action, revoked grant and historical Bug boundary", async () => {
   const root = mkdtempSync(join(tmpdir(), "bzt-m1-rollback-"));
   const live = join(root, "live");
@@ -52,12 +80,25 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
     "utf8",
   ).replace(/\r\n/gu, "\n");
   const merge = (file: string) => {
-    const marker = '"${DATA_DIR}/' + file + "\" <<'PY'\n";
-    const script = rollback.split(marker)[1]?.split("\nPY")[0];
+    const marker = '"${DATA_DIR}/' + file + '"';
+    const command = rollback.indexOf(
+      marker + (file === "bug-lifecycle.db" ? " \\" : " <<"),
+    );
+    const script = rollback
+      .slice(command)
+      .split("<<'PY'\n")[1]
+      ?.split("\nPY")[0];
     expect(script).toBeDefined();
     execFileSync(
       process.platform === "win32" ? "python" : "python3",
-      ["-", join(restored, file), join(live, file)],
+      [
+        "-",
+        join(restored, file),
+        join(live, file),
+        ...(file === "bug-lifecycle.db"
+          ? [join(live, "notifications.db"), join(restored, "notifications.db")]
+          : []),
+      ],
       {
         input: script,
         encoding: "utf8",
@@ -70,6 +111,21 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
     const changes = openNotificationStore({ dataDir: live, clock });
     const grants = openRecipientGrantStore({ dataDir: live, clock });
     const bugs = openBugLifecycleStore({ dataDir: live, clock });
+    const settings = openNotificationAdminConfigStore({ dataDir: live, clock });
+    const managerRule = {
+      id: "pilot-manager",
+      instanceId,
+      managerAccount: "manager",
+      enabled: true,
+      scope: { type: "product", productId: 29 },
+    } as const;
+    const savedPilot = {
+      enabled: true,
+      accounts: ["alice", "bob"],
+      products: [29, 30],
+      includeParentTasks: true,
+      maxSendCount: 4,
+    };
     try {
       const input = {
         instanceId,
@@ -90,8 +146,14 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
         zentaoActionId: 99,
         actionLinkState: "needs_review",
       });
-      changes.recordDeadlineChange({ ...input, requestId: "workbench-99" });
+      changes.recordDeadlineChange({
+        ...input,
+        requestId: "workbench-99",
+        previousMaxActionId: 98,
+      });
       grants.confirm(instanceId, "admin", [recipient("alice")]);
+      settings.saveManagerScopes(instanceId, "admin", [managerRule]);
+      settings.savePilotScope(instanceId, "admin", savedPilot);
       bugs.beginLaunch(scopeKey);
       for (const file of ["notifications.db", "bug-lifecycle.db"]) {
         using db = new DatabaseSync(join(live, file));
@@ -103,23 +165,69 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
         workbenchRequestId: "workbench-99",
       });
       grants.revoke(instanceId, "admin", "alice");
+      grants.confirm("new-instance", "admin", [recipient("bob")]);
+      settings.revokeManagerScope(instanceId, "admin", managerRule.id);
+      settings.savePilotScope(instanceId, "admin", {
+        ...savedPilot,
+        accounts: ["bob"],
+        products: [29, 31],
+        includeParentTasks: false,
+        maxSendCount: 2,
+      });
       bugs.upsertTracks([historicalBug], scopeKey, true);
+      const liveOutbox = changes.enqueue(notification(43)).row;
+      const staged = openNotificationStore({ dataDir: restored, clock });
+      try {
+        expect(staged.enqueue(notification(44)).row.id).toBe(liveOutbox.id);
+      } finally {
+        staged.close();
+      }
+      bugs.saveReporterNotification({
+        scopeKey,
+        bugId: 43,
+        recipientAccount: "alice",
+        eventType: "accepted",
+        state: "sending",
+        outboxId: liveOutbox.id,
+        releaseId: null,
+      });
     } finally {
       changes.close();
       grants.close();
       bugs.close();
+      settings.close();
     }
     merge("notifications.db");
     merge("bug-lifecycle.db");
     const changesAfter = openNotificationStore({ dataDir: restored, clock });
     const grantsAfter = openRecipientGrantStore({ dataDir: restored, clock });
     const bugsAfter = openBugLifecycleStore({ dataDir: restored, clock });
+    const settingsAfter = openNotificationAdminConfigStore({
+      dataDir: restored,
+      clock,
+    });
     try {
       expect(
         changesAfter.findDeadlineChangeByZentaoAction(instanceId, 99),
       ).toMatchObject({ requestId: "workbench-99" });
       expect(grantsAfter.get(instanceId, "alice")).toMatchObject({
         mappingStatus: "revoked",
+      });
+      expect(grantsAfter.hasGrants("new-instance")).toBe(true);
+      expect(grantsAfter.get("new-instance", "bob")).toMatchObject({
+        mappingStatus: "revoked",
+        allowedProducts: [],
+        taskNotifyAuthorized: false,
+      });
+      expect(settingsAfter.listManagerScopes(instanceId)).toMatchObject([
+        { id: managerRule.id, enabled: false, revokedAt: expect.any(String) },
+      ]);
+      expect(settingsAfter.getPilotScope(instanceId)).toEqual({
+        enabled: true,
+        accounts: ["bob"],
+        products: [29],
+        includeParentTasks: false,
+        maxSendCount: 2,
       });
       expect(grantsAfter.audit(instanceId).map(({ action }) => action)).toEqual(
         expect.arrayContaining(["deadline_review_resolve", "revoke"]),
@@ -130,10 +238,23 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
       expect(
         bugsAfter.get(scopeKey, historicalBug.bugId)?.preLaunchExcluded,
       ).toBe(true);
+      const reconciledOutbox = changesAfter.findOutboxByKey(
+        notification(43).dedupeKey,
+      );
+      expect(reconciledOutbox?.id).toBeGreaterThan(1);
+      expect(bugsAfter.listReporterNotifications(scopeKey)).toMatchObject([
+        {
+          bugId: 43,
+          recipientAccount: "alice",
+          state: "unknown",
+          outboxId: reconciledOutbox?.id,
+        },
+      ]);
     } finally {
       changesAfter.close();
       grantsAfter.close();
       bugsAfter.close();
+      settingsAfter.close();
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

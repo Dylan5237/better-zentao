@@ -283,6 +283,8 @@ function installDeadlineFetch(fake: ReturnType<typeof fakeDeadlineApi>) {
         if (managerStatus !== 200)
           return Promise.resolve(new Response(null, { status: managerStatus }));
       }
+      if (path === "/api.php/v1/departments")
+        return Promise.resolve(Response.json([]));
       return path.startsWith("/api.php/v1/tasks/") ||
         path.startsWith("/api.php/v1/executions/") ||
         path === "/api.php/v2/executions" ||
@@ -1135,6 +1137,25 @@ it("P1-3 企微预检等待期间同一账号从第二会话以新部门重登�
         }
         return Response.json(body, { status: res.status });
       }
+      if (parsed.pathname === "/api.php/v2/users")
+        return Response.json({
+          users: [
+            {
+              id: 1,
+              account: "alice",
+              realname: "离线成员",
+              dept: aliceDept,
+              role: "dev",
+              deleted: false,
+            },
+          ],
+          total: 1,
+        });
+      if (parsed.pathname === "/api.php/v1/departments")
+        return Response.json([
+          { id: 10, name: "原部门", parent: null },
+          { id: 20, name: "现部门", parent: null },
+        ]);
       if (
         parsed.hostname === "qyapi.weixin.qq.com" &&
         parsed.pathname === "/cgi-bin/user/get"

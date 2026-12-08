@@ -328,7 +328,6 @@ export function createBugLifecycleNotifier(
   function revalidateDelivery(
     context: ScanContext,
     expectedProduct?: number,
-    fallback?: Pick<BugLifecycleRow, "title" | "module">,
   ): RevalidateDelivery {
     return async (record, deliverySignal) => {
       ensureReadable(context);
@@ -431,7 +430,7 @@ export function createBugLifecycleNotifier(
           entries.find(({ account }) => account === record.recipientAccount),
         );
         if (!decision.valid) return decision;
-        const moduleId = detail.module ?? fallback?.module;
+        const moduleId = detail.module;
         return {
           valid: true,
           message: buildBugAcceptedMessage(detail.id, {
@@ -440,7 +439,7 @@ export function createBugLifecycleNotifier(
               moduleId == null
                 ? undefined
                 : options.moduleNames?.[`${detail.product}:${moduleId}`],
-            title: detail.title ?? fallback?.title,
+            title: detail.title,
             directory: entries,
             externalPrincipals: external,
             isUnsafe: (text) =>
@@ -517,10 +516,6 @@ export function createBugLifecycleNotifier(
       store.list(scopeKey).map((track) => [track.bugId, track]),
     );
     const listedById = new Map(items.map((bug) => [bug.id, bug]));
-    const detailDisplay = new Map<
-      number,
-      Pick<BugDetail, "title" | "module">
-    >();
     const updates = new Map<number, BugLifecycleTrackUpdate>();
     for (const track of tracks.values()) {
       if (track.preLaunchExcluded || track.terminalClosed) continue;
@@ -640,7 +635,6 @@ export function createBugLifecycleNotifier(
         closeTrack(update, "bug_deleted");
         continue;
       }
-      detailDisplay.set(bugId, { title: detail.title, module: detail.module });
       update.status = detail.status;
       update.feedbackBy = feedbackText(detail.feedbackBy);
       update.resolution = detail.resolution || null;
@@ -695,8 +689,6 @@ export function createBugLifecycleNotifier(
         external,
       );
       undeliverable += unresolved.length;
-      const detail = detailDisplay.get(bugId);
-      const listed = listedById.get(bugId);
       let acceptedThisBug = false;
       for (const { account: recipientAccount } of resolved) {
         const prior = priorEvents.get(`${bugId}:${recipientAccount}`);
@@ -750,10 +742,7 @@ export function createBugLifecycleNotifier(
             message: buildBugAcceptedMessage(bugId),
             mode,
           },
-          revalidateDelivery(context, productId, {
-            title: detail?.title ?? listed?.title,
-            module: detail?.module ?? listed?.module,
-          }),
+          revalidateDelivery(context, productId),
           context,
         );
         if (resultUndeliverable(result)) undeliverable++;
