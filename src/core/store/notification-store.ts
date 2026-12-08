@@ -973,7 +973,7 @@ export function openNotificationStore(config: {
         .prepare(
           `
       SELECT 1 FROM task_deadline_changes
-        WHERE instance_id = ? AND task_id = ? AND delivery_mode = ?
+        WHERE instance_id = ? AND task_id = ? AND delivery_mode = ? AND source = 'zentao_native'
       LIMIT 1
     `,
         )
@@ -1069,6 +1069,7 @@ export function openNotificationStore(config: {
     requestId: string,
     ownerRequestId: string | undefined,
     actionId: number,
+    scope: Parameters<typeof recordDeadlineChangeScope>[1],
   ): DeadlineChange | undefined {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -1130,6 +1131,18 @@ export function openNotificationStore(config: {
         writeState: "confirmed",
         zentaoActionId: actionId,
         actionLinkState: "linked",
+        notifyState: "pending",
+      });
+      recordDeadlineChangeScope(requestId, scope);
+      saveDeadlineChangeNotification({
+        requestId,
+        instanceId: change.instanceId,
+        taskId: change.taskId,
+        recipientKey: "__unrouted__",
+        managerAccount: null,
+        matchedRuleIds: [],
+        state: "unrouted",
+        reasonCode: "routing_unfinished",
       });
       db.exec("COMMIT");
       return result;
@@ -1397,6 +1410,20 @@ export function openNotificationStore(config: {
         operatorAccount,
         validate(z.int().min(1).max(1000), limit),
       )
+      .map((row) => validate(deadlineRow, row));
+  }
+
+  function listPendingWorkbenchDeadlineChanges(
+    instanceId: string,
+  ): DeadlineChange[] {
+    return db
+      .prepare(
+        `SELECT ${deadlineColumns} FROM task_deadline_changes
+        WHERE instance_id = ? AND source = 'bzt_workbench'
+          AND write_state = 'confirmed' AND notify_state = 'pending'
+        ORDER BY changed_at, id`,
+      )
+      .all(instanceId)
       .map((row) => validate(deadlineRow, row));
   }
 
@@ -1728,6 +1755,7 @@ export function openNotificationStore(config: {
     resolveDeadlineReview,
     claimDeadlineComment,
     listDeadlineChangesForOperator,
+    listPendingWorkbenchDeadlineChanges,
     listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation,
     saveDeadlineChangeNotification,

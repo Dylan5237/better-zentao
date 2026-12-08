@@ -1253,6 +1253,13 @@ with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=10)) 
                     conflict = "scope_key) DO UPDATE SET established_at=MIN(established_at, excluded.established_at)"
                 db.executemany(f"INSERT INTO {table} ({quoted}) VALUES ({order}) ON CONFLICT({conflict}",
                                source.execute(f"SELECT {quoted} FROM {table}"))
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bug_launch_boundaries'").fetchone()
+                and "pre_launch_excluded" in {row[1] for row in db.execute("PRAGMA table_info(bug_lifecycle_tracks)")}):
+            db.execute("""UPDATE bug_lifecycle_tracks AS t
+                SET pre_launch_excluded=1, accepted_notified=1, released_notified=1, feedback_by=NULL
+                WHERE EXISTS (SELECT 1 FROM bug_launch_boundaries AS b
+                    WHERE b.scope_key=t.scope_key AND b.max_historical_bug_id IS NOT NULL
+                      AND t.bug_id <= b.max_historical_bug_id)""")
         merge_reporters(db, source, copied)
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise RuntimeError("restored bug-lifecycle.db failed validation")

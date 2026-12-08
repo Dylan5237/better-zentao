@@ -118,19 +118,26 @@ class TestRollbackState(unittest.TestCase):
                     );
                     CREATE TABLE bug_lifecycle_tracks (
                       scope_key TEXT, bug_id INTEGER, accepted_notified INTEGER, released_notified INTEGER,
-                      updated_at INTEGER, pre_launch_excluded INTEGER DEFAULT 0, PRIMARY KEY (scope_key, bug_id)
+                      updated_at INTEGER, pre_launch_excluded INTEGER DEFAULT 0, feedback_by TEXT,
+                      PRIMARY KEY (scope_key, bug_id)
                     );
                     """)
                     db.execute("INSERT INTO bug_launch_boundaries VALUES ('one', 10, ?, ?)",
-                               (20 if excluded else 15, 31 if excluded else 28))
-                    db.execute("INSERT INTO bug_lifecycle_tracks VALUES ('one', 31, ?, ?, ?, ?)",
+                               (20 if excluded else 15, 140 if excluded else 100))
+                    db.execute("INSERT INTO bug_lifecycle_tracks VALUES ('one', 31, ?, ?, ?, ?, NULL)",
                                (excluded, excluded, 20 if excluded else 10, excluded))
+                    if not excluded:
+                        db.execute("INSERT INTO bug_lifecycle_tracks VALUES ('one', 125, 0, 0, 10, 0, 'alice')")
+                        db.execute("INSERT INTO bug_lifecycle_tracks VALUES ('one', 141, 0, 0, 10, 0, NULL)")
             for target in (restored, missing):
                 self.run_merge(BUG_MERGE_MARKER, target, live,
                                Path(root, "missing-live-outbox"), Path(root, "missing-restored-outbox"))
                 with closing(sqlite3.connect(target)) as db, db:
-                    self.assertEqual(db.execute("SELECT * FROM bug_launch_boundaries").fetchone(), ("one", 10, 20, 31))
-                    self.assertEqual(db.execute("SELECT * FROM bug_lifecycle_tracks").fetchone(), ("one", 31, 1, 1, 20, 1))
+                    self.assertEqual(db.execute("SELECT * FROM bug_launch_boundaries").fetchone(), ("one", 10, 20, 140))
+                    expected = [("one", 31, 1, 1, 20, 1, None)]
+                    if target == restored:
+                        expected.extend([("one", 125, 1, 1, 10, 1, None), ("one", 141, 0, 0, 10, 0, None)])
+                    self.assertEqual(db.execute("SELECT * FROM bug_lifecycle_tracks ORDER BY bug_id").fetchall(), expected)
 
     def test_manager_revocations_and_most_restrictive_pilot_survive_rollback(self):
         with tempfile.TemporaryDirectory() as root:

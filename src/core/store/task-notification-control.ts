@@ -162,6 +162,10 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
       db.prepare(
         `UPDATE task_deadline_changes AS change SET notify_state = 'unknown', updated_at = ?
          WHERE change.write_state = 'confirmed' AND change.notify_state <> 'unknown'
+           AND NOT (change.source = 'bzt_workbench' AND EXISTS (
+             SELECT 1 FROM task_deadline_change_notifications AS routing
+             WHERE routing.request_id = change.request_id AND routing.recipient_key = '__unrouted__'
+               AND routing.reason_code = 'routing_unfinished'))
            AND EXISTS (SELECT 1 FROM task_deadline_change_notifications AS notice
              JOIN notification_outbox AS item ON item.id = notice.outbox_id
              WHERE notice.request_id = change.request_id AND item.state = 'unknown')`,

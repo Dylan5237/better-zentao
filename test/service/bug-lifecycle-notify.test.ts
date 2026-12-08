@@ -7,6 +7,7 @@ import type { WecomApplicationChannel } from "../../src/api/wecom-application.ts
 import { createScopedCollectorClient } from "../../src/api/client.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import {
   createRecipientAuthorization,
   type RecipientAuthorizationDecision,
@@ -231,6 +232,7 @@ function router(state: FakeState) {
             ? null
             : (detail.module ?? entry.module),
           resolution: detail.resolution ?? "",
+          openedDate: entry.openedDate,
           resolvedBuild: detail.resolvedBuild ?? null,
           feedbackBy:
             detail.feedbackBy === undefined
@@ -323,6 +325,7 @@ interface Harness {
   readonly scan: (
     boundary?: BugLifecycleScanBoundary,
   ) => ReturnType<BugLifecycleNotifier["scan"]>;
+  readonly flushPending: () => ReturnType<BugLifecycleNotifier["flushPending"]>;
   readonly restart: () => void;
   readonly setMappings: (mappings: readonly MappingInput[]) => void;
   readonly summary: () => ReturnType<NotificationHub["summary"]>;
@@ -420,6 +423,10 @@ function setup(input: SetupInput = {}): Harness {
     scan: (boundary = {}) => {
       if (!notifier) throw new Error("notifier closed");
       return notifier.scan(boundary);
+    },
+    flushPending: () => {
+      if (!notifier) throw new Error("notifier closed");
+      return notifier.flushPending();
     },
     restart: () => {
       notifier?.close();
@@ -571,6 +578,92 @@ describe("Bug 生命周期通知服务", () => {
       db.close();
     }
   });
+
+  it.each([
+    ["编号", "扫描"],
+    ["时间", "扫描"],
+    ["编号", "派发复核"],
+    ["时间", "派发复核"],
+  ] as const)(
+    "已有跟踪进入合并后的%s边界时由%s拦截",
+    async (boundary, entry) => {
+      const fx = setup({ bugs: [bug(100, "active", null)] });
+      await fx.scan();
+      fx.state.bugs.push(bug(125, "active", null));
+      await fx.scan();
+      const tracks = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"));
+      try {
+        expect(
+          tracks
+            .prepare(
+              "SELECT pre_launch_excluded FROM bug_lifecycle_tracks WHERE bug_id = 125",
+            )
+            .get(),
+        ).toEqual({ pre_launch_excluded: 0 });
+        tracks
+          .prepare(
+            boundary === "编号"
+              ? "UPDATE bug_launch_boundaries SET max_historical_bug_id = 140"
+              : "UPDATE bug_launch_boundaries SET baseline_completed_at = baseline_completed_at + 1000",
+          )
+          .run();
+        const outbox = openNotificationStore({
+          dataDir: fx.dataDir,
+          clock: () => 0,
+        });
+        try {
+          const { row } = outbox.enqueue({
+            dedupeKey: "historic-bug-125",
+            instanceId: "primary",
+            recipientAccount: "alice",
+            wecomUserId: "wx-alice",
+            scenario: "bug_accepted",
+            objectType: "bug",
+            objectId: 125,
+            eventVersion: "accepted",
+            maxAttempts: 3,
+            nextAttemptAt: 0,
+            payload: {
+              mode: "send",
+              quietHoursPolicy: "immediate",
+              message: { type: "markdown", content: "Bug #125" },
+            },
+          });
+          fx.state.bugs[1] = bug(125, "active", "alice", undefined, {
+            openedDate: "2026-12-03 10:00:01",
+          });
+          if (entry === "扫描") {
+            expect((await fx.scan()).acceptedNotified).toBe(0);
+            expect(
+              tracks
+                .prepare(
+                  "SELECT pre_launch_excluded, accepted_notified, released_notified, feedback_by FROM bug_lifecycle_tracks WHERE bug_id = 125",
+                )
+                .get(),
+            ).toEqual({
+              pre_launch_excluded: 1,
+              accepted_notified: 1,
+              released_notified: 1,
+              feedback_by: null,
+            });
+          } else {
+            expect(await fx.flushPending()).toMatchObject([
+              { state: "cancelled", reasonCode: "bug_pre_launch" },
+            ]);
+          }
+          expect(outbox.findOutbox(row.id)).toMatchObject({
+            state: "cancelled",
+            reasonCode: "bug_pre_launch",
+          });
+          expect(fx.send).not.toHaveBeenCalled();
+        } finally {
+          outbox.close();
+        }
+      } finally {
+        tracks.close();
+      }
+    },
+  );
 
   it.each([
     ["未修复", { status: "resolved", resolution: "wontfix" }, []],

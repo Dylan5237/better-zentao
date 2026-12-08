@@ -11,7 +11,12 @@ import {
   password,
   useServerFixture,
 } from "../helpers/server-fixture.ts";
-import { fakeDeadlineApi, taskNow } from "../helpers/task-deadline-fixture.ts";
+import {
+  changeRequest,
+  deadlineAction,
+  fakeDeadlineApi,
+  taskNow,
+} from "../helpers/task-deadline-fixture.ts";
 
 const fixture = useServerFixture();
 const prefix = "/api/admin/notifications/";
@@ -24,13 +29,17 @@ const adminGet = (client: ReturnType<typeof browser>) => ({
   "X-Bzt-Csrf": client.csrf(),
 });
 
-function taskDirectory(departmentStatus = 200) {
+function taskDirectory(departmentStatus = 200, userStatus = 200) {
   const initial = fixture.upstream().fetcher;
   const tasks = fakeDeadlineApi();
+  const readDepartments = vi.fn(() =>
+    Promise.resolve(Response.json([], { status: departmentStatus })),
+  );
   vi.stubGlobal("fetch", ((url, init) => {
     const { pathname } = new URL(String(url));
-    if (pathname === "/api.php/v1/departments")
-      return Promise.resolve(Response.json([], { status: departmentStatus }));
+    if (pathname === "/api.php/v1/departments") return readDepartments();
+    if (pathname === "/api.php/v2/users" && userStatus !== 200)
+      return Promise.resolve(Response.json({}, { status: userStatus }));
     if (
       pathname === "/api.php/v2/executions" ||
       /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(pathname)
@@ -38,7 +47,7 @@ function taskDirectory(departmentStatus = 200) {
       return tasks.handler(url, init);
     return initial(url, init);
   }) satisfies typeof fetch);
-  return tasks;
+  return { ...tasks, readDepartments };
 }
 
 it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理员", async () => {
@@ -223,29 +232,181 @@ it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可�
   });
 });
 
-it("shows the department directory gap when previewing a real task", async () => {
-  taskDirectory(500);
-  const client = browser(await fixture.start({ notify: enabled }));
-  await login(client);
-  const rules = [
-    {
-      id: "department-only",
-      instanceId: "instanceA",
-      managerAccount: "bob",
-      enabled: true,
-      scope: { type: "team_or_department", deptIds: [2] },
-    },
-  ];
-  expect((await client.send(prefix + "manager-scopes", { rules })).status).toBe(
-    200,
-  );
-  expect(
-    (await client.send(prefix + "manager-scopes/preview", { taskId: 31 })).body,
-  ).toMatchObject({
-    completeness: "partial",
-    gaps: [expect.stringContaining("部门目录")],
-  });
-});
+it.each([true, false])(
+  "shows the department directory gap when previewing a real task (department rule: %s)",
+  async (departmentRule) => {
+    taskDirectory(500);
+    const client = browser(await fixture.start({ notify: enabled }));
+    await login(client);
+    const rules = [
+      {
+        id: "manager-rule",
+        instanceId: "instanceA",
+        managerAccount: "bob",
+        enabled: true,
+        scope: departmentRule
+          ? { type: "team_or_department", deptIds: [2] }
+          : { type: "product", productId: 29 },
+      },
+    ];
+    expect(
+      (await client.send(prefix + "manager-scopes", { rules })).status,
+    ).toBe(200);
+    expect(
+      (await client.send(prefix + "manager-scopes/preview", { taskId: 31 }))
+        .body,
+    ).toMatchObject({
+      completeness: "partial",
+      gaps: [expect.stringContaining("部门目录")],
+      managers: departmentRule
+        ? []
+        : [{ managerAccount: "bob", matchedRuleIds: ["manager-rule"] }],
+    });
+  },
+);
+
+it.each(["dry-run", "send"] as const)(
+  "checks %s mode before reading the directory and reads it once per admin operation",
+  async (mode) => {
+    const tasks = taskDirectory(200, mode === "dry-run" ? 500 : 200);
+    const fetchTasks = globalThis.fetch;
+    const send = vi.fn(() => Response.json({ errcode: 0, msgid: "offline" }));
+    vi.stubGlobal("fetch", ((input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname !== "qyapi.weixin.qq.com")
+        return fetchTasks(input, init);
+      const endpoint = url.pathname;
+      const payload =
+        endpoint === "/cgi-bin/gettoken"
+          ? { access_token: "offline-token", expires_in: 7200 }
+          : endpoint === "/cgi-bin/agent/get"
+            ? { agentid: 100, close: 0 }
+            : { userid: "wx-bob", status: 1 };
+      return Promise.resolve(
+        endpoint === "/cgi-bin/message/send"
+          ? send()
+          : Response.json({ errcode: 0, ...payload }),
+      );
+    }) satisfies typeof fetch);
+    const client = browser(
+      await fixture.start(
+        {
+          readOnly: false,
+          notify: serverConfigSchema.shape.notify.parse({
+            ...enabled,
+            enabled: true,
+            taskDeadlineNotify: { mode },
+            wecomApp: { corpId: "fixture-corp", agentId: 100 },
+            identities: [
+              {
+                instanceId: "instanceA",
+                zentaoAccount: "bob",
+                wecomUserId: "wx-bob",
+                status: "approved",
+              },
+            ],
+          }),
+          taskDeadlineAdjust: {
+            enabled: true,
+            allowedAccounts: ["alice"],
+            authorizedManagers: [
+              {
+                instanceId: "instanceA",
+                managerAccount: "bob",
+                products: [29],
+              },
+            ],
+          },
+        },
+        undefined,
+        undefined,
+        { BZT_WECOM_APP_SECRET: "offline-app-secret" },
+      ),
+    );
+    await login(client);
+    expect(
+      (
+        await client.send(prefix + "manager-scopes", {
+          rules: [
+            {
+              id: "dept",
+              instanceId: "instanceA",
+              managerAccount: "bob",
+              enabled: true,
+              scope: { type: "team_or_department", deptIds: [2] },
+            },
+            {
+              id: "product",
+              instanceId: "instanceA",
+              managerAccount: "bob",
+              enabled: true,
+              scope: { type: "product", productId: 29 },
+            },
+          ],
+        })
+      ).status,
+    ).toBe(200);
+    const task = tasks.tasks.get(31)!;
+    const { expectedOldDeadline: oldDeadline, newDeadline } = changeRequest;
+    task.deadline = newDeadline;
+    task.actions.push(deadlineAction(501, oldDeadline, newDeadline));
+    const nativeRequest = "zentao-action:instanceA:501";
+    const ledger = openNotificationStore({
+      dataDir: join(fixture.root(), "data"),
+      clock: () => taskNow,
+    });
+    try {
+      const base = {
+        instanceId: "instanceA",
+        taskId: 31,
+        operatorAccount: "alice",
+        managerAccount: "__unrouted__",
+        oldDeadline,
+        newDeadline,
+        reason: "离线改期",
+        changedAt: taskNow,
+        writeState: "confirmed",
+        notifyState: "skipped",
+      } as const;
+      ledger.recordDeadlineChange({
+        ...base,
+        requestId: changeRequest.requestId,
+      });
+      ledger.recordDeadlineChange({
+        ...base,
+        requestId: nativeRequest,
+        source: "zentao_native",
+        zentaoActionId: 501,
+        actionLinkState: "needs_review",
+      });
+    } finally {
+      ledger.close();
+    }
+
+    for (const [path, request] of [
+      ["deadline-remediate", { requestId: changeRequest.requestId }],
+      [
+        "deadline-review/resolve",
+        { requestId: nativeRequest, resolution: "confirm_native" },
+      ],
+    ] as const) {
+      tasks.readDepartments.mockClear();
+      const response = await client.send(prefix + path, request);
+      if (mode === "dry-run") {
+        expect(response.body).toMatchObject({ code: "RULE_VIOLATION" });
+        expect(tasks.readDepartments).not.toHaveBeenCalled();
+      } else {
+        expect(response.status, path).toBe(200);
+        expect(response.body).toMatchObject({
+          writeState: "confirmed",
+          notifyState: "accepted",
+        });
+        expect(tasks.readDepartments).toHaveBeenCalledTimes(1);
+      }
+    }
+    expect(send).toHaveBeenCalledTimes(mode === "send" ? 2 : 0);
+  },
+);
 
 it("空 OS 凭据不认证且健康存活，关闭真实通知仍能用独立账本模拟", async () => {
   const tasks = taskDirectory();

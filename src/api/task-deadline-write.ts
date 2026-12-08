@@ -170,8 +170,7 @@ export function findTaskDeadlineWriteAction(
   newDeadline: string,
   previousMaxActionId: number | null,
 ): number | null {
-  // Older receipts have no pre-write history boundary.
-  if (previousMaxActionId === null) return null;
+  if (!task.actionsPresent || previousMaxActionId === null) return null;
   const matches = task.actions.filter(
     (action) =>
       action.id > previousMaxActionId &&
@@ -278,7 +277,7 @@ export async function updateTaskDeadline(
           account,
           before.deadline ?? "",
           newDeadline,
-          latestTaskActionId(before),
+          before.actionsPresent ? latestTaskActionId(before) : null,
         ),
       };
   } catch {

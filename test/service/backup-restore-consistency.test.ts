@@ -159,6 +159,12 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
         using db = new DatabaseSync(join(live, file));
         await backup(db, join(restored, file));
       }
+      const snapshotBugs = openBugLifecycleStore({ dataDir: restored, clock });
+      try {
+        snapshotBugs.upsertTracks([{ ...historicalBug, bugId: 125 }]);
+      } finally {
+        snapshotBugs.close();
+      }
       changes.resolveDeadlineReview(instanceId, "admin", {
         requestId: "zentao-action:primary:99",
         resolution: "link_workbench",
@@ -174,7 +180,8 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
         includeParentTasks: false,
         maxSendCount: 2,
       });
-      bugs.upsertTracks([historicalBug], scopeKey, true);
+      // Only the snapshot has #125; the live launch establishes a higher boundary.
+      bugs.upsertTracks([{ ...historicalBug, bugId: 140 }], scopeKey, true);
       const liveOutbox = changes.enqueue(notification(43)).row;
       const staged = openNotificationStore({ dataDir: restored, clock });
       try {
@@ -235,9 +242,16 @@ it("reopens rollback databases with the transferred deadline action, revoked gra
       expect(bugsAfter.getLaunchBoundary(scopeKey)?.baselineCompletedAt).toBe(
         now,
       );
-      expect(
-        bugsAfter.get(scopeKey, historicalBug.bugId)?.preLaunchExcluded,
-      ).toBe(true);
+      expect(bugsAfter.getLaunchBoundary(scopeKey)?.maxHistoricalBugId).toBe(
+        140,
+      );
+      expect(bugsAfter.get(scopeKey, 140)?.preLaunchExcluded).toBe(true);
+      expect(bugsAfter.get(scopeKey, 125)).toMatchObject({
+        preLaunchExcluded: true,
+        acceptedNotified: true,
+        releasedNotified: true,
+        feedbackBy: null,
+      });
       const reconciledOutbox = changesAfter.findOutboxByKey(
         notification(43).dedupeKey,
       );

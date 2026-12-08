@@ -646,15 +646,7 @@ export function createNotificationAdmin(options: {
           : input;
         const rules = managerScopes();
         const incompleteDepartments = Boolean(
-          input.taskId &&
-          !evidence?.departmentDirectoryComplete &&
-          rules.some(
-            ({ enabled, revokedAt, scope }) =>
-              enabled &&
-              !revokedAt &&
-              scope.type === "team_or_department" &&
-              scope.deptIds?.length,
-          ),
+          input.taskId && !evidence?.departmentDirectoryComplete,
         );
         const routes = previewManagerRouting(
           { ...task, instanceId, responsibleAccounts },
@@ -665,7 +657,7 @@ export function createNotificationAdmin(options: {
           ...routes,
           completeness: incompleteDepartments ? "partial" : "complete",
           gaps: incompleteDepartments
-            ? ["部门目录暂不可用，无法完整试算按部门配置的主管范围。"]
+            ? ["部门目录暂不可用，试算缺少任务负责人的部门归属。"]
             : [],
           managers: routes.managers.map((row) => {
             const grant = grants.get(instanceId, row.managerAccount);

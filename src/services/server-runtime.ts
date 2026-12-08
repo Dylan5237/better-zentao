@@ -975,6 +975,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     };
   }
 
+  function deadlineOperatorScope(
+    scope: TaskDeadlineAdjustScope,
+  ): TaskDeadlineAdjustScope {
+    return {
+      ...scope,
+      isAccountAllowed: () => deadlineAllowed(scope.instanceId, scope.account),
+      canAdjustTask: (product) =>
+        deadlineTaskAllowed(scope.instanceId, scope.account, product),
+    };
+  }
+
   async function collectorScope(
     instanceId: string,
   ): Promise<TaskDeadlineAdjustScope | undefined> {
@@ -1166,19 +1177,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
       const scope = deadlineScope(session, team.config);
       return await run(
-        admin
-          ? scope
-          : {
-              ...scope,
-              isAccountAllowed: () =>
-                deadlineAllowed(session.instanceId, session.account),
-              canAdjustTask: (product) =>
-                deadlineTaskAllowed(
-                  session.instanceId,
-                  session.account,
-                  product,
-                ),
-            },
+        admin ? scope : deadlineOperatorScope(scope),
         notification.adjust,
       );
     } finally {
@@ -1218,7 +1217,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     );
     for (const session of online) {
       if (closed) return;
-      if (isManaged(session.instanceId)) continue;
       const scopeKey = key(session.instanceId, session.account);
       if (operatorScopes.has(scopeKey)) continue;
       try {
@@ -1228,7 +1226,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
         const scope = deadlineScope(session, team);
         if (!scope.isAuthorized()) continue;
-        operatorScopes.set(scopeKey, scope);
+        operatorScopes.set(scopeKey, deadlineOperatorScope(scope));
+        if (isManaged(session.instanceId)) continue;
         nativeOnlineScopes.set(scopeKey, scope);
         if (taskDiscoveryAllowed(scope.instanceId, scope.account))
           scopes.set(scopeKey, scope);
@@ -1408,7 +1407,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           gaps: gaps.slice(-20),
         });
       try {
-        await notification.adjust.discoverNativeDeadlineChanges(scans);
+        await notification.adjust.discoverNativeDeadlineChanges(
+          scans,
+          [...operatorScopes.values()].filter(
+            (scope) => scope.instanceId === instanceId,
+          ),
+        );
       } catch {
         emitServerEvent({
           event: "notification_scan",
@@ -1955,15 +1959,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           },
         };
       };
-      async function refreshManagerDirectory() {
-        if (!departmentRuleEnabled(instanceId)) return;
-        departmentAttempts.add(instanceId);
-        departmentDirectories.delete(instanceId);
-        const directory = await loadNotificationDirectory(
-          adminScanScope(await reader()),
-        );
-        rememberDepartmentDirectory(instanceId, directory);
-      }
       const launchStore =
         (action === "state" || action === "bugs") &&
         existsSync(join(config.dataDir, "bug-lifecycle.db"))
@@ -2069,19 +2064,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               }
               return { ...detail, project: execution.project };
             },
-            remediate: async (id, recipientKey) => {
-              await refreshManagerDirectory();
-              return notification.adjust.remediateDeadlineChangeNotifications(
+            remediate: (id, recipientKey) =>
+              notification.adjust.remediateDeadlineChangeNotifications(
                 scope,
                 id,
                 recipientKey,
-              );
-            },
-            resolveDeadlineReview: async (input) => {
-              if (input.resolution === "confirm_native")
-                await refreshManagerDirectory();
-              return notification.adjust.resolveDeadlineReview(scope, input);
-            },
+              ),
+            resolveDeadlineReview: (input) =>
+              notification.adjust.resolveDeadlineReview(scope, input),
             catalogReader: async () => adminScanScope(await reader()),
             simulate: async () => simulateNotificationRound(await reader()),
           },

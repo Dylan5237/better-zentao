@@ -124,11 +124,9 @@ export interface NotificationHub {
     taskId: number,
     mode: DeadlineChange["deliveryMode"],
   ): boolean;
-  claimNativeReviewActionForWorkbench(
-    requestId: string,
-    ownerRequestId: string | undefined,
-    actionId: number,
-  ): DeadlineChange | undefined;
+  claimNativeReviewActionForWorkbench: ReturnType<
+    typeof openNotificationStore
+  >["claimNativeReviewActionForWorkbench"];
   listUnlinkedBztDeadlineChanges(
     instanceId: string,
     taskId: number,
@@ -149,6 +147,7 @@ export interface NotificationHub {
     limit?: number,
     writeState?: "unknown",
   ): DeadlineChange[];
+  listPendingWorkbenchDeadlineChanges(instanceId: string): DeadlineChange[];
   listDeadlineChangeNotifications(requestId: string): DeadlineNotification[];
   listDeadlineNotificationsForRemediation(
     instanceId: string,
@@ -737,6 +736,8 @@ export function createNotificationHub(
     resolveDeadlineReview: store.resolveDeadlineReview,
     claimDeadlineComment: store.claimDeadlineComment,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,
+    listPendingWorkbenchDeadlineChanges:
+      store.listPendingWorkbenchDeadlineChanges,
     listDeadlineChangeNotifications: store.listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation:
       store.listDeadlineNotificationsForRemediation,

@@ -124,6 +124,7 @@ export function bugDetailDtoFor(timezone: string) {
       feedbackBy: z.string().nullable().optional(),
       resolvedBy: zAccount.optional(),
       closedBy: zAccount.optional(),
+      openedDate: datetime.optional(),
       lastEditedDate: datetime.optional(),
       deleted: zBool.optional(),
     })
@@ -144,6 +145,7 @@ export function bugDetailDtoFor(timezone: string) {
           feedbackBy: bug.feedbackBy ?? null,
           resolvedBy: bug.resolvedBy ?? null,
           closedBy: bug.closedBy ?? null,
+          openedDate: bug.openedDate ?? null,
           lastEditedDate: bug.lastEditedDate ?? null,
           deleted: bug.deleted ?? false,
         },

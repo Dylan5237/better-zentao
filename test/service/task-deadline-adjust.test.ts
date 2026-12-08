@@ -631,6 +631,190 @@ it("uses the legacy floor only for tasks with local evidence of prior coverage",
   ).toBeUndefined();
 });
 
+it("silently baselines an expanded task whose only receipt is a failed workbench write", async () => {
+  const fx = fixture();
+  const key = "native-deadline-actions:instanceA:send";
+  fx.hub.saveBaseline(key, {
+    establishedAt: taskNow - 10,
+    baselineActionId: 100,
+  });
+  const task = fx.tasks.get(31)!;
+  task.actions.push(deadlineAction(103, "", task.deadline));
+  fx.hub.recordDeadlineChange({
+    instanceId: "instanceA",
+    requestId: "failed-workbench",
+    taskId: task.id,
+    operatorAccount: "alice",
+    managerAccount: "__unrouted__",
+    oldDeadline: "",
+    newDeadline: task.deadline,
+    reason: "离线改期",
+    changedAt: taskNow,
+    writeState: "failed",
+    notifyState: "skipped",
+  });
+
+  await fx.nativeRound();
+
+  expect(fx.hub.getBaseline(key, z.json())).toMatchObject({
+    version: 2,
+    taskWatermarks: { "31": 103 },
+  });
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 103),
+  ).toBeUndefined();
+  expect(fx.send).not.toHaveBeenCalled();
+});
+
+it("does not claim old action evidence when the PUT preflight omits actions", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31)!;
+  const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+  task.actions.push(deadlineAction(101, old, next));
+  let showActions = false;
+  const handle = fx.handler.getMockImplementation()!;
+  fx.handler.mockImplementation(async (url, init) => {
+    const response = await handle(url, init);
+    if (
+      !showActions &&
+      new URL(String(url)).pathname === "/api.php/v1/tasks/31" &&
+      init?.method !== "PUT"
+    )
+      return Response.json({ ...task, actions: undefined });
+    return response;
+  });
+  fx.setPut(503, false);
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).resolves.toMatchObject({
+    writeState: "unknown",
+    previousMaxActionId: null,
+  });
+  task.deadline = next;
+  task.actions.push(deadlineAction(102, old, next, "other"));
+  showActions = true;
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).resolves.toMatchObject({
+    writeState: "unknown",
+    actionLinkState: "needs_review",
+    previousMaxActionId: null,
+    zentaoActionId: null,
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.comments).toHaveLength(0);
+  expect(fx.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  "replay",
+  "scheduled scan",
+  "scheduled scan with uncertain comment",
+] as const)(
+  "finishes a committed action claim after a restart via %s only once",
+  async (entry) => {
+    const fx = fixture();
+    const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+    await fx.nativeRound();
+    fx.setPut(503, true, false);
+    await expect(
+      fx.service.change(fx.scope, changeRequest),
+    ).resolves.toMatchObject({
+      writeState: "unknown",
+      previousMaxActionId: 0,
+    });
+    fx.tasks.get(31)!.actions.push(deadlineAction(501, old, next));
+    await fx.nativeRound();
+    const native = fx.hub.findDeadlineChangeByZentaoAction("instanceA", 501)!;
+    expect(native.actionLinkState).toBe("needs_review");
+
+    // Only the SQLite transaction runs before the process is interrupted.
+    const db = new DatabaseSync(join(fx.dataDir, "notifications.db"));
+    try {
+      db.prepare(
+        "DELETE FROM task_deadline_change_scopes WHERE request_id = ?",
+      ).run(changeRequest.requestId);
+    } finally {
+      db.close();
+    }
+    fx.hub.claimNativeReviewActionForWorkbench(
+      changeRequest.requestId,
+      native.requestId,
+      501,
+      fx.tasks.get(31)!,
+    );
+    const commentInterrupted =
+      entry === "scheduled scan with uncertain comment";
+    if (commentInterrupted)
+      expect(fx.hub.claimDeadlineComment(changeRequest.requestId)).toBe(true);
+    const reopened = openNotificationStore({
+      dataDir: fx.dataDir,
+      clock: () => taskNow,
+    });
+    try {
+      expect(
+        reopened.findDeadlineChangeByRequestId(changeRequest.requestId),
+      ).toMatchObject({
+        writeState: "confirmed",
+        actionLinkState: "linked",
+        notifyState: "pending",
+        commentState: commentInterrupted ? "unknown" : "skipped",
+      });
+      expect(
+        reopened
+          .listDeadlineChangeProducts([changeRequest.requestId])
+          .get(changeRequest.requestId),
+      ).toBe(29);
+      expect(
+        reopened.listDeadlineChangeNotifications(changeRequest.requestId),
+      ).toMatchObject([
+        {
+          recipientKey: "__unrouted__",
+          state: "unrouted",
+          reasonCode: "routing_unfinished",
+        },
+      ]);
+      expect(
+        reopened.findDeadlineChangeByRequestId(native.requestId),
+      ).toMatchObject({
+        actionLinkState: "unlinked",
+        notifyState: "cancelled",
+      });
+    } finally {
+      reopened.close();
+    }
+    const restarted = fx.createService("send");
+    for (let i = 0; i < 2; i++) {
+      if (entry === "replay") {
+        await restarted.change(fx.scope, changeRequest);
+      } else {
+        const inventory = await scanTaskInventory(fx.scope);
+        await restarted.discoverNativeDeadlineChanges(
+          [{ scope: fx.scope, inventory }],
+          [fx.scope],
+        );
+      }
+    }
+    expect(
+      fx.hub.findDeadlineChangeByRequestId(changeRequest.requestId),
+    ).toMatchObject({
+      notifyState: "accepted",
+      commentState: commentInterrupted ? "unknown" : "confirmed",
+    });
+    expect(
+      fx.hub.listDeadlineChangeNotifications(changeRequest.requestId),
+    ).toMatchObject([{ recipientKey: "manager", state: "accepted" }]);
+    expect(fx.cancelObsolete).toHaveBeenCalledExactlyOnceWith(
+      "instanceA",
+      31,
+      old,
+    );
+    expect(fx.puts).toHaveLength(1);
+    expect(fx.comments).toHaveLength(commentInterrupted ? 0 : 1);
+    expect(fx.send).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("requires action proof when an unknown PUT already reads back the target deadline", async () => {
   const fx = fixture();
   fx.setPut(503, true, false);

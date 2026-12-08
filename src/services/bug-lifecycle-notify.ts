@@ -134,6 +134,17 @@ function feedbackText(value: string | null | undefined): string | null {
   return text === undefined || text === "" ? null : text;
 }
 
+function isHistoricalBug(
+  bug: Pick<BugLifecycleRow, "id" | "openedDate">,
+  maxHistoricalBugId: number,
+  baselineCompletedAt: number,
+): boolean {
+  return (
+    bug.id <= maxHistoricalBugId ||
+    (bug.openedDate != null && bug.openedDate <= baselineCompletedAt)
+  );
+}
+
 function readGap(
   source: string,
   action: string,
@@ -384,8 +395,14 @@ export function createBugLifecycleNotifier(
         const track = store.get(scopeKey, detail.id);
         if (
           boundary?.baselineCompletedAt == null ||
+          boundary.maxHistoricalBugId == null ||
           !track ||
-          track.preLaunchExcluded
+          track.preLaunchExcluded ||
+          isHistoricalBug(
+            detail,
+            boundary.maxHistoricalBugId,
+            boundary.baselineCompletedAt,
+          )
         )
           return { valid: false, reasonCode: "bug_pre_launch" };
         if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
@@ -517,9 +534,22 @@ export function createBugLifecycleNotifier(
     );
     const listedById = new Map(items.map((bug) => [bug.id, bug]));
     const updates = new Map<number, BugLifecycleTrackUpdate>();
+    const pendingCancels: TerminalCancel[] = [];
+    function excludeHistorical(update: BugLifecycleTrackUpdate) {
+      update.preLaunchExcluded = true;
+      update.acceptedNotified = true;
+      update.releasedNotified = true;
+      update.feedbackBy = null;
+      pendingCancels.push({ bugId: update.bugId, reason: "bug_pre_launch" });
+    }
     for (const track of tracks.values()) {
-      if (track.preLaunchExcluded || track.terminalClosed) continue;
-      updates.set(track.bugId, {
+      if (track.preLaunchExcluded) continue;
+      const listed = listedById.get(track.bugId);
+      const historical =
+        track.bugId <= maximum ||
+        (listed !== undefined && isHistoricalBug(listed, maximum, completedAt));
+      if (track.terminalClosed && !historical) continue;
+      const update: BugLifecycleTrackUpdate = {
         scopeKey,
         bugId: track.bugId,
         productId,
@@ -536,27 +566,27 @@ export function createBugLifecycleNotifier(
         listFingerprint: track.listFingerprint,
         releaseFingerprint: track.releaseFingerprint,
         preLaunchExcluded: track.preLaunchExcluded,
-      });
+      };
+      if (historical) excludeHistorical(update);
+      updates.set(track.bugId, update);
     }
 
-    const terminalCancels: TerminalCancel[] = [];
     function closeTrack(
       update: BugLifecycleTrackUpdate,
       reason: NonNullable<BugLifecycleTrackUpdate["terminalReason"]>,
     ): void {
       update.terminalClosed = true;
       update.terminalReason = reason;
-      terminalCancels.push({ bugId: update.bugId, reason });
+      pendingCancels.push({ bugId: update.bugId, reason });
     }
 
     for (const bug of items) {
       const existing = tracks.get(bug.id);
       if (existing?.preLaunchExcluded || existing?.terminalClosed) continue;
       let update = updates.get(bug.id);
+      if (update?.preLaunchExcluded) continue;
       if (!update) {
-        const historical =
-          bug.id <= maximum ||
-          (bug.openedDate != null && bug.openedDate <= completedAt);
+        const historical = isHistoricalBug(bug, maximum, completedAt);
         if (!historical && !bug.deleted && bug.openedDate == null) {
           context.gaps.push({
             source: `bug:${bug.id}`,
@@ -631,6 +661,10 @@ export function createBugLifecycleNotifier(
       awaitingDetail.delete(bugId);
       update.detailFailCount = 0;
       update.listFingerprint = listFingerprint(listedById.get(bugId));
+      if (isHistoricalBug(detail, maximum, completedAt)) {
+        excludeHistorical(update);
+        continue;
+      }
       if (detail.deleted) {
         closeTrack(update, "bug_deleted");
         continue;
@@ -658,7 +692,7 @@ export function createBugLifecycleNotifier(
     ensureReadable(context);
     // 上线分类先持久化，再派发。每次派发前重新读取分类。
     store.upsertTracks(changed);
-    for (const { bugId, reason } of terminalCancels)
+    for (const { bugId, reason } of pendingCancels)
       hub.cancelPendingForObject(instanceId, "bug", bugId, reason);
 
     const pending = [...updates.values()].filter(
