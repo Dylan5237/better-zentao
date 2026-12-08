@@ -16,6 +16,10 @@ import { getCurrentUser } from "../api/org.ts";
 import type { Clock } from "../core/clock.ts";
 import type { ConfigEnv } from "../core/config.ts";
 import { BztError, type ErrorCode } from "../core/errors.ts";
+import {
+  createPartitionedReadPool,
+  type PartitionedReadPool,
+} from "../core/http-policy.ts";
 
 export { createScopedCollectorClient };
 
@@ -134,6 +138,8 @@ export function createBackgroundCollectorAuth(options: {
   };
   readonly env?: ZentaoTokenExchangeConfig["env"];
   readonly logSink?: ZentaoTokenExchangeConfig["logSink"];
+  readonly readPool?: PartitionedReadPool;
+  readonly instanceHash?: string;
   readonly audit?: (
     event: Omit<CollectorAuthStatus, "scope"> & {
       readonly event: "collector_auth";
@@ -156,11 +162,21 @@ export function createBackgroundCollectorAuth(options: {
   });
   const automatic =
     credentials !== undefined && credentials.kind !== "manual_memory";
+  const readPool =
+    options.readPool ??
+    createPartitionedReadPool({
+      perInstanceLimit: 4,
+      perUserLimit: 1,
+      authReserve: 2,
+    });
+  const instanceHash = options.instanceHash ?? options.instanceId;
   const transport = {
     baseUrl: options.baseUrl,
     clock,
     env: options.env,
     logSink: options.logSink,
+    readPool,
+    instanceHash,
   };
   let current: { base: ZentaoReadClient; scoped: ZentaoReadClient } | undefined;
   let inFlight: Promise<void> | undefined;

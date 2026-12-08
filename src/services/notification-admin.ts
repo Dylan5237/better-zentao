@@ -177,6 +177,7 @@ interface AdminContext {
     requestId: string,
     recipientKey?: string,
   ) => Promise<unknown>;
+  readonly catalogReader: () => Promise<TaskDeadlineScope>;
   readonly simulate: () => Promise<unknown>;
 }
 
@@ -196,9 +197,10 @@ export function createNotificationAdmin(options: {
     const { scope } = context;
     const { instanceId, account } = scope;
     const assertAdmin = () => {
-      scope.signal?.throwIfAborted();
-      if (!scope.isAuthorized() || !options.admins.includes(account))
+      if (!options.admins.includes(account))
         throw new BztError("PERMISSION_DENIED", "当前账号无权管理通知。");
+      if (!scope.isAuthorized() || scope.signal?.aborted)
+        throw new BztError("AUTH_FAILED", "禅道登录会话已失效，请重新登录。");
     };
     assertAdmin();
     if (action !== "bugs/test-title")
@@ -221,8 +223,18 @@ export function createNotificationAdmin(options: {
     };
     switch (action) {
       case "catalog": {
+        const [taskScope, cached] = await Promise.all([
+          context.catalogReader(),
+          context.evidence(false),
+        ]);
         const [result, available] = await Promise.all([
-          notificationCatalog(scope),
+          notificationCatalog(scope, {
+            taskScope,
+            cachedInventory:
+              cached && cached.inventory.gaps.length === 0
+                ? cached.inventory
+                : undefined,
+          }),
           capabilities(),
         ]);
         assertAdmin();

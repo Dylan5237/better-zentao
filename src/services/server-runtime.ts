@@ -258,6 +258,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     perUserLimit: config.http.perUserConcurrency,
     authReserve: config.http.authReserve,
   });
+  const collectorReadPool = createPartitionedReadPool({
+    perInstanceLimit: Math.max(1, config.http.perInstanceConcurrency),
+    perUserLimit: 1,
+    authReserve: config.http.authReserve,
+  });
   const writeCoordinator = createTargetWriteCoordinator();
   const idleTimeoutMs = config.session.idleTimeoutMinutes * 60_000;
   const absoluteTimeoutMs = config.session.absoluteTimeoutMinutes * 60_000;
@@ -291,9 +296,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       "INVALID_INPUT",
       "任务通知策略范围重叠且配置冲突，请修正后启用。",
     );
+  const configuredTaskSettings =
+    setting && setting.mode !== "off" ? setting : undefined;
+  const collectorRoundBudgetMs = Math.min(
+    300_000,
+    Math.max(120_000, configuredTaskSettings?.roundBudgetMs ?? 120_000),
+  );
   const taskRiskSettings =
-    config.notify.enabled && setting && setting.mode !== "off"
-      ? setting
+    config.notify.enabled && configuredTaskSettings
+      ? configuredTaskSettings
       : undefined;
   const mode = taskRiskSettings?.mode ?? "off";
   const bugSettings = config.notify.bugLifecycleNotify;
@@ -507,6 +518,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           baseUrl: remote.baseUrl,
           instanceId,
           clock,
+          readPool: collectorReadPool,
+          instanceHash: instanceHashOf(remote.baseUrl),
           scope: { ...scope, allowDirectory: true },
           credentials: { kind: collectorConfig.provider, env: baseEnv },
           protection: stores.settings.collectorProtection(instanceId),
@@ -750,7 +763,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     if (auth.status().state !== "ready" || closed) return;
     const { config: team } = await loadInstanceTeamConfig(instanceId);
     const client = auth.client();
-    const signal = AbortSignal.timeout(60_000);
+    const signal = AbortSignal.timeout(collectorRoundBudgetMs);
     return {
       client,
       signal,
@@ -761,7 +774,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       instanceHash: instanceHashOf(instance.baseUrl),
       backgroundRead: true,
       timezone: config.notify.timezone,
-      settings: taskRiskSettings,
+      settings: taskRiskSettings
+        ? { ...taskRiskSettings, roundBudgetMs: collectorRoundBudgetMs }
+        : undefined,
       env: baseEnv,
       notificationPolicy: effectivePolicy(instanceId),
       riskControl: notification?.control,
@@ -1346,6 +1361,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         logSink: () => {},
       });
       const policy = effectivePolicy(scope.instanceId);
+      const baseSettings = scope.settings ?? configuredTaskSettings;
       const dryScope: TaskDeadlineScope = {
         ...scope,
         riskControl: undefined,
@@ -1354,6 +1370,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           runAt: policy.global.digestRunAt,
           workdaysOnly: policy.global.workdaysOnly,
           overdueMaxPerWorkday: 1,
+          ...(baseSettings?.dueSoonWorkdays !== undefined
+            ? { dueSoonWorkdays: baseSettings.dueSoonWorkdays }
+            : {}),
+          ...(baseSettings?.maxPagesPerExecution !== undefined
+            ? { maxPagesPerExecution: baseSettings.maxPagesPerExecution }
+            : {}),
+          maxConcurrency: baseSettings?.maxConcurrency ?? 1,
+          roundBudgetMs:
+            baseSettings?.roundBudgetMs ??
+            (scope.backgroundRead ? collectorRoundBudgetMs : 60_000),
         },
         notificationPolicy: { ...policy, enabled: true },
       };
@@ -1459,6 +1485,31 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const scope = deadlineScope(session, team);
       const { instanceId } = scope;
       const reader = async () => (await collectorScope(instanceId)) ?? scope;
+      const adminScanScope = (
+        target: TaskDeadlineAdjustScope,
+      ): TaskDeadlineAdjustScope => {
+        if (target.settings) return target;
+        const policy = effectivePolicy(instanceId);
+        return {
+          ...target,
+          settings: {
+            mode: "dry-run",
+            runAt: policy.global.digestRunAt,
+            workdaysOnly: policy.global.workdaysOnly,
+            overdueMaxPerWorkday: 1,
+            ...(configuredTaskSettings?.maxPagesPerExecution !== undefined
+              ? {
+                  maxPagesPerExecution:
+                    configuredTaskSettings.maxPagesPerExecution,
+                }
+              : {}),
+            maxConcurrency: configuredTaskSettings?.maxConcurrency ?? 1,
+            roundBudgetMs: target.backgroundRead
+              ? collectorRoundBudgetMs
+              : (configuredTaskSettings?.roundBudgetMs ?? 60_000),
+          },
+        };
+      };
       const launchStore =
         (action === "state" || action === "bugs") &&
         existsSync(join(config.dataDir, "bug-lifecycle.db"))
@@ -1503,7 +1554,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
             readDirectory: async () => {
               const { directory, departments } =
-                await loadNotificationDirectory(await reader());
+                await loadNotificationDirectory(adminScanScope(await reader()));
               const names = new Map(
                 flattenDepartments(departments).map(({ id, name }) => [
                   id,
@@ -1524,7 +1575,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             evidence: async (fresh) => {
               if (!fresh) return evidenceByInstance.get(instanceId);
               const result = await loadNotificationEvidence(
-                await reader(),
+                adminScanScope(await reader()),
               ).catch(() => undefined);
               if (result && scope.isAuthorized())
                 evidenceByInstance.set(instanceId, result);
@@ -1563,6 +1614,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 id,
                 recipientKey,
               ),
+            catalogReader: async () => adminScanScope(await reader()),
             simulate: async () => simulateNotificationRound(await reader()),
           },
           action,

@@ -97,7 +97,10 @@ export function registerScopedCollectorReadClient(
   const products = new Set(checked.data.products);
   const projects = new Set(checked.data.projects);
   const allowDirectory = scope.allowDirectory === true;
-  const bugProducts = new Map<number, number>();
+  const bugOwners = new Map<
+    number,
+    { readonly product: number; readonly project?: number }
+  >();
   const executions = new Map<number, number>();
   const tasks = new Map<number, z.output<typeof taskOwner>>();
   let revoked = false;
@@ -180,18 +183,12 @@ export function registerScopedCollectorReadClient(
             denied();
           break;
         }
-        case "/api.php/v1/products/{id}/bugs":
-        case "/api.php/v1/projects/{id}/bugs": {
+        case "/api.php/v1/products/{id}/bugs": {
           const page = bugPageOwners.safeParse(value).data;
           if (
             !page ||
             !page.items.every(
-              (row) =>
-                products.has(row.product) &&
-                (row.project == null || projects.has(row.project)) &&
-                (pathTemplate.includes("/products/")
-                  ? row.product === id
-                  : row.project === id),
+              (row) => products.has(row.product) && row.product === id,
             )
           )
             throw new BztError(
@@ -199,16 +196,40 @@ export function registerScopedCollectorReadClient(
               "Bug 产品不在已核对范围。",
               { reasonCode: "bug_product_mismatch" },
             );
-          for (const row of page.items) bugProducts.set(row.id, row.product);
+          for (const row of page.items)
+            bugOwners.set(row.id, { product: row.product });
+          break;
+        }
+        case "/api.php/v1/projects/{id}/bugs": {
+          const page = bugPageOwners.safeParse(value).data;
+          if (
+            id === undefined ||
+            !page ||
+            !page.items.every(
+              (row) =>
+                products.has(row.product) &&
+                row.project === id &&
+                projects.has(id),
+            )
+          )
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "Bug 产品不在已核对范围。",
+              { reasonCode: "bug_product_mismatch" },
+            );
+          for (const row of page.items)
+            bugOwners.set(row.id, { product: row.product, project: id });
           break;
         }
         case "/api.php/v1/bugs/{id}": {
           const bug = bugOwner.safeParse(value).data;
+          const expected = bug ? bugOwners.get(bug.id) : undefined;
           if (
             !bug ||
             bug.id !== id ||
-            bug.product !== bugProducts.get(bug.id) ||
-            (bug.project != null && !projects.has(bug.project))
+            !expected ||
+            bug.product !== expected.product ||
+            (expected.project !== undefined && bug.project !== expected.project)
           )
             throw new BztError(
               "PERMISSION_DENIED",
@@ -259,7 +280,7 @@ export function registerScopedCollectorReadClient(
           denied();
         break;
       case "/api.php/v1/bugs/{id}":
-        if (id === undefined || !bugProducts.has(id)) denied();
+        if (id === undefined || !bugOwners.has(id)) denied();
         break;
       default:
         denied();
@@ -287,7 +308,7 @@ export function registerScopedCollectorReadClient(
     write: { http: { write: denyWrite } },
     revoke() {
       revoked = true;
-      bugProducts.clear();
+      bugOwners.clear();
       executions.clear();
       tasks.clear();
     },

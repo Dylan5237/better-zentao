@@ -52,16 +52,27 @@ function readViews() {
 }
 
 function boundary(scope: TaskDeadlineScope) {
+  const budgetMs = Math.min(
+    300_000,
+    Math.max(30_000, scope.settings?.roundBudgetMs ?? 30_000),
+  );
   return {
     signal: scope.signal,
     isAuthorized: scope.isAuthorized,
-    roundDeadline: scope.clock() + 30_000,
+    roundDeadline: scope.clock() + budgetMs,
   };
 }
 
-export async function notificationCatalog(scope: TaskDeadlineScope) {
+export async function notificationCatalog(
+  scope: TaskDeadlineScope,
+  options?: {
+    readonly taskScope?: TaskDeadlineScope;
+    readonly cachedInventory?: Awaited<ReturnType<typeof scanTaskInventory>>;
+  },
+) {
   const { read, gap, gaps } = readViews();
   const { client, team } = scope;
+  const directoryScope = options?.taskScope ?? scope;
   const [
     userList,
     deptList,
@@ -71,15 +82,21 @@ export async function notificationCatalog(scope: TaskDeadlineScope) {
     inventory,
   ] = await Promise.all([
     read("users", "无法读取禅道用户目录。", () =>
-      listUsers(client, boundary(scope)),
+      listUsers(directoryScope.client, boundary(directoryScope)),
     ),
-    read("departments", "无法读取禅道部门目录。", () => getDepartments(client)),
+    read("departments", "无法读取禅道部门目录。", () =>
+      getDepartments(directoryScope.client),
+    ),
     read("products", "无法读取禅道产品目录。", () => listProducts(client)),
     read("projects", "无法读取禅道项目目录。", () => listProjects(client)),
     read("executions", "无法读取禅道执行目录。", () =>
-      listExecutions(client, boundary(scope)),
+      listExecutions(directoryScope.client, boundary(directoryScope)),
     ),
-    read("tasks", "无法读取规则模拟所用任务。", () => scanTaskInventory(scope)),
+    options?.cachedInventory !== undefined
+      ? Promise.resolve(options.cachedInventory)
+      : read("tasks", "无法读取规则模拟所用任务。", () =>
+          scanTaskInventory(directoryScope),
+        ),
   ]);
   const pages = {
     users: userList,

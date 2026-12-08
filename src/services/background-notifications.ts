@@ -9,10 +9,14 @@ import {
 } from "./task-deadline-notify.ts";
 
 export async function loadNotificationDirectory(scope: TaskDeadlineScope) {
+  const budgetMs = Math.min(
+    300_000,
+    Math.max(30_000, scope.settings?.roundBudgetMs ?? 30_000),
+  );
   const boundary = {
     signal: scope.signal,
     isAuthorized: scope.isAuthorized,
-    roundDeadline: scope.clock() + 30_000,
+    roundDeadline: scope.clock() + budgetMs,
   };
   const [directory, departments] = await Promise.all([
     listUsers(scope.client, boundary),

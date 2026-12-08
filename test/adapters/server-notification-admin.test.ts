@@ -8,6 +8,7 @@ import {
   browser,
   externalOrigin,
   login,
+  password,
   useServerFixture,
 } from "../helpers/server-fixture.ts";
 import { fakeDeadlineApi, taskNow } from "../helpers/task-deadline-fixture.ts";
@@ -391,4 +392,345 @@ it("收件确认与未知核对按状态入审计，并隔离员工的出箱汇�
     bugLifecycle: { items: [] },
   });
   expect(preview).not.toHaveProperty("bugLifecycle.productsPreview");
+});
+
+it("returns 401 AUTH_FAILED when upstream rejects session during admin catalog", async () => {
+  const upstream = fixture.upstream();
+  const baseFetch = upstream.fetcher.getMockImplementation()!;
+  upstream.fetcher.mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === "/api.php/v1/departments") {
+      return Response.json([]);
+    }
+    if (url.pathname === "/api.php/v1/projects") {
+      return Response.json({ projects: [], total: 0 });
+    }
+    if (url.pathname === "/api.php/v2/executions") {
+      return Response.json({ executions: [], total: 0 });
+    }
+    return baseFetch(input, init);
+  });
+
+  const server = await fixture.start({
+    notify: serverConfigSchema.shape.notify.parse({
+      enabled: true,
+      adminAccounts: ["alice"],
+      timezone: "Asia/Shanghai",
+      taskDeadlineNotify: { mode: "dry-run" },
+    }),
+  });
+  const client = browser(server);
+  await login(client, "instanceA", "alice");
+  upstream.fail("instanceA", "alice", "/api.php/v1/products", 401);
+  upstream.fail("instanceA", "alice", "/api.php/v1/user", 401);
+
+  const catalog = await client.send(
+    prefix + "catalog",
+    undefined,
+    adminGet(client),
+  );
+  expect(catalog.status).toBe(401);
+  expect(catalog.body).toMatchObject({ ok: false, code: "AUTH_FAILED" });
+
+  const after = await client.send(
+    prefix + "catalog",
+    undefined,
+    adminGet(client),
+  );
+  expect(after.status).toBe(401);
+});
+
+it("reuses collector evidence for admin catalog and keeps serialized collector concurrency across policy preview and simulate", async () => {
+  await writeFile(
+    join(fixture.root(), "collector-auth.json"),
+    JSON.stringify({
+      instances: {
+        instanceA: {
+          account: "collector",
+          password,
+        },
+      },
+    }),
+  );
+
+  const collectorToken = "synthetic-collector-token-admin";
+  const aliceExecutionQueries: string[] = [];
+  let collectorTaskInFlight = 0;
+  let collectorTaskMaxInFlight = 0;
+
+  const upstream = fixture.upstream();
+  const baseFetch = upstream.fetcher.getMockImplementation()!;
+  upstream.fetcher.mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const token = new Headers(init?.headers).get("Token");
+    const isCollector = token === collectorToken;
+
+    if (url.pathname === "/api.php/v1/tokens" && init?.method === "POST") {
+      const credentials = JSON.parse(String(init.body)) as {
+        account?: string;
+        password?: string;
+      };
+      if (
+        credentials.account === "collector" &&
+        credentials.password === password
+      ) {
+        return Response.json({ token: collectorToken }, { status: 201 });
+      }
+    }
+    if (isCollector && url.pathname === "/api.php/v1/user") {
+      return Response.json({
+        profile: {
+          id: 9,
+          account: "collector",
+          realname: "Collector",
+          role: "qa",
+          dept: 1,
+          deleted: false,
+        },
+      });
+    }
+    if (isCollector && url.pathname === "/api.php/v2/users") {
+      return Response.json({
+        users: upstream.instances.instanceA.people,
+        total: 2,
+      });
+    }
+    if (isCollector && url.pathname === "/api.php/v1/products") {
+      return Response.json({
+        products: [
+          {
+            id: 29,
+            name: "fixture-product-instanceA",
+            status: "normal",
+            deleted: false,
+          },
+        ],
+        total: 1,
+      });
+    }
+    if (url.pathname === "/api.php/v1/departments") {
+      return Response.json([]);
+    }
+    if (url.pathname === "/api.php/v1/projects") {
+      return Response.json({
+        projects: [{ id: 107, name: "P107", status: "doing" }],
+        total: 1,
+      });
+    }
+    if (url.pathname === "/api.php/v1/products/29") {
+      return Response.json({
+        id: 29,
+        moduleOptionMenu: [{ id: 0, name: "/" }],
+      });
+    }
+    if (url.pathname === "/api.php/v1/products/29/releases") {
+      return Response.json({ releases: [], total: 0 });
+    }
+    if (url.pathname === "/api.php/v2/executions") {
+      if (!isCollector) aliceExecutionQueries.push(url.pathname);
+      return Response.json({
+        executions: [
+          {
+            id: 201,
+            project: 107,
+            name: "E201",
+            type: "sprint",
+            status: "doing",
+            begin: "2026-11-01",
+            end: "2026-11-30",
+          },
+          {
+            id: 202,
+            project: 107,
+            name: "E202",
+            type: "sprint",
+            status: "doing",
+            begin: "2026-11-01",
+            end: "2026-11-30",
+          },
+        ],
+        total: 2,
+      });
+    }
+    if (
+      url.pathname === "/api.php/v1/executions/201/tasks" ||
+      url.pathname === "/api.php/v1/executions/202/tasks"
+    ) {
+      if (!isCollector) {
+        aliceExecutionQueries.push(url.pathname);
+      } else {
+        collectorTaskInFlight++;
+        collectorTaskMaxInFlight = Math.max(
+          collectorTaskMaxInFlight,
+          collectorTaskInFlight,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        collectorTaskInFlight--;
+      }
+      if (url.pathname.endsWith("/201/tasks")) {
+        return Response.json({
+          tasks: [
+            {
+              id: 301,
+              execution: 201,
+              project: 107,
+              product: 29,
+              story: 0,
+              parent: 0,
+              isParent: false,
+              name: "T301",
+              type: "devel",
+              mode: "",
+              status: "doing",
+              assignedTo: "bob",
+              deadline: "2026-11-26",
+              estStarted: "2026-11-20",
+              estimate: 3,
+              consumed: 1,
+              left: 2,
+              deleted: false,
+            },
+          ],
+          total: 1,
+        });
+      }
+      return Response.json({ tasks: [], total: 0 });
+    }
+    if (url.pathname === "/api.php/v1/tasks/301") {
+      return Response.json({
+        id: 301,
+        execution: 201,
+        project: 107,
+        product: 29,
+        story: 0,
+        parent: 0,
+        isParent: false,
+        name: "T301",
+        type: "devel",
+        mode: "",
+        status: "doing",
+        assignedTo: "bob",
+        deadline: "2026-11-26",
+        estStarted: "2026-11-20",
+        estimate: 3,
+        consumed: 1,
+        left: 2,
+        deleted: false,
+      });
+    }
+    if (url.pathname === "/api.php/v1/products/29/bugs") {
+      return Response.json({
+        bugs: [
+          {
+            id: 501,
+            product: 29,
+            project: 100,
+            title: "跨项目Bug-501",
+            status: "active",
+            severity: 2,
+            openedBy: "bob",
+            deleted: false,
+          },
+        ],
+        total: 1,
+      });
+    }
+    if (url.pathname === "/api.php/v1/bugs/501") {
+      return Response.json({
+        id: 501,
+        product: 29,
+        project: 100,
+        title: "跨项目Bug-501",
+        status: "active",
+        resolution: "",
+        resolvedBuild: "",
+        feedbackBy: "",
+        resolvedBy: "",
+        closedBy: "",
+        lastEditedDate: "2026-11-26 09:00:00",
+        deleted: false,
+      });
+    }
+    return baseFetch(input, init);
+  });
+
+  const server = await fixture.start(
+    {
+      http: {
+        perInstanceConcurrency: 8,
+        perUserConcurrency: 1,
+        authReserve: 2,
+      },
+      notify: serverConfigSchema.shape.notify.parse({
+        enabled: true,
+        adminAccounts: ["alice"],
+        timezone: "Asia/Shanghai",
+        taskDeadlineNotify: {
+          mode: "dry-run",
+          maxConcurrency: 1,
+          roundBudgetMs: 120_000,
+        },
+        bugLifecycleNotify: {
+          mode: "dry-run",
+          products: [29],
+        },
+        collectorAuth: {
+          enabled: true,
+          provider: "os_credential_file",
+          instances: {
+            instanceA: {
+              products: [29],
+              projects: [107],
+            },
+          },
+        },
+      }),
+    },
+    undefined,
+    undefined,
+    { CREDENTIALS_DIRECTORY: fixture.root() },
+  );
+
+  const client = browser(server);
+  await login(client, "instanceA", "alice");
+
+  const state = await client.send(
+    prefix + "state",
+    undefined,
+    adminGet(client),
+  );
+  expect(state.status).toBe(200);
+  const preview = await client.send(prefix + "policy/preview", {
+    policy: {
+      ...(state.body as { policy: Record<string, unknown> }).policy,
+      enabled: true,
+    },
+  });
+  expect(preview.status).toBe(200);
+  expect(preview.body).toMatchObject({ incomplete: false });
+  expect(collectorTaskMaxInFlight).toBe(1);
+
+  aliceExecutionQueries.length = 0;
+  const catalog = await client.send(
+    prefix + "catalog",
+    undefined,
+    adminGet(client),
+  );
+  expect(catalog.status).toBe(200);
+  const catalogBody = catalog.body as {
+    gaps: unknown[];
+    sampleTasks: Array<{ id: number }>;
+  };
+  expect(catalogBody.gaps).toEqual([]);
+  expect(catalogBody.sampleTasks.map((task) => task.id)).toEqual([301]);
+  expect(aliceExecutionQueries).toEqual([]);
+
+  collectorTaskMaxInFlight = 0;
+  const simulate = await client.send(prefix + "simulate", {});
+  expect(simulate.status).toBe(200);
+  expect(simulate.body).toMatchObject({
+    completeness: "complete",
+    bugs: { completeness: "complete", gaps: [] },
+  });
+  expect(collectorTaskMaxInFlight).toBe(1);
 });

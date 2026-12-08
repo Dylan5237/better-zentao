@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   getBugDetail,
   listProductBugsForLifecycle,
+  listProjectBugs,
 } from "../../src/api/bug.ts";
 import { listProjects } from "../../src/api/execution.ts";
 import {
@@ -306,5 +307,259 @@ it("认证复核区分对象 401 与会话失效，重登恢复，并隔离产�
     }
   } finally {
     auth.revoke();
+  }
+});
+
+it("allows product-scoped bugs referencing unmanaged projects while blocking mismatched product or project queries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bzt-collector-bug-scope-"));
+  let wrongProduct = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api.php/v1/tokens") {
+        return Response.json(
+          { token: "synthetic-collector-token-bug" },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === "/index.php") {
+        return Response.json({ version: "22.6", URAndSR: true });
+      }
+      if (url.pathname === "/api.php/v1/user") {
+        return Response.json({
+          profile: {
+            id: 9,
+            account: "collector",
+            realname: "Collector",
+            role: "qa",
+            dept: 1,
+            deleted: false,
+          },
+        });
+      }
+      if (url.pathname === "/api.php/v1/products/43/bugs") {
+        return Response.json({
+          bugs: wrongProduct
+            ? [
+                {
+                  id: 904,
+                  product: 99,
+                  project: 179,
+                  title: "未纳管产品Bug",
+                  status: "active",
+                  severity: 2,
+                  deleted: false,
+                },
+              ]
+            : [
+                {
+                  id: 901,
+                  product: 43,
+                  project: 100,
+                  title: "跨项目归属产品43",
+                  status: "active",
+                  severity: 2,
+                  deleted: false,
+                },
+                {
+                  id: 902,
+                  product: 43,
+                  project: 179,
+                  title: "纳管项目Bug",
+                  status: "active",
+                  severity: 2,
+                  deleted: false,
+                },
+              ],
+          total: wrongProduct ? 1 : 2,
+        });
+      }
+      if (url.pathname === "/api.php/v1/bugs/901") {
+        return Response.json({
+          id: 901,
+          product: 43,
+          project: 100,
+          title: "跨项目归属产品43",
+          status: "active",
+          resolution: "",
+          resolvedBuild: "",
+          feedbackBy: "",
+          resolvedBy: "",
+          closedBy: "",
+          lastEditedDate: "2026-12-01 09:00:00",
+          deleted: false,
+        });
+      }
+      if (url.pathname === "/api.php/v1/projects/179/bugs") {
+        return Response.json({
+          bugs: [
+            {
+              id: 903,
+              product: 43,
+              project: 100,
+              title: "项目维度越权Bug",
+              status: "active",
+              severity: 2,
+              deleted: false,
+            },
+          ],
+          total: 1,
+        });
+      }
+      return Response.json({ message: "unexpected" }, { status: 404 });
+    }),
+  );
+
+  await writeFile(
+    join(dir, "collector-auth.json"),
+    JSON.stringify({
+      instances: {
+        primary: {
+          account: "collector",
+          password: "synthetic-collector-secret-01",
+        },
+      },
+    }),
+  );
+  const auth = createBackgroundCollectorAuth({
+    baseUrl: "https://zentao.invalid",
+    instanceId: "primary",
+    clock: () => Date.UTC(2026, 10, 26, 2),
+    credentials: {
+      kind: "os_credential_file",
+      env: { CREDENTIALS_DIRECTORY: dir },
+    },
+    scope: { products: [43], projects: [179] },
+  });
+  try {
+    await auth.start();
+    const lifecycle = await listProductBugsForLifecycle(auth.client(), 43);
+    expect(lifecycle.productMismatch).toBe(false);
+    expect(lifecycle.items.map((item) => item.id)).toEqual([901, 902]);
+
+    const detail = await getBugDetail(auth.client(), 901);
+    expect(detail).toMatchObject({ id: 901, product: 43, project: 100 });
+
+    await expect(listProjectBugs(auth.client(), 179)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reasonCode: "bug_product_mismatch" },
+    });
+
+    wrongProduct = true;
+    await expect(
+      listProductBugsForLifecycle(auth.client(), 43),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reasonCode: "bug_product_mismatch" },
+    });
+  } finally {
+    auth.revoke();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("serializes collector reads through a default per-user read pool", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bzt-collector-pool-"));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api.php/v1/tokens") {
+        return Response.json(
+          { token: "synthetic-collector-token-pool" },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === "/index.php") {
+        return Response.json({ version: "22.6", URAndSR: true });
+      }
+      if (url.pathname === "/api.php/v1/user") {
+        return Response.json({
+          profile: {
+            id: 9,
+            account: "collector",
+            realname: "Collector",
+            role: "qa",
+            dept: 1,
+            deleted: false,
+          },
+        });
+      }
+      if (url.pathname === "/api.php/v1/products/43/bugs") {
+        return Response.json({
+          bugs: [911, 912, 913, 914].map((id) => ({
+            id,
+            product: 43,
+            project: 179,
+            title: `Bug-${id}`,
+            status: "active",
+            severity: 2,
+            deleted: false,
+          })),
+          total: 4,
+        });
+      }
+      if (url.pathname.startsWith("/api.php/v1/bugs/")) {
+        const id = Number(url.pathname.split("/").pop());
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        inFlight--;
+        return Response.json({
+          id,
+          product: 43,
+          project: 179,
+          title: `Bug-${id}`,
+          status: "active",
+          resolution: "",
+          resolvedBuild: "",
+          feedbackBy: "",
+          resolvedBy: "",
+          closedBy: "",
+          lastEditedDate: "2026-12-01 09:00:00",
+          deleted: false,
+        });
+      }
+      return Response.json({ message: "unexpected" }, { status: 404 });
+    }),
+  );
+
+  await writeFile(
+    join(dir, "collector-auth.json"),
+    JSON.stringify({
+      instances: {
+        primary: {
+          account: "collector",
+          password: "synthetic-collector-secret-01",
+        },
+      },
+    }),
+  );
+  const auth = createBackgroundCollectorAuth({
+    baseUrl: "https://zentao.invalid",
+    instanceId: "primary",
+    clock: () => Date.UTC(2026, 10, 26, 2),
+    credentials: {
+      kind: "os_credential_file",
+      env: { CREDENTIALS_DIRECTORY: dir },
+    },
+    scope: { products: [43], projects: [179] },
+  });
+  try {
+    await auth.start();
+    await listProductBugsForLifecycle(auth.client(), 43);
+    inFlight = 0;
+    maxInFlight = 0;
+    const details = await Promise.all(
+      [911, 912, 913, 914].map((id) => getBugDetail(auth.client(), id)),
+    );
+    expect(details.map((item) => item.id)).toEqual([911, 912, 913, 914]);
+    expect(maxInFlight).toBe(1);
+  } finally {
+    auth.revoke();
+    await rm(dir, { recursive: true, force: true });
   }
 });

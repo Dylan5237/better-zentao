@@ -731,8 +731,8 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         (roundDeadline !== undefined && clock() >= roundDeadline)
       )
         throw new BztError("ZENTAO_TIMEOUT", "禅道读取轮次已达到截止时间。");
-      signal?.throwIfAborted();
       if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
+      signal?.throwIfAborted();
     };
     const wait = async <R>(result: Promise<R>) => {
       try {
