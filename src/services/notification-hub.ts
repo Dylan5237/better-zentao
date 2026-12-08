@@ -137,7 +137,20 @@ export interface NotificationHub {
     mode: NotificationRequest["mode"],
     dedupeKey: string,
   ): NotificationDeliveryResult | undefined;
-  summary(instanceId?: string): Record<NotificationState, number>;
+  summary(
+    instanceId?: string,
+    account?: string,
+  ): Record<NotificationState, number>;
+  listOutbox: ReturnType<typeof openNotificationStore>["listOutbox"];
+  recordOutboxReview: ReturnType<
+    typeof openNotificationStore
+  >["recordOutboxReview"];
+  recordDeadlineChangeScope: ReturnType<
+    typeof openNotificationStore
+  >["recordDeadlineChangeScope"];
+  hasLaterConfirmedDeadlineChange: ReturnType<
+    typeof openNotificationStore
+  >["hasLaterConfirmedDeadlineChange"];
   mappingStatus(
     instanceId: string,
     account: string,
@@ -160,6 +173,9 @@ export interface NotificationHubOptions {
   readonly quietHours?: readonly [string, string];
   readonly logSink?: (line: string) => void;
   readonly env?: ConfigEnv;
+  readonly grantFingerprint?: (
+    record: NotificationDeliveryRecord,
+  ) => string | undefined;
 }
 
 const requestSchema = deliveryRecordSchema
@@ -450,11 +466,53 @@ export function createNotificationHub(
     if (!channel) return settle("failed", "app_config_missing");
 
     let receipt: WecomDeliveryResult;
+    const recordFields = deliveryFields(row);
+    const grantBefore = options.grantFingerprint?.(recordFields);
+    let abortedReason: string | undefined;
+    let revalidationDeferred = false;
     try {
-      receipt = await channel.send(identity.wecomUserId, message, signal);
+      receipt = await channel.send(identity.wecomUserId, message, signal, {
+        beforeDispatch: async () => {
+          const latest = recipient(row);
+          if (latest.wecomUserId !== claim.wecomUserId) {
+            abortedReason = latest.reasonCode ?? "mapping_changed";
+            return abortedReason;
+          }
+          if (
+            options.grantFingerprint &&
+            options.grantFingerprint(recordFields) !== grantBefore
+          ) {
+            try {
+              const verdict = revalidationSchema.parse(
+                await untilAbort(revalidate(recordFields, signal), signal),
+              );
+              if (signal.aborted) {
+                revalidationDeferred = true;
+                return "aborted";
+              }
+              if (!verdict.valid) {
+                abortedReason = safeReason(
+                  verdict.reasonCode,
+                  "revalidation_denied",
+                );
+                return abortedReason;
+              }
+            } catch {
+              revalidationDeferred = true;
+              return signal.aborted ? "aborted" : "revalidation_unavailable";
+            }
+          }
+          return undefined;
+        },
+      });
     } catch {
       return settle("unknown", signal.aborted ? "aborted" : "transport_error");
     }
+    if (revalidationDeferred)
+      return signal.aborted
+        ? defer(clock(), "aborted")
+        : defer(clock() + revalidationPauseMs, "revalidation_unavailable");
+    if (abortedReason) return settle("cancelled", abortedReason);
     if (receipt.status === "accepted") return settle("accepted");
     const reason = safeReason(receipt.reasonCode, "delivery_failed");
     if (receipt.status === "unknown" || !receipt.retryable)
@@ -607,6 +665,10 @@ export function createNotificationHub(
       return row && resultOf(row);
     },
     summary: store.countsByState,
+    listOutbox: store.listOutbox,
+    recordOutboxReview: store.recordOutboxReview,
+    hasLaterConfirmedDeadlineChange: store.hasLaterConfirmedDeadlineChange,
+    recordDeadlineChangeScope: store.recordDeadlineChangeScope,
     mappingStatus: (instanceId, account) =>
       identityResolver.resolve(instanceId, account).status,
     mappingMatches(instanceId, account, wecomUserId) {

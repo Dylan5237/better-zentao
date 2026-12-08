@@ -1,3 +1,4 @@
+import { getTaskDetail } from "../../src/api/task.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,9 @@ import {
 } from "../../src/core/store/task-notification-control.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
+  buildTaskAssignedMessage,
   buildTaskRiskReminderMessage,
+  taskPreviewScope,
   revalidatePolicyTaskNotification,
   runTaskDeadlineNotifications,
   safeTaskNotificationText,
@@ -511,4 +514,126 @@ it("按场景版本生成去重键，按工作日节制逾期通知，安全呈�
       "**【即将到期】任务进度提醒**\n> 任务：#31 详情请在工作台查看",
     ),
   });
+});
+
+it("escapes product markup in card and Markdown and escapes assigned task emphasis", async () => {
+  const fx = fixture();
+  const scope = {
+    ...fx.scope,
+    team: {
+      ...fx.team,
+      products: {
+        "42": { name: "A & <B>", state: "runtime" as const, projects: [] },
+      },
+    },
+  };
+  const task = {
+    ...(await getTaskDetail(fx.scope.client, 31)),
+    name: "*agenda*",
+    product: 42,
+    deadline: taskDay,
+  };
+  expect(
+    buildTaskRiskReminderMessage(
+      task,
+      "task_due_today",
+      scope,
+      "https://workbench.invalid",
+    ),
+  ).toMatchObject({
+    description: expect.stringContaining("A &amp; &lt;B&gt;"),
+  });
+  expect(
+    buildTaskRiskReminderMessage(task, "task_due_today", scope),
+  ).toMatchObject({
+    content: expect.stringContaining("A \\& \\<B\\>"),
+  });
+  expect(buildTaskAssignedMessage(task, scope)).toMatchObject({
+    content: expect.stringContaining("\\*agenda\\*"),
+  });
+});
+
+it("retains legacy preview settings when unified policy is disabled", async () => {
+  const fx = fixture();
+  const scope = {
+    ...fx.scope,
+    notificationPolicy: taskNotifyPolicySchema.parse({
+      enabled: false,
+      global: { digestRunAt: "13:00", dueSoonWorkdays: 10 },
+    }),
+  };
+  expect(
+    taskPreviewScope(scope, await getTaskDetail(fx.scope.client, 31)),
+  ).toBe(scope);
+});
+
+it.each(["membership", "project"])(
+  "revalidates an empty weekend digest using the employee %s override",
+  async (source) => {
+    const fx = fixture();
+    fx.tasks.clear();
+    if (source === "project")
+      fx.tasks.set(31, { ...deadlineTask(31), deadline: "2026-12-25" });
+    const saturday = "2026-12-05";
+    const clock = () => Date.parse(saturday + "T02:00:00Z");
+    const scope = {
+      ...fx.scope,
+      clock,
+      membership: { deptIds: [2] },
+      notificationPolicy: taskNotifyPolicySchema.parse({
+        enabled: true,
+        global: { emptyDigestBehavior: "send", workdaysOnly: true },
+        scopedOverrides: [
+          {
+            id: "weekend",
+            instanceId: "instanceA",
+            scope:
+              source === "membership"
+                ? { type: "team_or_department", deptIds: [2] }
+                : { type: "project_or_execution", projectId: 107 },
+            policy: { workdaysOnly: false },
+          },
+        ],
+      }),
+    };
+    expect(
+      (await runTaskDeadlineNotifications(scope, fx.hub)).results,
+    ).toMatchObject([{ state: "simulated" }]);
+  },
+);
+
+it("revalidates a task with an omitted detail project against the execution's project override", async () => {
+  const fx = fixture();
+  const scope = {
+    ...fx.scope,
+    notificationPolicy: taskNotifyPolicySchema.parse({
+      enabled: true,
+      global: { keyEvents: { taskAssigned: false } },
+      scopedOverrides: [
+        {
+          id: "project-107",
+          instanceId: "instanceA",
+          scope: { type: "project_or_execution", projectId: 107 },
+          policy: { keyEvents: { taskAssigned: true } },
+        },
+      ],
+    }),
+  };
+  const task = await getTaskDetail(scope.client, 31);
+  expect(task.project).toBeUndefined();
+  const result = await fx.hub.enqueueAndDeliver(
+    {
+      instanceId: "instanceA",
+      recipientAccount: "alice",
+      scenario: "task_assigned",
+      objectType: "task",
+      objectId: 31,
+      eventVersion: "assigned|" + String(task.assignedDate ?? ""),
+      dedupeKey: "project-override-revalidation",
+      mode: "dry-run",
+      message: { type: "text", content: "任务 #31 已指派" },
+    },
+    { revalidate: revalidatePolicyTaskNotification(scope, fx.hub) },
+  );
+  expect(result).toMatchObject({ state: "simulated" });
 });

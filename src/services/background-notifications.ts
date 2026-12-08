@@ -51,7 +51,7 @@ export async function loadNotificationEvidence(scope: TaskDeadlineScope) {
       .map(([key]) => key),
     deptIds: user.dept && validDepartments.has(user.dept) ? [user.dept] : [],
   });
-  const members: (TaskPolicyMember & { taskId: number })[] = [];
+  const members: (TaskPolicyMember & { taskId?: number })[] = [];
   for (const task of inventory.tasks) {
     const accounts =
       task.mode === "multi"
@@ -73,6 +73,16 @@ export async function loadNotificationEvidence(scope: TaskDeadlineScope) {
         ...membership(user),
       });
     }
+  }
+  const assigned = new Set(members.map(({ account }) => account));
+  for (const user of directory.directory.values()) {
+    if (user.deleted || user.enabled === false || assigned.has(user.account))
+      continue;
+    members.push({
+      instanceId: scope.instanceId,
+      account: user.account,
+      ...membership(user),
+    });
   }
   return { ...directory, inventory, membership, members };
 }

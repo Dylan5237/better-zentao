@@ -1,11 +1,25 @@
 import { icon } from "./meridian-icons.js";
-import { createMeridianShell } from "./meridian-shell.js";
+import {
+  createMeridianShell,
+  notificationAdminSections,
+} from "./meridian-shell.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
 const sectionsFor = (role, readOnly = false) =>
   prototypeSections(role, readOnly).filter(({ id }) => id !== "review-board");
+const notificationSectionIds = new Set(
+  notificationAdminSections.map(({ id }) => id),
+);
+
+function notificationSectionFromLocation() {
+  const location = new URL(window.location.href);
+  const id = location.hash.slice(1) || location.searchParams.get("view");
+  if (id === "notification-admin") return "notify-overview";
+  return notificationSectionIds.has(id) ? id : undefined;
+}
+
 const roleHome = {
   FB: {
     title: "我提出的需求",
@@ -748,6 +762,7 @@ export function createPortalSession(send = fetch) {
       return {
         signal,
         current,
+        notificationAdmin: initial?.notificationAdmin === true,
         async preview() {
           if (!current()) throw new StalePortalRequest();
           const result = await requestJson(send, "/api/notifications/preview", {
@@ -901,6 +916,7 @@ function mountPortal(
     renderSchedule,
     renderReleaseRisks,
     renderTaskDeadline,
+    deadlineReceiptMessage,
   },
   launch,
 ) {
@@ -924,6 +940,7 @@ function mountPortal(
   const toolbarDataGroup = byId("toolbar-data-group");
   const notificationPreview = byId("notification-preview-button");
   const notificationAdmin = byId("notification-admin-button");
+  if (notificationPreview) notificationPreview.textContent = "我的通知预览";
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
@@ -1022,7 +1039,8 @@ function mountPortal(
   function syncToolbarGroup() {
     if (toolbarDataGroup)
       toolbarDataGroup.hidden =
-        reportPeriod.hidden && syncButton.hidden && updateLabel.hidden;
+        notificationSectionIds.has(currentSection) ||
+        (reportPeriod.hidden && syncButton.hidden && updateLabel.hidden);
   }
 
   function showDataStatus() {
@@ -1221,7 +1239,8 @@ function mountPortal(
     if (notificationPreview)
       notificationPreview.hidden = !identity?.notificationPreview;
     if (notificationAdmin)
-      notificationAdmin.hidden = identity?.notificationAdmin !== true;
+      notificationAdmin.hidden =
+        identity?.notificationAdmin !== true || Boolean(role);
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1260,20 +1279,25 @@ function mountPortal(
     showPeriod();
     sidebar.hidden = !role;
     nav.hidden = !role;
+    const requestedAdminSection = notificationSectionFromLocation();
     if (role) {
       shell.drawSidebar(identity, role);
       const saved = readSavedSection();
       const restored =
         saved?.id &&
-        sectionsFor(role, Boolean(identity.readOnly)).some(
-          (s) => s.id === saved.id && s.enabled,
-        )
+        (notificationSectionIds.has(saved.id) ||
+          sectionsFor(role, Boolean(identity.readOnly)).some(
+            (s) => s.id === saved.id && s.enabled,
+          ))
           ? saved
           : { id: "workbench" };
-      openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
+      if (requestedAdminSection) openSection(requestedAdminSection);
+      else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
       activityScope = session.scope();
       activityTimer = setInterval(() => void checkActivity(), 5 * 60_000);
+    } else if (requestedAdminSection && identity.notificationAdmin === true) {
+      openSection(requestedAdminSection);
     } else if (identity.roleSetup) {
       showRoleSetup();
     } else {
@@ -1310,70 +1334,16 @@ function mountPortal(
 
   function openNotificationPreview() {
     if (!session.identity?.notificationPreview) return;
-    closeOverlay({ preserveReturn: true });
-    const dialog = make(
-      "dialog",
-      undefined,
-      "portal-dialog task-deadline-dialog notification-preview-dialog",
-    );
-    dialog.setAttribute("aria-label", "通知预览");
-    const controller = new AbortController();
-    overlay = { dialog, controller };
-    const close = make("button", "关闭", "btn-secondary");
-    close.type = "button";
-    close.addEventListener("click", () => closeOverlay());
-    dialog.addEventListener("close", () => {
-      if (overlay?.dialog === dialog) closeOverlay();
-    });
-    const body = make(
-      "div",
-      undefined,
-      "task-deadline-body notification-preview-body",
-    );
-    dialog.append(close, body);
-    portal.append(dialog);
-    dialog.showModal();
-    void runView(
+    openOverlay(
+      "我的通知预览",
+      true,
       async (content, scope) => {
+        content.classList.add("notification-preview-body");
         const { renderNotificationPreview } =
           await import("./notification-preview.js");
         if (scope.current()) await renderNotificationPreview(content, scope);
       },
-      body,
-      session.notificationPreviewScope(controller.signal),
-    );
-  }
-
-  function openNotificationAdmin() {
-    const identity = session.identity;
-    if (identity?.notificationAdmin !== true) return;
-    closeOverlay({ preserveReturn: true });
-    const dialog = make(
-      "dialog",
-      undefined,
-      "portal-dialog notification-admin-dialog",
-    );
-    dialog.setAttribute("aria-label", "通知配置管理");
-    const controller = new AbortController();
-    overlay = { dialog, controller };
-    const close = make("button", "关闭", "btn-secondary");
-    close.type = "button";
-    close.addEventListener("click", () => closeOverlay());
-    dialog.addEventListener("close", () => {
-      if (overlay?.dialog === dialog) closeOverlay();
-    });
-    const body = make("div", undefined, "notification-admin-body");
-    dialog.append(close, body);
-    portal.append(dialog);
-    dialog.showModal();
-    void runView(
-      async (content, scope) => {
-        const { renderNotificationAdmin } =
-          await import("./notification-admin.js");
-        if (scope.current()) await renderNotificationAdmin(content, scope);
-      },
-      body,
-      session.notificationAdminScope(controller.signal),
+      { createContext: session.notificationPreviewScope },
     );
   }
 
@@ -1411,18 +1381,32 @@ function mountPortal(
     dialog.setAttribute("aria-label", "调整任务截止日期");
     const controller = new AbortController();
     overlay = { dialog, controller };
-    const close = make("button", "关闭", "btn-secondary");
-    close.type = "button";
-    close.addEventListener("click", () => closeOverlay());
     dialog.addEventListener("close", () => {
       if (overlay?.dialog === dialog) closeOverlay();
     });
     const body = make("div", undefined, "task-deadline-body");
-    dialog.append(close, body);
+    dialog.append(body);
     portal.append(dialog);
     dialog.showModal();
     const scope = session.deadlineScope(controller.signal);
-    void runView(renderTaskDeadline, body, scope, taskId);
+    void runView(
+      (content, ctx) =>
+        renderTaskDeadline(content, ctx, taskId, {
+          onClose: () => closeOverlay(),
+          onAdjusted(receipt) {
+            needsSectionRefresh = true;
+            closeOverlay({ readMode: "sync" });
+            shell.toast(
+              deadlineReceiptMessage(receipt),
+              ["accepted", "simulated"].includes(receipt.notifyState)
+                ? "success"
+                : "warning",
+            );
+          },
+        }),
+      body,
+      scope,
+    );
   }
 
   function showRoleSetup({ changes = new Map(), message = "" } = {}) {
@@ -1772,7 +1756,7 @@ function mountPortal(
     }
   }
 
-  function closeOverlay({ preserveReturn = false } = {}) {
+  function closeOverlay({ preserveReturn = false, readMode } = {}) {
     const active = overlay;
     if (!active) return;
     overlay = undefined;
@@ -1786,7 +1770,7 @@ function mountPortal(
       pendingReturnStory = undefined;
       needsSectionRefresh = false;
       if (shouldRefresh && session.role) {
-        openSection(currentSection, currentInitial);
+        openSection(currentSection, currentInitial, { readMode });
       }
       if (returnStory && session.role) {
         openStory(returnStory.id, returnStory.tab);
@@ -1794,8 +1778,13 @@ function mountPortal(
     }
   }
 
-  function openOverlay(label, drawer, render, provideHeader = true) {
-    if (!session.role) return;
+  function openOverlay(
+    label,
+    drawer,
+    render,
+    { provideHeader = true, createContext = viewContext } = {},
+  ) {
+    if (!session.role && createContext === viewContext) return;
     closeOverlay({ preserveReturn: true });
     const dialog = make(
       "dialog",
@@ -1847,7 +1836,7 @@ function mountPortal(
     }
     portal.append(dialog);
     dialog.showModal();
-    runView(render, content, viewContext(controller.signal));
+    runView(render, content, createContext(controller.signal));
   }
 
   function runView(render, content, ctx, initial) {
@@ -1870,7 +1859,7 @@ function mountPortal(
       "需求详情",
       true,
       (content, ctx) => renderStoryDrawer(content, ctx, id, tab),
-      false,
+      { provideHeader: false },
     );
     activeStory = { id, tab };
   }
@@ -2012,12 +2001,21 @@ function mountPortal(
     };
   }
 
-  function openSection(id, initial = {}) {
+  function openSection(id, initial = {}, { readMode } = {}) {
     if (
-      !session.role ||
-      !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
-        (section) => section.id === id,
-      )?.enabled
+      notificationSectionIds.has(id) &&
+      session.identity?.notificationAdmin !== true
+    ) {
+      id = "workbench";
+      initial = {};
+    }
+    const adminPage = notificationSectionIds.has(id);
+    if (
+      !adminPage &&
+      (!session.role ||
+        !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
+          (section) => section.id === id,
+        )?.enabled)
     )
       return;
     discardPage();
@@ -2031,8 +2029,31 @@ function mountPortal(
       if (active) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
     }
+    shell.setActiveSection(id);
+    if (adminPage) {
+      showDataStatus();
+      const adminScope = session.notificationAdminScope(page.signal);
+      return runView(
+        async (content, scope) => {
+          const { renderNotificationAdminPage } =
+            await import("./notification-admin.js");
+          if (scope.current())
+            await renderNotificationAdminPage(content, scope, id, initial, {
+              navigatePage: (targetId, opts) => openSection(targetId, opts),
+              updateNotifyBadges: (badges) => {
+                if (scope.current()) shell.updateNotifyBadges(badges);
+              },
+              toast: (message, tone) => {
+                if (scope.current()) shell.toast(message, tone);
+              },
+            });
+        },
+        workspace,
+        adminScope,
+      );
+    }
     const renderer = {
-      workbench: renderWorkbench,
+      workbench: (content, ctx) => renderWorkbench(content, ctx, readMode),
       intake: renderIntake,
       stories: renderStories,
       schedule: renderSchedule,
@@ -2227,7 +2248,13 @@ function mountPortal(
   window.addEventListener("hashchange", openDeadlineFromLocation);
   window.addEventListener("hashchange", openPreviewFromLocation);
   notificationPreview?.addEventListener("click", openNotificationPreview);
-  notificationAdmin?.addEventListener("click", openNotificationAdmin);
+  window.addEventListener("hashchange", () => {
+    const id = notificationSectionFromLocation();
+    if (session.identity && id) openSection(id);
+  });
+  notificationAdmin?.addEventListener("click", () =>
+    openSection("notify-overview"),
+  );
   void restore("", true);
 }
 

@@ -1,14 +1,12 @@
 .task-deadline-dialog {
-  width: min(680px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
+  width: min(620px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
   padding: 24px;
   color: var(--ink-primary);
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 14px;
-}
-.task-deadline-dialog > button {
-  float: right;
+  overflow: auto;
 }
 .task-deadline-heading {
   margin: 0;
@@ -24,6 +22,7 @@
 }
 .task-deadline-form {
   gap: 14px;
+  margin-top: 16px;
 }
 .task-deadline-form :is(select, input, textarea) {
   padding: 9px 12px;
@@ -38,16 +37,43 @@
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.task-deadline-info,
+.task-deadline-form textarea {
+  resize: vertical;
+}
+.task-deadline-form p {
+  margin: 0;
+}
+.task-deadline-title,
 .task-deadline-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
-.task-deadline-info {
+.task-deadline-title {
   justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.task-deadline-info {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+}
+.task-deadline-counter {
+  justify-self: end;
   color: var(--ink-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.task-deadline-validation,
+.task-deadline-counter[data-over-limit="true"] {
+  color: var(--danger);
+}
+.task-deadline-form [aria-invalid="true"] {
+  border-color: var(--danger);
 }
 .task-deadline-badge,
 .task-deadline-status {
@@ -55,6 +81,14 @@
   border-radius: 8px;
   color: var(--ink-primary);
   background: var(--bg-subtle);
+}
+.task-deadline-badge {
+  padding: 3px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.task-deadline-status {
+  overflow-wrap: anywhere;
 }
 .task-deadline-status[data-tone="success"] {
   background: var(--success-soft);
@@ -66,11 +100,12 @@
   color: var(--danger);
 }
 .task-deadline-status[data-tone="warning"],
-.task-deadline-badge[data-tone="due_today"] {
+.task-deadline-badge:is([data-tone="due_today"], [data-tone="due_soon"]) {
   background: var(--warn-soft);
   color: var(--warn);
 }
-.task-deadline-history {
+.task-deadline-history,
+.notification-preview-list {
   padding: 0;
   list-style: none;
 }
@@ -79,31 +114,42 @@
   border-top: 1px solid var(--border-hairline);
   overflow-wrap: anywhere;
 }
-.notification-preview-dialog {
-  width: min(1000px, calc(100vw - 32px));
+.portal-drawer:has(.notification-preview-body) {
+  width: min(700px, 100vw);
+  max-width: 100vw;
+}
+.portal-drawer .notification-preview-body {
+  display: block;
   overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
 }
-.notification-preview-body > section,
-.notification-preview-product {
-  margin-top: 20px;
-  border-top: 1px solid var(--border-hairline);
-  padding-top: 12px;
+.notification-preview-body > p:first-child {
+  margin-top: 0;
 }
-.notification-preview-body :is(h2, h3, h4) {
-  margin: 0 0 8px;
+.notification-preview-card {
+  padding: 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
 }
-.notification-preview-body h2 {
+.notification-preview-card h2 {
+  margin: 0 0 10px;
   font-size: 17px;
 }
+.notification-preview-card h3 {
+  margin: 14px 0 6px;
+  font-size: 14px;
+}
 .notification-preview-stats {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr));
   gap: 8px;
-  margin: 12px 0;
+  margin: 10px 0;
 }
 .notification-preview-stats div {
-  min-width: 76px;
-  padding: 7px 12px;
+  padding: 7px 10px;
   background: var(--bg-subtle);
   border-radius: 8px;
 }
@@ -116,36 +162,20 @@
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
-.notification-preview-table {
-  overflow: auto;
+.notification-preview-list {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 0;
+}
+.notification-preview-list > li {
+  padding: 10px;
   border: 1px solid var(--border-hairline);
   border-radius: 8px;
 }
-.notification-preview-table table {
-  width: 100%;
-  min-width: 560px;
-  border-collapse: collapse;
-  text-align: left;
-  font-size: 13px;
-}
-.notification-preview-table :is(th, td) {
-  padding: 10px;
-  border-bottom: 1px solid var(--border-hairline);
-  vertical-align: top;
-  overflow-wrap: anywhere;
-}
-.notification-preview-table th,
-.notification-preview-samples {
-  background: var(--bg-subtle);
-}
-.notification-preview-samples {
-  padding: 12px;
-  border-radius: 8px;
-}
-.notification-preview-samples p {
+.notification-preview-list p {
   margin: 5px 0;
 }
-.notification-preview-message {
-  min-width: 190px;
-  white-space: pre-wrap;
+.notification-preview-card summary {
+  margin: 7px 0;
+  cursor: pointer;
 }

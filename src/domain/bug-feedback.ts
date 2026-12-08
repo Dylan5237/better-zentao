@@ -1,3 +1,4 @@
+import { normalizeForPrivacyCheck } from "../core/dto/notification.ts";
 import type { BugDetail } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
 
@@ -43,6 +44,7 @@ export function resolveBugFeedbackReporter(
 export function resolveBugFeedbackReporters(
   feedbackBy: string | null | undefined,
   directory: readonly FeedbackDirectoryEntry[],
+  includeAliases = false,
 ): {
   readonly resolved: readonly { token: string; account: string }[];
   readonly unresolved: readonly {
@@ -77,8 +79,9 @@ export function resolveBugFeedbackReporters(
     }
     const result = resolveBugFeedbackReporter(token, directory);
     if (result.status === "resolved") {
-      if (!resolved.has(result.account))
-        resolved.set(result.account, { token, account: result.account });
+      const key = includeAliases ? token : result.account;
+      if (!resolved.has(key))
+        resolved.set(key, { token, account: result.account });
     } else if (result.status === "ambiguous") {
       unresolved.push({
         token,
@@ -228,11 +231,12 @@ function unsafeNotificationText(
   text: string,
   isUnsafe: BugTitleOptions["isUnsafe"],
 ): boolean {
-  return (
-    privateText.test(text) ||
-    structuredText.test(text) ||
-    identifyingText.test(text) ||
-    (isUnsafe?.(text) ?? false)
+  return [text, normalizeForPrivacyCheck(text)].some(
+    (value) =>
+      privateText.test(value) ||
+      structuredText.test(value) ||
+      identifyingText.test(value) ||
+      (isUnsafe?.(value) ?? false),
   );
 }
 
@@ -334,7 +338,7 @@ export function buildBugAcceptedMessage(
       ...lines,
       '> 状态：<font color="info">已受理</font>',
       "您反馈的问题已确认为 BUG，已受理。",
-      '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
+      '<font color="comment">后续处理进展可在禅道工作台查看。</font>',
     ].join("\n"),
   };
 }

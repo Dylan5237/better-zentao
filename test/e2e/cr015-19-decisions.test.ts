@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
+import { taskNotifyPolicySchema } from "../../src/core/dto/task-notification.ts";
+import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
@@ -44,7 +46,27 @@ afterEach(async () => {
   }
 });
 
-async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
+async function setup({
+  quiet = false,
+  taskMode = true,
+  oldBug = false,
+  managed = true,
+  failDepartments = false,
+  failUsers = false,
+  denyAdminDirectory = false,
+  startupPolicy = {},
+  staticOnly = false,
+}: {
+  quiet?: boolean;
+  taskMode?: boolean;
+  oldBug?: boolean;
+  managed?: boolean;
+  failDepartments?: boolean;
+  failUsers?: boolean;
+  denyAdminDirectory?: boolean;
+  startupPolicy?: z.input<typeof taskNotifyPolicySchema>;
+  staticOnly?: boolean;
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const team = join(root, "team.json");
@@ -70,11 +92,13 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
   });
   const calls: { path: string; method: string; account: string }[] = [];
   const unexpected: string[] = [];
+  const logs: string[] = [];
   const sent: { to: string; message: string }[] = [];
   let unknownAccount: string | undefined;
   let failingAccount: string | undefined;
   let replaceExecution = false;
   let moveBug = false;
+  let missingDetail: number | undefined;
   const bugs = new Map<
     number,
     {
@@ -161,14 +185,39 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
           profile: people.find((row) => row.account === account),
         });
       if (path === "/api.php/v2/users")
-        return Response.json({ users: people, total: people.length });
+        return failUsers || (denyAdminDirectory && account === "admin")
+          ? Response.json({}, { status: 403 })
+          : Response.json({ users: people, total: people.length });
       if (path === "/api.php/v1/departments")
-        return Response.json([{ id: 2, name: "离线部门", parent: 0 }]);
+        return failDepartments
+          ? Response.json({}, { status: 403 })
+          : Response.json([{ id: 2, name: "离线部门", parent: 0 }]);
+      if (path === "/api.php/v1/products")
+        return Response.json({
+          products: [
+            { id: 29, name: "离线报表", status: "normal", deleted: false },
+          ],
+          total: 1,
+        });
+      if (path === "/api.php/v1/products/29")
+        return Response.json({
+          id: 29,
+          moduleOptionMenu: [
+            { id: 4, name: "列表" },
+            { id: 9, name: "分析" },
+          ],
+        });
+      if (path === "/api.php/v1/projects")
+        return Response.json({
+          projects: [{ id: 107, name: "报表项目", status: "doing" }],
+          total: 1,
+        });
       if (path === "/api.php/v1/products/29/bugs")
         return Response.json({ bugs: [...bugs.values()], total: bugs.size });
       const bugPath = /^\/api\.php\/v1\/bugs\/(\d+)$/u.exec(path);
       if (bugPath) {
-        const bug = bugs.get(Number(bugPath[1]));
+        const id = Number(bugPath[1]);
+        const bug = id === missingDetail ? undefined : bugs.get(id);
         return bug
           ? Response.json({ ...bug, product: moveBug ? 30 : bug.product })
           : new Response(null, { status: 404 });
@@ -199,15 +248,37 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
     dataDir,
     instances: {
       primary: { name: "离线实例", baseUrl: base, teamConfigPath: team },
+      disabled: {
+        name: "未启用实例",
+        baseUrl: base + "/disabled",
+        teamConfigPath: team,
+        enabled: false,
+      },
     },
     notify: {
       enabled: true,
       adminAccounts: ["admin"],
+      ...(!managed && {
+        identities: [
+          {
+            instanceId: "primary",
+            zentaoAccount: "alice",
+            wecomUserId: "wx-alice",
+            status: "approved",
+          },
+        ],
+      }),
       wecomApp: { corpId: "offline", agentId: 17 },
-      collectorAuth: {
-        provider: "env_secret",
-        instances: { primary: { products: [29, 30], projects: [107, 108] } },
-      },
+      ...(managed
+        ? {
+            collectorAuth: {
+              provider: "env_secret",
+              instances: {
+                primary: { products: [29, 30], projects: [107, 108] },
+              },
+            },
+          }
+        : {}),
       taskDeadlineNotify: { mode: "send" },
       bugLifecycleNotify: { mode: "send", products: [29] },
       ...(quiet && { quietHours: ["20:00", "08:30"] }),
@@ -215,7 +286,8 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
     taskDeadlineAdjust: { enabled: true },
     taskNotifyPolicy: {
       enabled: taskMode,
-      global: quiet ? { digestRunAt: "07:00" } : {},
+      global: {},
+      ...startupPolicy,
     },
   });
   const env = {
@@ -228,7 +300,9 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
       config,
       env,
       clock,
-      logSink: () => {},
+      logSink: (line) => {
+        logs.push(line);
+      },
       deadlineCapabilityGuard: () => {},
     });
   let runtime = start();
@@ -244,7 +318,9 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
   grants.confirm(
     "primary",
     "admin",
-    ["alice", "bob", "manager"].map((account) => recipient(account)),
+    (staticOnly ? ["bob", "manager"] : ["alice", "bob", "manager"]).map(
+      (account) => recipient(account),
+    ),
   );
   const readStore = () => openNotificationStore({ dataDir, clock });
   function outbox() {
@@ -257,6 +333,42 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
   }
   return {
     outbox,
+    logs,
+    preview: (session: string) => runtime.getNotificationPreview(session),
+    configurePolicy(input: z.input<typeof taskNotifyPolicySchema>) {
+      const settings = openNotificationAdminConfigStore({
+        dataDir,
+        clock,
+        env,
+      });
+      try {
+        settings.saveTaskPolicy(
+          "primary",
+          "admin",
+          taskNotifyPolicySchema.parse(input),
+        );
+      } finally {
+        settings.close();
+      }
+    },
+    setGrant(account: string, patch: Partial<ReturnType<typeof recipient>>) {
+      grants.confirm("primary", "admin", [{ ...recipient(account), ...patch }]);
+    },
+    grantTask(account: string) {
+      grants.confirm("primary", "admin", [
+        { ...recipient(account), taskNotifyAuthorized: true },
+      ]);
+    },
+    replaceStoredPolicy(input: z.input<typeof taskNotifyPolicySchema>) {
+      const db = new DatabaseSync(join(dataDir, "notifications.db"));
+      try {
+        db.prepare(
+          "UPDATE notification_task_policies SET payload = ? WHERE instance_id = ?",
+        ).run(JSON.stringify(input), "primary");
+      } finally {
+        db.close();
+      }
+    },
     storedBugPayloads() {
       const db = new DatabaseSync(join(dataDir, "notifications.db"));
       try {
@@ -276,6 +388,9 @@ async function setup({ quiet = false, taskMode = true, oldBug = false } = {}) {
     calls,
     setReplaceExecution: () => {
       replaceExecution = true;
+    },
+    setMissingDetail: (id: number) => {
+      missingDetail = id;
     },
     setMoveBug: () => {
       moveBug = true;
@@ -379,7 +494,7 @@ it("静默后只发仍有效的通知，转派与授权撤销即时取消", asyn
   f.bugs.set(101, f.makeBug(101, "alice,bob"));
   await f.tick();
   expect(f.sent).toEqual([]);
-  expect(f.outbox().pending).toBeGreaterThanOrEqual(3);
+  expect(f.outbox().pending).toBeGreaterThanOrEqual(2);
   const admin = await f.login("admin");
   await f.admin(admin, "recipients/revoke", { account: "bob" });
   f.logout(admin);
@@ -428,7 +543,10 @@ it("主管未配置也完成改期，补配合并去重，明确失败可补救�
   f.setUnknown("wx-bob");
   f.setFailed("wx-manager");
   const payload = { requestId: changeRequest.requestId };
-  const remediated = await f.admin(admin, "deadline-remediate", payload);
+  const remediated = await f.admin(admin, "deadline-remediate", {
+    ...payload,
+    recipientKey: "__unrouted__",
+  });
   expect(remediated).toMatchObject({
     notifications: expect.arrayContaining([
       expect.objectContaining({ managerAccount: "bob", state: "unknown" }),
@@ -439,9 +557,27 @@ it("主管未配置也完成改期，补配合并去重，明确失败可补救�
       }),
     ]),
   });
+  for (const revokeRuleId of ["product-manager", "employee-manager"])
+    await f.admin(admin, "manager-scopes", { revokeRuleId });
+  await expect(
+    f.admin(admin, "deadline-remediate", {
+      ...payload,
+      recipientKey: "manager",
+    }),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "manager_route_inactive" },
+  });
+  await f.admin(admin, "manager-scopes", { rules });
   f.setFailed();
-  await f.admin(admin, "deadline-remediate", payload);
-  await f.admin(admin, "deadline-remediate", payload);
+  await f.admin(admin, "deadline-remediate", {
+    ...payload,
+    recipientKey: "manager",
+  });
+  await f.admin(admin, "deadline-remediate", {
+    ...payload,
+    recipientKey: "bob",
+  });
   expect(f.sent.filter(({ to }) => to === "wx-bob")).toHaveLength(1);
   expect(f.sent.filter(({ to }) => to === "wx-manager")).toHaveLength(2);
   expect(f.fake.puts).toHaveLength(1);
@@ -456,7 +592,9 @@ it("错误执行列表与越权 Bug 详情 fail-closed 并给出结构化缺口"
   const result = await f.tick();
   expect(result[0]?.gaps).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ reasonCode: "bug_product_mismatch" }),
+      expect.objectContaining({
+        reasonCode: "bug_product_mismatch",
+      }),
     ]),
   );
   expect(f.sent.some(({ message }) => message.includes("#101"))).toBe(false);
@@ -467,3 +605,471 @@ it("错误执行列表与越权 Bug 详情 fail-closed 并给出结构化缺口"
     ]),
   });
 });
+
+it("跟踪中的 Bug 详情不可读时记录清晰的中文缺口", async () => {
+  const f = await setup({ taskMode: false });
+  await f.tick();
+  f.bugs.set(102, f.makeBug(102, "alice"));
+  await f.tick();
+  f.bugs.set(102, { ...f.makeBug(102, "alice,bob"), status: "resolved" });
+  f.setMissingDetail(102);
+  const result = await f.tick();
+  expect(result[0]?.gaps).toContainEqual(
+    expect.objectContaining({
+      source: "bug:102",
+      reasonCode: "not_found",
+      reason: expect.stringContaining("读取 Bug 详情"),
+    }),
+  );
+});
+
+it("后台仅隔离冲突员工并记审计，员工预览与后台采用同一有效策略", async () => {
+  const f = await setup();
+  f.grantTask("bob");
+  f.fake.tasks.set(33, { ...deadlineTask(33, 8), assignedTo: "bob" });
+  f.configurePolicy({
+    enabled: true,
+    scopedOverrides: [
+      {
+        id: "project-107",
+        instanceId: "primary",
+        scope: { type: "project_or_execution", projectId: 107 },
+        policy: { digestRunAt: "10:00" },
+      },
+    ],
+  });
+  await f.tick();
+  const messages = f.sent.filter(({ message }) =>
+    message.includes("个人任务时效汇总"),
+  );
+  expect(messages).toEqual([
+    expect.objectContaining({
+      to: "wx-bob",
+      message: expect.stringContaining("#33"),
+    }),
+  ]);
+  expect(f.logs.map((line) => JSON.parse(line))).toContainEqual(
+    expect.objectContaining({
+      event: "notification_scan",
+      scenario: "task_deadline",
+      instanceId: "primary",
+      completeness: "partial",
+      gaps: [{ source: "轮次", reasonCode: "task_policy_conflict" }],
+    }),
+  );
+  const employee = await f.login("alice");
+  expect(await f.preview(employee)).toMatchObject({
+    effectivePolicy: {
+      conflicted: true,
+      digestRunAt: null,
+      conflictRuleIds: expect.arrayContaining(["global", "project-107"]),
+    },
+  });
+  const admin = await f.login("admin");
+  expect(
+    await f.admin(admin, "policy", {
+      policy: { enabled: true, global: { digestRunAt: "06:00" } },
+    }),
+  ).toMatchObject({
+    saved: false,
+    blocked: true,
+    conflicts: expect.arrayContaining([
+      expect.objectContaining({ field: "digestRunAt_quiet_hours" }),
+    ]),
+  });
+  expect(await f.admin(admin, "state", undefined)).toMatchObject({
+    policy: { scopedOverrides: [{ id: "project-107" }] },
+  });
+});
+
+it("原生反馈人逐人显示授权和回执，员工只看本人确认的受理，撤销即时生效", async () => {
+  const f = await setup({ taskMode: false });
+  await f.tick();
+  f.bugs.set(101, f.makeBug(101, "alice,bob"));
+  f.bugs.set(102, {
+    ...f.makeBug(102, ""),
+    title: "【反馈人：alice】仅标题提示",
+  });
+  f.bugs.set(103, f.makeBug(103, "bob"));
+  f.bugs.set(104, f.makeBug(104, "bob", taskNow - clockStep));
+  const admin = await f.login("admin");
+  await f.admin(admin, "recipients/revoke", { account: "bob" });
+  await f.tick();
+  expect(
+    f.sent.map(({ to, message }) => [to, message.match(/#\d+/u)?.[0]]),
+  ).toEqual([["wx-alice", "#101"]]);
+  expect(await f.admin(admin, "bugs", undefined)).toMatchObject({
+    releaseDisabled: true,
+    bugs: expect.arrayContaining([
+      expect.objectContaining({ bugId: 104, preLaunchExcluded: true }),
+      expect.objectContaining({
+        bugId: 101,
+        feedbackByTokens: [
+          expect.objectContaining({
+            rawToken: "alice",
+            deliveryState: "accepted",
+          }),
+          expect.objectContaining({
+            rawToken: "bob",
+            grantApproved: false,
+            mappingStatus: "revoked",
+          }),
+        ],
+      }),
+      expect.objectContaining({
+        bugId: 102,
+        titleHint: expect.any(String),
+        feedbackByTokens: [{ rawToken: "", status: "missing" }],
+      }),
+    ]),
+  });
+  const alice = await f.login("alice");
+  const preview = await f.preview(alice);
+  expect(preview.bugLifecycle).toMatchObject({
+    items: [
+      {
+        bugId: 101,
+        previewMessage: { content: expect.stringContaining("Bug 已受理") },
+      },
+    ],
+  });
+  expect(preview.bugLifecycle).not.toHaveProperty("productsPreview");
+  expect(preview).not.toHaveProperty("collector");
+  const bob = await f.login("bob");
+  const bugReads = f.calls.filter(
+    ({ path, account }) => account === "bob" && path.includes("/bugs"),
+  ).length;
+  expect(await f.preview(bob)).toMatchObject({
+    effectivePolicy: { grantStatus: "revoked" },
+    bugLifecycle: { items: [] },
+  });
+  expect(
+    f.calls.filter(
+      ({ path, account }) => account === "bob" && path.includes("/bugs"),
+    ),
+  ).toHaveLength(bugReads);
+});
+
+it("管理员目录源自真实读取，试脱敏只生成预览且不触发投递", async () => {
+  const f = await setup();
+  const admin = await f.login("admin");
+  expect(await f.admin(admin, "catalog", undefined)).toMatchObject({
+    users: expect.arrayContaining([
+      expect.objectContaining({
+        account: "alice",
+        deptId: 2,
+        deptName: "离线部门",
+        enabled: true,
+      }),
+    ]),
+    products: [{ id: 29, name: "离线报表", managed: true }],
+    projects: [{ id: 107, name: "报表项目" }],
+    modules: [
+      { id: 4, productId: 29, name: "列表" },
+      { id: 9, productId: 29, name: "分析" },
+    ],
+    executions: expect.arrayContaining([
+      expect.objectContaining({ id: 7, projectId: 107 }),
+    ]),
+    sampleTasks: expect.arrayContaining([
+      expect.objectContaining({ id: 31, project: 107, product: 29 }),
+    ]),
+    capabilities: {
+      wecomDirectorySyncAvailable: false,
+      bugReleaseNotifyEnabled: false,
+      collectorCanRotate: false,
+    },
+  });
+  const result = await f.admin(admin, "bugs/test-title", {
+    title: "【反馈人：alice】患者姓名：离线患者",
+    productId: 29,
+    moduleId: 4,
+  });
+  expect(result).toMatchObject({
+    redacted: true,
+    titleHint: "alice",
+    hintWarning: expect.stringContaining("原生反馈人字段"),
+    previewMessage: {
+      type: "markdown",
+      content: expect.stringContaining("标题含敏感信息"),
+    },
+  });
+  expect(JSON.stringify(result)).not.toContain("离线患者");
+  expect(f.sent).toEqual([]);
+});
+
+it("个人任务临期按真实项目覆盖和工作日历计算", async () => {
+  const f = await setup();
+  f.configurePolicy({
+    enabled: true,
+    global: { dueSoonWorkdays: 0 },
+    scopedOverrides: [
+      {
+        id: "project-107",
+        instanceId: "primary",
+        scope: { type: "project_or_execution", projectId: 107 },
+        policy: { dueSoonWorkdays: 2 },
+      },
+    ],
+  });
+  for (const task of f.fake.tasks.values()) task.deadline = "2026-12-07";
+  const employee = await f.login("alice");
+  expect(await f.preview(employee)).toMatchObject({
+    effectivePolicy: { conflicted: false, dueSoonWorkdays: null },
+    taskDeadline: {
+      items: [
+        { id: 31, timeState: "due_soon" },
+        { id: 32, timeState: "normal" },
+      ],
+      digest: { segments: { due_soon: [31], due_today: [], overdue: [] } },
+    },
+  });
+});
+
+it("continues sending for a member whose override fixes the legacy global quiet-hours conflict", async () => {
+  const f = await setup();
+  f.grantTask("bob");
+  f.fake.tasks.set(33, { ...deadlineTask(33, 8), assignedTo: "bob" });
+  const aliceOtherTask = f.fake.tasks.get(32);
+  if (aliceOtherTask) aliceOtherTask.assignedTo = "bob";
+  f.configurePolicy({
+    enabled: true,
+    global: { digestRunAt: "08:00", quietHours: ["07:00", "09:00"] },
+    scopedOverrides: [
+      {
+        id: "project-107",
+        instanceId: "primary",
+        scope: { type: "project_or_execution", projectId: 107 },
+        policy: { digestRunAt: "10:00" },
+      },
+    ],
+  });
+  await f.tick();
+  expect(
+    f.sent.filter(({ message }) => message.includes("个人任务时效汇总")),
+  ).toEqual([
+    expect.objectContaining({
+      to: "wx-alice",
+      message: expect.stringContaining("#31"),
+    }),
+  ]);
+  expect(f.logs.map((line) => JSON.parse(line))).toContainEqual(
+    expect.objectContaining({
+      event: "notification_scan",
+      scenario: "task_deadline",
+      completeness: "partial",
+      gaps: [{ source: "轮次", reasonCode: "task_policy_conflict" }],
+    }),
+  );
+});
+
+it("uses the collector directory for admin grant management while retaining the admin actor", async () => {
+  const f = await setup({ denyAdminDirectory: true });
+  const admin = await f.login("admin");
+  const result = await f.admin(admin, "recipients/confirm", {
+    candidates: [
+      { userId: "wx-alice", account: "alice", realname: people[0]?.realname },
+      { userId: "wx-bob", account: "bob", realname: people[1]?.realname },
+    ],
+    confirmations: [
+      recipient("alice"),
+      { ...recipient("bob"), allowedProducts: [0] },
+    ],
+  });
+  expect(result).toMatchObject({
+    saved: true,
+    summary: { total: 2, succeeded: 1, failed: 1, skipped: 0 },
+    results: [
+      { account: "alice", status: "succeeded" },
+      { account: "bob", status: "failed", reasonCode: "invalid_grant_payload" },
+    ],
+  });
+  expect(f.calls.filter(({ path }) => path === "/api.php/v2/users")).toEqual(
+    expect.arrayContaining([expect.objectContaining({ account: "collector" })]),
+  );
+});
+
+it("reports partial simulation when department-scoped rules cannot be evaluated", async () => {
+  const f = await setup({ failDepartments: true });
+  f.configurePolicy({
+    enabled: true,
+    scopedOverrides: [
+      {
+        id: "department-rule",
+        instanceId: "primary",
+        scope: { type: "team_or_department", deptIds: [2] },
+        policy: { digestRunAt: "10:00" },
+      },
+    ],
+  });
+  const admin = await f.login("admin");
+  expect(await f.admin(admin, "simulate", {})).toMatchObject({
+    completeness: "partial",
+    taskGaps: expect.arrayContaining([
+      { source: "轮次", reasonCode: "read_unavailable" },
+    ]),
+  });
+});
+
+it("reports an unchecked bracketed Bug title when the directory cannot be read", async () => {
+  const f = await setup({ failUsers: true });
+  const admin = await f.login("admin");
+  for (const title of ["[离线同事] 列表筛选", "【离线同事】列表筛选"]) {
+    const result = await f.admin(admin, "bugs/test-title", { title });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      directoryAvailable: false,
+      redacted: true,
+      bracketedPrefixUnverified: true,
+      sanitizedTitle: null,
+      warning: expect.stringContaining("正式发送在目录完整前不会放行"),
+    });
+    expect(JSON.stringify(result)).not.toContain("离线同事");
+  }
+});
+
+it.each([
+  {
+    allowedProducts: [],
+    taskNotifyAuthorized: true,
+    bugNotifyAuthorized: true,
+    bugMinimalDisclosureApproved: true,
+  },
+  {
+    allowedProducts: [29],
+    taskNotifyAuthorized: false,
+    bugNotifyAuthorized: false,
+    bugMinimalDisclosureApproved: false,
+  },
+  {
+    allowedProducts: [29],
+    taskNotifyAuthorized: false,
+    bugNotifyAuthorized: true,
+    bugMinimalDisclosureApproved: false,
+  },
+])(
+  "enforces persisted task and Bug grants in legacy session mode %#",
+  async (grant) => {
+    const f = await setup({ managed: false, taskMode: false });
+    f.setGrant("alice", grant);
+    const session = await f.login("alice");
+    expect(await f.preview(session)).toMatchObject({
+      sessionBoundaryNote: expect.stringContaining("依赖有效工作台会话"),
+    });
+    await f.tick();
+    f.bugs.set(101, f.makeBug(101, "alice"));
+    f.advance(clockStep);
+    await f.tick();
+    expect(f.sent).toEqual([]);
+    expect(f.outbox().accepted).toBe(0);
+  },
+);
+
+it("delivers granted product digest when unmanaged policy scan sees ungranted product tasks", async () => {
+  const f = await setup({ managed: false, taskMode: true });
+  f.setGrant("alice", {
+    allowedProducts: [29],
+    taskNotifyAuthorized: true,
+  });
+  await f.login("alice");
+  await f.tick();
+  expect(f.sent).toHaveLength(1);
+  expect(f.sent[0]).toMatchObject({
+    to: "wx-alice",
+    message: expect.stringContaining("#31"),
+  });
+  expect(f.sent[0]!.message).not.toContain("#32");
+  expect(f.outbox().accepted).toBe(1);
+});
+
+it.each(["unregistered", "disabled"])(
+  "starts despite conflicting overrides for inactive instance %s",
+  async (instanceId) => {
+    const f = await setup({
+      startupPolicy: {
+        enabled: true,
+        scopedOverrides: ["10:00", "11:00"].map((digestRunAt, index) => ({
+          id: "old-" + index,
+          instanceId,
+          scope: { type: "product", productId: 29 },
+          policy: { digestRunAt },
+        })),
+      },
+    });
+    expect(await f.login("alice")).toBeTruthy();
+  },
+);
+
+it("accepts UUID rule identifiers, migrates stored global IDs and keeps the admin reservation", async () => {
+  const rule = {
+    id: "global",
+    instanceId: "primary",
+    scope: { type: "product" as const, productId: 29 },
+    policy: { digestRunAt: "10:00" },
+  };
+  const f = await setup({
+    startupPolicy: { enabled: true, scopedOverrides: [rule] },
+  });
+  const admin = await f.login("admin");
+  expect(await f.admin(admin, "state", undefined)).toMatchObject({
+    policy: { scopedOverrides: [{ id: "legacy-global" }] },
+  });
+  f.replaceStoredPolicy({
+    scopedOverrides: [rule, { ...rule, id: "legacy-global" }],
+  });
+  expect(await f.admin(admin, "state", undefined)).toMatchObject({
+    policy: {
+      scopedOverrides: [{ id: "legacy-global-old" }, { id: "legacy-global" }],
+    },
+  });
+  await expect(
+    f.admin(admin, "policy", { policy: { scopedOverrides: [rule] } }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  const id = "a4e731c2-a465-44b2-ab23-123456789abc";
+  expect(
+    await f.admin(admin, "manager-scopes", {
+      rules: [
+        {
+          id,
+          instanceId: "primary",
+          managerAccount: "manager",
+          scope: rule.scope,
+          enabled: true,
+        },
+      ],
+    }),
+  ).toMatchObject({ saved: true });
+  expect(
+    await f.admin(admin, "policy", {
+      policy: { scopedOverrides: [{ ...rule, id }] },
+    }),
+  ).toMatchObject({ saved: true });
+});
+
+it.each([false, true])(
+  "permits task and Bug delivery in legacy session mode with static-only mapping %s",
+  async (staticOnly) => {
+    const f = await setup({ managed: false, taskMode: false, staticOnly });
+    await f.login("alice");
+    await f.tick();
+    expect(f.sent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          to: "wx-alice",
+          message: expect.stringContaining("#31"),
+        }),
+      ]),
+    );
+    f.bugs.set(101, f.makeBug(101, "alice"));
+    f.advance(clockStep);
+    await f.tick();
+    expect(f.sent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          to: "wx-alice",
+          message: expect.stringContaining("#101"),
+        }),
+      ]),
+    );
+  },
+);

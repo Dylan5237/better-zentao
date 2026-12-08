@@ -8,6 +8,7 @@ import type { ReleaseDetail } from "../core/dto/release.ts";
 import { BztError } from "../core/errors.ts";
 import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
+import type { RecipientGrant } from "../core/store/recipient-grant-store.ts";
 import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
 import {
   buildBugAcceptedMessage,
@@ -15,6 +16,7 @@ import {
   extractHistoricalFeedbackHint,
   isFormallyPublishedRelease,
   resolveBugFeedbackReporter,
+  resolveBugFeedbackReporters,
   type FeedbackDirectoryEntry,
 } from "../domain/bug-feedback.ts";
 import {
@@ -23,6 +25,9 @@ import {
 } from "../domain/manager-routing.ts";
 import {
   previewTaskDeadlineMessage,
+  previewTaskDigest,
+  summarizeTaskPreview,
+  taskPreviewScope,
   safeTaskNotificationText,
   scanResponsibleTasks,
   taskDeadlineTimeState,
@@ -31,6 +36,9 @@ import {
 
 interface PreviewOptions {
   readonly bug: BugLifecycleNotifyConfig;
+  readonly admin: boolean;
+  readonly grant?: RecipientGrant;
+  readonly collectorState?: string;
   readonly identities: WecomIdentityResolver;
   readonly adjustEnabled: boolean;
   readonly workbenchUrl?: string;
@@ -39,6 +47,7 @@ interface PreviewOptions {
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
   const scan = await scanResponsibleTasks(scope);
+  const personalPolicy = summarizeTaskPreview(scope, scan.tasks);
   const summary = {
     total: scan.tasks.length,
     overdue: 0,
@@ -50,7 +59,8 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
   const items = scan.tasks
     .sort((a, b) => a.id - b.id)
     .map((task) => {
-      const timeState = taskDeadlineTimeState(task, scope);
+      const taskScope = taskPreviewScope(scope, task);
+      const timeState = taskDeadlineTimeState(task, taskScope);
       if (timeState === "overdue") summary.overdue++;
       else if (timeState === "due_today") summary.dueToday++;
       else if (timeState === "due_soon") summary.dueSoon++;
@@ -96,7 +106,7 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
         })),
         previewMessage: previewTaskDeadlineMessage(
           task,
-          scope,
+          taskScope,
           options.workbenchUrl,
         ),
       };
@@ -114,6 +124,10 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
     gaps: scan.gaps,
     summary,
     items,
+    digest: personalPolicy?.conflicted
+      ? undefined
+      : previewTaskDigest(scope, scan.tasks, options.workbenchUrl),
+    personalPolicy,
   };
 }
 
@@ -300,18 +314,139 @@ async function previewBugs(scope: TaskDeadlineScope, options: PreviewOptions) {
   };
 }
 
+async function previewPersonalBugs(
+  scope: TaskDeadlineScope,
+  options: PreviewOptions,
+) {
+  const { bug, grant, identities } = options;
+  const mappingStatus = grant?.mappingStatus ?? "missing";
+  const base = { mode: bug.mode, mappingStatus };
+  const gaps: { source: string; reason: string }[] = [];
+  const items: {
+    bugId: number;
+    productId: number;
+    status: string;
+    previewMessage: ReturnType<typeof buildBugAcceptedMessage>;
+  }[] = [];
+  const products =
+    bug.mode === "off"
+      ? []
+      : bug.products.filter(
+          (id) =>
+            grant?.allowedProducts === "*" ||
+            grant?.allowedProducts.includes(id),
+        );
+  if (
+    bug.mode === "off" ||
+    mappingStatus !== "approved" ||
+    grant?.matchState !== "matched" ||
+    identities.resolve(scope.instanceId, scope.account).status !== "approved" ||
+    !grant.bugNotifyAuthorized ||
+    !grant.bugMinimalDisclosureApproved ||
+    !products.length
+  )
+    return {
+      ...base,
+      items,
+      completeness: "complete" as const,
+      gaps,
+      statusNote:
+        bug.mode === "off"
+          ? "当前未启用 Bug 受理通知。"
+          : mappingStatus === "revoked"
+            ? "你的接收授权已撤销。"
+            : "当前没有可用于个人预览的 Bug 通知授权。",
+    };
+  const boundary = {
+    signal: scope.signal,
+    isAuthorized: scope.isAuthorized,
+    roundDeadline: scope.clock() + 30_000,
+  };
+  let directory: readonly FeedbackDirectoryEntry[];
+  try {
+    const users = await listUsers(scope.client, boundary);
+    if (users.truncated)
+      throw new BztError("ZENTAO_UNAVAILABLE", "目录不完整。");
+    directory = users.items.filter(
+      (user) => !user.deleted && user.enabled !== false,
+    );
+  } catch {
+    return {
+      ...base,
+      items,
+      completeness: "partial" as const,
+      gaps: [{ source: "users", reason: "本人会话无法核对反馈人身份。" }],
+    };
+  }
+  for (const productId of new Set(products)) {
+    try {
+      const bugs = await listProductBugsForPreview(
+        scope.client,
+        productId,
+        boundary,
+      );
+      if (bugs.truncated || bugs.productMismatch)
+        throw new BztError("ZENTAO_UNAVAILABLE", "Bug 列表不完整。");
+      for (const row of bugs.items) {
+        if (
+          row.deleted ||
+          !resolveBugFeedbackReporters(row.feedbackBy, directory).resolved.some(
+            ({ account }) => account === scope.account,
+          )
+        )
+          continue;
+        items.push({
+          bugId: row.id,
+          productId,
+          status: ["active", "resolved", "closed"].includes(row.status)
+            ? row.status
+            : "unknown",
+          previewMessage: buildBugAcceptedMessage(row.id, {
+            title: row.title,
+            directory,
+            productName: scope.team.products[String(productId)]?.name,
+            moduleName: scope.team.modules[`${productId}:${row.module}`]?.name,
+            isUnsafe: (text) =>
+              sanitizeNotificationInlineText(text, 120, scope.env) ===
+              undefined,
+          }),
+        });
+      }
+    } catch {
+      gaps.push({
+        source: `bugs:${productId}`,
+        reason: "本人会话无法完整读取授权产品的 Bug。",
+      });
+    }
+  }
+  return {
+    ...base,
+    items,
+    gaps,
+    completeness: gaps.length ? ("partial" as const) : ("complete" as const),
+  };
+}
+
 export async function buildNotificationPreview(
   scope: TaskDeadlineScope,
   options: PreviewOptions,
 ) {
   const [taskDeadline, bugLifecycle] = await Promise.all([
     previewTasks(scope, options),
-    previewBugs(scope, options),
+    options.admin
+      ? previewBugs(scope, options)
+      : previewPersonalBugs(scope, options),
   ]);
+  const { personalPolicy, ...taskPreview } = taskDeadline;
   return {
+    personalPolicy,
     sessionBoundaryNote:
-      "通知试运行依赖工作台有效在线会话。此预览只用本人权限读取，按 dry-run 展示文案和统计。",
-    taskDeadline,
+      options.collectorState === "ready"
+        ? "后台采集已就绪，巡检与通知投递不依赖员工保持登录。个人预览和禅道任务改期写入需要本人有效工作台会话。"
+        : options.collectorState
+          ? "此实例已配置托管采集。后台巡检与通知投递等待采集就绪。个人预览和禅道任务改期写入需要本人有效工作台会话。"
+          : "此实例使用旧版会话模式，巡检与通知投递依赖有效工作台会话。",
+    taskDeadline: taskPreview,
     bugLifecycle,
   };
 }

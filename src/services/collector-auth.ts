@@ -336,6 +336,13 @@ export function createBackgroundCollectorAuth(options: {
   return {
     start: () => start(),
     status: () => status,
+    async canRotate() {
+      if (credentials?.kind !== "os_credential_file") return false;
+      return loadCollectorCredentials(credentials, instanceId).then(
+        Boolean,
+        () => false,
+      );
+    },
     client(): ZentaoReadClient {
       if (!current) throw new BztError("AUTH_FAILED", "采集会话尚不可用。");
       return current.scoped;

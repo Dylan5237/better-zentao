@@ -1,9 +1,9 @@
 ﻿import { z } from "zod";
+import { notificationTimeSchema, quietHoursSchema } from "./notification.ts";
 
 const text = z.string().trim().min(1);
 const positive = z.int().positive();
 const instanceId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
-const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 const product = z.strictObject({
   type: z.literal("product"),
   productId: positive,
@@ -58,7 +58,7 @@ export type ManagerScopeRule = z.output<typeof managerScopeRuleSchema>;
 const policyPatch = z
   .strictObject({
     workdaysOnly: z.boolean(),
-    digestRunAt: time,
+    digestRunAt: notificationTimeSchema,
     dueSoonWorkdays: z.int().nonnegative(),
     emptyDigestBehavior: z.enum(["skip", "send"]),
     keyEvents: z
@@ -70,7 +70,7 @@ const policyPatch = z
       .partial(),
     ongoingOverdueMode: z.enum(["digest_only", "every_n_workdays"]),
     overdueEveryNWorkdays: positive,
-    quietHours: z.tuple([time, time]),
+    quietHours: quietHoursSchema,
     quietHoursPolicy: z.enum(["defer", "skip"]),
   })
   .partial();
@@ -93,7 +93,7 @@ const taskPolicy = policyPatch.transform((input) => ({
   },
 }));
 const policyOverride = z.strictObject({
-  id: text,
+  id: text.refine((id) => id !== "global"),
   instanceId,
   scope: z.discriminatedUnion("type", [product, project, membership]),
   policy: policyPatch,
@@ -102,9 +102,45 @@ export const taskNotifyPolicySchema = z
   .strictObject({
     enabled: z.boolean().default(false),
     global: taskPolicy.prefault({}),
-    scopedOverrides: z.array(policyOverride).default([]),
+    scopedOverrides: z
+      .array(policyOverride)
+      .default([])
+      .refine(
+        (rules) =>
+          new Set(
+            rules.map(({ instanceId, id }) => JSON.stringify([instanceId, id])),
+          ).size === rules.length,
+      ),
   })
   .prefault({});
 export type TaskNotifyPolicy = z.output<typeof taskPolicy>;
 export type TaskPolicyOverride = z.output<typeof policyOverride>;
 export type TaskNotifyPolicyConfig = z.output<typeof taskNotifyPolicySchema>;
+
+// Existing runtime configuration predates the reserved diagnostic ID.
+export const legacyTaskNotifyPolicySchema = z.preprocess((input) => {
+  const legacy = z
+    .object({
+      scopedOverrides: z.array(
+        z.object({ id: z.string(), instanceId: z.string() }).passthrough(),
+      ),
+    })
+    .passthrough()
+    .safeParse(input);
+  if (!legacy.success) return input;
+  const rules = legacy.data.scopedOverrides;
+  return {
+    ...legacy.data,
+    scopedOverrides: rules.map((rule) => {
+      if (rule.id !== "global") return rule;
+      let id = "legacy-global";
+      const used = new Set(
+        rules
+          .filter((other) => other.instanceId === rule.instanceId)
+          .map((other) => other.id),
+      );
+      while (used.has(id)) id += "-old";
+      return { ...rule, id };
+    }),
+  };
+}, taskNotifyPolicySchema);

@@ -2016,10 +2016,12 @@ function renderProject(parent, ctx, { risks, commitment }) {
   });
 }
 
-async function read(ctx, [key, source, tool, input]) {
+async function read(ctx, [key, source, tool, input], readMode) {
   if (!allowed(ctx, tool)) return [key, { source }];
   try {
-    const result = await ctx.call(tool, input);
+    const result = await (readMode
+      ? ctx.call(tool, input, readMode)
+      : ctx.call(tool, input));
     if (result?.ok) return [key, { source, ...result }];
   } catch (error) {
     if (error?.status && typeof error.message === "string")
@@ -2205,7 +2207,7 @@ function showEvidence(parent, reads, pending = false) {
   }
 }
 
-export async function renderWorkbench(container, ctx) {
+export async function renderWorkbench(container, ctx, initialReadMode) {
   if (!ctx.current()) return;
   if (!Object.hasOwn(profiles, ctx.role.id)) return;
   const profile = profiles[ctx.role.id];
@@ -2304,7 +2306,7 @@ export async function renderWorkbench(container, ctx) {
       });
     else profile.render(parent, context, reads, team);
   }
-  async function load(team) {
+  async function load(team, readMode) {
     if (!ctx.current()) return;
     ctx.onSync?.(() => load(team));
     const version = ++generation;
@@ -2345,7 +2347,7 @@ export async function renderWorkbench(container, ctx) {
     try {
       await Promise.all(
         queries.map(async (input) => {
-          const [key, result] = await read(ctx, input);
+          const [key, result] = await read(ctx, input, readMode);
           reads[key] = result;
         }),
       );
@@ -2366,5 +2368,5 @@ export async function renderWorkbench(container, ctx) {
       finish();
     }
   }
-  await load(initialTeam);
+  await load(initialTeam, initialReadMode);
 }

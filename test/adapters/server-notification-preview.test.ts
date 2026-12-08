@@ -42,6 +42,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
     ],
     notify: serverConfigSchema.shape.notify.parse({
       ...activeNotification,
+      adminAccounts: ["alice"],
       bugLifecycleNotify: {
         mode: "dry-run",
         products: [42],
@@ -157,7 +158,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
     "离线反馈组",
   );
   expect(result.body).toMatchObject({
-    sessionBoundaryNote: expect.stringContaining("在线"),
+    sessionBoundaryNote: expect.stringContaining("依赖有效工作台会话"),
     taskDeadline: {
       mode: "dry-run",
       adjustEnabled: false,
@@ -249,13 +250,16 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
   await renderNotificationPreview(root, {
     preview: async () => result.body,
     current: () => true,
+    notificationAdmin: true,
   });
-  expect(root.find("details").text).toContain(
-    "【今日到期】任务提醒\n> 任务：#31",
-  );
-  expect(root.text).toContain(
-    "【Bug 已受理】离线反馈组\n> 问题：#101（标题含敏感信息，请到工作台查看）\n> 模块：离线模块",
-  );
+  const taskDetails = root.find("li").find("details");
+  expect(taskDetails.text).toContain("【今日到期】任务提醒");
+  expect(taskDetails.text).toContain("任务：#31");
+  expect(taskDetails.text).toContain("详情请在工作台查看");
+  expect(taskDetails.text).not.toContain("SYNTHETIC_PATIENT");
+  expect(root.text).toContain("【Bug 已受理】离线反馈组");
+  expect(root.text).toContain("问题：#101（标题含敏感信息，请到工作台查看）");
+  expect(root.text).toContain("模块：离线模块");
   expect(root.text).not.toMatch(/\*\*|<\/?font\b/u);
 });
 
@@ -287,8 +291,10 @@ it("通知预览使用 textContent 保留未知标签文字并换行显示白卡
       bugLifecycle: { mode: "off", productsPreview: [] },
     }),
   });
-  expect(
-    root.find("details").find("p", "任务提醒\n第一行\n第二行<img src=x>")
-      .textContent,
-  ).toBe("任务提醒\n第一行\n第二行<img src=x>");
+  const bubble = root.find("details").children[1];
+  expect(bubble?.find("strong").text.trim()).toBe("任务提醒");
+  const lines = bubble?.children
+    .filter((node) => node.tag === "p")
+    .map((node) => node.text.trim());
+  expect(lines).toEqual(["第一行", "第二行", "<img src=x>"]);
 });

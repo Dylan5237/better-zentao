@@ -112,6 +112,15 @@ const assets = new Map<string, readonly [string, string]>([
     "management-pages",
     "workbench-page",
     "task-deadline",
+    "notification-preview",
+    "notification-admin",
+    "notification-admin-shared",
+    "notification-admin-bugs",
+    "notification-admin-overview",
+    "notification-admin-people",
+    "notification-admin-policy",
+    "notification-admin-records",
+    "notification-admin-scopes",
     "review-page",
     "review-content",
   ].map((name): [string, readonly [string, string]] => [
@@ -126,6 +135,7 @@ const assets = new Map<string, readonly [string, string]>([
     "management-pages",
     "workbench-page",
     "task-deadline",
+    "notification-admin",
   ].map((name): [string, readonly [string, string]] => [
     "/" + name + ".css",
     [name + ".css", "text/css"],

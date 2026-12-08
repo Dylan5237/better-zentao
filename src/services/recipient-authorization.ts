@@ -11,6 +11,8 @@ export interface RecipientDirectoryEntry {
   readonly realname: string;
   readonly deleted: boolean;
   readonly enabled?: boolean;
+  readonly deptId?: number | null;
+  readonly deptName?: string | null;
 }
 
 export interface WecomRecipientCandidate {
@@ -21,7 +23,8 @@ export interface WecomRecipientCandidate {
   readonly status?: number;
 }
 
-interface RecipientMatch {
+interface RecipientMatch extends RecipientDirectoryEntry {
+  readonly candidateOptions: readonly WecomRecipientCandidate[];
   readonly account: string;
   readonly mappingStatus: RecipientGrant["mappingStatus"];
   readonly matchState: RecipientGrant["matchState"];
@@ -64,18 +67,19 @@ export function batchMatchRecipients(
   const matches = zentaoUsers.map((user): RecipientMatch => {
     const { account } = user;
     const existing = grants.get(account);
+    const exact = byAccount.get(account);
+    const name = user.realname.trim();
+    const named = byName.get(name);
+    const eligible = exact ?? named ?? [];
     const state = {
-      account,
+      ...user,
+      candidateOptions: eligible,
       mappingStatus: existing?.mappingStatus ?? "pending",
     };
     if (user.deleted || user.enabled === false)
       return { ...state, matchState: "disabled" };
     if (userAccounts.get(account)?.length !== 1)
       return { ...state, matchState: "ambiguous" };
-    const name = user.realname.trim();
-    const exact = byAccount.get(account);
-    const named = byName.get(name);
-    const eligible = exact ?? named ?? [];
     if (eligible.length === 0) return { ...state, matchState: "missing" };
     if (
       eligible.some(
@@ -123,8 +127,8 @@ export function batchMatchRecipients(
     )
       return row;
     return {
-      account: row.account,
-      mappingStatus: row.mappingStatus,
+      ...row,
+      wecomUserId: undefined,
       matchState: "ambiguous",
       reason: "duplicate_wecom_user",
     };
@@ -194,27 +198,100 @@ export function createRecipientAuthorization(options: {
     confirmRecipientGrants(
       instanceId: string,
       actor: string,
-      confirmations: readonly RecipientGrantConfirmation[],
+      confirmations: readonly (RecipientGrantConfirmation & {
+        resolutionMode?: "auto" | "explicit_homonym";
+      })[],
       users: readonly RecipientDirectoryEntry[],
       candidates: readonly WecomRecipientCandidate[],
-    ): void {
+    ) {
+      const existing = store.list(instanceId);
       const matches = new Map(
-        batchMatchRecipients(users, candidates, store.list(instanceId)).map(
-          (row) => [row.account, row],
-        ),
+        batchMatchRecipients(users, candidates, existing).map((row) => [
+          row.account,
+          row,
+        ]),
       );
-      for (const { account, wecomUserId } of confirmations) {
+      const accounts = indexed(confirmations, ({ account }) => account);
+      const ids = indexed(confirmations, ({ wecomUserId }) =>
+        wecomUserId.toLowerCase(),
+      );
+      const candidateIds = indexed(candidates, ({ userId }) =>
+        userId.toLowerCase(),
+      );
+      const owners = new Map(
+        existing
+          .filter(({ mappingStatus }) => mappingStatus === "approved")
+          .map(({ wecomUserId, account }) => [
+            wecomUserId?.toLowerCase(),
+            account,
+          ]),
+      );
+      const results = confirmations.map(({ resolutionMode, ...row }) => {
+        const { account, wecomUserId } = row;
+        const key = wecomUserId.toLowerCase();
+        const fail = (reasonCode: string) => ({
+          account,
+          wecomUserId,
+          status: "failed" as const,
+          reasonCode,
+        });
+        if (
+          accounts.get(account)?.length !== 1 ||
+          ids.get(key)?.length !== 1 ||
+          (owners.has(key) && owners.get(key) !== account)
+        )
+          return fail("duplicate_wecom_user");
         const match = matches.get(account);
         if (
           match?.matchState !== "matched" ||
           match.wecomUserId !== wecomUserId
-        )
-          throw new BztError(
-            "PERMISSION_DENIED",
-            "存在未确认或冲突的接收身份。",
-          );
-      }
-      store.confirm(instanceId, actor, confirmations);
+        ) {
+          const selected = candidateIds.get(key);
+          const candidate = selected?.[0];
+          if (
+            resolutionMode !== "explicit_homonym" ||
+            match?.matchState !== "ambiguous" ||
+            match.reason === "duplicate_wecom_user" ||
+            users.filter((user) => user.account === account).length !== 1 ||
+            selected?.length !== 1 ||
+            candidate?.userId !== wecomUserId ||
+            candidate.enabled === false ||
+            (candidate.status !== undefined && candidate.status !== 1) ||
+            (candidate.account !== undefined &&
+              candidate.account !== account) ||
+            candidate.realname.trim() !== match.realname.trim() ||
+            !match.candidateOptions.some(({ userId }) => userId === wecomUserId)
+          )
+            return fail("recipient_identity_unconfirmed");
+        }
+        try {
+          store.confirm(instanceId, actor, [row]);
+          return { account, wecomUserId, status: "succeeded" as const };
+        } catch (error) {
+          if (error instanceof BztError)
+            return fail(
+              error.code === "PERMISSION_DENIED"
+                ? "duplicate_wecom_user"
+                : error.code === "INVALID_INPUT"
+                  ? "invalid_grant_payload"
+                  : "grant_save_failed",
+            );
+          throw error;
+        }
+      });
+      const succeeded = results.filter(
+        ({ status }) => status === "succeeded",
+      ).length;
+      return {
+        saved: succeeded > 0,
+        summary: {
+          total: results.length,
+          succeeded,
+          failed: results.length - succeeded,
+          skipped: 0,
+        },
+        results,
+      };
     },
     async revokeRecipientGrant(
       instanceId: string,

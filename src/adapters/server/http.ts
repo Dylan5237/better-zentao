@@ -6,7 +6,10 @@ import {
 } from "node:http";
 import { z } from "zod";
 import { notificationAdminActions } from "../../services/notification-admin.ts";
-import { taskDeadlineAdjustInput } from "../../services/task-deadline-adjust.ts";
+import {
+  taskDeadlineAdjustInput,
+  taskDeadlineAdjustReplayInput,
+} from "../../services/task-deadline-adjust.ts";
 import { portalMonthSchema } from "../../services/portal.ts";
 import {
   createServerRuntime,
@@ -74,6 +77,13 @@ const assets = new Map<string, readonly [string, string]>([
     "task-deadline",
     "notification-preview",
     "notification-admin",
+    "notification-admin-shared",
+    "notification-admin-overview",
+    "notification-admin-people",
+    "notification-admin-scopes",
+    "notification-admin-policy",
+    "notification-admin-bugs",
+    "notification-admin-records",
     "review-page",
     "review-content",
   ].map((name): [string, readonly [string, string]] => [
@@ -213,6 +223,10 @@ export async function startServer(options: StartServerOptions) {
     const adminAction = notificationAdminActions.find(
       (action) => path === "/api/admin/notifications/" + action,
     );
+    const adminGet =
+      adminAction === "state" ||
+      adminAction === "catalog" ||
+      adminAction === "bugs";
     if (req.method === "GET" && path === "/healthz") {
       return reply(res, 200, { ok: true, mode: "server" });
     }
@@ -271,7 +285,7 @@ export async function startServer(options: StartServerOptions) {
     }
 
     const expectedMethod =
-      adminAction === "state" ||
+      adminGet ||
       [
         "/api/session",
         "/api/startup",
@@ -294,11 +308,13 @@ export async function startServer(options: StartServerOptions) {
       if (
         (origin !== config.externalOrigin &&
           !(
-            adminAction === "state" &&
+            adminGet &&
             origin === undefined &&
             req.headers["sec-fetch-site"] === "same-origin"
           )) ||
-        contentType !== "application/json"
+        contentType !== "application/json" ||
+        (adminAction !== undefined &&
+          req.headers["sec-fetch-site"] === "cross-site")
       ) {
         return failure(res, 403, "PERMISSION_DENIED", "请从授权门户页面提交。");
       }
@@ -339,8 +355,7 @@ export async function startServer(options: StartServerOptions) {
     if (adminAction) {
       try {
         runtime.verifyCsrf(sessionId, readHeader(req.headers["x-bzt-csrf"]));
-        const body =
-          adminAction === "state" ? undefined : await readJsonBody(req);
+        const body = adminGet ? undefined : await readJsonBody(req);
         return reply(
           res,
           200,
@@ -423,7 +438,7 @@ export async function startServer(options: StartServerOptions) {
       }
     }
     if (path === "/api/tasks/deadline-adjust") {
-      const fields = taskDeadlineAdjustInput.safeParse(body);
+      const fields = taskDeadlineAdjustReplayInput.safeParse(body);
       if (!fields.success)
         return failure(res, 400, "INVALID_INPUT", "任务改期字段不合法。");
       try {

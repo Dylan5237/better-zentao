@@ -1,283 +1,404 @@
-const states = {
-  off: "关闭",
-  "dry-run": "模拟",
-  send: "真实发送",
-  approved: "已审批",
-  pending: "待处理",
-  missing: "未登记",
-  revoked: "已撤销",
-  ambiguous: "有冲突",
-  simulated: "模拟完成",
-  accepted: "企微已接收",
-  failed: "失败",
-  unknown: "回执不明",
-  overdue: "逾期",
-  due_today: "今日到期",
-  due_soon: "临期",
-  normal: "正常",
-  unscheduled: "未排期",
-  active: "未关闭",
-  resolved: "已解决",
-  closed: "已关闭",
-  manager_not_configured: "未配置主管",
-  manager_ambiguous: "主管配置冲突",
-  manager_mapping_missing: "主管映射待审批",
-  manager_authorization_unverified: "提交时核对主管权限",
+import {
+  badge,
+  deliveryStateMeta,
+  el,
+  formatDateTime,
+  renderWecomMessagePreview,
+} from "./notification-admin-shared.js";
+import {
+  deadlineManagerHint,
+  deadlineReceiptMessage,
+  deadlineTiming,
+} from "./task-deadline.js";
+
+const policyFields = {
+  digestRunAt: "汇总时间",
+  workdaysOnly: "仅工作日",
+  dueSoonWorkdays: "临期范围",
+  quietHours: "静默时段",
+  quietHoursPolicy: "静默期间处理",
+  emptyDigestBehavior: "空汇总",
+  firstOverdue: "首次逾期",
+  dueToday: "今日到期",
+  taskAssigned: "任务指派",
 };
 
-function node(tag, text, className) {
-  const element = document.createElement(tag);
-  if (text !== undefined) element.textContent = text;
-  if (className) element.className = className;
-  return element;
-}
+const muted = { class: "task-deadline-muted" };
 
-function plainNotificationText(text) {
-  return text
-    .replace(/\*\*|<\/?font\b[^>]*>/giu, "")
-    .replace(/<\/div>\s*<div\b[^>]*>/giu, "\n")
-    .replace(/<\/?div\b[^>]*>/giu, "");
+function section(title, ...content) {
+  return el(
+    "section",
+    { class: "notification-preview-card" },
+    el("h2", {}, title),
+    ...content,
+  );
 }
 
 function stats(values) {
-  const group = node("dl", undefined, "notification-preview-stats");
-  for (const [label, value] of values) {
-    const item = node("div");
-    item.append(node("dt", label), node("dd", String(value)));
-    group.append(item);
-  }
-  return group;
+  return el(
+    "dl",
+    { class: "notification-preview-stats" },
+    values.map(([label, value]) =>
+      el("div", {}, el("dt", {}, label), el("dd", {}, value)),
+    ),
+  );
 }
 
-function table(labels, rows, description) {
-  const region = node("div", undefined, "notification-preview-table");
-  region.tabIndex = 0;
-  region.setAttribute("role", "region");
-  region.setAttribute("aria-label", description);
-  const grid = node("table");
-  const thead = node("thead");
-  const header = node("tr");
-  for (const label of labels) {
-    const th = node("th", label);
-    th.scope = "col";
-    header.append(th);
-  }
-  thead.append(header);
-  const tbody = node("tbody");
-  for (const values of rows) {
-    const row = node("tr");
-    for (const value of values) {
-      const cell = node("td");
-      if (typeof value === "string") cell.textContent = value;
-      else cell.append(value);
-      row.append(cell);
-    }
-    tbody.append(row);
-  }
-  grid.append(thead, tbody);
-  region.append(grid);
-  return region;
+function status(message, tone = "warning") {
+  return el("p", { class: "task-deadline-status", "data-tone": tone }, message);
 }
 
-function gaps(section, value) {
+function gaps(value) {
   if (value.completeness !== "partial") return;
-  const list = node("ul", undefined, "task-deadline-status");
-  list.dataset.tone = "warning";
-  for (const { source, reason } of value.gaps)
-    list.append(node("li", `${source} · ${reason}`));
-  section.append(node("p", "读取不完整，统计仅包含已核对范围。"), list);
+  return el(
+    "div",
+    {},
+    status("读取不完整，以下仅展示已核对的范围。"),
+    value.gaps?.length
+      ? el(
+          "ul",
+          {},
+          value.gaps.map(({ reason }) => el("li", {}, reason)),
+        )
+      : null,
+  );
+}
+
+function policyValue(value, labels = ["是", "否"]) {
+  if (typeof value === "boolean") return labels[value ? 0 : 1];
+  if (Array.isArray(value))
+    return value.map((item) => policyValue(item)).join(" – ");
+  if (value && typeof value === "object") {
+    if ("digestRunAt" in value && "quietHours" in value)
+      return (
+        "汇总 " +
+        policyValue(value.digestRunAt) +
+        " · 静默 " +
+        policyValue(value.quietHours)
+      );
+    return Object.entries(value)
+      .map(
+        ([key, item]) => (policyFields[key] ?? key) + " " + policyValue(item),
+      )
+      .join(" · ");
+  }
+  if (value === "defer") return "静默结束后发送";
+  if (value === "skip") return "跳过";
+  if (value === "send") return "发送";
+  return value ?? "未设置";
+}
+
+function effectivePolicy(policy) {
+  const card = section("我的任务通知策略");
+  if (!policy) {
+    card.append(el("p", muted, "当前没有可展示的个人策略。"));
+    return card;
+  }
+  if (policy.grantStatus === "revoked") {
+    card.append(
+      status("你的企微通知接收授权已被管理员撤销，当前不会推送通知", "danger"),
+    );
+  } else if (["pending", "missing"].includes(policy.grantStatus)) {
+    card.append(status("尚未完成企微接收授权"));
+  } else if (policy.grantStatus === "approved") {
+    card.append(badge("接收授权已审批", "success"));
+  }
+
+  if (policy.conflicted === true) {
+    card.append(
+      status(
+        "你的个人任务通知策略存在冲突，当前已安全暂停投递，请联系管理员统一",
+        "danger",
+      ),
+    );
+    if (policy.conflictReasons?.length)
+      card.append(
+        el(
+          "ul",
+          {},
+          policy.conflictReasons.map((reason) => el("li", {}, reason)),
+        ),
+      );
+    for (const { field, values } of policy.conflictValues ?? []) {
+      const label = policyFields[field.replace(/^keyEvents\./u, "")] ?? field;
+      card.append(
+        el(
+          "p",
+          muted,
+          label +
+            " · " +
+            Object.values(values)
+              .map((value) => policyValue(value))
+              .join(" / "),
+        ),
+      );
+    }
+  } else {
+    card.append(
+      el(
+        "p",
+        muted,
+        policy.enabled ? "任务通知策略已启用" : "任务通知策略未启用",
+      ),
+      stats([
+        ["汇总时间", policyValue(policy.digestRunAt)],
+        ["仅工作日", policyValue(policy.workdaysOnly)],
+        [
+          "临期范围",
+          policy.dueSoonWorkdays == null
+            ? "未设置"
+            : policy.dueSoonWorkdays + " 个工作日",
+        ],
+        ["静默时段", policyValue(policy.quietHours)],
+        ["静默期间处理", policyValue(policy.quietHoursPolicy)],
+        ["空汇总", policyValue(policy.emptyDigestBehavior)],
+      ]),
+      el("h3", {}, "即时提醒"),
+      stats(
+        ["firstOverdue", "dueToday", "taskAssigned"].map((key) => [
+          policyFields[key],
+          policyValue(policy.keyEvents?.[key], ["启用", "停用"]),
+        ]),
+      ),
+    );
+  }
+  if (policy.scenarioGrants) {
+    const grants = [
+      ["任务到期", "taskNotifyAuthorized"],
+      ["Bug 受理", "bugNotifyAuthorized"],
+      ["Bug 最小披露", "bugMinimalDisclosureApproved"],
+      ["主管改期通知", "managerNotifyAuthorized"],
+    ];
+    card.append(
+      el("h3", {}, "场景授权"),
+      stats(
+        grants.map(([label, key]) => [
+          label,
+          policyValue(policy.scenarioGrants[key], ["已授权", "未授权"]),
+        ]),
+      ),
+    );
+  }
+  return card;
+}
+
+function outboxCounts(counts) {
+  const values = [
+    "pending",
+    "sending",
+    "simulated",
+    "accepted",
+    "failed",
+    "unknown",
+    "cancelled",
+  ]
+    .filter((state) => typeof counts?.[state] === "number")
+    .map((state) => [
+      state === "sending" ? "发送中" : deliveryStateMeta(state).label,
+      counts[state],
+    ]);
+  return values.length ? stats(values) : el("p", muted, "暂无投递统计。");
+}
+
+function personalSummary(summary) {
+  const rows = summary?.ownDeadlineChanges ?? [];
+  return section(
+    "我的通知记录",
+    el("h3", {}, "发送给我的通知"),
+    outboxCounts(summary?.personalOutboxCounts),
+    el("h3", {}, "我提交的改期"),
+    rows.length
+      ? el(
+          "ul",
+          { class: "task-deadline-history" },
+          rows.map((row) =>
+            el(
+              "li",
+              {},
+              el(
+                "strong",
+                {},
+                "#" +
+                  row.taskId +
+                  " · " +
+                  (row.oldDeadline || "未设置") +
+                  " → " +
+                  row.newDeadline,
+              ),
+              el("div", muted, formatDateTime(row.changedAt)),
+              el(
+                "div",
+                {},
+                deadlineReceiptMessage({
+                  writeState: row.writeState,
+                  notifyState: row.notifyState,
+                }),
+              ),
+            ),
+          ),
+        )
+      : el("p", muted, "暂无本人改期记录。"),
+  );
 }
 
 function taskPreview(value) {
-  const section = node("section");
-  section.append(
-    node("h2", "本人任务到期风险"),
-    node(
-      "p",
-      `提醒模式 ${states[value.mode]} · 本人企微映射 ${states[value.mappingStatus]}`,
-      "task-deadline-muted",
-    ),
-    node(
-      "p",
-      value.writeAvailable
-        ? "预览不提交改期。改期入口会另行复核任务、主管权限和企微可见性。"
-        : value.adjustEnabled
-          ? "改期写入已锁定，请核对通知模式与写入能力。"
-          : "当前账号的自助改期入口未启用。",
-    ),
+  const { summary, items } = value;
+  const digestMessage = value.digest?.message ?? value.digest?.previewMessage;
+  return section(
+    "我的任务到期提醒",
+    gaps(value),
     stats([
-      ["任务", value.summary.total],
-      ["逾期", value.summary.overdue],
-      ["今日到期", value.summary.dueToday],
-      ["临期", value.summary.dueSoon],
-      ["正常", value.summary.normal],
-      ["未排期", value.summary.unscheduled],
+      ["已逾期", summary.overdue],
+      ["今日到期", summary.dueToday],
+      ["即将到期", summary.dueSoon],
+      ["排期正常", summary.normal],
+      ["未排期", summary.unscheduled],
     ]),
+    digestMessage &&
+      el(
+        "div",
+        {},
+        el("h3", {}, "每日汇总预览"),
+        renderWecomMessagePreview(digestMessage),
+      ),
+    items.length
+      ? el(
+          "ul",
+          { class: "notification-preview-list" },
+          items.map((task) => {
+            const timing = el(
+              "span",
+              {
+                class: "task-deadline-badge",
+                "data-tone": task.timeState,
+              },
+              deadlineTiming[task.timeState] ?? "状态待核对",
+            );
+            return el(
+              "li",
+              {},
+              el(
+                "div",
+                { class: "task-deadline-title" },
+                el("strong", {}, "#" + task.id + " " + task.name),
+                timing,
+              ),
+              el(
+                "p",
+                muted,
+                "产品 " +
+                  (task.product ?? "未指定") +
+                  " · 模块 " +
+                  (task.module ?? "未指定") +
+                  " · 截止 " +
+                  (task.deadline || "未设置"),
+              ),
+              el("p", muted, deadlineManagerHint(task) || "主管路由待核对。"),
+              task.previewMessage
+                ? el(
+                    "details",
+                    {},
+                    el("summary", {}, "查看企微文案"),
+                    renderWecomMessagePreview(task.previewMessage),
+                  )
+                : null,
+            );
+          }),
+        )
+      : el("p", muted, "当前没有可预览的本人任务。"),
   );
-  gaps(section, value);
-  if (!value.items.length) {
-    section.append(node("p", "当前权限范围内暂无可预览的任务。"));
-    return section;
-  }
-  const rows = value.items.map((task) => {
-    const status = node("span", states[task.timeState], "task-deadline-badge");
-    status.dataset.tone = task.timeState;
-    const message = task.previewMessage;
-    let body = "当前无到期文案";
-    if (message) {
-      body = node("details");
-      const text =
-        message.type === "textcard"
-          ? `${message.title}\n${message.description}`
-          : message.content;
-      body.append(
-        node("summary", "查看文案"),
-        node("p", plainNotificationText(text), "notification-preview-message"),
-      );
-    }
-    return [
-      `#${task.id} ${task.name}${task.isMultiPerson ? " · 多人" : ""}`,
-      [task.product, task.module]
-        .map((id) => (id ? `#${id}` : "—"))
-        .join(" / "),
-      task.deadline || "—",
-      status,
-      [
-        task.managers?.map(({ managerAccount }) => managerAccount).join("、") ||
-          task.managerAccount,
-        states[task.managerReasonCode],
-      ]
-        .filter(Boolean)
-        .join(" · ") || "—",
-      body,
-    ];
-  });
-  section.append(
-    table(
-      ["任务", "产品 / 模块", "截止日期", "风险", "主管路由", "企微提醒"],
-      rows,
-      "本人任务到期风险",
-    ),
-  );
-  return section;
 }
 
-function bugPreview(value) {
-  const section = node("section");
-  section.append(
-    node("h2", "Bug 反馈与发布验收"),
-    node(
-      "p",
-      `通知模式 ${states[value.mode]} · 本人企微映射 ${states[value.mappingStatus]}${value.mode !== "off" && !value.scannerAllowed ? " · 当前账号仅可预览" : ""}`,
-      "task-deadline-muted",
-    ),
-  );
-  gaps(section, value);
-  if (value.mode === "off")
-    section.append(node("p", "管理员尚未启用 Bug 生命周期通知。"));
-  for (const product of value.productsPreview) {
-    const panel = node("section", undefined, "notification-preview-product");
-    panel.append(
-      node(
-        "h3",
-        product.productName
-          ? `${product.productName} · 产品 #${product.productId}`
-          : `产品 #${product.productId}`,
-      ),
-      stats([
-        ["Bug", product.totalBugs],
-        ["未关闭", product.activeBugs],
-        ["已解决", product.resolvedBugs],
-        ["已关闭", product.closedBugs],
-        ["已填反馈人", product.structuredFeedbackCount],
-        ["已匹配账号", product.structuredResolvedCount],
-        ["标题线索", product.titleHintCount],
-        ["未填反馈人", product.missingFeedbackCount],
-        [
-          "正式发布",
-          `${product.normalReleaseCount} / ${product.totalReleases}`,
-        ],
-      ]),
-    );
-    if (product.sampleAcceptedMessage || product.sampleReleasedMessage) {
-      const messages = node("div", undefined, "notification-preview-samples");
-      messages.append(
-        node("h4", "通知文案示例"),
-        node(
-          "p",
-          plainNotificationText(product.sampleAcceptedMessage ?? ""),
-          "notification-preview-message",
-        ),
-        node(
-          "p",
-          plainNotificationText(product.sampleReleasedMessage ?? ""),
-          "notification-preview-message",
+function bugPreview(value, admin) {
+  const card = section("Bug 受理通知");
+  if (value.statusNote) {
+    card.append(el("p", muted, value.statusNote));
+  } else if (Array.isArray(value.items)) {
+    card.append(gaps(value) ?? "");
+    if (!value.items.length)
+      card.append(el("p", muted, "暂无可预览的本人 Bug 受理通知。"));
+    for (const item of value.items)
+      card.append(
+        el(
+          "details",
+          {},
+          el("summary", {}, "Bug #" + item.bugId + " · 受理通知"),
+          renderWecomMessagePreview(item.previewMessage),
         ),
       );
-      panel.append(messages);
-    }
-    if (product.manualConfirmHints.length) {
-      panel.append(
-        node("p", "请人工核对下列线索，再到禅道手动填写 feedbackBy。"),
-        table(
-          ["Bug", "状态", "已填反馈人", "待核对线索", "已匹配账号", "企微映射"],
-          product.manualConfirmHints.map((hint) => [
-            `#${hint.bugId}`,
-            states[hint.status] || "其他",
-            hint.hasStructuredFeedback ? "是" : "否",
-            hint.hintCandidate || "—",
-            hint.feedbackAccount || "—",
-            states[hint.mappingStatus] || "—",
+  } else if (admin && Array.isArray(value.productsPreview)) {
+    card.append(gaps(value) ?? "");
+    for (const product of value.productsPreview)
+      card.append(
+        el(
+          "details",
+          {},
+          el(
+            "summary",
+            {},
+            product.productName ?? "产品 #" + product.productId,
+          ),
+          stats([
+            ["Bug 总数", product.totalBugs],
+            ["已确认反馈人", product.structuredResolvedCount],
+            ["缺少反馈人", product.missingFeedbackCount],
           ]),
-          "Bug 反馈人核对清单",
+          product.sampleAcceptedMessage
+            ? renderWecomMessagePreview({
+                type: "markdown",
+                content: product.sampleAcceptedMessage,
+              })
+            : null,
+          product.sampleReleasedMessage
+            ? renderWecomMessagePreview({
+                type: "markdown",
+                content: product.sampleReleasedMessage,
+              })
+            : null,
         ),
       );
-    }
-    section.append(panel);
   }
-  return section;
+  return card;
 }
 
 export async function renderNotificationPreview(container, scope) {
-  const title = node("h1", "通知预览", "task-deadline-heading");
-  const loading = node(
+  const loading = el(
     "p",
-    "正在读取本人可见的任务和 Bug…",
-    "task-deadline-muted",
+    { ...muted, role: "status" },
+    "正在读取个人通知预览…",
   );
-  loading.setAttribute("role", "status");
-  container.replaceChildren(title, loading);
-  const result = await scope.preview();
-  if (!scope.current()) return;
-  const ledger = node("section");
-  ledger.append(
-    node("h2", "通知账本摘要"),
-    stats(
-      ["simulated", "pending", "accepted", "failed", "unknown"].map((state) => [
-        states[state],
-        result.recentOutbox[state],
-      ]),
-    ),
-  );
-  container.replaceChildren(
-    title,
-    node("p", result.sessionBoundaryNote, "task-deadline-muted"),
-    ...(result.collector && result.taskPolicy
-      ? [
-          node(
-            "p",
-            "后台采集 " +
-              result.collector.state +
-              " · 统一策略 " +
-              (result.taskPolicy.enabled
-                ? "每日 " + result.taskPolicy.digestRunAt
-                : "关闭"),
-            "task-deadline-muted",
-          ),
-        ]
-      : []),
-    ledger,
-    taskPreview(result.taskDeadline),
-    bugPreview(result.bugLifecycle),
-  );
+  container.replaceChildren(loading);
+  try {
+    const result = await scope.preview();
+    if (!scope.current()) return;
+    const admin =
+      scope.notificationAdmin === true &&
+      Boolean(result.collector && result.taskPolicy);
+    container.replaceChildren(
+      el("p", muted, result.sessionBoundaryNote),
+      effectivePolicy(result.effectivePolicy),
+      personalSummary(result.personalSummary),
+      taskPreview(result.taskDeadline),
+      bugPreview(result.bugLifecycle, admin),
+      ...(admin
+        ? [
+            section(
+              "管理员通知概况",
+              el("p", muted, "后台采集 " + result.collector.state),
+              el(
+                "p",
+                muted,
+                result.taskPolicy.enabled
+                  ? "全局汇总时间 " + policyValue(result.taskPolicy.digestRunAt)
+                  : "全局任务策略已停用",
+              ),
+              el("h3", {}, "当前实例投递统计"),
+              outboxCounts(result.recentOutbox),
+            ),
+          ]
+        : []),
+    );
+  } finally {
+    loading.remove();
+  }
 }

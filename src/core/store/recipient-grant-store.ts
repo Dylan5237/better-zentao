@@ -15,12 +15,18 @@ import {
 } from "./sqlite-support.ts";
 
 const instance = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
-const account = z
+export const recipientGrantAccountSchema = z
   .string()
   .min(1)
   .max(128)
   .regex(/^[^\s\p{Cc}\p{Cf}]+$/u);
-const products = z.union([z.literal("*"), z.array(z.int().positive())]);
+const account = recipientGrantAccountSchema;
+const productIds = z.array(z.int().positive());
+export const recipientGrantProductsSchema = z.union([
+  z.literal("*"),
+  productIds.max(500),
+]);
+const storedProducts = z.union([z.literal("*"), productIds]);
 const bit = z
   .union([z.literal(0), z.literal(1)])
   .transform((value) => value === 1);
@@ -30,7 +36,7 @@ const privileges = {
   bugNotifyAuthorized: z.boolean(),
   bugMinimalDisclosureApproved: z.boolean(),
   managerNotifyAuthorized: z.boolean(),
-  allowedProducts: products,
+  allowedProducts: recipientGrantProductsSchema,
 };
 const confirmation = z.strictObject({
   account,
@@ -48,7 +54,7 @@ const grant = z.strictObject({
   managerNotifyAuthorized: bit,
   allowedProducts: z.string().transform((value, context) => {
     try {
-      return products.parse(JSON.parse(value));
+      return storedProducts.parse(JSON.parse(value));
     } catch {
       context.addIssue({ code: "custom", message: "授权产品格式不合法。" });
       return z.NEVER;
@@ -69,6 +75,8 @@ export const notificationAdminActions = [
   "deadline_remediate",
   "collector_rotate",
   "collector_revoke",
+  "receipt_confirm",
+  "unknown_ack",
 ] as const;
 const auditRow = z.strictObject({
   id: z.int().positive(),
@@ -129,7 +137,7 @@ export function ensureNotificationAdminAudit(db: DatabaseSync): void {
     z.object({ sql: z.string() }),
     "读取管理审计表版本",
   )?.sql;
-  if (declaration?.includes("manager_save")) return;
+  if (declaration?.includes("unknown_ack")) return;
   execSql(db, "BEGIN IMMEDIATE", "迁移通知管理审计表");
   try {
     execSql(

@@ -1,3 +1,7 @@
+import {
+  recipientGrantAccountSchema,
+  recipientGrantProductsSchema,
+} from "../core/store/recipient-grant-store.ts";
 import { z } from "zod";
 import {
   managerScopeRuleSchema,
@@ -6,22 +10,38 @@ import {
 } from "../core/dto/task-notification.ts";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
-import { assertSafeNotificationData } from "../core/notification-privacy.ts";
+import {
+  notificationScenarioSchema,
+  notificationStateSchema,
+} from "../core/notification-contract.ts";
+import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
+import {
+  assertSafeNotificationData,
+  sanitizeNotificationInlineText,
+  sanitizeReviewEvidenceNote,
+} from "../core/notification-privacy.ts";
 import type { NotificationAdminConfigStore } from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { wecomUserIdSchema } from "../core/wecom-identity.ts";
-import { buildBugAcceptedMessage } from "../domain/bug-feedback.ts";
 import {
-  matchesTaskScope,
-  previewManagerRouting,
-} from "../domain/manager-routing.ts";
+  buildBugAcceptedMessage,
+  extractHistoricalFeedbackHint,
+  safeBugTitleForNotification,
+} from "../domain/bug-feedback.ts";
+import { previewManagerRouting } from "../domain/manager-routing.ts";
 import {
-  resolveTaskPolicy,
+  summarizeTaskPolicyForMembers,
   validateTaskPolicyConfig,
   type TaskPolicyMember,
 } from "../domain/task-notify-policy.ts";
 import type { NotificationEvidence } from "./background-notifications.ts";
 import type { createBackgroundCollectorAuth } from "./collector-auth.ts";
+import {
+  notificationCatalog,
+  notificationBugDiagnostics,
+  type BugLaunches,
+  type ReporterNotifications,
+} from "./notification-admin-views.ts";
 import type { NotificationHub } from "./notification-hub.ts";
 import {
   batchMatchRecipients,
@@ -29,12 +49,18 @@ import {
   type RecipientDirectoryEntry,
 } from "./recipient-authorization.ts";
 import {
-  taskDeadlineTimeState,
+  previewTaskDigest,
   type TaskDeadlineScope,
 } from "./task-deadline-notify.ts";
 
 export const notificationAdminActions = [
   "state",
+  "catalog",
+  "bugs",
+  "bugs/test-title",
+  "outbox",
+  "outbox/confirm-receipt",
+  "outbox/acknowledge-unknown",
   "recipients/match",
   "recipients/confirm",
   "recipients/revoke",
@@ -55,6 +81,8 @@ const organizations = z.strictObject({
   realname: text,
   deleted: z.boolean(),
   enabled: z.boolean().optional(),
+  deptId: positive.nullable().optional(),
+  deptName: text.nullable().optional(),
 });
 const candidate = z.strictObject({
   userId: wecomUserIdSchema,
@@ -68,13 +96,14 @@ const matching = z.strictObject({
   candidates: z.array(candidate).max(10_000),
 });
 const confirmation = z.strictObject({
-  account: text,
+  account: recipientGrantAccountSchema,
   wecomUserId: wecomUserIdSchema,
+  resolutionMode: z.enum(["auto", "explicit_homonym"]).optional(),
   taskNotifyAuthorized: z.boolean(),
   bugNotifyAuthorized: z.boolean(),
   bugMinimalDisclosureApproved: z.boolean(),
   managerNotifyAuthorized: z.boolean(),
-  allowedProducts: z.union([z.literal("*"), z.array(positive).max(500)]),
+  allowedProducts: recipientGrantProductsSchema,
 });
 const sampleTask = z.strictObject({
   taskId: positive.optional(),
@@ -115,41 +144,11 @@ export function taskPolicyConflicts(
   policy: TaskNotifyPolicyConfig,
   members: readonly TaskPolicyMember[],
 ) {
-  const conflicts = validateTaskPolicyConfig(
+  return validateTaskPolicyConfig(
     policy.global,
     policy.scopedOverrides,
     members,
   );
-  const effective = new Map<string, { time: string; rule: string }>();
-  for (const member of members) {
-    const rule = policy.scopedOverrides.find(
-      (override) =>
-        override.instanceId === member.instanceId &&
-        override.policy.digestRunAt !== undefined &&
-        matchesTaskScope(member, override.scope, member),
-    );
-    const current = {
-      time: rule?.policy.digestRunAt ?? policy.global.digestRunAt,
-      rule: rule?.id ?? "global",
-    };
-    const key = JSON.stringify([member.instanceId, member.account]);
-    const before = effective.get(key);
-    if (!before) effective.set(key, current);
-    else if (
-      before.time !== current.time &&
-      !conflicts.some(
-        ({ ruleIds, field }) =>
-          field === "digestRunAt" &&
-          ruleIds.includes(before.rule) &&
-          ruleIds.includes(current.rule),
-      )
-    )
-      conflicts.push({
-        ruleIds: [before.rule, current.rule],
-        field: "digestRunAt",
-      });
-  }
-  return conflicts;
 }
 
 interface AdminContext {
@@ -157,13 +156,27 @@ interface AdminContext {
   readonly collector?: ReturnType<typeof createBackgroundCollectorAuth>;
   readonly recentCollectorEvents: readonly unknown[];
   readonly recentGaps: readonly { source: string; reasonCode: string }[];
-  readonly launches: readonly unknown[];
+  readonly launches: BugLaunches;
+  readonly bug: BugLifecycleNotifyConfig;
+  readonly bugPreLaunchExcluded: (
+    scopeKey: string,
+    bugId: number,
+  ) => boolean | undefined;
+  readonly reportDelivery: (
+    productId: number,
+    bugId: number,
+  ) => ReporterNotifications;
+  readonly wecomChannelConfigured: boolean;
+  readonly workbenchUrl?: string;
   readonly readDirectory: () => Promise<readonly RecipientDirectoryEntry[]>;
   readonly evidence: (
     fresh: boolean,
   ) => Promise<NotificationEvidence | undefined>;
   readonly readTask: (id: number) => Promise<TaskDetail>;
-  readonly remediate: (requestId: string) => Promise<unknown>;
+  readonly remediate: (
+    requestId: string,
+    recipientKey?: string,
+  ) => Promise<unknown>;
   readonly simulate: () => Promise<unknown>;
 }
 
@@ -188,15 +201,143 @@ export function createNotificationAdmin(options: {
         throw new BztError("PERMISSION_DENIED", "当前账号无权管理通知。");
     };
     assertAdmin();
-    assertSafeNotificationData(body, scope.env);
+    if (action !== "bugs/test-title")
+      assertSafeNotificationData(body, scope.env);
+    const capabilities = async () => ({
+      collectorConfigured: Boolean(context.collector),
+      collectorCanRotate: (await context.collector?.canRotate()) ?? false,
+      collectorCanRevoke: Boolean(context.collector),
+      wecomChannelConfigured: context.wecomChannelConfigured,
+      wecomDirectorySyncAvailable: false,
+      bugReleaseNotifyEnabled: false,
+    });
+    const managerScopes = () => settings.listManagerScopes(instanceId);
+    const ruleDetails = (matchedRuleIds: readonly string[]) => {
+      const rules = new Map(managerScopes().map((row) => [row.id, row]));
+      return matchedRuleIds.map((id) => ({
+        id,
+        label: rules.get(id)?.label ?? id,
+      }));
+    };
     switch (action) {
+      case "catalog": {
+        const [result, available] = await Promise.all([
+          notificationCatalog(scope),
+          capabilities(),
+        ]);
+        assertAdmin();
+        return { ...result, capabilities: available };
+      }
+      case "bugs": {
+        const result = await notificationBugDiagnostics(
+          scope,
+          context.bug,
+          context.launches,
+          grants,
+          context.reportDelivery,
+          context.bugPreLaunchExcluded,
+        );
+        assertAdmin();
+        return result;
+      }
+      case "bugs/test-title": {
+        const { title, productId, moduleId } = parse(
+          z.strictObject({
+            title: z.string().trim().min(1).max(1000),
+            productId: positive.optional(),
+            moduleId: positive.optional(),
+          }),
+          body,
+        );
+        const users = await Promise.resolve()
+          .then(() => context.readDirectory())
+          .catch(() => undefined);
+        const directoryAvailable = users !== undefined;
+        const bracketedPrefix = /^\s*(?:\[[^\]]+\]|【[^】]+】)/u.test(title);
+        assertAdmin();
+        const options = {
+          title,
+          directory: (users ?? []).filter(
+            ({ deleted, enabled }) => !deleted && enabled !== false,
+          ),
+          productName: scope.team.products[String(productId)]?.name,
+          moduleName: scope.team.modules[[productId, moduleId].join(":")]?.name,
+          isUnsafe: (value: string) =>
+            !sanitizeNotificationInlineText(value, 120, scope.env),
+        };
+        const sanitized = safeBugTitleForNotification(title, options);
+        const hint = extractHistoricalFeedbackHint(title, options.directory);
+        return {
+          completeness: directoryAvailable ? "complete" : "partial",
+          directoryAvailable,
+          warning: directoryAvailable
+            ? null
+            : "人员目录读取失败，无法核对标题开头是否为员工姓名；正式发送在目录完整前不会放行。",
+          bracketedPrefixUnverified: !directoryAvailable && bracketedPrefix,
+          sanitizedTitle: directoryAvailable ? (sanitized?.text ?? null) : null,
+          redacted: !directoryAvailable || (sanitized?.redacted ?? true),
+          previewMessage: buildBugAcceptedMessage(
+            0,
+            directoryAvailable ? options : { ...options, title: undefined },
+          ),
+          titleHint:
+            hint.status === "needs_manual_confirm"
+              ? (sanitizeNotificationInlineText(
+                  hint.candidateText,
+                  30,
+                  scope.env,
+                ) ?? null)
+              : null,
+          hintWarning:
+            hint.status === "needs_manual_confirm"
+              ? "标题线索仅供核对，请在禅道补录原生反馈人字段。"
+              : null,
+        };
+      }
+      case "outbox":
+        return hub.listOutbox(
+          instanceId,
+          parse(
+            z.strictObject({
+              state: notificationStateSchema.optional(),
+              scenario: notificationScenarioSchema.optional(),
+              query: text.optional(),
+              limit: z.int().min(1).max(200).optional(),
+              offset: z.int().min(0).optional(),
+            }),
+            body,
+          ),
+        );
+      case "outbox/confirm-receipt":
+      case "outbox/acknowledge-unknown": {
+        const { outboxId, note } = parse(
+          z.strictObject({
+            outboxId: positive,
+            note: z.string(),
+          }),
+          body,
+        );
+        return hub.recordOutboxReview(
+          instanceId,
+          account,
+          outboxId,
+          sanitizeReviewEvidenceNote(note, scope.env),
+          action === "outbox/confirm-receipt"
+            ? "receipt_confirm"
+            : "unknown_ack",
+        );
+      }
       case "state": {
         const policy =
           settings.getPolicy(instanceId) ?? taskNotifyPolicySchema.parse({});
-        const evidence = await context.evidence(false);
+        const [evidence, available] = await Promise.all([
+          context.evidence(false),
+          capabilities(),
+        ]);
         assertAdmin();
         return {
           instanceId,
+          capabilities: available,
           collector: context.collector?.status() ?? {
             state: "unconfigured",
             scope: { products: [], projects: [] },
@@ -218,7 +359,11 @@ export function createNotificationAdmin(options: {
                 "failed",
                 "unknown",
               ].includes(state),
-            ),
+            )
+            .map((row) => ({
+              ...row,
+              matchedRules: ruleDetails(row.matchedRuleIds),
+            })),
           bugLaunches: context.launches,
           bugSample: buildBugAcceptedMessage(100, {
             productName: "示例产品",
@@ -233,11 +378,14 @@ export function createNotificationAdmin(options: {
       case "recipients/confirm": {
         const input = parse(
           matching.extend({
-            confirmations: z.array(confirmation).min(1).max(200).optional(),
+            confirmations: z.array(z.unknown()).min(1).max(200).optional(),
           }),
           body,
         );
-        const users = input.directory ?? (await context.readDirectory());
+        const users =
+          action === "recipients/match" && input.directory
+            ? input.directory
+            : await context.readDirectory();
         assertAdmin();
         if (action === "recipients/match")
           return {
@@ -249,14 +397,43 @@ export function createNotificationAdmin(options: {
           };
         if (!input.confirmations)
           throw new BztError("INVALID_INPUT", "请选择要确认的接收者。");
-        authorization.confirmRecipientGrants(
+        const rows = input.confirmations.map((row) =>
+          confirmation.safeParse(row),
+        );
+        const outcome = authorization.confirmRecipientGrants(
           instanceId,
           account,
-          input.confirmations,
+          rows.flatMap((row) => (row.success ? [row.data] : [])),
           users,
           input.candidates,
         );
-        return { saved: true };
+        const receipts = outcome.results.values();
+        const rowIdentity = z.object({
+          account: recipientGrantAccountSchema.catch(""),
+          wecomUserId: wecomUserIdSchema.catch(""),
+        });
+        const results = input.confirmations.map((raw, index) => {
+          if (rows[index]?.success) {
+            const receipt = receipts.next().value;
+            if (receipt) return receipt;
+          }
+          const identity = rowIdentity.safeParse(raw);
+          return {
+            account: identity.data?.account ?? "",
+            wecomUserId: identity.data?.wecomUserId ?? "",
+            status: "failed" as const,
+            reasonCode: "invalid_grant_payload",
+          };
+        });
+        return {
+          ...outcome,
+          summary: {
+            ...outcome.summary,
+            total: results.length,
+            failed: results.length - outcome.summary.succeeded,
+          },
+          results,
+        };
       }
       case "recipients/revoke": {
         const { account: target } = parse(
@@ -282,7 +459,9 @@ export function createNotificationAdmin(options: {
         const task = input.taskId
           ? await context.readTask(input.taskId)
           : input;
-        const evidence = await context.evidence(false);
+        const cached = await context.evidence(false);
+        const evidence =
+          input.taskId && !cached ? await context.evidence(true) : cached;
         assertAdmin();
         const assignee =
           task.assignedTo && evidence?.directory.get(task.assignedTo);
@@ -291,15 +470,36 @@ export function createNotificationAdmin(options: {
           : input.taskId
             ? undefined
             : input;
-        return previewManagerRouting(
+        const routes = previewManagerRouting(
           { ...task, instanceId },
-          settings.listManagerScopes(instanceId),
+          managerScopes(),
           member,
         );
+        return {
+          ...routes,
+          managers: routes.managers.map((row) => {
+            const grant = grants.get(instanceId, row.managerAccount);
+            const product = task.product;
+            const productAllowed =
+              typeof product === "number" &&
+              (grant?.allowedProducts === "*" ||
+                (grant?.allowedProducts.includes(product) ?? false));
+            return {
+              ...row,
+              matchedRules: ruleDetails(row.matchedRuleIds),
+              grantStatus: grant?.mappingStatus ?? "missing",
+              scenarioAuthorized: grant?.managerNotifyAuthorized ?? false,
+              productAllowed,
+            };
+          }),
+        };
       }
       case "deadline-remediate": {
-        const { requestId } = parse(z.strictObject({ requestId: text }), body);
-        const result = await context.remediate(requestId);
+        const { requestId, recipientKey } = parse(
+          z.strictObject({ requestId: text, recipientKey: text.optional() }),
+          body,
+        );
+        const result = await context.remediate(requestId, recipientKey);
         assertAdmin();
         settings.audit(instanceId, account, "deadline_remediate", requestId);
         return result;
@@ -312,8 +512,14 @@ export function createNotificationAdmin(options: {
         const evidence = await context.evidence(true);
         assertAdmin();
         const conflicts = taskPolicyConflicts(policy, evidence?.members ?? []);
-        const requiresDirectory = policy.scopedOverrides.some(
-          ({ policy }) => policy.digestRunAt !== undefined,
+        const requiresDirectory = policy.scopedOverrides.some(({ policy }) =>
+          [
+            "digestRunAt",
+            "workdaysOnly",
+            "emptyDigestBehavior",
+            "quietHours",
+            "quietHoursPolicy",
+          ].some((field) => Object.hasOwn(policy, field)),
         );
         const incomplete = evidence?.inventory.completeness !== "complete";
         const departmentUnavailable =
@@ -330,6 +536,7 @@ export function createNotificationAdmin(options: {
           if (blocked)
             return {
               saved: false,
+              blocked: true,
               conflicts,
               incomplete,
               departmentUnavailable,
@@ -337,67 +544,51 @@ export function createNotificationAdmin(options: {
           settings.saveTaskPolicy(instanceId, account, policy);
           return { saved: true, conflicts };
         }
-        const people = new Map<
-          string,
-          {
-            account: string;
-            digestRunAt: string;
-            workdaysOnly: boolean;
-            quietHours: readonly string[];
-            quietHoursPolicy: string;
-            emptyDigestBehavior: string;
-            segments: Record<string, number[]>;
-            keyEvents: Record<string, boolean>;
-          }
-        >();
-        const tasks = new Map(
+        const members = evidence?.members ?? [];
+        const tasksById = new Map(
           evidence?.inventory.tasks.map((task) => [task.id, task]),
         );
-        for (const member of evidence?.members ?? []) {
-          const effective = resolveTaskPolicy(
-            policy.global,
-            policy.scopedOverrides,
-            member,
-            member,
-          );
-          const segments: Record<string, number[]> = {
-            overdue: [],
-            due_today: [],
-            due_soon: [],
-          };
-          const row = people.get(member.account) ?? {
-            account: member.account,
-            digestRunAt: effective.digestRunAt,
-            workdaysOnly: effective.workdaysOnly,
-            quietHours: effective.quietHours,
-            quietHoursPolicy: effective.quietHoursPolicy,
-            emptyDigestBehavior: effective.emptyDigestBehavior,
-            segments,
-            keyEvents: effective.keyEvents,
-          };
-          const task = tasks.get(member.taskId);
-          if (task) {
-            const risk = taskDeadlineTimeState(task, {
-              ...scope,
-              settings: {
-                mode: "dry-run",
-                runAt: effective.digestRunAt,
-                workdaysOnly: effective.workdaysOnly,
-                overdueMaxPerWorkday: 1,
-                dueSoonWorkdays: effective.dueSoonWorkdays,
-              },
+        const people = summarizeTaskPolicyForMembers(policy, members).map(
+          ({ account, schedule, ...summary }) => {
+            const personMembers = members.filter(
+              (row) => row.account === account,
+            );
+            const tasks = [
+              ...new Set(personMembers.map(({ taskId }) => taskId)),
+            ].flatMap((id) => {
+              const task = id === undefined ? undefined : tasksById.get(id);
+              return task ? [task] : [];
             });
-            const segment = row.segments[risk];
-            if (segment && !segment.includes(task.id)) segment.push(task.id);
-          }
-          people.set(member.account, row);
-        }
+            const preview =
+              schedule &&
+              previewTaskDigest(
+                {
+                  ...scope,
+                  account,
+                  membership: personMembers[0],
+                  notificationPolicy: policy,
+                },
+                tasks,
+                context.workbenchUrl,
+              );
+            return {
+              account,
+              ...summary,
+              digestRunAt: schedule?.digestRunAt ?? null,
+              workdaysOnly: schedule?.workdaysOnly ?? null,
+              quietHours: schedule?.quietHours ?? null,
+              quietHoursPolicy: schedule?.quietHoursPolicy ?? null,
+              emptyDigestBehavior: schedule?.emptyDigestBehavior ?? null,
+              ...preview,
+            };
+          },
+        );
         return {
           conflicts,
           blocked,
           incomplete,
           departmentUnavailable,
-          digest: [...people.values()],
+          digest: people,
           global: policy.global,
         };
       }
@@ -409,8 +600,15 @@ export function createNotificationAdmin(options: {
         parse(noInput, body);
         if (!context.collector)
           throw new BztError("CONFIG_MISSING", "当前实例尚未配置采集。");
-        if (action === "collector/rotate") await context.collector.rotate();
-        else context.collector.revoke();
+        if (action === "collector/rotate") {
+          if (!(await context.collector.canRotate()))
+            throw new BztError(
+              "PERMISSION_DENIED",
+              "当前采集凭据模式不支持轮换。",
+            );
+          assertAdmin();
+          await context.collector.rotate();
+        } else context.collector.revoke();
         assertAdmin();
         settings.audit(
           instanceId,

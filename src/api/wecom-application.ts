@@ -37,6 +37,10 @@ export interface WecomApplicationChannel {
     wecomUserId: string,
     message: NotificationMessage,
     signal?: AbortSignal,
+    options?: {
+      readonly beforeDispatch?: () =>
+        string | undefined | Promise<string | undefined>;
+    },
   ): Promise<WecomDeliveryResult>;
 }
 
@@ -49,6 +53,7 @@ export type WecomRecipientVisibility =
     };
 
 export interface WecomApplicationWithVisibility extends WecomApplicationChannel {
+  configured(): boolean;
   checkRecipientVisible(
     wecomUserId: string,
     signal?: AbortSignal,
@@ -345,6 +350,10 @@ export function createWecomApplicationChannel(
     wecomUserId: string,
     message: NotificationMessage,
     signal?: AbortSignal,
+    options?: {
+      readonly beforeDispatch?: () =>
+        string | undefined | Promise<string | undefined>;
+    },
   ): Promise<WecomDeliveryResult> {
     if (!wecomUserIdSchema.safeParse(wecomUserId).success)
       return failed("invalid_user");
@@ -375,6 +384,10 @@ export function createWecomApplicationChannel(
       signal,
     );
     if ("status" in token) return token;
+    if (signal?.aborted) return failed("aborted", true);
+
+    const reason = await options?.beforeDispatch?.();
+    if (reason) return failed(reason);
     if (signal?.aborted) return failed("aborted", true);
 
     const reply = await request(
@@ -425,5 +438,9 @@ export function createWecomApplicationChannel(
     return { status: "accepted", retryable: false };
   }
 
-  return { send, checkRecipientVisible };
+  return {
+    send,
+    checkRecipientVisible,
+    configured: () => Boolean(corpId && agentId.success && secret),
+  };
 }

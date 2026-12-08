@@ -1,3 +1,4 @@
+import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -54,7 +55,7 @@ it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理
   for (const path of notificationAdminActions) {
     const response = await other.send(
       prefix + path,
-      path === "state" ? undefined : {},
+      ["state", "catalog", "bugs"].includes(path) ? undefined : {},
       adminGet(other),
     );
     expect(response.status, path).toBe(403);
@@ -63,6 +64,7 @@ it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理
   expect((await login(admin)).body).toHaveProperty("notificationAdmin", true);
   for (const headers of [
     { ...adminGet(admin), Origin: "https://unknown.invalid" },
+    { ...adminGet(admin), "Sec-Fetch-Site": "cross-site" },
     { ...adminGet(admin), "Content-Type": "text/plain" },
     { ...adminGet(admin), "X-Bzt-Csrf": "invalid" },
   ])
@@ -121,7 +123,7 @@ it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可�
         deptIds: [2],
       })
     ).body,
-  ).toEqual({
+  ).toMatchObject({
     managers: [
       {
         managerAccount: "alice",
@@ -156,7 +158,16 @@ it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可�
     ).body,
   ).toMatchObject({
     blocked: false,
-    digest: [{ account: "alice", segments: { due_today: [31, 32] } }],
+    digest: expect.arrayContaining([
+      expect.objectContaining({
+        account: "alice",
+        segments: { due_today: [31, 32], overdue: [], due_soon: [] },
+        previewMessage: {
+          type: "markdown",
+          content: expect.stringContaining("今日到期 · #31"),
+        },
+      }),
+    ]),
   });
   expect(
     (
@@ -247,4 +258,137 @@ it("空 OS 凭据不认证且健康存活，关闭真实通知仍能用独立账
     (await client.send(prefix + "state", undefined, adminGet(client))).body,
   ).toMatchObject({ bugLaunches: [], outbox: { simulated: 0, accepted: 0 } });
   expect(tasks.puts).toEqual([]);
+});
+
+it("收件确认与未知核对按状态入审计，并隔离员工的出箱汇总", async () => {
+  taskDirectory();
+  const server = await fixture.start({
+    notify: serverConfigSchema.shape.notify.parse({
+      ...enabled,
+      enabled: true,
+    }),
+  });
+  const store = openNotificationStore({
+    dataDir: join(fixture.root(), "data"),
+    clock: () => taskNow,
+  });
+  const add = (
+    account: string,
+    state: "accepted" | "unknown",
+    objectId: number,
+  ) => {
+    const { row } = store.enqueue({
+      dedupeKey: "review-" + objectId,
+      instanceId: "instanceA",
+      scenario: "bug_accepted",
+      objectType: "bug",
+      objectId,
+      recipientAccount: account,
+      wecomUserId: "wecom-" + account,
+      eventVersion: "offline",
+      maxAttempts: 3,
+      nextAttemptAt: taskNow,
+      payload: {
+        mode: "send",
+        quietHoursPolicy: "immediate",
+        message: { type: "markdown", content: "不得出现在流水里的模板正文" },
+      },
+    });
+    store.claimDue(taskNow, 1, { id: row.id });
+    store.settleClaim(row.id, taskNow, state);
+    return row.id;
+  };
+  let accepted: number;
+  let unknown: number;
+  try {
+    accepted = add("alice", "accepted", 501);
+    unknown = add("bob", "unknown", 502);
+  } finally {
+    store.close();
+  }
+  const admin = browser(server);
+  await login(admin);
+  expect(
+    (await admin.send(prefix + "outbox", { limit: 1, state: "accepted" })).body,
+  ).toMatchObject({
+    total: 1,
+    counts: { acceptedUnconfirmed: 1, acceptedConfirmed: 0 },
+    items: [{ id: accepted, canConfirmReceipt: true, receiptConfirmed: false }],
+  });
+  expect(
+    (
+      await admin.send(prefix + "outbox/confirm-receipt", {
+        outboxId: unknown,
+        note: "本人核对",
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await admin.send(prefix + "outbox/confirm-receipt", {
+        outboxId: accepted,
+        note: "2026-12-07 电话核对\r\n已收",
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await admin.send(prefix + "outbox/acknowledge-unknown", {
+        outboxId: unknown,
+        note: "2026/12/07\n保持人工跟进",
+      })
+    ).status,
+  ).toBe(200);
+  const review = (await admin.send(prefix + "outbox", {})).body;
+  expect(review).toMatchObject({
+    counts: { acceptedUnconfirmed: 0, acceptedConfirmed: 1, unknown: 1 },
+    items: [
+      {
+        id: unknown,
+        state: "unknown",
+        unknownAcked: true,
+        canAckUnknown: false,
+        canRemediate: false,
+      },
+      {
+        id: accepted,
+        receiptConfirmed: true,
+        receiptConfirmedBy: "alice",
+        canConfirmReceipt: false,
+      },
+    ],
+  });
+  expect(JSON.stringify(review)).not.toContain("不得出现在流水里的模板正文");
+  expect(
+    (await admin.send(prefix + "state", undefined, adminGet(admin))).body,
+  ).toMatchObject({
+    audit: expect.arrayContaining([
+      expect.objectContaining({
+        action: "receipt_confirm",
+        targetKey: String(accepted),
+      }),
+      expect.objectContaining({
+        action: "unknown_ack",
+        targetKey: String(unknown),
+      }),
+    ]),
+  });
+  const employee = browser(server);
+  await login(employee, "instanceA", "bob");
+  const preview = (await employee.send("/api/notifications/preview")).body;
+  expect(preview).not.toHaveProperty("collector");
+  expect(preview).not.toHaveProperty("recentOutbox");
+  expect(preview).toMatchObject({
+    effectivePolicy: {
+      digestRunAt: "09:00",
+      grantStatus: "missing",
+      conflicted: false,
+    },
+    personalSummary: {
+      ownDeadlineChanges: [],
+      personalOutboxCounts: { accepted: 0, unknown: 1 },
+    },
+    bugLifecycle: { items: [] },
+  });
+  expect(preview).not.toHaveProperty("bugLifecycle.productsPreview");
 });

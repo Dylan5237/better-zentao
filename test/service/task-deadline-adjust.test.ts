@@ -188,6 +188,7 @@ it.each([29, 42])(
         content: expect.stringContaining("> 归属：离线产品 / 模块 #4"),
       },
       expect.any(AbortSignal),
+      { beforeDispatch: expect.any(Function) },
     );
   },
 );
@@ -420,6 +421,7 @@ it("多主管独立落账，明确失败的补救复用出箱且不重发已接�
   const fixed = await fx.service.remediateDeadlineChangeNotifications(
     { ...fx.scope, account: "admin" },
     changeRequest.requestId,
+    "manager",
   );
   expect(fixed).toMatchObject({
     writeState: "confirmed",
@@ -461,6 +463,56 @@ it("未确认回执反查成功再通知，不重复 PUT", async () => {
     type: "markdown",
     content: expect.stringContaining("> 归属：离线产品 / 模块"),
   });
+});
+
+it("早于预计开始日期的改期不写入禅道", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(changeRequest.taskId);
+  if (!task) throw new Error("missing task");
+  Object.assign(task, { estStarted: "2026-12-07" });
+  await expect(
+    fx.service.change(fx.scope, {
+      ...changeRequest,
+      newDeadline: "2026-12-06",
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  expect(fx.puts).toHaveLength(0);
+  expect(fx.send).not.toHaveBeenCalled();
+});
+
+it("较早的未知改期回读后不重复通知已由后续记录确认的相同日期", async () => {
+  const fx = fixture();
+  fx.setPut(503, false);
+  expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
+    writeState: "unknown",
+  });
+  const original = fx.hub.findDeadlineChangeByRequestId(
+    changeRequest.requestId,
+  );
+  if (!original) throw new Error("missing change");
+  fx.hub.recordDeadlineChange({
+    requestId: "later-confirmed-change",
+    instanceId: original.instanceId,
+    taskId: original.taskId,
+    operatorAccount: original.operatorAccount,
+    managerAccount: original.managerAccount,
+    oldDeadline: original.oldDeadline,
+    newDeadline: original.newDeadline,
+    reason: original.reason,
+    changedAt: original.changedAt + 1,
+    writeState: "confirmed",
+    notifyState: "accepted",
+  });
+  const task = fx.tasks.get(changeRequest.taskId);
+  if (!task) throw new Error("missing task");
+  task.deadline = changeRequest.newDeadline;
+  expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "skipped",
+    notifications: [],
+  });
+  expect(fx.puts).toHaveLength(1);
+  expect(fx.send).not.toHaveBeenCalled();
 });
 
 it("明确拒绝永久记录失败且停止通知", async () => {
@@ -562,4 +614,29 @@ it("保留 500 个 emoji 原因，通知按 UTF-8 截断并正常投递", async 
   expect(message.content).toContain("操作人：alice · 2026-12-03 10:00");
   expect(message.content).not.toContain("\uFFFD");
   expect(Buffer.from(message.content).toString()).toBe(message.content);
+});
+
+it("replays an existing short Unicode receipt while rejecting a new one-character reason", async () => {
+  const fx = fixture();
+  const request = { ...changeRequest, reason: "😀" };
+  await expect(fx.service.change(fx.scope, request)).rejects.toMatchObject({
+    code: "INVALID_INPUT",
+  });
+  fx.hub.recordDeadlineChange({
+    requestId: request.requestId,
+    instanceId: fx.scope.instanceId,
+    taskId: request.taskId,
+    operatorAccount: fx.scope.account,
+    managerAccount: "manager",
+    oldDeadline: request.expectedOldDeadline ?? "",
+    newDeadline: request.newDeadline,
+    reason: request.reason,
+    changedAt: taskNow,
+    writeState: "confirmed",
+    notifyState: "skipped",
+  });
+  await expect(fx.service.change(fx.scope, request)).resolves.toMatchObject({
+    writeState: "confirmed",
+  });
+  expect(fx.puts).toHaveLength(0);
 });

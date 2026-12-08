@@ -77,7 +77,8 @@ export interface BugLifecycleNotifierOptions {
   readonly maxDetails?: number;
   readonly authorizeRecipient?: (
     input: RecipientDeliveryInput,
-  ) => RecipientAuthorizationDecision;
+  ) => RecipientAuthorizationDecision | undefined;
+  readonly managedAuthorization?: boolean;
   readonly recipientScope?: (
     account: string,
   ) => (BugReadBoundary & { readonly client: ZentaoReadClient }) | undefined;
@@ -283,9 +284,9 @@ export function createBugLifecycleNotifier(
     }
   }
 
-  const eventVersion = options.authorizeRecipient
-    ? "accepted:minimal"
-    : "accepted";
+  const managedAuthorization =
+    options.managedAuthorization ?? Boolean(options.authorizeRecipient);
+  const eventVersion = managedAuthorization ? "accepted:minimal" : "accepted";
 
   function checkRecipient(
     recipientAccount: string,
@@ -300,6 +301,10 @@ export function createBugLifecycleNotifier(
       productId,
       directoryEntry,
     });
+    if (!verdict)
+      return managedAuthorization
+        ? { valid: false, reasonCode: "recipient_not_approved" }
+        : { valid: true };
     if (!verdict.valid) return verdict;
     return hub.mappingMatches(instanceId, recipientAccount, verdict.wecomUserId)
       ? { valid: true }
@@ -335,7 +340,7 @@ export function createBugLifecycleNotifier(
       if (record.eventVersion !== eventVersion)
         return { valid: false, reasonCode: "bug_delivery_policy_changed" };
       const recipient =
-        !options.authorizeRecipient && options.recipientScope
+        !managedAuthorization && options.recipientScope
           ? options.recipientScope(record.recipientAccount)
           : { client, isAuthorized: context.isAuthorized };
       if (!recipient)
@@ -578,7 +583,7 @@ export function createBugLifecycleNotifier(
         detail = await readDetail(context, productId, bugId);
       } catch (error) {
         ensureReadable(context);
-        const gap = readGap(`bug:${bugId}`, "?? Bug ??", error);
+        const gap = readGap(`bug:${bugId}`, "读取 Bug 详情", error);
         context.gaps.push(gap);
         update.detailFailCount = (update.detailFailCount ?? 0) + 1;
         if (gap.reasonCode === "not_found") closeTrack(update, "bug_not_found");

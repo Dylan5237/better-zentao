@@ -6,6 +6,7 @@ import type { Clock } from "../clock.ts";
 import type { ConfigEnv } from "../config.ts";
 import {
   managerScopeRuleSchema,
+  legacyTaskNotifyPolicySchema,
   taskNotifyPolicySchema,
   type ManagerScopeRule,
   type TaskNotifyPolicyConfig,
@@ -102,18 +103,21 @@ export function openNotificationAdminConfigStore(options: {
   }
   function checkText(input: unknown): void {
     assertSafeNotificationData(input, env);
-    const pending = [input];
+    const pending: [string, unknown][] = [["", input]];
     while (pending.length > 0) {
-      const item = pending.pop();
-      if (
-        typeof item === "string" &&
-        sanitizeNotificationInlineText(item, 100, env) !== item
-      )
-        throw new BztError("INVALID_INPUT", "通知配置含敏感文字或不安全字符。");
-      if (item && typeof item === "object") {
-        const fields: unknown[] = Object.values(item);
-        pending.push(...fields);
+      const [field, item] = pending.pop()!;
+      if (typeof item === "string") {
+        const valid = ["id", "instanceId", "ruleId"].includes(field)
+          ? /^[A-Za-z0-9_.:-]{1,100}$/u.test(item)
+          : sanitizeNotificationInlineText(item, 100, env) === item;
+        if (!valid)
+          throw new BztError(
+            "INVALID_INPUT",
+            "通知配置含敏感文字或不安全字符。",
+          );
       }
+      if (item && typeof item === "object")
+        pending.push(...Object.entries(item));
     }
   }
   function saveRule(rule: ManagerScopeRule): void {
@@ -145,7 +149,9 @@ export function openNotificationAdminConfigStore(options: {
       jsonRow,
       "读取任务策略",
     );
-    return row && validated(taskNotifyPolicySchema, JSON.parse(row.payload));
+    return (
+      row && validated(legacyTaskNotifyPolicySchema, JSON.parse(row.payload))
+    );
   }
   function listManagerScopes(instanceId: string): ManagerScopeRule[] {
     return queryAll(
@@ -169,21 +175,22 @@ export function openNotificationAdminConfigStore(options: {
         for (const rule of rules) {
           if (rule.instanceId !== instanceId) continue;
           // 历史时间戳由服务产生，只校验业务配置中的自由文字。
-          checkText([
-            rule.id,
-            rule.instanceId,
-            rule.managerAccount,
-            rule.scope,
-            rule.label,
-          ]);
+          const { id, managerAccount, scope, label } = rule;
+          checkText({
+            id,
+            instanceId: rule.instanceId,
+            managerAccount,
+            scope,
+            label,
+          });
           saveRule(rule);
         }
-        const seed = {
+        const seed = validated(legacyTaskNotifyPolicySchema, {
           ...policy,
           scopedOverrides: policy.scopedOverrides.filter(
             (rule) => rule.instanceId === instanceId,
           ),
-        };
+        });
         checkText(seed);
         savePolicy(instanceId, seed);
       });

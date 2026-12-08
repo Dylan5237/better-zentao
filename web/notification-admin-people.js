@@ -1,0 +1,875 @@
+import {
+  badge,
+  checkRosterPayload,
+  createFilterToolbar,
+  createSearchablePicker,
+  el,
+  escapeSearch,
+  openConfirmModal,
+  openDrawer,
+  parseWecomRosterFile,
+  productNameOf,
+} from "./notification-admin-shared.js";
+
+const rosterByScope = new WeakMap();
+const scenarios = [
+  ["taskNotifyAuthorized", "任务提醒与汇总"],
+  ["bugNotifyAuthorized", "Bug 受理"],
+  ["bugMinimalDisclosureApproved", "Bug 最小披露"],
+  ["managerNotifyAuthorized", "主管改期通知"],
+];
+
+const matches = {
+  matched: ["已匹配", "success"],
+  ambiguous: ["同名或身份待核对", "warn"],
+  duplicate_wecom_user: ["企微账号重复", "danger"],
+  missing: ["未匹配", "muted"],
+  disabled: ["已停用", "muted"],
+};
+const grants = {
+  approved: ["已授权", "success"],
+  pending: ["待授权", "warn"],
+  revoked: ["已撤销", "muted"],
+};
+const failures = {
+  duplicate_wecom_user: "同一个企微账号只能绑定一个禅道账号。",
+  recipient_identity_unconfirmed:
+    "企微身份尚未确认，或账号已停用，请重新核对通讯录。",
+};
+const maxBatchSize = 200;
+const rosterKey = (value) => value?.trim().toLowerCase();
+
+function button(label, onclick, options = {}) {
+  return el(
+    "button",
+    { type: "button", class: "btn-secondary btn-sm", onclick, ...options },
+    label,
+  );
+}
+
+function table(headers) {
+  const body = el("tbody");
+  const element = el(
+    "div",
+    { class: "na-table-wrap" },
+    el(
+      "table",
+      { class: "na-table" },
+      el(
+        "thead",
+        null,
+        el(
+          "tr",
+          null,
+          headers.map((label) => el("th", { scope: "col" }, label)),
+        ),
+      ),
+      body,
+    ),
+  );
+  return { body, element };
+}
+
+function emptyRow(message, columns) {
+  return el(
+    "tr",
+    null,
+    el("td", { colspan: columns, class: "na-muted" }, message),
+  );
+}
+
+function check(label, checked = false) {
+  const input = el("input", { type: "checkbox", checked });
+  return { input, element: el("label", { class: "na-actions" }, input, label) };
+}
+
+function matchStatus(row) {
+  const key =
+    row.reason === "duplicate_wecom_user" ? row.reason : row.matchState;
+  return badge(...(matches[key] ?? matches.missing));
+}
+
+function resultContent({ summary, results }) {
+  const detail = table(["禅道账号", "结果", "说明"]);
+  detail.body.append(
+    ...results.map(({ account, status, reasonCode }) =>
+      el(
+        "tr",
+        null,
+        el("td", null, account),
+        el(
+          "td",
+          null,
+          status === "succeeded"
+            ? badge("成功", "success")
+            : status === "skipped"
+              ? badge("跳过")
+              : badge("失败", "danger"),
+        ),
+        el(
+          "td",
+          { class: "na-cell-wrap" },
+          failures[reasonCode] ?? reasonCode ?? "—",
+        ),
+      ),
+    ),
+  );
+  return [
+    el(
+      "strong",
+      null,
+      "共 " +
+        summary.total +
+        " 项 · 成功 " +
+        summary.succeeded +
+        " · 失败 " +
+        summary.failed +
+        " · 跳过 " +
+        summary.skipped,
+    ),
+    detail.element,
+  ];
+}
+
+function approvalDrawer(ctx, options) {
+  const { catalog, request, refresh, toast } = ctx;
+  const { rows, candidates, title, existing, homonyms = [] } = options;
+  const result = el("div", { class: "na-form", role: "status", hidden: true });
+  const flags = scenarios.map(([field, label]) => [
+    field,
+    check(label, existing?.[field] === true),
+  ]);
+  const allProducts = check(
+    "全部纳管产品 (*)",
+    existing?.allowedProducts === "*",
+  );
+  const productItems = (catalog.products ?? []).map(({ id, name }) => ({
+    value: id,
+    label: name,
+  }));
+  const previousProducts = Array.isArray(existing?.allowedProducts)
+    ? existing.allowedProducts
+    : [];
+  for (const id of previousProducts) {
+    if (!productItems.some((item) => item.value === id))
+      productItems.push({ value: id, label: productNameOf(id, catalog) });
+  }
+  const products = createSearchablePicker({
+    label: "指定产品",
+    placeholder: "搜索产品名称",
+    multiple: true,
+    items: productItems,
+    value: previousProducts,
+    emptyText: "当前没有可选产品。请检查产品目录读取情况。",
+  });
+  products.element.hidden = allProducts.input.checked;
+  allProducts.input.addEventListener("change", () => {
+    products.element.hidden = allProducts.input.checked;
+  });
+
+  const candidateOptions = homonyms.map((candidate) => {
+    const input = el("input", {
+      type: "radio",
+      name: "wecom-candidate",
+      value: candidate.userId,
+      checked: candidate.userId === existing?.wecomUserId,
+    });
+    return {
+      input,
+      element: el(
+        "label",
+        { class: "na-card" },
+        input,
+        el("strong", null, candidate.realname),
+        el("span", null, "企微账号 " + candidate.userId),
+        candidate.account
+          ? el("small", { class: "na-muted" }, "禅道账号 " + candidate.account)
+          : null,
+      ),
+    };
+  });
+  const fields = el(
+    "div",
+    { class: "na-form" },
+    el("h3", null, "本次涉及成员（" + rows.length + "）"),
+    el(
+      "ul",
+      null,
+      rows.map((row) =>
+        el(
+          "li",
+          null,
+          (row.realname || row.account) +
+            "（" +
+            row.account +
+            "）" +
+            (row.wecomUserId ? " · " + row.wecomUserId : ""),
+        ),
+      ),
+    ),
+    candidateOptions.length
+      ? el(
+          "section",
+          { class: "na-form" },
+          el("h3", null, "选择已人工核实的企微成员"),
+          el(
+            "div",
+            { class: "na-homonym-grid" },
+            candidateOptions.map(({ element }) => element),
+          ),
+        )
+      : null,
+    el("h3", null, "通知场景"),
+    el(
+      "p",
+      { class: "na-muted" },
+      "本次设置覆盖所列成员的场景和产品授权。未勾选的场景不授予权限。",
+    ),
+    ...flags.map(([, { element }]) => element),
+    el("h3", null, "产品范围"),
+    allProducts.element,
+    products.element,
+    el(
+      "p",
+      { class: "na-muted" },
+      "全部纳管产品关掉后，以指定产品为准。留空时不授予产品范围。",
+    ),
+  );
+  let submitted = false;
+  openDrawer({
+    title,
+    buildContent: () => el("div", { class: "na-form" }, fields, result),
+    buildFooter: (_, drawer) => {
+      const save = button(
+        "确认授权",
+        async () => {
+          if (submitted) return;
+          await drawer.run(async () => {
+            if (rows.length > maxBatchSize)
+              throw new Error("一次最多确认 200 位成员，请减少选择。");
+            const selectedId = candidateOptions.find(
+              ({ input }) => input.checked,
+            )?.input.value;
+            if (candidateOptions.length && !selectedId)
+              throw new Error("请先选择已人工核实的企微成员。");
+            const allowedProducts = allProducts.input.checked
+              ? "*"
+              : products.getValue();
+            if (allowedProducts.length > 500)
+              throw new Error("一次最多选择 500 个产品。");
+            const authorization = Object.fromEntries(
+              flags.map(([field, { input }]) => [field, input.checked]),
+            );
+            const confirmations = rows.map(
+              ({ account, wecomUserId, existingCandidate }) => ({
+                account,
+                wecomUserId: selectedId ?? wecomUserId,
+                ...(selectedId || existingCandidate
+                  ? { resolutionMode: "explicit_homonym" }
+                  : {}),
+                ...authorization,
+                allowedProducts,
+              }),
+            );
+            const accounts = new Set(
+              confirmations.map(({ account }) => rosterKey(account)),
+            );
+            const names = new Set(
+              rows.map(({ realname }) => rosterKey(realname)).filter(Boolean),
+            );
+            const userIds = new Set(
+              confirmations.map(({ wecomUserId }) => rosterKey(wecomUserId)),
+            );
+            // Duplicate IDs can make a matching name or account ambiguous.
+            for (const candidate of candidates) {
+              if (
+                accounts.has(
+                  rosterKey(candidate.account ?? candidate.userId),
+                ) ||
+                names.has(rosterKey(candidate.realname))
+              )
+                userIds.add(rosterKey(candidate.userId));
+            }
+            const relevantCandidates = candidates.filter(({ userId }) =>
+              userIds.has(rosterKey(userId)),
+            );
+            const receipt = await request(
+              "recipients/confirm",
+              checkRosterPayload({
+                candidates: relevantCandidates,
+                confirmations,
+              }),
+            );
+            submitted = true;
+            fields.hidden = true;
+            result.hidden = false;
+            result.replaceChildren(...resultContent(receipt));
+            if (receipt.saved) {
+              const summary = receipt.summary ?? {};
+              const hasIssue =
+                (summary.failed ?? 0) > 0 || (summary.skipped ?? 0) > 0;
+              toast?.(
+                hasIssue
+                  ? `批量确认已提交：成功 ${summary.succeeded ?? 0} · 失败 ${summary.failed ?? 0} · 跳过 ${summary.skipped ?? 0}`
+                  : `已确认 ${summary.succeeded ?? confirmations.length} 位成员的接收授权`,
+                hasIssue ? "warning" : "success",
+              );
+              try {
+                await refresh();
+              } catch {
+                result.append(
+                  el(
+                    "p",
+                    { class: "na-muted" },
+                    "授权回执已收到，页面刷新失败。请重新进入页面核对。",
+                  ),
+                );
+              }
+            } else {
+              toast?.("授权确认未保存，请核对回执详情", "warning");
+            }
+          });
+          if (submitted) save.disabled = true;
+        },
+        { class: "btn-primary" },
+      );
+      return el(
+        "div",
+        { class: "na-actions" },
+        button("关闭", drawer.close),
+        save,
+      );
+    },
+  });
+}
+
+export async function renderPeoplePage(container, ctx) {
+  const { scope, state, catalog, refresh, request, toast } = ctx;
+  const teams = new Map(
+    (catalog.teams ?? []).map(({ key, name }) => [key, name]),
+  );
+  const directory = new Map(
+    (catalog.users ?? []).map((user) => [user.account, user]),
+  );
+  const grantsByAccount = new Map(
+    (state.grants ?? []).map((grant) => [grant.account, grant]),
+  );
+  const selected = new Set();
+  let roster = rosterByScope.get(scope);
+
+  function orgOf(user) {
+    const names = [
+      user?.deptName,
+      ...(user?.teamKeys ?? []).map((key) => teams.get(key)),
+    ].filter(Boolean);
+    return [...new Set(names)].join("、") || "—";
+  }
+
+  function eligibleHomonyms(match) {
+    if (
+      match?.matchState !== "ambiguous" ||
+      match.reason === "duplicate_wecom_user"
+    )
+      return [];
+    return (match.candidateOptions ?? []).filter(
+      (candidate) =>
+        candidate.enabled !== false &&
+        (candidate.status === undefined || candidate.status === 1) &&
+        (candidate.account === undefined ||
+          candidate.account === match.account) &&
+        candidate.realname.trim() === match.realname.trim(),
+    );
+  }
+
+  function approveImported(rows) {
+    approvalDrawer(ctx, {
+      title: "确认匹配并配置授权",
+      rows,
+      candidates: roster.candidates,
+    });
+  }
+
+  function resolveHomonym(match) {
+    approvalDrawer(ctx, {
+      title: "核对同名成员",
+      rows: [match],
+      candidates: roster.candidates,
+      homonyms: eligibleHomonyms(match),
+      existing: grantsByAccount.get(match.account),
+    });
+  }
+
+  function editGrants(rows) {
+    const candidates = [...(roster?.candidates ?? [])];
+    for (const { existingCandidate } of rows) {
+      if (
+        existingCandidate &&
+        !candidates.some(
+          ({ userId }) =>
+            userId.toLowerCase() === existingCandidate.userId.toLowerCase(),
+        )
+      )
+        candidates.push(existingCandidate);
+    }
+    const member = rows.length === 1 ? rows[0] : null;
+    const existing =
+      member?.grant?.mappingStatus === "approved" &&
+      member.grant.wecomUserId === member.wecomUserId
+        ? member.grant
+        : undefined;
+    approvalDrawer(ctx, {
+      title: rows.length === 1 ? "配置授权" : "批量配置授权",
+      rows,
+      candidates,
+      existing,
+    });
+  }
+
+  function revoke(row) {
+    openConfirmModal({
+      title: "撤销授权",
+      description:
+        "撤销 " +
+        (row.realname || row.account) +
+        "（" +
+        row.account +
+        "）的接收授权后，该成员尚待发送的出箱记录将立即取消。",
+      confirmLabel: "撤销授权",
+      tone: "danger",
+      onConfirm: async () => {
+        await request("recipients/revoke", { account: row.account });
+        await refresh();
+        toast?.(
+          "已撤销 " + (row.realname || row.account) + " 的接收授权",
+          "success",
+        );
+      },
+    });
+  }
+
+  function openRoster() {
+    const file = el("input", {
+      type: "file",
+      accept: ".csv,.tsv,.txt,.json",
+      "aria-label": "选择企微通讯录文件",
+    });
+    const preview = el("section", { class: "na-form" });
+    const picked = new Set();
+    let stagedRows = new Map();
+    const detail = table([
+      "选择",
+      "姓名 / 账号",
+      "部门",
+      "企微匹配",
+      "企微候选",
+      "操作",
+    ]);
+    const confirm = button(
+      "为已选成员配置授权",
+      () => {
+        if (picked.size && picked.size <= maxBatchSize)
+          approveImported(
+            [...picked].map((account) => stagedRows.get(account)),
+          );
+      },
+      { class: "btn-primary", disabled: true },
+    );
+    const count = el("p", { role: "status", class: "na-muted" });
+    function selectionChanged() {
+      count.textContent = "已选择 " + picked.size + " 位成员";
+      confirm.disabled = !picked.size || picked.size > maxBatchSize;
+      if (picked.size > maxBatchSize) count.append("，一次最多确认 200 位。");
+    }
+    function drawMatches({ query, chip }) {
+      const needle = escapeSearch(query);
+      const filtered = [...stagedRows.values()].filter(
+        (match) =>
+          (chip === "all" || chip === (match.reason ?? match.matchState)) &&
+          escapeSearch(
+            [
+              match.account,
+              match.realname,
+              match.wecomUserId,
+              ...(match.candidateOptions ?? []).map(({ userId }) => userId),
+            ].join(" "),
+          ).includes(needle),
+      );
+      detail.body.replaceChildren(
+        ...(filtered.length
+          ? filtered.map((match) => {
+              const selectable =
+                !match.deleted &&
+                match.enabled !== false &&
+                match.matchState === "matched" &&
+                Boolean(match.wecomUserId);
+              const input = el("input", {
+                type: "checkbox",
+                checked: picked.has(match.account),
+                disabled: !selectable,
+                "aria-label": "选择 " + match.account,
+                onchange: (event) => {
+                  if (event.target.checked) picked.add(match.account);
+                  else picked.delete(match.account);
+                  selectionChanged();
+                },
+              });
+              const candidateLabels = (match.candidateOptions ?? []).map(
+                ({ userId, realname }) => realname + "（" + userId + "）",
+              );
+              return el(
+                "tr",
+                null,
+                el("td", null, input),
+                el("td", null, match.realname, " / ", match.account),
+                el("td", null, match.deptName ?? "—"),
+                el("td", null, matchStatus(match)),
+                el(
+                  "td",
+                  { class: "na-cell-wrap" },
+                  candidateLabels.join("、") || match.wecomUserId || "—",
+                ),
+                el(
+                  "td",
+                  null,
+                  eligibleHomonyms(match).length
+                    ? button("核对同名", () => resolveHomonym(match))
+                    : "—",
+                ),
+              );
+            })
+          : [emptyRow("没有符合条件的匹配结果。", 6)]),
+      );
+    }
+    const filter = createFilterToolbar({
+      placeholder: "搜索姓名、禅道账号或企微账号",
+      chips: [
+        { value: "all", label: "全部" },
+        ...Object.entries(matches).map(([value, [label]]) => ({
+          value,
+          label,
+        })),
+      ],
+      onFilterChange: drawMatches,
+    });
+    function showPreview() {
+      picked.clear();
+      stagedRows = new Map(
+        roster.matches.map((match) => [match.account, match]),
+      );
+      preview.replaceChildren(
+        el("h3", null, "匹配预览（" + stagedRows.size + "）"),
+        filter.element,
+        count,
+        detail.element,
+        confirm,
+      );
+      selectionChanged();
+      drawMatches(filter.getFilters());
+    }
+    if (roster) showPreview();
+    openDrawer({
+      title: "上传企微通讯录 (CSV/JSON)",
+      subtitle:
+        "请选择 UTF-8 通讯录。企微账号和姓名为必填列，可附禅道账号和启用状态。",
+      buildContent: () =>
+        el(
+          "div",
+          { class: "na-form" },
+          el("div", { class: "na-file-box" }, file),
+          preview,
+        ),
+      buildFooter: (_, drawer) =>
+        el(
+          "div",
+          { class: "na-actions" },
+          button("关闭", drawer.close),
+          button(
+            "批量匹配目录",
+            async () => {
+              await drawer.run(async () => {
+                const chosen = file.files[0];
+                if (!chosen) throw new Error("请先选择企微通讯录文件。");
+                const candidates = await parseWecomRosterFile(chosen);
+                const response = await request(
+                  "recipients/match",
+                  checkRosterPayload({
+                    candidates,
+                  }),
+                );
+                roster = { candidates, matches: response.matches };
+                rosterByScope.set(scope, roster);
+                showPreview();
+                draw(filterBar.getFilters());
+              });
+              if (roster) selectionChanged();
+            },
+            { class: "btn-primary" },
+          ),
+        ),
+    });
+  }
+
+  const people = table([
+    "选择",
+    "姓名 / 账号",
+    "部门 / 团队",
+    "企微匹配",
+    "授权状态",
+    "已授权场景",
+    "产品范围",
+    "操作",
+  ]);
+  let currentRows = new Map();
+  const batch = button(
+    "批量配置授权",
+    () => editGrants([...selected].map((account) => currentRows.get(account))),
+    { disabled: true },
+  );
+  const selectedCount = el("span", { class: "na-muted", role: "status" });
+
+  function updateSelection() {
+    batch.disabled = !selected.size || selected.size > maxBatchSize;
+    selectedCount.textContent =
+      "已选择 " +
+      selected.size +
+      " 位成员" +
+      (selected.size > maxBatchSize ? "，一次最多确认 200 位。" : "");
+  }
+
+  function draw({ query, chip }) {
+    const latest = new Map(
+      (roster?.matches ?? []).map((match) => [match.account, match]),
+    );
+    const accounts = new Set([
+      ...directory.keys(),
+      ...latest.keys(),
+      ...grantsByAccount.keys(),
+    ]);
+    currentRows = new Map(
+      [...accounts].map((account) => {
+        const user = latest.get(account) ?? directory.get(account);
+        const org = orgOf(directory.get(account) ?? user);
+        const grant = grantsByAccount.get(account);
+        const stagedMatch = latest.get(account);
+        const active = Boolean(user && !user.deleted && user.enabled !== false);
+        const existingCandidate =
+          active &&
+          grant?.mappingStatus === "approved" &&
+          grant.matchState === "matched" &&
+          grant.wecomUserId &&
+          user.realname
+            ? {
+                userId: grant.wecomUserId,
+                account,
+                realname: user.realname,
+                enabled: true,
+              }
+            : null;
+        const match = active
+          ? (stagedMatch ?? grant ?? { matchState: "missing" })
+          : {
+              matchState: user ? "disabled" : (grant?.matchState ?? "missing"),
+              wecomUserId: grant?.wecomUserId,
+            };
+        const wecomUserId =
+          existingCandidate?.userId ??
+          (active && stagedMatch?.matchState === "matched"
+            ? stagedMatch.wecomUserId
+            : undefined);
+        return [
+          account,
+          {
+            account,
+            org,
+            active,
+            realname: user?.realname,
+            grant,
+            match,
+            stagedMatch,
+            wecomUserId,
+            existingCandidate,
+          },
+        ];
+      }),
+    );
+    for (const account of selected)
+      if (!currentRows.get(account)?.wecomUserId) selected.delete(account);
+    updateSelection();
+    const needle = escapeSearch(query);
+    const rows = [...currentRows.values()].filter(
+      (row) =>
+        (chip === "all" || chip === (row.grant?.mappingStatus ?? "pending")) &&
+        escapeSearch(
+          [row.account, row.realname, row.org, row.wecomUserId].join(" "),
+        ).includes(needle),
+    );
+    people.body.replaceChildren(
+      ...(rows.length
+        ? rows.map((row) => {
+            const {
+              account,
+              realname,
+              org,
+              grant,
+              match,
+              stagedMatch,
+              wecomUserId,
+            } = row;
+            const approved = grant?.mappingStatus === "approved";
+            const allowed = approved
+              ? scenarios
+                  .filter(([field]) => grant[field])
+                  .map(([, label]) => label)
+                  .join("、")
+              : "";
+            const productScope =
+              approved &&
+              (grant.allowedProducts === "*"
+                ? productNameOf("*", catalog)
+                : (grant.allowedProducts ?? [])
+                    .map((id) => productNameOf(id, catalog))
+                    .join("、"));
+            return el(
+              "tr",
+              null,
+              el(
+                "td",
+                null,
+                el("input", {
+                  type: "checkbox",
+                  disabled: !wecomUserId,
+                  checked: selected.has(account),
+                  "aria-label": "选择 " + account,
+                  onchange: (event) => {
+                    if (event.target.checked) selected.add(account);
+                    else selected.delete(account);
+                    updateSelection();
+                  },
+                }),
+              ),
+              el("td", null, realname ? realname + " / " + account : account),
+              el("td", { class: "na-cell-wrap" }, org),
+              el(
+                "td",
+                null,
+                matchStatus(match),
+                match.wecomUserId ? el("div", null, match.wecomUserId) : null,
+                approved &&
+                  grant.wecomUserId &&
+                  grant.wecomUserId !== match.wecomUserId
+                  ? el(
+                      "div",
+                      { class: "na-muted" },
+                      "当前绑定 " + grant.wecomUserId,
+                    )
+                  : null,
+              ),
+              el(
+                "td",
+                null,
+                badge(...(grants[grant?.mappingStatus] ?? grants.pending)),
+              ),
+              el("td", { class: "na-cell-wrap" }, allowed || "未授权场景"),
+              el("td", { class: "na-cell-wrap" }, productScope || "—"),
+              el(
+                "td",
+                null,
+                el(
+                  "div",
+                  { class: "na-actions" },
+                  wecomUserId
+                    ? button(approved ? "编辑授权" : "配置授权", () =>
+                        editGrants([row]),
+                      )
+                    : null,
+                  row.active && eligibleHomonyms(stagedMatch).length
+                    ? button("核对同名", () => resolveHomonym(stagedMatch))
+                    : null,
+                  approved ? button("撤销授权", () => revoke(row)) : null,
+                ),
+              ),
+            );
+          })
+        : [emptyRow("没有符合条件的成员。", 8)]),
+    );
+  }
+  const filterBar = createFilterToolbar({
+    placeholder: "搜索姓名、账号、部门或团队",
+    chips: [
+      { value: "all", label: "全部" },
+      ...Object.entries(grants).map(([value, [label]]) => ({ value, label })),
+    ],
+    onFilterChange: draw,
+  });
+  const options = el(
+    "div",
+    { class: "na-actions" },
+    button("上传企微通讯录 (CSV/JSON)", openRoster, { class: "btn-primary" }),
+    button("批量匹配目录", openRoster),
+  );
+  const directoryGaps = (catalog.gaps ?? []).filter(
+    ({ source }) => source === "users" || source === "departments",
+  );
+  draw(filterBar.getFilters());
+  container.replaceChildren(
+    el(
+      "section",
+      { class: "na-page" },
+      el("header", { class: "na-head" }, el("h1", null, "人员与授权"), options),
+      state.capabilities?.wecomDirectorySyncAvailable === false ||
+        catalog.capabilities?.wecomDirectorySyncAvailable === false
+        ? el(
+            "div",
+            { class: "panel-card na-card", role: "status" },
+            el(
+              "p",
+              null,
+              "当前未提供企微通讯录在线同步。请上传企微通讯录文件进行匹配。",
+            ),
+          )
+        : null,
+      directoryGaps.length
+        ? el(
+            "div",
+            { class: "panel-card na-card", role: "status" },
+            directoryGaps.map((gap) =>
+              el("p", null, gap.reason || "人员目录读取不完整。"),
+            ),
+          )
+        : null,
+      el(
+        "div",
+        { class: "na-kpi-grid" },
+        [
+          ["目录中的成员", directory.size],
+          [
+            "已授权",
+            [...grantsByAccount.values()].filter(
+              (grant) => grant.mappingStatus === "approved",
+            ).length,
+          ],
+          [
+            "已撤销",
+            [...grantsByAccount.values()].filter(
+              (grant) => grant.mappingStatus === "revoked",
+            ).length,
+          ],
+        ].map(([label, value]) =>
+          el(
+            "article",
+            { class: "panel-card na-card" },
+            el("h2", null, label),
+            el("strong", { class: "na-kpi" }, value),
+          ),
+        ),
+      ),
+      el(
+        "section",
+        { class: "panel-card na-card" },
+        filterBar.element,
+        el("div", { class: "na-actions" }, batch, selectedCount),
+        people.element,
+      ),
+    ),
+  );
+}

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createWecomApplicationChannel } from "../../src/api/wecom-application.ts";
 import { expect, it, vi } from "vitest";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
@@ -82,7 +83,7 @@ it("确认按场景和产品授权，撤销持久化并只取消该员工未发�
       allowedProducts: [42],
     };
     expect(service.authorizeDelivery(delivery)).toMatchObject({ valid: false });
-    expect(() =>
+    expect(
       service.confirmRecipientGrants(
         "primary",
         "admin",
@@ -90,7 +91,10 @@ it("确认按场景和产品授权，撤销持久化并只取消该员工未发�
         directory,
         candidates,
       ),
-    ).toThrow();
+    ).toMatchObject({
+      saved: false,
+      summary: { total: 2, succeeded: 0, failed: 2, skipped: 0 },
+    });
     expect(store.list("primary")).toEqual([]);
     service.confirmRecipientGrants(
       "primary",
@@ -99,6 +103,57 @@ it("确认按场景和产品授权，撤销持久化并只取消该员工未发�
       directory,
       candidates,
     );
+    const homonyms = [
+      { account: "alice", realname: "同名员工", deleted: false },
+      { account: "bob", realname: "同名员工", deleted: false },
+    ];
+    const choices = [
+      { userId: "wx-alice", realname: "同名员工" },
+      { userId: "wx-bob", realname: "同名员工" },
+    ];
+    expect(
+      service.confirmRecipientGrants(
+        "primary",
+        "admin",
+        [
+          {
+            ...confirmation,
+            resolutionMode: "explicit_homonym",
+            allowedProducts: "*",
+          },
+        ],
+        homonyms,
+        choices,
+      ),
+    ).toMatchObject({ summary: { succeeded: 1 } });
+    expect(
+      service.confirmRecipientGrants(
+        "primary",
+        "admin",
+        [
+          {
+            ...confirmation,
+            account: "bob",
+            resolutionMode: "explicit_homonym",
+          },
+        ],
+        homonyms,
+        choices,
+      ),
+    ).toMatchObject({ summary: { failed: 1 } });
+    expect(
+      service.confirmRecipientGrants(
+        "primary",
+        "admin",
+        [{ ...confirmation, resolutionMode: "explicit_homonym" }],
+        homonyms,
+        choices,
+      ),
+    ).toMatchObject({ summary: { succeeded: 1 } });
+    expect(store.get("primary", "alice")).toMatchObject({
+      managerNotifyAuthorized: false,
+      allowedProducts: [42],
+    });
     expect(service.authorizeDelivery(delivery)).toEqual({
       valid: true,
       wecomUserId: "wx-alice",
@@ -147,8 +202,316 @@ it("确认按场景和产品授权，撤销持久化并只取消该员工未发�
     });
     expect(store.audit("primary").map(({ action }) => action)).toEqual([
       "confirm",
+      "confirm",
+      "confirm",
       "revoke",
     ]);
+  } finally {
+    hub.close();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+const grantFlags = {
+  taskNotifyAuthorized: true,
+  bugNotifyAuthorized: true,
+  bugMinimalDisclosureApproved: true,
+  managerNotifyAuthorized: false,
+  allowedProducts: [42],
+};
+
+it("keeps the first SQLite receipt when a later row fails store validation", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-grant-partial-"));
+  const store = openRecipientGrantStore({ dataDir, clock: () => 100 });
+  try {
+    const invalid = { ...bob, account: "invalid account" };
+    const service = createRecipientAuthorization({
+      store,
+      cancelPending: vi.fn(),
+    });
+    const outcome = service.confirmRecipientGrants(
+      "primary",
+      "admin",
+      [
+        { ...grantFlags, account: "alice", wecomUserId: "wx-alice" },
+        { ...grantFlags, account: invalid.account, wecomUserId: "wx-bob" },
+      ],
+      [alice, invalid],
+      [candidates[0]!, { ...candidates[1]!, account: invalid.account }],
+    );
+    expect(outcome).toEqual({
+      saved: true,
+      summary: { total: 2, succeeded: 1, failed: 1, skipped: 0 },
+      results: [
+        { account: "alice", wecomUserId: "wx-alice", status: "succeeded" },
+        {
+          account: invalid.account,
+          wecomUserId: "wx-bob",
+          status: "failed",
+          reasonCode: "invalid_grant_payload",
+        },
+      ],
+    });
+    expect(store.list("primary")).toMatchObject([
+      { account: "alice", mappingStatus: "approved" },
+    ]);
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("cancels a sending outbox row when its grant is revoked during WeCom user preflight", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-grant-preflight-"));
+  const clock = () => 100;
+  const store = openRecipientGrantStore({ dataDir, clock });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const dispatch = vi.fn();
+  const channel = createWecomApplicationChannel({
+    clock,
+    env: { BZT_WECOM_APP_SECRET: "fixture-secret-value" },
+    config: { corpId: "corp-test", agentId: 1000001 },
+    transport: async ({ url }) => {
+      const path = new URL(url).pathname;
+      const reply = (body: object) => ({
+        status: 200,
+        body: JSON.stringify(body),
+      });
+      if (path.endsWith("/gettoken"))
+        return reply({
+          errcode: 0,
+          access_token: "fixture-access",
+          expires_in: 7200,
+        });
+      if (path.endsWith("/agent/get"))
+        return reply({ errcode: 0, agentid: 1000001, close: 0 });
+      if (path.endsWith("/user/get")) {
+        entered.resolve();
+        await resume.promise;
+        return reply({ errcode: 0, userid: "wx-alice", status: 1 });
+      }
+      dispatch(path);
+      return reply({ errcode: 0, msgid: "unexpected" });
+    },
+  });
+  const hub = createNotificationHub({
+    dataDir,
+    clock,
+    channel,
+    logSink: () => {},
+    identityResolver: {
+      ...createWecomIdentityResolver([]),
+      resolve(instanceId, account) {
+        const row = store.get(instanceId, account);
+        if (row?.mappingStatus !== "approved" || !row.wecomUserId)
+          return {
+            status: row?.mappingStatus === "revoked" ? "revoked" : "missing",
+          };
+        return {
+          status: "approved",
+          mapping: {
+            instanceId,
+            zentaoAccount: account,
+            wecomUserId: row.wecomUserId,
+            status: "approved",
+          },
+        };
+      },
+    },
+  });
+  try {
+    const service = createRecipientAuthorization({
+      store,
+      cancelPending: hub.cancelPendingForRecipient,
+    });
+    store.confirm("primary", "admin", [
+      { ...grantFlags, account: "alice", wecomUserId: "wx-alice" },
+    ]);
+    const sending = hub.enqueueAndDeliver(
+      {
+        instanceId: "primary",
+        recipientAccount: "alice",
+        scenario: "task_due_today",
+        objectType: "task",
+        objectId: 42,
+        eventVersion: "2026-12-07",
+        dedupeKey: "test-grant-revoked-preflight",
+        mode: "send",
+        message: { type: "text", content: "任务 #42 今日到期" },
+      },
+      { revalidate: async () => ({ valid: true }) },
+    );
+    await Promise.race([
+      entered.promise,
+      sending.then(() => {
+        throw new Error("preflight did not pause");
+      }),
+    ]);
+    try {
+      expect(hub.listOutbox("primary", {}).items).toMatchObject([
+        { state: "sending" },
+      ]);
+      await service.revokeRecipientGrant("primary", "admin", "alice");
+    } finally {
+      resume.resolve();
+    }
+    expect(await sending).toMatchObject({
+      state: "cancelled",
+      reasonCode: "mapping_revoked",
+    });
+    expect(hub.listOutbox("primary", {}).items).toMatchObject([
+      { state: "cancelled", reasonCode: "mapping_revoked" },
+    ]);
+    expect(dispatch).not.toHaveBeenCalled();
+  } finally {
+    hub.close();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("cancels a sending outbox row when permissions are narrowed during WeCom preflight", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-grant-downgrade-"));
+  const clock = () => 100;
+  const store = openRecipientGrantStore({ dataDir, clock });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const dispatch = vi.fn();
+  const channel = createWecomApplicationChannel({
+    clock,
+    env: { BZT_WECOM_APP_SECRET: "fixture-secret-value" },
+    config: { corpId: "corp-test", agentId: 1000001 },
+    transport: async ({ url }) => {
+      const path = new URL(url).pathname;
+      const reply = (body: object) => ({
+        status: 200,
+        body: JSON.stringify(body),
+      });
+      if (path.endsWith("/gettoken"))
+        return reply({
+          errcode: 0,
+          access_token: "fixture-access",
+          expires_in: 7200,
+        });
+      if (path.endsWith("/agent/get"))
+        return reply({ errcode: 0, agentid: 1000001, close: 0 });
+      if (path.endsWith("/user/get")) {
+        entered.resolve();
+        await resume.promise;
+        return reply({ errcode: 0, userid: "wx-alice", status: 1 });
+      }
+      dispatch(path);
+      return reply({ errcode: 0, msgid: "unexpected" });
+    },
+  });
+  const hub = createNotificationHub({
+    dataDir,
+    clock,
+    channel,
+    logSink: () => {},
+    grantFingerprint: ({ instanceId, recipientAccount }) => {
+      const row = store.get(instanceId, recipientAccount);
+      return row
+        ? JSON.stringify([
+            row.mappingStatus,
+            row.wecomUserId ?? null,
+            row.taskNotifyAuthorized,
+            row.bugNotifyAuthorized,
+            row.bugMinimalDisclosureApproved,
+            row.managerNotifyAuthorized,
+            row.allowedProducts,
+            row.updatedAt,
+          ])
+        : undefined;
+    },
+    identityResolver: {
+      ...createWecomIdentityResolver([]),
+      resolve(instanceId, account) {
+        const row = store.get(instanceId, account);
+        if (row?.mappingStatus !== "approved" || !row.wecomUserId)
+          return {
+            status: row?.mappingStatus === "revoked" ? "revoked" : "missing",
+          };
+        return {
+          status: "approved",
+          mapping: {
+            instanceId,
+            zentaoAccount: account,
+            wecomUserId: row.wecomUserId,
+            status: "approved",
+          },
+        };
+      },
+    },
+  });
+  try {
+    const service = createRecipientAuthorization({
+      store,
+      cancelPending: hub.cancelPendingForRecipient,
+    });
+    store.confirm("primary", "admin", [
+      {
+        ...grantFlags,
+        account: "alice",
+        wecomUserId: "wx-alice",
+        allowedProducts: [29],
+      },
+    ]);
+    const sending = hub.enqueueAndDeliver(
+      {
+        instanceId: "primary",
+        recipientAccount: "alice",
+        scenario: "task_due_today",
+        objectType: "task",
+        objectId: 42,
+        eventVersion: "2026-12-07",
+        dedupeKey: "test-grant-downgrade-preflight",
+        mode: "send",
+        message: { type: "text", content: "任务 #42 今日到期" },
+      },
+      {
+        revalidate: async () => {
+          const decision = service.authorizeDelivery({
+            instanceId: "primary",
+            recipientAccount: "alice",
+            directoryEntry: alice,
+            productId: 29,
+            scenario: "task_due_today",
+          });
+          return decision.valid
+            ? { valid: true }
+            : { valid: false, reasonCode: decision.reasonCode };
+        },
+      },
+    );
+    await Promise.race([
+      entered.promise,
+      sending.then(() => {
+        throw new Error("preflight did not pause");
+      }),
+    ]);
+    try {
+      store.confirm("primary", "admin", [
+        {
+          ...grantFlags,
+          account: "alice",
+          wecomUserId: "wx-alice",
+          allowedProducts: [30],
+        },
+      ]);
+    } finally {
+      resume.resolve();
+    }
+    expect(await sending).toMatchObject({
+      state: "cancelled",
+      reasonCode: "recipient_product_denied",
+    });
+    expect(hub.listOutbox("primary", {}).items).toMatchObject([
+      { state: "cancelled", reasonCode: "recipient_product_denied" },
+    ]);
+    expect(dispatch).not.toHaveBeenCalled();
   } finally {
     hub.close();
     store.close();

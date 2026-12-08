@@ -83,7 +83,7 @@ it("项目、执行、团队、嵌套开关和实例的冲突口径", () => {
       e,
       { ...a, id: "another", instanceId: "b" },
     ]),
-  ).toEqual([
+  ).toMatchObject([
     { ruleIds: ["a", "c"], field: "keyEvents.dueToday" },
     { ruleIds: ["b", "d"], field: "keyEvents.dueToday" },
   ]);
@@ -162,8 +162,13 @@ it("相交的配置冲突阻止激活，只有全局默认值可由覆盖替代"
     { type: "project_or_execution", executionId: 6 },
     { dueSoonWorkdays: 5 },
   );
-  expect(validateTaskPolicyConfig(defaultTaskPolicy, [a, b])).toEqual([
-    { ruleIds: ["a", "b"], field: "dueSoonWorkdays" },
+  expect(validateTaskPolicyConfig(defaultTaskPolicy, [a, b])).toMatchObject([
+    {
+      ruleIds: ["a", "b"],
+      field: "dueSoonWorkdays",
+      accounts: [],
+      values: { a: 2, b: 5 },
+    },
   ]);
   expect(resolveTaskPolicy(defaultTaskPolicy, [a], target)).toMatchObject({
     digestRunAt: "09:00",
@@ -193,5 +198,7 @@ it("同一员工的两个汇总时间冲突，即使产品范围不相交", () =
         { ...target, account: "alice", product: 30 },
       ],
     ),
-  ).toEqual([{ ruleIds: ["a", "b"], field: "digestRunAt" }]);
+  ).toMatchObject([
+    { ruleIds: ["a", "b"], field: "digestRunAt", accounts: ["alice"] },
+  ]);
 });

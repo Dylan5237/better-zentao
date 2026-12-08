@@ -348,7 +348,7 @@ describe("Bug 通知标题与 Markdown", () => {
         "> 模块：日报 列表",
         '> 状态：<font color="info">已受理</font>',
         "您反馈的问题已确认为 BUG，已受理。",
-        '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
+        '<font color="comment">后续处理进展可在禅道工作台查看。</font>',
       ].join("\n"),
     });
     expect(buildBugAcceptedMessage(7001)).toEqual({
@@ -358,7 +358,7 @@ describe("Bug 通知标题与 Markdown", () => {
         "> 编号：Bug #7001",
         '> 状态：<font color="info">已受理</font>',
         "您反馈的问题已确认为 BUG，已受理。",
-        '<font color="comment">修复并正式发布后将再次通知你验收。</font>',
+        '<font color="comment">后续处理进展可在禅道工作台查看。</font>',
       ].join("\n"),
     });
   });

@@ -7,16 +7,28 @@ export class DeadlineElement extends EventTarget {
   value = "";
   min = "";
   disabled = false;
+  classList = { add() {}, remove() {}, toggle() {} };
   constructor(readonly tag: string) {
     super();
   }
-  append(...children: DeadlineElement[]) {
-    this.children.push(...children);
+  get childNodes() {
+    return this.children;
   }
-  replaceChildren(...children: DeadlineElement[]) {
-    this.children = children;
+  private toNode(child: DeadlineElement | string): DeadlineElement {
+    if (typeof child !== "string") return child;
+    const text = new DeadlineElement("#text");
+    text.textContent = child;
+    return text;
+  }
+  append(...children: (DeadlineElement | string)[]) {
+    this.children.push(...children.map((child) => this.toNode(child)));
+  }
+  replaceChildren(...children: (DeadlineElement | string)[]) {
+    this.children = children.map((child) => this.toNode(child));
   }
   setAttribute() {}
+  toggleAttribute() {}
+  remove() {}
   get text(): string {
     return [this.textContent, ...this.children.map((child) => child.text)].join(
       " ",
@@ -39,6 +51,11 @@ export class DeadlineElement extends EventTarget {
 export function deadlineDocument() {
   vi.stubGlobal("document", {
     createElement: (tag: string) => new DeadlineElement(tag),
+    createTextNode: (value: string) => {
+      const node = new DeadlineElement("#text");
+      node.textContent = value;
+      return node;
+    },
   });
   return new DeadlineElement("main");
 }

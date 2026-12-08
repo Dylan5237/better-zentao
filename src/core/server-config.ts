@@ -9,7 +9,7 @@ import {
 } from "./config.ts";
 import {
   managerScopeRuleSchema,
-  taskNotifyPolicySchema,
+  legacyTaskNotifyPolicySchema,
 } from "./dto/task-notification.ts";
 import { BztError } from "./errors.ts";
 import {
@@ -203,7 +203,7 @@ export const serverConfigSchema = z
     taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
     adminAccounts: z.array(text).default([]),
     managerScopes: z.array(managerScopeRuleSchema).default([]),
-    taskNotifyPolicy: taskNotifyPolicySchema,
+    taskNotifyPolicy: legacyTaskNotifyPolicySchema,
     instances: z
       .record(instanceIdKey, serverInstanceSchema)
       .refine((value) => Object.keys(value).length > 0, {
