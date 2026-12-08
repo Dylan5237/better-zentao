@@ -80,6 +80,15 @@ export type OutboxRow = Omit<z.infer<typeof outboxRowSchema>, "payloadJson"> & {
 };
 
 const deadlineWrite = z.enum(["pending", "confirmed", "failed", "unknown"]);
+const deadlineComment = z.enum([
+  "pending",
+  "confirmed",
+  "failed",
+  "unknown",
+  "skipped",
+]);
+const commentStateColumn =
+  "comment_state TEXT NOT NULL DEFAULT 'skipped' CHECK (comment_state IN ('pending','confirmed','failed','unknown','skipped'))";
 const deadlineNotify = z.enum([
   "pending",
   "accepted",
@@ -106,12 +115,18 @@ const deadlineInput = z.strictObject({
     .refine((value) => [...value].length <= 512),
   changedAt: timestamp,
   writeState: deadlineWrite,
+  commentState: deadlineComment.optional(),
+  commentActionId: id.nullable().optional(),
+  zentaoActionId: id.nullable().optional(),
   notifyState: deadlineNotify,
   outboxId: id.nullable().optional(),
 });
 const deadlinePatch = deadlineInput
   .pick({
     writeState: true,
+    commentState: true,
+    commentActionId: true,
+    zentaoActionId: true,
     notifyState: true,
     outboxId: true,
     managerAccount: true,
@@ -119,6 +134,9 @@ const deadlinePatch = deadlineInput
   .partial();
 const deadlineRow = deadlineInput.extend({
   id,
+  commentState: deadlineComment,
+  commentActionId: id.nullable(),
+  zentaoActionId: id.nullable(),
   outboxId: id.nullable(),
   updatedAt: timestamp,
 });
@@ -228,6 +246,9 @@ CREATE TABLE IF NOT EXISTS task_deadline_changes (
   reason TEXT NOT NULL,
   changed_at INTEGER NOT NULL,
   write_state TEXT NOT NULL CHECK (write_state IN ('pending','confirmed','failed','unknown')),
+  ${commentStateColumn},
+  comment_action_id INTEGER,
+  zentao_action_id INTEGER,
   notify_state TEXT NOT NULL CHECK (notify_state IN ('pending','accepted','failed','unknown','cancelled','simulated','skipped')),
   outbox_id INTEGER REFERENCES notification_outbox(id),
   updated_at INTEGER NOT NULL
@@ -286,7 +307,8 @@ const outboxColumns = `id, dedupe_key AS dedupeKey, scenario, instance_id AS ins
 const deadlineColumns = `id, request_id AS requestId, instance_id AS instanceId, task_id AS taskId,
   operator_account AS operatorAccount, manager_account AS managerAccount, old_deadline AS oldDeadline,
   new_deadline AS newDeadline, reason, changed_at AS changedAt, write_state AS writeState,
-  notify_state AS notifyState, outbox_id AS outboxId, updated_at AS updatedAt`;
+  comment_state AS commentState, comment_action_id AS commentActionId,
+  zentao_action_id AS zentaoActionId, notify_state AS notifyState, outbox_id AS outboxId, updated_at AS updatedAt`;
 
 function validate<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -320,6 +342,28 @@ export function openNotificationStore(config: {
   try {
     db.exec(schemaSql);
     ensureNotificationAdminAudit(db);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const column = db.prepare(
+        "SELECT 1 FROM pragma_table_info('task_deadline_changes') WHERE name = ?",
+      );
+      for (const [name, definition] of [
+        ["comment_state", commentStateColumn],
+        ["comment_action_id", "comment_action_id INTEGER"],
+        ["zentao_action_id", "zentao_action_id INTEGER"],
+      ] as const) {
+        if (!column.get(name))
+          db.exec("ALTER TABLE task_deadline_changes ADD COLUMN " + definition);
+      }
+      // 中断可能发生在 POST 派发后，重启时保留未决回执。
+      db.prepare(
+        "UPDATE task_deadline_changes SET comment_state = 'unknown', updated_at = ? WHERE comment_state = 'pending'",
+      ).run(clock());
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
     db.exec("PRAGMA secure_delete = ON");
     // Wave 1 可能存过渲染后的题目。保留去重键和回执，仅替换旧 Bug 文案。
     db.exec(`UPDATE notification_outbox SET payload_json = json_set(
@@ -612,8 +656,9 @@ export function openNotificationStore(config: {
     const result = db
       .prepare(
         `INSERT INTO task_deadline_changes(request_id, instance_id, task_id, operator_account, manager_account,
-      old_deadline, new_deadline, reason, changed_at, write_state, notify_state, outbox_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING`,
+      old_deadline, new_deadline, reason, changed_at, write_state, comment_state, comment_action_id,
+      zentao_action_id, notify_state, outbox_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING`,
       )
       .run(
         record.requestId,
@@ -626,6 +671,9 @@ export function openNotificationStore(config: {
         record.reason,
         record.changedAt,
         record.writeState,
+        record.commentState ?? "skipped",
+        record.commentActionId ?? null,
+        record.zentaoActionId ?? null,
         record.notifyState,
         record.outboxId ?? null,
         clock(),
@@ -643,12 +691,20 @@ export function openNotificationStore(config: {
     const row = db
       .prepare(
         `UPDATE task_deadline_changes SET write_state = COALESCE(?, write_state),
+      comment_state = COALESCE(?, comment_state),
+      comment_action_id = CASE WHEN ? THEN ? ELSE comment_action_id END,
+      zentao_action_id = CASE WHEN ? THEN ? ELSE zentao_action_id END,
       notify_state = COALESCE(?, notify_state), manager_account = COALESCE(?, manager_account),
       outbox_id = CASE WHEN ? THEN ? ELSE outbox_id END, updated_at = ?
       WHERE request_id = ? RETURNING ` + deadlineColumns,
       )
       .get(
         data.writeState ?? null,
+        data.commentState ?? null,
+        Number(data.commentActionId !== undefined),
+        data.commentActionId ?? null,
+        Number(data.zentaoActionId !== undefined),
+        data.zentaoActionId ?? null,
         data.notifyState ?? null,
         data.managerAccount ?? null,
         Number(data.outboxId !== undefined),

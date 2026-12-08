@@ -109,7 +109,10 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
         status: task.status,
         deadline: task.deadline,
         timeState,
-        isMultiPerson: task.mode === "multi",
+        isMultiPerson:
+          task.mode === "multi" ||
+          task.mode === "linear" ||
+          task.team.length > 0,
         managerAccount: manager
           ? safeTaskNotificationText(manager, scope.env)
           : null,

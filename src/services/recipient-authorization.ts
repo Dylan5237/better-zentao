@@ -185,6 +185,14 @@ function scenarioAuthorized(
   }
 }
 
+export function hasApprovedDeadlineAdjustGrant(
+  grant: RecipientGrant | undefined,
+): grant is RecipientGrant {
+  return (
+    grant?.mappingStatus === "approved" && grant.taskDeadlineAdjustAuthorized
+  );
+}
+
 export function createRecipientAuthorization(options: {
   readonly store: RecipientGrantStore;
   readonly cancelPending: (
@@ -335,6 +343,21 @@ export function createRecipientAuthorization(options: {
       if (!scenarioAuthorized(grant, scenario))
         return { valid: false, reasonCode: "recipient_scenario_denied" };
       return { valid: true, wecomUserId: grant.wecomUserId };
+    },
+    authorizeTaskDeadlineAdjust(input: {
+      instanceId: string;
+      recipientAccount: string;
+      scenario: "task_deadline_adjust";
+      productId: number;
+    }): boolean {
+      const grant = store.get(input.instanceId, input.recipientAccount);
+      return (
+        hasApprovedDeadlineAdjustGrant(grant) &&
+        Number.isSafeInteger(input.productId) &&
+        input.productId > 0 &&
+        (grant.allowedProducts === "*" ||
+          grant.allowedProducts.includes(input.productId))
+      );
     },
   };
 }

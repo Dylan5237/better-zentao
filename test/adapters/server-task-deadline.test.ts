@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
+import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
+import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { deadlineDocument } from "../helpers/task-deadline-dom.ts";
 // @ts-expect-error Native browser module.
 import { renderTaskDeadline } from "../../web/task-deadline.js";
@@ -47,10 +49,11 @@ async function setup(
   managerAccount = "manager",
   authorized = true,
   adminAccounts: string[] = [],
+  overrides: Partial<ReturnType<typeof serverConfigSchema.parse>> = {},
 ) {
   const server = await fixture.start(
     {
-      readOnly: true,
+      readOnly: false,
       adminAccounts,
       managerScopes: [managerRule(managerAccount)],
       notify: serverConfigSchema.shape.notify.parse({
@@ -73,6 +76,7 @@ async function setup(
         allowedInstances: ["instanceA"],
         authorizedManagers: authorized ? [managerGrant(managerAccount)] : [],
       },
+      ...overrides,
     },
     undefined,
     guard,
@@ -87,6 +91,130 @@ async function setup(
     ...installDeadlineFetch(fake),
   };
 }
+
+it.each([
+  { label: "只读", readOnly: true },
+  { label: "缺少显式名单或授权", implicit: true },
+  { label: "实例已有授权但本人无授权", grantAccount: "bob" },
+  { label: "本人已撤销", grantAccount: "alice", revoked: true },
+  { label: "改期授权不覆盖该产品", grantAccount: "alice", grantProducts: [30] },
+  { label: "不在试点账号", grantAccount: "alice", pilotAccounts: ["bob"] },
+  { label: "不在试点产品", grantAccount: "alice", pilotProducts: [30] },
+])("TD-01 $label 时拒绝改期且零 PUT / 评论", async (row) => {
+  const fx = await setup(
+    () => {},
+    ["alice", "bob"],
+    "manager",
+    true,
+    ["admin"],
+    {
+      readOnly: row.readOnly ?? false,
+      taskDeadlineAdjust: {
+        enabled: true,
+        allowedAccounts: row.implicit ? undefined : ["alice", "bob"],
+        authorizedManagers: [],
+      },
+    },
+  );
+  const db = { dataDir: join(fixture.root(), "data"), clock: () => taskNow };
+  const grants = openRecipientGrantStore(db);
+  const settings = openNotificationAdminConfigStore(db);
+  try {
+    if (row.grantAccount)
+      grants.confirm("instanceA", "admin", [
+        {
+          account: row.grantAccount,
+          wecomUserId: "wx-" + row.grantAccount,
+          taskNotifyAuthorized: false,
+          bugNotifyAuthorized: false,
+          bugMinimalDisclosureApproved: false,
+          managerNotifyAuthorized: false,
+          taskDeadlineAdjustAuthorized: true,
+          allowedProducts: row.grantProducts ?? [29],
+        },
+      ]);
+    if (row.revoked) grants.revoke("instanceA", "admin", "alice");
+    if (row.pilotAccounts || row.pilotProducts)
+      settings.savePilotScope("instanceA", "admin", {
+        enabled: true,
+        accounts: row.pilotAccounts ?? ["alice"],
+        products: row.pilotProducts ?? [29],
+        includeParentTasks: false,
+      });
+    await login(fx.client);
+    expect((await fx.client.send(change, changeRequest)).status).toBe(403);
+    expect(fx.fake.puts).toEqual([]);
+    expect(fx.fake.comments).toEqual([]);
+  } finally {
+    grants.close();
+    settings.close();
+  }
+});
+
+it.each([false, true])(
+  "TD-01 试点独立改期只接受派发时仍然有效的授权 (撤销 %s)",
+  async (revokeBeforeDispatch) => {
+    const fx = await setup(() => {}, [], "manager", true, ["admin"], {
+      taskDeadlineAdjust: { enabled: true, authorizedManagers: [] },
+    });
+    const db = { dataDir: join(fixture.root(), "data"), clock: () => taskNow };
+    const grants = openRecipientGrantStore(db);
+    const settings = openNotificationAdminConfigStore(db);
+    try {
+      grants.confirm("instanceA", "admin", [
+        {
+          account: "alice",
+          wecomUserId: "wx-alice",
+          taskNotifyAuthorized: false,
+          bugNotifyAuthorized: false,
+          bugMinimalDisclosureApproved: false,
+          managerNotifyAuthorized: false,
+          taskDeadlineAdjustAuthorized: true,
+          allowedProducts: [29],
+        },
+      ]);
+      settings.savePilotScope("instanceA", "admin", {
+        enabled: true,
+        accounts: ["alice"],
+        products: [29],
+        includeParentTasks: false,
+      });
+      const original = fx.fake.handler.getMockImplementation();
+      if (!original) throw new Error("禅道夹具缺失");
+      let detailReads = 0;
+      fx.fake.handler.mockImplementation((url, init) => {
+        if (
+          revokeBeforeDispatch &&
+          init?.method === "GET" &&
+          new URL(String(url)).pathname === "/api.php/v1/tasks/31" &&
+          ++detailReads === 2
+        )
+          grants.revoke("instanceA", "admin", "alice");
+        return original(url, init);
+      });
+      await login(fx.client);
+      const receipt = await fx.client.send(change, changeRequest);
+      if (revokeBeforeDispatch) {
+        expect(receipt.status).toBe(403);
+        expect(fx.fake.puts).toEqual([]);
+        expect(fx.fake.comments).toEqual([]);
+      } else {
+        expect(receipt.body).toMatchObject({
+          writeState: "confirmed",
+          commentState: "confirmed",
+          notifyState: "failed",
+          notifications: [{ state: "mapping_missing" }],
+        });
+        expect(fx.fake.puts).toHaveLength(1);
+        expect(fx.fake.comments).toHaveLength(1);
+        expect(fx.sends).toEqual([]);
+      }
+    } finally {
+      grants.close();
+      settings.close();
+    }
+  },
+);
 
 async function writeRouting(managerAccount: string) {
   await writeFile(
@@ -154,7 +282,8 @@ function installDeadlineFetch(fake: ReturnType<typeof fakeDeadlineApi>) {
       }
       return path.startsWith("/api.php/v1/tasks/") ||
         path.startsWith("/api.php/v1/executions/") ||
-        path === "/api.php/v2/executions"
+        path === "/api.php/v2/executions" ||
+        path === "/api.php/v2/action/comment"
         ? fake.handler(url, init)
         : standard(url, init);
     }),
@@ -359,6 +488,7 @@ it.each([200, 403, 503])(
       config: serverConfigSchema.parse({
         externalOrigin,
         dataDir: join(fixture.root(), "manager-retry"),
+        readOnly: false,
         managerScopes: [managerRule("bob")],
         notify: {
           ...activeNotification,
@@ -506,14 +636,14 @@ it.each(["刷新列表", "刷新列表且任务已退出候选", "点击行核�
   },
 );
 
-it("候选和改期都需登录，改期独立于通用只读且缺少 CSRF 或 Origin 拒绝", async () => {
+it("候选和改期都需登录，改期缺少 CSRF 或 Origin 时拒绝", async () => {
   const fx = await setup();
   const { client } = fx;
   expect((await client.send(candidates)).status).toBe(401);
   expect((await client.send(change, changeRequest)).status).toBe(401);
   const identity = await login(client);
   expect(identity.body).toMatchObject({
-    readOnly: true,
+    readOnly: false,
     taskDeadlineAdjust: true,
   });
   expect((await client.send(candidates)).body).toMatchObject({
@@ -547,6 +677,7 @@ it("候选和改期都需登录，改期独立于通用只读且缺少 CSRF 或 
   expect(fx.fake.puts).toEqual([]);
   expect((await client.send(change, changeRequest)).body).toMatchObject({
     writeState: "confirmed",
+    commentState: "confirmed",
     notifyState: "accepted",
   });
   expect(fx.fake.puts).toEqual(['{"deadline":"2026-12-08"}']);
@@ -692,6 +823,7 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
     config: serverConfigSchema.parse({
       externalOrigin,
       dataDir: join(fixture.root(), "risk-reset"),
+      readOnly: false,
       managerScopes: [managerRule("manager")],
       notify: {
         ...activeNotification,
@@ -700,6 +832,7 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
       },
       taskDeadlineAdjust: {
         enabled: true,
+        allowedAccounts: ["alice"],
         authorizedManagers: [managerGrant("manager")],
       },
       instances: {

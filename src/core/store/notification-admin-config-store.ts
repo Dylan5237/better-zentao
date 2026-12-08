@@ -19,6 +19,7 @@ import {
 import {
   ensureNotificationAdminAudit,
   notificationAdminActions,
+  recipientGrantAccountSchema,
 } from "./recipient-grant-store.ts";
 import { execSql, execute, queryAll, queryOne } from "./sqlite-support.ts";
 
@@ -30,7 +31,20 @@ const key = z
 const instance = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
 const jsonRow = z.object({ payload: z.string() });
 const action = z.enum(notificationAdminActions);
+export const notificationPilotScopeSchema = z.strictObject({
+  enabled: z.boolean(),
+  accounts: z.array(recipientGrantAccountSchema),
+  products: z.array(z.int().positive()),
+  includeParentTasks: z.boolean(),
+});
+export type NotificationPilotScope = z.infer<
+  typeof notificationPilotScopeSchema
+>;
 const schema = `
+CREATE TABLE IF NOT EXISTS notification_pilot_scopes (
+  instance_id TEXT PRIMARY KEY, payload TEXT NOT NULL
+    CHECK (json_valid(payload) AND json_type(payload) = 'object')
+) STRICT;
 CREATE TABLE IF NOT EXISTS notification_manager_scopes (
   instance_id TEXT NOT NULL, rule_id TEXT NOT NULL, payload TEXT NOT NULL
     CHECK (json_valid(payload) AND json_type(payload) = 'object'),
@@ -197,6 +211,42 @@ export function openNotificationAdminConfigStore(options: {
     },
     listManagerScopes,
     getPolicy,
+    getPilotScope(instanceId: string): NotificationPilotScope {
+      const row = queryOne(
+        db,
+        "SELECT payload FROM notification_pilot_scopes WHERE instance_id=?",
+        [validated(instance, instanceId)],
+        jsonRow,
+        "读取通知试点范围",
+      );
+      return row
+        ? validated(notificationPilotScopeSchema, JSON.parse(row.payload))
+        : {
+            enabled: false,
+            accounts: [],
+            products: [],
+            includeParentTasks: false,
+          };
+    },
+    savePilotScope(
+      instanceId: string,
+      actor: string,
+      input: NotificationPilotScope,
+    ): void {
+      const id = validated(instance, instanceId);
+      const scope = validated(notificationPilotScopeSchema, input);
+      checkText(scope);
+      transaction(() => {
+        execute(
+          db,
+          `INSERT INTO notification_pilot_scopes (instance_id,payload) VALUES (?,?)
+          ON CONFLICT(instance_id) DO UPDATE SET payload=excluded.payload`,
+          [id, JSON.stringify(scope)],
+          "保存通知试点范围",
+        );
+        audit(id, actor, "pilot_save", "pilot_scope");
+      });
+    },
     saveManagerScopes(
       instanceId: string,
       actor: string,

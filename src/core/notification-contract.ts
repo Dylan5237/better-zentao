@@ -46,6 +46,7 @@ export const taskRiskGapSchema = z.object({
     "task_policy_conflict",
     "execution_mismatch",
     "recipient_acl_denied",
+    "parent_task_unassigned",
   ]),
 });
 export type TaskRiskGap = z.infer<typeof taskRiskGapSchema>;

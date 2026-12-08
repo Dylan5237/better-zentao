@@ -112,6 +112,61 @@ function fixture(
   };
 }
 
+it.each(["confirmed", "failed", "unknown"] as const)(
+  "TD-03 备注 %s 时独立保留改期与通知回执，重放仅发一次备注",
+  async (commentState) => {
+    const fx = fixture();
+    const comment = vi.fn(async () => {
+      if (commentState === "unknown") throw new Error("offline timeout");
+      return commentState === "confirmed"
+        ? Response.json({ status: "success", data: 901 })
+        : Response.json({ status: "fail" }, { status: 403 });
+    });
+    const original = fx.handler.getMockImplementation();
+    if (!original) throw new Error("禅道夹具缺失");
+    fx.handler.mockImplementation((url, init) =>
+      new URL(String(url)).pathname === "/api.php/v2/action/comment"
+        ? comment()
+        : original(url, init),
+    );
+    for (let count = 0; count < 2; count++)
+      await expect(
+        fx.service.change(fx.scope, changeRequest),
+      ).resolves.toMatchObject({
+        writeState: "confirmed",
+        commentState,
+        commentActionId: commentState === "confirmed" ? 901 : null,
+        notifyState: "accepted",
+      });
+    expect(fx.puts).toHaveLength(1);
+    expect(comment).toHaveBeenCalledTimes(1);
+    expect(fx.send).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("候选保留本人负责的并行任务与父任务并显示不可编辑原因", async () => {
+  const fx = fixture();
+  const base = fx.tasks.get(31);
+  if (!base) throw new Error("任务夹具缺失");
+  fx.tasks.set(34, {
+    ...base,
+    id: 34,
+    mode: "multi",
+    assignedTo: "bob",
+    team: [{ account: "alice", status: "doing" }],
+  });
+  fx.tasks.set(35, { ...base, id: 35, isParent: true });
+  await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
+    tasks: expect.arrayContaining([
+      expect.objectContaining({
+        id: 34,
+        blockedReason: "multi_person_blocked",
+      }),
+      expect.objectContaining({ id: 35, blockedReason: "parent_task_blocked" }),
+    ]),
+  });
+});
+
 it.each([
   { mode: "dry-run" as const, reasonCode: "manager_notify_not_live" },
   { mode: "off" as const, reasonCode: "notification_disabled" },

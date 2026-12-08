@@ -1,9 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createWecomApplicationChannel } from "../../src/api/wecom-application.ts";
 import { expect, it, vi } from "vitest";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
+import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
@@ -18,6 +21,133 @@ const candidates = [
   { userId: "wx-alice", account: "alice", realname: "离线甲" },
   { userId: "wx-bob", account: "bob", realname: "离线乙" },
 ];
+
+it("旧通知库保留授权、审计和改期数据，独立试点与改期授权可重复打开", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-m0-migration-"));
+  const options = { dataDir, clock: () => 100 };
+  const grant = {
+    account: "alice",
+    wecomUserId: "wx-alice",
+    taskNotifyAuthorized: false,
+    bugNotifyAuthorized: false,
+    bugMinimalDisclosureApproved: false,
+    managerNotifyAuthorized: false,
+    allowedProducts: [42],
+  };
+  try {
+    const original = openRecipientGrantStore(options);
+    try {
+      original.confirm("primary", "admin", [grant]);
+    } finally {
+      original.close();
+    }
+    const ledger = openNotificationStore(options);
+    try {
+      ledger.recordDeadlineChange({
+        requestId: "existing",
+        instanceId: "primary",
+        taskId: 33,
+        operatorAccount: "alice",
+        managerAccount: "bob",
+        oldDeadline: "2026-12-03",
+        newDeadline: "2026-12-05",
+        reason: "离线改期",
+        changedAt: 100,
+        writeState: "confirmed",
+        notifyState: "skipped",
+      });
+    } finally {
+      ledger.close();
+    }
+    {
+      using legacy = new DatabaseSync(join(dataDir, "notifications.db"));
+      legacy.exec(`
+        ALTER TABLE notification_recipient_grants DROP COLUMN task_deadline_adjust_authorized;
+        ALTER TABLE task_deadline_changes DROP COLUMN comment_state;
+        ALTER TABLE task_deadline_changes DROP COLUMN comment_action_id;
+        ALTER TABLE task_deadline_changes DROP COLUMN zentao_action_id;
+        ALTER TABLE notification_admin_audit RENAME TO notification_admin_audit_new;
+        CREATE TABLE notification_admin_audit (
+          id INTEGER PRIMARY KEY, instance_id TEXT NOT NULL, actor_account TEXT NOT NULL,
+          action TEXT NOT NULL CHECK(action IN ('confirm','unknown_ack')),
+          target_key TEXT NOT NULL, summary TEXT NOT NULL, created_at INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO notification_admin_audit SELECT * FROM notification_admin_audit_new;
+        DROP TABLE notification_admin_audit_new;
+      `);
+    }
+    const store = openRecipientGrantStore(options);
+    const settings = openNotificationAdminConfigStore(options);
+    const migrated = openNotificationStore(options);
+    try {
+      const service = createRecipientAuthorization({
+        store,
+        cancelPending: () => {},
+      });
+      const adjust = {
+        instanceId: "primary",
+        recipientAccount: "alice",
+        scenario: "task_deadline_adjust" as const,
+        productId: 42,
+      };
+      expect(store.get("primary", "alice")).toMatchObject({
+        taskDeadlineAdjustAuthorized: false,
+      });
+      expect(service.authorizeTaskDeadlineAdjust(adjust)).toBe(false);
+      store.confirm("primary", "admin", [
+        { ...grant, taskDeadlineAdjustAuthorized: true },
+      ]);
+      expect(service.authorizeTaskDeadlineAdjust(adjust)).toBe(true);
+      expect(
+        service.authorizeTaskDeadlineAdjust({ ...adjust, productId: 43 }),
+      ).toBe(false);
+      expect(
+        service.authorizeDelivery({
+          ...adjust,
+          scenario: "task_due_today",
+          directoryEntry: alice,
+        }),
+      ).toMatchObject({
+        valid: false,
+        reasonCode: "recipient_scenario_denied",
+      });
+      store.revoke("primary", "admin", "alice");
+      expect(service.authorizeTaskDeadlineAdjust(adjust)).toBe(false);
+      expect(settings.getPilotScope("primary")).toEqual({
+        enabled: false,
+        accounts: [],
+        products: [],
+        includeParentTasks: false,
+      });
+      const scope = {
+        enabled: true,
+        accounts: ["alice"],
+        products: [42],
+        includeParentTasks: true,
+      };
+      settings.savePilotScope("primary", "admin", scope);
+      expect(settings.getPilotScope("primary")).toEqual(scope);
+      expect(store.audit("primary").map(({ action }) => action)).toEqual([
+        "confirm",
+        "confirm",
+        "revoke",
+        "pilot_save",
+      ]);
+      expect(migrated.findDeadlineChangeByRequestId("existing")).toMatchObject({
+        writeState: "confirmed",
+        commentState: "skipped",
+        commentActionId: null,
+        zentaoActionId: null,
+      });
+    } finally {
+      store.close();
+      settings.close();
+      migrated.close();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("批量匹配对同名、企微 ID 大小写冲突、停用和缺失分别给出结果", () => {
   const result = batchMatchRecipients(

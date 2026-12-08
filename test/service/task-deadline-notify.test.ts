@@ -228,6 +228,40 @@ it("跨产品和执行通知单人、当前线性成员及未完成的并行成�
   expect(fx.paths).toContain("/api.php/v1/executions/8/tasks");
 });
 
+it("试点父任务仅纳入明确负责人，串行只纳入当前未结束成员", async () => {
+  const fx = fixture();
+  fx.tasks.set(34, { ...deadlineTask(34), isParent: true });
+  fx.tasks.set(35, {
+    ...deadlineTask(35),
+    isParent: true,
+    assignedTo: "",
+    openedBy: "alice",
+  });
+  fx.tasks.set(36, {
+    ...deadlineTask(36),
+    mode: "linear",
+    team: [
+      { account: "alice", status: "done" },
+      { account: "bob", status: "wait" },
+    ],
+  });
+  fx.tasks.set(37, {
+    ...deadlineTask(37),
+    mode: "linear",
+    assignedTo: "bob",
+    team: [
+      { account: "alice", status: "wait" },
+      { account: "bob", status: "doing" },
+    ],
+  });
+  const scope = { ...fx.scope, includeParentTasks: true };
+  const result = await scanResponsibleTasks(scope);
+  expect(result.tasks.map(({ id }) => id).sort()).toEqual([31, 32, 34]);
+  expect(result.gaps).toMatchObject([
+    { source: "任务 #35", reasonCode: "parent_task_unassigned" },
+  ]);
+});
+
 it("一个执行拒绝访问时只发送其他已核对范围，不推进基线", async () => {
   const fx = fixture();
   fx.fall.set("/api.php/v1/executions/8/tasks", 403);

@@ -7,6 +7,7 @@ import { z } from "zod";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
 import { taskNotifyPolicySchema } from "../../src/core/dto/task-notification.ts";
 import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
+import type { NotificationPilotScope } from "../../src/core/store/notification-admin-config-store.ts";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
@@ -231,6 +232,7 @@ async function setup({
         });
       if (
         path === "/api.php/v2/executions" ||
+        path === "/api.php/v2/action/comment" ||
         /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(path)
       ) {
         if (account === "collector" && method !== "GET") {
@@ -245,6 +247,7 @@ async function setup({
   );
   const config = serverConfigSchema.parse({
     externalOrigin: "https://workbench.invalid",
+    readOnly: false,
     dataDir,
     instances: {
       primary: { name: "离线实例", baseUrl: base, teamConfigPath: team },
@@ -319,7 +322,10 @@ async function setup({
     "primary",
     "admin",
     (staticOnly ? ["bob", "manager"] : ["alice", "bob", "manager"]).map(
-      (account) => recipient(account),
+      (account) => ({
+        ...recipient(account),
+        taskDeadlineAdjustAuthorized: account === "alice",
+      }),
     ),
   );
   const readStore = () => openNotificationStore({ dataDir, clock });
@@ -335,6 +341,18 @@ async function setup({
     outbox,
     logs,
     preview: (session: string) => runtime.getNotificationPreview(session),
+    configurePilot(scope: NotificationPilotScope) {
+      const settings = openNotificationAdminConfigStore({
+        dataDir,
+        clock,
+        env,
+      });
+      try {
+        settings.savePilotScope("primary", "admin", scope);
+      } finally {
+        settings.close();
+      }
+    },
     configurePolicy(input: z.input<typeof taskNotifyPolicySchema>) {
       const settings = openNotificationAdminConfigStore({
         dataDir,
@@ -508,6 +526,42 @@ it("静默后只发仍有效的通知，转派与授权撤销即时取消", asyn
     f.sent.filter(({ message }) => message.includes("Bug 已受理")),
   ).toEqual([expect.objectContaining({ to: "wx-alice" })]);
   expect(f.sent.some(({ message }) => message.includes("#31"))).toBe(false);
+});
+
+it("试点产品限制任务发现，静默结束时按最新试点账号复核 Bug 投递", async () => {
+  const f = await setup({ quiet: true });
+  const pilot = {
+    enabled: true,
+    accounts: ["alice", "bob"],
+    products: [29],
+    includeParentTasks: false,
+  };
+  f.configurePilot(pilot);
+  await f.tick();
+  f.bugs.set(101, f.makeBug(101, "alice,bob"));
+  await f.tick();
+  expect(f.outbox().pending).toBeGreaterThanOrEqual(2);
+  f.configurePilot({ ...pilot, accounts: ["alice"] });
+  f.advance(3 * 3600_000);
+  await f.tick();
+  expect(
+    f.sent.filter(({ message }) => message.includes("Bug 已受理")),
+  ).toEqual([
+    expect.objectContaining({
+      to: "wx-alice",
+      message: expect.stringContaining("#101"),
+    }),
+  ]);
+  expect(
+    f.sent.filter(({ message }) => message.includes("个人任务时效汇总")),
+  ).toEqual([
+    expect.objectContaining({
+      to: "wx-alice",
+      message: expect.stringContaining("#31"),
+    }),
+  ]);
+  expect(f.sent.some(({ message }) => message.includes("#32"))).toBe(false);
+  expect(f.outbox().cancelled).toBeGreaterThanOrEqual(1);
 });
 
 it("主管未配置也完成改期，补配合并去重，明确失败可补救而未知回执不重发", async () => {
@@ -1047,29 +1101,27 @@ it("accepts UUID rule identifiers, migrates stored global IDs and keeps the admi
 });
 
 it.each([false, true])(
-  "permits task and Bug delivery in legacy session mode with static-only mapping %s",
+  "legacy delivery requires a persisted grant when the instance has grants (static-only %s)",
   async (staticOnly) => {
     const f = await setup({ managed: false, taskMode: false, staticOnly });
     await f.login("alice");
     await f.tick();
-    expect(f.sent).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          to: "wx-alice",
-          message: expect.stringContaining("#31"),
-        }),
-      ]),
-    );
     f.bugs.set(101, f.makeBug(101, "alice"));
     f.advance(clockStep);
     await f.tick();
-    expect(f.sent).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          to: "wx-alice",
-          message: expect.stringContaining("#101"),
-        }),
-      ]),
-    );
+    if (staticOnly) expect(f.sent).toEqual([]);
+    else
+      expect(f.sent).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            to: "wx-alice",
+            message: expect.stringContaining("#31"),
+          }),
+          expect.objectContaining({
+            to: "wx-alice",
+            message: expect.stringContaining("#101"),
+          }),
+        ]),
+      );
   },
 );

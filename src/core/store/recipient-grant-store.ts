@@ -42,6 +42,7 @@ const confirmation = z.strictObject({
   account,
   wecomUserId: wecomUserIdSchema,
   ...privileges,
+  taskDeadlineAdjustAuthorized: z.boolean().default(false),
 });
 const grant = z.strictObject({
   instanceId: instance,
@@ -52,6 +53,7 @@ const grant = z.strictObject({
   bugNotifyAuthorized: bit,
   bugMinimalDisclosureApproved: bit,
   managerNotifyAuthorized: bit,
+  taskDeadlineAdjustAuthorized: bit,
   allowedProducts: z.string().transform((value, context) => {
     try {
       return storedProducts.parse(JSON.parse(value));
@@ -72,6 +74,7 @@ export const notificationAdminActions = [
   "manager_save",
   "manager_revoke",
   "policy_save",
+  "pilot_save",
   "deadline_remediate",
   "collector_rotate",
   "collector_revoke",
@@ -90,6 +93,9 @@ const auditRow = z.strictObject({
 export type RecipientGrantConfirmation = z.input<typeof confirmation>;
 export type RecipientGrant = z.output<typeof grant>;
 
+const adjustGrantColumn =
+  "task_deadline_adjust_authorized INTEGER NOT NULL DEFAULT 0 CHECK (task_deadline_adjust_authorized IN (0,1))";
+
 const schema = `
 CREATE TABLE IF NOT EXISTS notification_recipient_grants (
   instance_id TEXT NOT NULL,
@@ -100,6 +106,7 @@ CREATE TABLE IF NOT EXISTS notification_recipient_grants (
   bug_notify_authorized INTEGER NOT NULL CHECK (bug_notify_authorized IN (0,1)),
   bug_minimal_disclosure_approved INTEGER NOT NULL CHECK (bug_minimal_disclosure_approved IN (0,1)),
   manager_notify_authorized INTEGER NOT NULL CHECK (manager_notify_authorized IN (0,1)),
+  ${adjustGrantColumn},
   allowed_products_json TEXT NOT NULL CHECK (
     json_valid(allowed_products_json) AND
     (json_type(allowed_products_json) = 'array' OR allowed_products_json = '"*"')
@@ -137,7 +144,12 @@ export function ensureNotificationAdminAudit(db: DatabaseSync): void {
     z.object({ sql: z.string() }),
     "读取管理审计表版本",
   )?.sql;
-  if (declaration?.includes("unknown_ack")) return;
+  if (
+    notificationAdminActions.every((action) =>
+      declaration?.includes("'" + action + "'"),
+    )
+  )
+    return;
   execSql(db, "BEGIN IMMEDIATE", "迁移通知管理审计表");
   try {
     execSql(
@@ -162,6 +174,7 @@ const columns = `instance_id AS instanceId, zentao_account AS account,
   task_notify_authorized AS taskNotifyAuthorized, bug_notify_authorized AS bugNotifyAuthorized,
   bug_minimal_disclosure_approved AS bugMinimalDisclosureApproved,
   manager_notify_authorized AS managerNotifyAuthorized,
+  task_deadline_adjust_authorized AS taskDeadlineAdjustAuthorized,
   allowed_products_json AS allowedProducts, match_state AS matchState,
   approved_by AS approvedBy, approved_at AS approvedAt, revoked_at AS revokedAt, updated_at AS updatedAt`;
 
@@ -183,6 +196,26 @@ export function openRecipientGrantStore(options: {
   });
   try {
     execSql(db, schema, "建立通知接收授权表");
+    execSql(db, "BEGIN IMMEDIATE", "检查改期授权列");
+    try {
+      if (
+        !db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('notification_recipient_grants') WHERE name = 'task_deadline_adjust_authorized'",
+          )
+          .get()
+      )
+        execSql(
+          db,
+          "ALTER TABLE notification_recipient_grants ADD COLUMN " +
+            adjustGrantColumn,
+          "迁移改期授权列",
+        );
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
     ensureNotificationAdminAudit(db);
   } catch (error) {
     db.close();
@@ -220,6 +253,15 @@ export function openRecipientGrantStore(options: {
   }
 
   return {
+    hasGrants(instanceId: string): boolean {
+      return (
+        db
+          .prepare(
+            "SELECT 1 FROM notification_recipient_grants WHERE instance_id = ? LIMIT 1",
+          )
+          .get(validate(instance, instanceId)) !== undefined
+      );
+    },
     get(instanceId: string, target: string): RecipientGrant | undefined {
       return queryOne(
         db,
@@ -280,15 +322,16 @@ export function openRecipientGrantStore(options: {
         const save = db.prepare(`INSERT INTO notification_recipient_grants (
           instance_id, zentao_account, wecom_user_id, mapping_status,
           task_notify_authorized, bug_notify_authorized, bug_minimal_disclosure_approved,
-          manager_notify_authorized, allowed_products_json, match_state,
+          manager_notify_authorized, task_deadline_adjust_authorized, allowed_products_json, match_state,
           approved_by, approved_at, updated_at)
-          VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, 'matched', ?, ?, ?)
+          VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, 'matched', ?, ?, ?)
           ON CONFLICT(instance_id, zentao_account) DO UPDATE SET
           wecom_user_id=excluded.wecom_user_id, mapping_status='approved',
           task_notify_authorized=excluded.task_notify_authorized,
           bug_notify_authorized=excluded.bug_notify_authorized,
           bug_minimal_disclosure_approved=excluded.bug_minimal_disclosure_approved,
           manager_notify_authorized=excluded.manager_notify_authorized,
+          task_deadline_adjust_authorized=excluded.task_deadline_adjust_authorized,
           allowed_products_json=excluded.allowed_products_json, match_state='matched',
           approved_by=excluded.approved_by, approved_at=excluded.approved_at,
           revoked_at=NULL, updated_at=excluded.updated_at`);
@@ -310,6 +353,7 @@ export function openRecipientGrantStore(options: {
             Number(rights.bugNotifyAuthorized),
             Number(rights.bugMinimalDisclosureApproved),
             Number(rights.managerNotifyAuthorized),
+            Number(rights.taskDeadlineAdjustAuthorized),
             JSON.stringify(scopeIds),
             administrator,
             now,
@@ -341,7 +385,7 @@ export function openRecipientGrantStore(options: {
           `UPDATE notification_recipient_grants
           SET mapping_status = 'revoked', task_notify_authorized = 0,
             bug_notify_authorized = 0, bug_minimal_disclosure_approved = 0,
-            manager_notify_authorized = 0, revoked_at = ?, updated_at = ?
+            manager_notify_authorized = 0, task_deadline_adjust_authorized = 0, revoked_at = ?, updated_at = ?
           WHERE instance_id = ? AND zentao_account = ? AND mapping_status <> 'revoked'`,
           [now, now, scope, recipient],
           "撤销接收授权",

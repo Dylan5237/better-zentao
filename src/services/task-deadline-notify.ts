@@ -85,6 +85,8 @@ export interface TaskDeadlineScope {
   readonly notificationPolicy?: TaskNotifyPolicyConfig;
   readonly membership?: TaskScopeMembership;
   readonly inventory?: TaskScan;
+  readonly includeParentTasks?: boolean;
+  readonly includesProduct?: (product: TaskDetail["product"]) => boolean;
   readonly authorizeEmptyDigest?: (signal: AbortSignal) => Promise<boolean>;
   readonly filterRecipientTask?: (
     task: TaskDetail,
@@ -124,24 +126,40 @@ function readBoundary(
 export function isResponsibleForTask(
   task: TaskDetail,
   account: string,
+  includeParentTasks = false,
 ): boolean {
+  const parent = task.isParent || task.children.length > 0;
   if (
     task.deleted ||
-    task.isParent ||
-    task.children.length > 0 ||
+    (parent && !includeParentTasks) ||
     task.status === "" ||
     isTaskFinished(task.status)
   )
     return false;
-  if (task.mode === "multi") {
-    return task.team.some(
-      (member) =>
-        member.account === account &&
-        member.status != null &&
-        !isTaskFinished(member.status),
-    );
+  return responsibleAccounts(task, parent).includes(account);
+}
+
+function responsibleAccounts(task: TaskDetail, parent: boolean): string[] {
+  const unfinished = task.team.filter(
+    ({ status }) => status && !isTaskFinished(status),
+  );
+  if (task.mode === "linear") {
+    const current = task.assignedTo;
+    return current &&
+      (task.team.length === 0 ||
+        unfinished.some(({ account }) => account === current))
+      ? [current]
+      : [];
   }
-  return task.assignedTo === account;
+  if (
+    task.mode === "multi" ||
+    (parent && !task.assignedTo && task.team.length > 0)
+  ) {
+    if (unfinished.length > 0) return unfinished.map(({ account }) => account);
+    if (!parent || task.team.some(({ account }) => account === task.assignedTo))
+      return [];
+  }
+  return task.assignedTo ? [task.assignedTo] : [];
 }
 
 const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
@@ -156,6 +174,7 @@ const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
   task_policy_conflict: "个人汇总策略存在冲突。",
   execution_mismatch: "禅道返回的任务不属于请求的执行。",
   recipient_acl_denied: "接收人无权查看任务。",
+  parent_task_unassigned: "父任务没有可核验的未完成负责人。",
 };
 
 function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
@@ -181,7 +200,7 @@ export async function scanResponsibleTasks(
     return {
       ...scope.inventory,
       tasks: scope.inventory.tasks.filter((task) =>
-        isResponsibleForTask(task, scope.account),
+        isResponsibleForTask(task, scope.account, scope.includeParentTasks),
       ),
     };
   return scanTaskInventory(scope, scope.account, boundary);
@@ -257,17 +276,24 @@ export async function scanTaskInventory(
         "执行分页返回了其他执行的任务。",
         { reasonCode: "execution_mismatch" },
       );
-    const eligible = selectLeafTasks(fromExecution).filter(
+    const leaves = selectLeafTasks(fromExecution);
+    const leafIds = new Set(leaves.map(({ id }) => id));
+    const eligible = (scope.includeParentTasks ? fromExecution : leaves).filter(
       (task) =>
+        !task.deleted &&
         task.status !== "" &&
         !isTaskFinished(task.status) &&
+        (typeof task.product !== "number" ||
+          scope.includesProduct?.(task.product) !== false) &&
         (account === undefined ||
+          (scope.includeParentTasks && !leafIds.has(task.id)) ||
           task.mode === "multi" ||
           task.assignedTo === account),
     );
     const result: TaskDetail[] = [];
     for (const task of eligible) {
-      const detail = await getTaskDetail(scope.client, task.id, boundary);
+      const raw = await getTaskDetail(scope.client, task.id, boundary);
+      const detail = leafIds.has(task.id) ? raw : { ...raw, isParent: true };
       if (
         detail.execution !== executionId ||
         detail.id !== task.id ||
@@ -278,15 +304,35 @@ export async function scanTaskInventory(
           "任务详情与执行列表不一致。",
           { reasonCode: "execution_mismatch" },
         );
-      if (account === undefined || isResponsibleForTask(detail, account))
-        result.push(
-          await resolveTaskDetailProduct(
-            scope.client,
-            { ...detail, project },
-            boundary,
-            task.product,
-          ),
+      const parent = detail.isParent || detail.children.length > 0;
+      if (
+        detail.deleted ||
+        detail.status === "" ||
+        isTaskFinished(detail.status) ||
+        (parent && !scope.includeParentTasks)
+      )
+        continue;
+      const resolved = await resolveTaskDetailProduct(
+        scope.client,
+        { ...detail, project },
+        boundary,
+        task.product,
+      );
+      if (scope.includesProduct?.(resolved.product) === false) continue;
+      if (parent && responsibleAccounts(resolved, true).length === 0) {
+        gaps.push(
+          describeGap({
+            source: "任务 #" + task.id,
+            reasonCode: "parent_task_unassigned",
+          }),
         );
+        continue;
+      }
+      if (
+        account === undefined ||
+        isResponsibleForTask(resolved, account, scope.includeParentTasks)
+      )
+        result.push(resolved);
     }
     return result;
   }
@@ -420,7 +466,7 @@ export function revalidateTaskRisk(
       const task = await getTaskDetail(scope.client, record.objectId, read);
       if (
         task.id !== record.objectId ||
-        !isResponsibleForTask(task, scope.account)
+        !isResponsibleForTask(task, scope.account, scope.includeParentTasks)
       )
         return { valid: false, reasonCode: "task_owner_changed" };
       if (scope.authorizeRecipientTask) {
@@ -851,7 +897,10 @@ export function revalidatePolicyTaskNotification(
       let executions: Awaited<ReturnType<typeof listExecutions>> | undefined;
       for (const item of expected) {
         const raw = await getTaskDetail(scope.client, item.id, read);
-        if (raw.id !== item.id || !isResponsibleForTask(raw, scope.account))
+        if (
+          raw.id !== item.id ||
+          !isResponsibleForTask(raw, scope.account, scope.includeParentTasks)
+        )
           return { valid: false, reasonCode: "task_owner_changed" };
         const knownProject = scope.inventory?.tasks.find(
           ({ execution }) => execution === raw.execution,
@@ -974,7 +1023,10 @@ async function runTaskPolicyRound(
       scope.riskControl?.recordPartialRiskRound(key, day, round.revision, gaps);
     return { completeness: "partial" as const, gaps, results };
   };
-  if (scan.completeness === "partial") return partial(scan.gaps);
+  if (
+    scan.gaps.some(({ reasonCode }) => reasonCode !== "parent_task_unassigned")
+  )
+    return partial(scan.gaps);
   let scopedTasks: TaskDetail[];
   try {
     if (scope.filterRecipientTask) {
@@ -1186,6 +1238,7 @@ async function runTaskPolicyRound(
       overdueNoticeDay,
     });
   }
+  if (scan.completeness === "partial") return partial(scan.gaps);
   if (
     round &&
     scope.riskControl?.completeRiskRound(key, day, round.revision) === false

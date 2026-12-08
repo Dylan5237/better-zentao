@@ -199,7 +199,8 @@ async function setup(
             /^\/api\.php\/v1\/(?:executions\/\d+\/tasks|tasks\/\d+)$/u.test(
               path,
             ))) ||
-        (method === "PUT" && /^\/api\.php\/v1\/tasks\/\d+$/u.test(path))
+        (method === "PUT" && /^\/api\.php\/v1\/tasks\/\d+$/u.test(path)) ||
+        (method === "POST" && path === "/api.php/v2/action/comment")
       )
         reply = await taskApi.handler(url, { method, body: body || undefined });
       else {
@@ -272,7 +273,7 @@ async function setup(
   const config = serverConfigSchema.parse({
     externalOrigin: workbench,
     dataDir,
-    readOnly: true,
+    readOnly: false,
     notify: {
       enabled: true,
       wecomApp: { corpId: "offline-corp", agentId: 17 },
@@ -297,6 +298,7 @@ async function setup(
     },
     taskDeadlineAdjust: {
       enabled: options.adjustment ?? options.taskMode !== "off",
+      allowedAccounts: ["alice", "bob"],
       managerScopes: [
         {
           id: "product-30",
@@ -504,7 +506,7 @@ it("03 重复扫描相同状态不会重复投递", async () => {
 it("04 仅写截止日期并回读，保留审计、撤销旧提醒并同日重算", async () => {
   const f = await setup({ quiet: true });
   const session = await f.login();
-  expect((await f.runtime.readIdentity(session)).readOnly).toBe(true);
+  expect((await f.runtime.readIdentity(session)).readOnly).toBe(false);
   await f.tick();
   expect(f.readOutbox()).toContainEqual(
     expect.objectContaining({ objectId: 31, state: "pending" }),
@@ -521,7 +523,10 @@ it("04 仅写截止日期并回读，保留审计、撤销旧提醒并同日重�
     .map(({ method }) => method);
   const putIndex = detailMethods.indexOf("PUT");
   expect(putIndex).toBeGreaterThan(0);
-  expect(detailMethods.slice(putIndex + 1)).toEqual(["GET", "GET"]);
+  expect(detailMethods.slice(putIndex + 1)).toEqual(["GET", "GET", "GET"]);
+  expect(f.taskApi.comments).toEqual([
+    JSON.stringify({ comment: updated.reason }),
+  ]);
   const config = { dataDir: f.dataDir, clock: f.clock };
   const store = openNotificationStore(config);
   try {
@@ -533,6 +538,8 @@ it("04 仅写截止日期并回读，保留审计、撤销旧提醒并同日重�
       operatorAccount: "alice",
       managerAccount: "manager",
       writeState: "confirmed",
+      commentState: "confirmed",
+      commentActionId: 901,
       notifyState: "accepted",
     });
   } finally {

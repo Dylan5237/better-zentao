@@ -60,7 +60,10 @@ import {
   createNotificationAdmin,
   type NotificationAdminAction,
 } from "./notification-admin.ts";
-import { createRecipientAuthorization } from "./recipient-authorization.ts";
+import {
+  createRecipientAuthorization,
+  hasApprovedDeadlineAdjustGrant,
+} from "./recipient-authorization.ts";
 import { flattenDepartments } from "./notification-admin-views.ts";
 import { buildNotificationPreview } from "./notification-preview.ts";
 import {
@@ -317,7 +320,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const lockDb = acquireDataDirLock(config.dataDir);
   const databaseOptions = { dataDir: config.dataDir, clock, env: baseEnv };
   const stores = (() => {
-    if (!collectorConfig && admins.length === 0) return undefined;
+    if (
+      !collectorConfig &&
+      admins.length === 0 &&
+      !config.notify.enabled &&
+      !config.taskDeadlineAdjust.enabled &&
+      !existsSync(join(config.dataDir, "notifications.db"))
+    )
+      return undefined;
     let settings:
       ReturnType<typeof openNotificationAdminConfigStore> | undefined;
     try {
@@ -334,6 +344,48 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   function isManaged(instanceId: string): boolean {
     return collectorConfig?.instances[instanceId] !== undefined;
   }
+  function pilotScope(instanceId: string) {
+    return stores?.settings.getPilotScope(instanceId);
+  }
+  function pilotAllowsAccount(instanceId: string, account: string): boolean {
+    const pilot = pilotScope(instanceId);
+    return !pilot?.enabled || pilot.accounts.includes(account);
+  }
+  function pilotAllowsProduct(
+    instanceId: string,
+    product: TaskDetail["product"],
+  ): boolean {
+    const pilot = pilotScope(instanceId);
+    return (
+      !pilot?.enabled ||
+      (typeof product === "number" && pilot.products.includes(product))
+    );
+  }
+  function requiresRecipientGrant(instanceId: string): boolean {
+    return (
+      isManaged(instanceId) ||
+      pilotScope(instanceId)?.enabled === true ||
+      stores?.grants.hasGrants(instanceId) === true
+    );
+  }
+  function taskDiscoveryAllowed(instanceId: string, account: string): boolean {
+    const pilot = pilotScope(instanceId);
+    if (
+      pilot?.enabled &&
+      (!pilot.accounts.includes(account) || pilot.products.length === 0)
+    )
+      return false;
+    if (!requiresRecipientGrant(instanceId)) return true;
+    const grant = stores?.grants.get(instanceId, account);
+    return (
+      grant?.mappingStatus === "approved" &&
+      grant.taskNotifyAuthorized &&
+      (grant.allowedProducts === "*" ||
+        grant.allowedProducts.some((product) =>
+          pilotAllowsProduct(instanceId, product),
+        ))
+    );
+  }
   function effectivePolicy(instanceId: string) {
     return stores?.settings.getPolicy(instanceId) ?? taskPolicy;
   }
@@ -344,8 +396,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   }
   function mappingsFor(instanceId: string): WecomIdentityMapping[] {
     const persisted = stores?.grants.list(instanceId) ?? [];
+    const pilot = pilotScope(instanceId);
     const mapped = persisted.flatMap((grant): WecomIdentityMapping[] =>
-      grant.wecomUserId && grant.mappingStatus === "approved"
+      grant.wecomUserId &&
+      grant.mappingStatus === "approved" &&
+      (!pilot?.enabled || pilot.accounts.includes(grant.account))
         ? [
             {
               instanceId,
@@ -356,7 +411,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           ]
         : [],
     );
-    if (isManaged(instanceId)) return mapped;
+    if (requiresRecipientGrant(instanceId)) return mapped;
     const claimed = new Set(mapped.map((row) => row.wecomUserId.toLowerCase()));
     return [
       ...(config.notify.identities ?? []).filter(
@@ -391,10 +446,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       }
     : createWecomIdentityResolver(config.notify.identities ?? []);
   const collectorEvents = new Map<string, ServerEvent[]>();
-  const recentGaps = new Map<
-    string,
-    { source: string; reasonCode: string }[]
-  >();
+  const recentGaps = {
+    task_deadline: new Map<string, { source: string; reasonCode: string }[]>(),
+    bug_lifecycle: new Map<string, { source: string; reasonCode: string }[]>(),
+  };
   const evidenceByInstance = new Map<string, NotificationEvidence>();
   const collectors = new Map<
     string,
@@ -421,20 +476,27 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         identityResolver: identities,
         channel,
         grantFingerprint: stores
-          ? ({ instanceId, recipientAccount }) => {
+          ? ({ instanceId, recipientAccount, scenario, eventVersion }) => {
               const grant = stores.grants.get(instanceId, recipientAccount);
-              return grant
-                ? JSON.stringify([
-                    grant.mappingStatus,
-                    grant.wecomUserId ?? null,
-                    grant.taskNotifyAuthorized,
-                    grant.bugNotifyAuthorized,
-                    grant.bugMinimalDisclosureApproved,
-                    grant.managerNotifyAuthorized,
-                    grant.allowedProducts,
-                    grant.updatedAt,
-                  ])
-                : undefined;
+              const change =
+                scenario === "task_deadline_changed"
+                  ? hub?.findDeadlineChangeByRequestId(eventVersion)
+                  : undefined;
+              return JSON.stringify([
+                pilotScope(instanceId),
+                requiresRecipientGrant(instanceId),
+                change && stores.grants.get(instanceId, change.operatorAccount),
+                grant && [
+                  grant.mappingStatus,
+                  grant.wecomUserId ?? null,
+                  grant.taskNotifyAuthorized,
+                  grant.bugNotifyAuthorized,
+                  grant.bugMinimalDisclosureApproved,
+                  grant.managerNotifyAuthorized,
+                  grant.allowedProducts,
+                  grant.updatedAt,
+                ],
+              ]);
             }
           : undefined,
       });
@@ -482,6 +544,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             adminAccounts: deadlineAdmins,
             managerScopesFor: managerRules,
             authorizeManager,
+            authorizeAdjustmentNotice: (receipt, task) =>
+              deadlineTaskAllowed(
+                receipt.instanceId,
+                receipt.operatorAccount,
+                task.product,
+              ),
             departmentForAccount: (instanceId, account) => {
               const evidence = evidenceByInstance.get(instanceId);
               return (
@@ -683,10 +751,41 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   function deadlineAllowed(instanceId: string, account: string): boolean {
     const policy = config.taskDeadlineAdjust;
+    if (
+      config.readOnly ||
+      !policy.enabled ||
+      policy.allowedInstances?.includes(instanceId) === false ||
+      !pilotAllowsAccount(instanceId, account)
+    )
+      return false;
+    const approved = hasApprovedDeadlineAdjustGrant(
+      stores?.grants.get(instanceId, account),
+    );
     return (
-      policy.enabled &&
-      (policy.allowedInstances?.includes(instanceId) ?? true) &&
-      (policy.allowedAccounts?.includes(account) ?? true)
+      (policy.allowedAccounts?.includes(account) ?? approved) &&
+      (!requiresRecipientGrant(instanceId) || approved)
+    );
+  }
+
+  function deadlineTaskAllowed(
+    instanceId: string,
+    account: string,
+    product: TaskDetail["product"],
+  ): boolean {
+    if (
+      !deadlineAllowed(instanceId, account) ||
+      !pilotAllowsProduct(instanceId, product)
+    )
+      return false;
+    if (!requiresRecipientGrant(instanceId)) return true;
+    return (
+      typeof product === "number" &&
+      notification?.authorization?.authorizeTaskDeadlineAdjust({
+        instanceId,
+        recipientAccount: account,
+        scenario: "task_deadline_adjust",
+        productId: product,
+      }) === true
     );
   }
 
@@ -740,6 +839,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       timezone: config.notify.timezone,
       settings: taskRiskSettings,
       notificationPolicy: effectivePolicy(session.instanceId),
+      includeParentTasks: parentNotificationsEnabled(session.instanceId),
+      includesProduct: (product) =>
+        pilotAllowsProduct(session.instanceId, product),
       membership: { deptIds: session.viewer.dept ? [session.viewer.dept] : [] },
       env: baseEnv,
       riskControl: notification?.control,
@@ -779,6 +881,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         : undefined,
       env: baseEnv,
       notificationPolicy: effectivePolicy(instanceId),
+      includeParentTasks: parentNotificationsEnabled(instanceId),
+      includesProduct: (product) => pilotAllowsProduct(instanceId, product),
       riskControl: notification?.control,
       invalidate: () => {},
       isAuthorized: () =>
@@ -789,14 +893,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     };
   }
 
+  function parentNotificationsEnabled(instanceId: string): boolean {
+    const pilot = pilotScope(instanceId);
+    return pilot?.enabled === true && pilot.includeParentTasks;
+  }
+
   async function authorizeManager(
     scope: TaskDeadlineAdjustScope,
     task: Awaited<ReturnType<typeof getTaskDetail>>,
     account: string,
   ) {
     const managed = isManaged(scope.instanceId);
-    if (!managed && !stores?.grants.get(scope.instanceId, account))
-      return undefined;
+    if (
+      !pilotAllowsAccount(scope.instanceId, account) ||
+      !pilotAllowsProduct(scope.instanceId, task.product)
+    )
+      return false;
+    if (!requiresRecipientGrant(scope.instanceId)) return undefined;
     if (typeof task.product !== "number" || !notification?.authorization)
       return false;
     const reader =
@@ -836,6 +949,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const user = evidence.directory.get(account);
       if (!user) return [];
       const allows = (productId: number) => {
+        if (
+          !pilotAllowsAccount(scope.instanceId, account) ||
+          !pilotAllowsProduct(scope.instanceId, productId)
+        )
+          return false;
         const decision = authorization.authorizeDelivery({
           instanceId: scope.instanceId,
           recipientAccount: account,
@@ -858,14 +976,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             ...evidence.inventory,
             tasks: evidence.inventory.tasks.filter(
               (task) =>
-                isResponsibleForTask(task, account) &&
+                isResponsibleForTask(task, account, scope.includeParentTasks) &&
                 typeof task.product === "number" &&
                 allows(task.product),
             ),
           },
           authorizeEmptyDigest: async () => allowedProducts.some(allows),
           authorizeRecipientTask: async (task) =>
-            typeof task.product === "number" && allows(task.product),
+            (!(task.isParent || task.children.length > 0) ||
+              parentNotificationsEnabled(scope.instanceId)) &&
+            typeof task.product === "number" &&
+            allowedProducts.includes(task.product) &&
+            allows(task.product),
           isAuthorized: () =>
             scope.isAuthorized() && allowedProducts.some(allows),
         },
@@ -896,8 +1018,24 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     try {
       const team = await loadInstanceTeamConfig(session.instanceId);
       getActiveSession(sessionId, false);
+      if (!admin && !deadlineAllowed(session.instanceId, session.account))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "当前实例或账号未开启自助任务改期。",
+        );
+      const scope = deadlineScope(session, team.config);
       return await run(
-        deadlineScope(session, team.config),
+        admin
+          ? scope
+          : {
+              ...scope,
+              canAdjustTask: (product) =>
+                deadlineTaskAllowed(
+                  session.instanceId,
+                  session.account,
+                  product,
+                ),
+            },
         notification.adjust,
       );
     } finally {
@@ -930,8 +1068,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
         const scope = deadlineScope(session, team);
         if (!scope.isAuthorized()) continue;
-        scopes.set(scopeKey, scope);
         operatorScopes.set(scopeKey, scope);
+        if (taskDiscoveryAllowed(scope.instanceId, scope.account))
+          scopes.set(scopeKey, scope);
       } catch {
         blocked.add(scopeKey);
       }
@@ -944,8 +1083,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const evidence = await loadNotificationEvidence(reader);
         if (closed) return;
         evidenceByInstance.set(instanceId, evidence);
-        recentGaps.set(instanceId, evidence.inventory.gaps);
-        if (evidence.inventory.completeness !== "complete") continue;
+        recentGaps.task_deadline.set(instanceId, evidence.inventory.gaps);
+        if (
+          evidence.inventory.gaps.some(
+            ({ reasonCode }) => reasonCode !== "parent_task_unassigned",
+          )
+        )
+          continue;
         backgroundReaders.set(instanceId, reader);
         const policy = effectivePolicy(instanceId);
         notification.control.cancelIncompatible(
@@ -976,7 +1120,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 : ("task_policy_conflict" as const),
             },
           ];
-          recentGaps.set(instanceId, gaps);
+          recentGaps.task_deadline.set(instanceId, [
+            ...evidence.inventory.gaps,
+            ...gaps,
+          ]);
           emitServerEvent({
             event: "notification_scan",
             scenario: "task_deadline",
@@ -997,7 +1144,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const gaps = [
           { source: "轮次", reasonCode: "read_unavailable" as const },
         ];
-        recentGaps.set(instanceId, gaps);
+        recentGaps.task_deadline.set(instanceId, gaps);
         emitServerEvent({
           event: "notification_scan",
           scenario: "task_deadline",
@@ -1017,6 +1164,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           scopes.has(scopeKey) ||
           blocked.has(scopeKey) ||
           isManaged(source.instanceId) ||
+          !taskDiscoveryAllowed(source.instanceId, source.account) ||
           !source.isAuthorized() ||
           source.signal?.aborted ||
           !source.authorizeRecipientTask
@@ -1034,6 +1182,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             env: baseEnv,
             settings: taskRiskSettings,
             notificationPolicy: taskPolicy,
+            includeParentTasks: parentNotificationsEnabled(source.instanceId),
+            includesProduct: (product) =>
+              pilotAllowsProduct(source.instanceId, product),
             riskControl: notification.control,
             isAuthorized: () => !closed && source.isAuthorized(),
           });
@@ -1050,7 +1201,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         productIds: number[],
         signal: AbortSignal,
       ) {
-        if (!stores?.grants.get(scope.instanceId, scope.account)) return true;
+        if (!taskDiscoveryAllowed(scope.instanceId, scope.account))
+          return false;
+        if (!requiresRecipientGrant(scope.instanceId)) return true;
         const authorization = notification?.authorization;
         if (!authorization || productIds.length === 0) return false;
         const { directory } = await (directoryRead ??=
@@ -1059,28 +1212,36 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             signal,
           }));
         signal.throwIfAborted();
-        return productIds.some((productId) => {
-          const decision = authorization.authorizeDelivery({
-            instanceId: scope.instanceId,
-            recipientAccount: scope.account,
-            scenario: "task_daily_digest",
-            productId,
-            directoryEntry: directory.get(scope.account),
+        return productIds
+          .filter((id) => pilotAllowsProduct(scope.instanceId, id))
+          .some((productId) => {
+            const decision = authorization.authorizeDelivery({
+              instanceId: scope.instanceId,
+              recipientAccount: scope.account,
+              scenario: "task_daily_digest",
+              productId,
+              directoryEntry: directory.get(scope.account),
+            });
+            return (
+              decision.valid &&
+              notification.hub.mappingMatches(
+                scope.instanceId,
+                scope.account,
+                decision.wecomUserId,
+              )
+            );
           });
-          return (
-            decision.valid &&
-            notification.hub.mappingMatches(
-              scope.instanceId,
-              scope.account,
-              decision.wecomUserId,
-            )
-          );
-        });
       }
       const upstream = scope.authorizeRecipientTask;
       const upstreamFilter = scope.filterRecipientTask;
       const taskGranted = async (task: TaskDetail, signal: AbortSignal) => {
-        if (!stores?.grants.get(scope.instanceId, scope.account)) return true;
+        if (
+          !taskDiscoveryAllowed(scope.instanceId, scope.account) ||
+          ((task.isParent || task.children.length > 0) &&
+            !parentNotificationsEnabled(scope.instanceId))
+        )
+          return false;
+        if (!requiresRecipientGrant(scope.instanceId)) return true;
         const detail = await resolveTaskDetailProduct(scope.client, task, {
           signal,
           isAuthorized: scope.isAuthorized,
@@ -1107,6 +1268,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           (await taskGranted(task, signal)),
       });
     }
+    const legacyRoundGaps = new Map<
+      string,
+      { source: string; reasonCode: string }[]
+    >();
     for (const [scopeKey, scope] of scopes) {
       if (closed) return;
       try {
@@ -1115,10 +1280,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           notification.hub,
           config.notify.wecomApp?.verifiedWorkbenchUrl,
         );
+        if (!isManaged(scope.instanceId))
+          legacyRoundGaps.set(
+            scope.instanceId,
+            [
+              ...(legacyRoundGaps.get(scope.instanceId) ?? []),
+              ...result.gaps,
+            ].slice(-20),
+          );
         if (
           result.completeness === "partial" &&
           result.gaps.some(
-            ({ reasonCode }) => reasonCode !== "recipient_acl_denied",
+            ({ reasonCode }) =>
+              reasonCode !== "recipient_acl_denied" &&
+              reasonCode !== "parent_task_unassigned",
           )
         )
           blocked.add(scopeKey);
@@ -1137,8 +1312,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         blocked.add(scopeKey);
       }
     }
+    for (const [instanceId, gaps] of legacyRoundGaps)
+      recentGaps.task_deadline.set(instanceId, gaps);
     const active = [...scopes.values()].filter((scope) => scope.isAuthorized());
-    if (closed || (active.length === 0 && backgroundReaders.size === 0)) return;
+    if (
+      closed ||
+      (active.length === 0 &&
+        backgroundReaders.size === 0 &&
+        operatorScopes.size === 0)
+    )
+      return;
     await notification.hub.flushPending({
       scenarios: [
         ...taskPolicyScenarios,
@@ -1175,6 +1358,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             signal,
           );
         }
+        if (!taskDiscoveryAllowed(record.instanceId, record.recipientAccount))
+          return { valid: false, reasonCode: "recipient_scenario_denied" };
         const owner = key(record.instanceId, record.recipientAccount);
         const entry = scopes.get(owner);
         if (!entry || !entry.isAuthorized() || blocked.has(owner))
@@ -1202,20 +1387,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     )
       return results;
     pruneExpiredSessions();
-    const roundDeadline = clock() + 30_000;
-    const roundTimer = AbortSignal.timeout(30_000);
+    const roundDeadline = clock() + collectorRoundBudgetMs;
+    const roundTimer = AbortSignal.timeout(collectorRoundBudgetMs);
     const online = [...sessions.values()].sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
     );
     const record = (result: BugLifecycleScanResult) => {
       results.push(result);
-      if (result.gaps.length > 0)
-        recentGaps.set(
-          result.instanceId,
-          [...(recentGaps.get(result.instanceId) ?? []), ...result.gaps].slice(
-            -20,
-          ),
-        );
+      recentGaps.bug_lifecycle.set(result.instanceId, result.gaps.slice(-20));
       if (result.gaps.length > 0)
         emitServerEvent({
           event: "notification_scan",
@@ -1234,9 +1413,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     ]);
     for (const instanceId of onlineInstances) {
       if (closed || roundTimer.aborted || clock() >= roundDeadline) break;
+      const scannerAllowed = (account: string) =>
+        pilotAllowsAccount(instanceId, account) &&
+        (!requiresRecipientGrant(instanceId) ||
+          stores?.grants.get(instanceId, account)?.mappingStatus ===
+            "approved");
       const session = online.find(
         (candidate) =>
           candidate.instanceId === instanceId &&
+          scannerAllowed(candidate.account) &&
           (bugSettings.scannerAccounts?.includes(candidate.account) ?? true) &&
           !candidate.revoked &&
           !sessionExpiryReason(candidate, clock()),
@@ -1270,7 +1455,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       if (!reader.isAuthorized()) continue;
       const boundary = {
         roundDeadline,
-        isAuthorized: reader.isAuthorized,
+        isAuthorized: () =>
+          reader.isAuthorized() &&
+          (managed ||
+            (session !== undefined && scannerAllowed(session.account))),
         signal: reader.signal
           ? AbortSignal.any([reader.signal, roundTimer])
           : roundTimer,
@@ -1280,11 +1468,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         (await loadInstanceTeamConfig(instanceId)
           .then(({ config }) => config)
           .catch(() => undefined));
-      const products = managed
-        ? bugSettings.products.filter((id) =>
-            collectorConfig?.instances[instanceId]?.products.includes(id),
-          )
-        : bugSettings.products;
+      const products = bugSettings.products.filter(
+        (id) =>
+          pilotAllowsProduct(instanceId, id) &&
+          (!managed ||
+            collectorConfig?.instances[instanceId]?.products.includes(id)),
+      );
       if (products.length === 0 || (managed && !notification.authorization))
         continue;
       const notifier = createBugLifecycleNotifier({
@@ -1308,13 +1497,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           ]),
         ),
         env: baseEnv,
-        authorizeRecipient:
-          notification.authorization &&
-          ((input) =>
-            managed ||
-            stores?.grants.get(input.instanceId, input.recipientAccount)
-              ? notification.authorization?.authorizeDelivery(input)
-              : undefined),
+        authorizeRecipient: (input) => {
+          if (!pilotAllowsAccount(input.instanceId, input.recipientAccount))
+            return { valid: false, reasonCode: "recipient_not_approved" };
+          if (!pilotAllowsProduct(input.instanceId, input.productId))
+            return { valid: false, reasonCode: "recipient_product_denied" };
+          return requiresRecipientGrant(input.instanceId)
+            ? (notification.authorization?.authorizeDelivery(input) ?? {
+                valid: false,
+                reasonCode: "recipient_not_approved",
+              })
+            : undefined;
+        },
         managedAuthorization: managed,
         recipientScope: managed
           ? undefined
@@ -1408,10 +1602,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const scopeProducts =
         collectorConfig?.instances[scope.instanceId]?.products ??
         Object.keys(scope.team.products).map(Number);
-      const products =
+      const products = (
         bugSettings.mode === "off"
           ? scopeProducts
-          : bugSettings.products.filter((id) => scopeProducts.includes(id));
+          : bugSettings.products.filter((id) => scopeProducts.includes(id))
+      ).filter((id) => pilotAllowsProduct(scope.instanceId, id));
       if (products.length > 0) {
         notifier = createBugLifecycleNotifier({
           instanceId: scope.instanceId,
@@ -1522,7 +1717,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             scope,
             collector: collectors.get(instanceId),
             recentCollectorEvents: collectorEvents.get(instanceId) ?? [],
-            recentGaps: recentGaps.get(instanceId) ?? [],
+            recentGaps: [
+              ...(recentGaps.task_deadline.get(instanceId) ?? []),
+              ...(recentGaps.bug_lifecycle.get(instanceId) ?? []),
+            ],
             launches,
             bug: bugSettings,
             bugPreLaunchExcluded: (scopeKey, bugId) =>
@@ -2000,6 +2198,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               bugMinimalDisclosureApproved:
                 grant?.bugMinimalDisclosureApproved ?? false,
               managerNotifyAuthorized: grant?.managerNotifyAuthorized ?? false,
+              taskDeadlineAdjustAuthorized:
+                grant?.taskDeadlineAdjustAuthorized ?? false,
             },
           },
           personalSummary: {
