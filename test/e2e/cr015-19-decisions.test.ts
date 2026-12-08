@@ -13,6 +13,7 @@ import { openNotificationStore } from "../../src/core/store/notification-store.t
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
 import {
   changeRequest,
+  deadlineAction,
   deadlineTask,
   fakeDeadlineApi,
   taskNow,
@@ -57,6 +58,8 @@ async function setup({
   denyAdminDirectory = false,
   startupPolicy = {},
   staticOnly = false,
+  readOnly = false,
+  adjustEnabled = true,
 }: {
   quiet?: boolean;
   taskMode?: boolean;
@@ -67,6 +70,8 @@ async function setup({
   denyAdminDirectory?: boolean;
   startupPolicy?: z.input<typeof taskNotifyPolicySchema>;
   staticOnly?: boolean;
+  readOnly?: boolean;
+  adjustEnabled?: boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -251,7 +256,7 @@ async function setup({
   );
   const config = serverConfigSchema.parse({
     externalOrigin: "https://workbench.invalid",
-    readOnly: false,
+    readOnly,
     dataDir,
     instances: {
       primary: { name: "离线实例", baseUrl: base, teamConfigPath: team },
@@ -290,7 +295,7 @@ async function setup({
       bugLifecycleNotify: { mode: "send", products: [29] },
       ...(quiet && { quietHours: ["20:00", "08:30"] }),
     },
-    taskDeadlineAdjust: { enabled: true },
+    taskDeadlineAdjust: { enabled: adjustEnabled },
     taskNotifyPolicy: {
       enabled: taskMode,
       global: {},
@@ -465,6 +470,7 @@ async function setup({
       runtime.close();
       runtime = start();
     },
+    getGrant: (account: string) => grants.get("primary", account),
     logout: (session: string) => runtime.logout(session),
   };
 }
@@ -1231,3 +1237,91 @@ it.each([false, true])(
       );
   },
 );
+
+it("M1 联合验证：只读与禁改期下原生改期、纯企微反馈与共享试点配额协同工作", async () => {
+  const f = await setup({
+    oldBug: true,
+    taskMode: false,
+    readOnly: true,
+    adjustEnabled: false,
+  });
+  f.registerExternal("wx-ext", "外部反馈者", ["外部代号"]);
+  f.configurePilot({
+    enabled: true,
+    accounts: ["manager", "wecom:wx-ext"],
+    products: [29],
+    includeParentTasks: false,
+    maxSendCount: 2,
+  });
+  const admin = await f.login("admin");
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "product-29-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "product", productId: 29 },
+      },
+    ],
+  });
+  f.logout(admin);
+  const task31 = f.fake.tasks.get(31);
+  if (!task31) throw new Error("missing fixture");
+  task31.actions.push(deadlineAction(10, "2026-12-03", "2026-12-04", "pm"));
+  task31.deadline = "2026-12-04";
+  f.bugs.set(90, { ...f.bugs.get(90)!, feedbackBy: "外部代号" });
+
+  await f.tick();
+  expect(f.sent).toEqual([]);
+
+  task31.actions.push(
+    deadlineAction(11, "2026-12-04", "2026-12-05", "pm", "   "),
+  );
+  task31.deadline = "2026-12-05";
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-manager",
+      message: expect.stringMatching(/#31[\s\S]*未填写（禅道原生修改）/u),
+    },
+  ]);
+
+  f.bugs.set(101, f.makeBug(101, "外部代号"));
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-manager",
+      message: expect.stringMatching(/#31[\s\S]*未填写（禅道原生修改）/u),
+    },
+    {
+      to: "wx-ext",
+      message: expect.stringMatching(/Bug 已受理[\s\S]*#101/u),
+    },
+  ]);
+
+  task31.actions.push(
+    deadlineAction(12, "2026-12-05", "2026-12-06", "pm", "再次延期"),
+  );
+  task31.deadline = "2026-12-06";
+  f.bugs.set(102, f.makeBug(102, "外部代号"));
+  await f.tick();
+  expect(f.sent).toHaveLength(2);
+  expect(f.logs.join("\n")).toContain("pilot_send_quota_reached");
+
+  await expect(f.login("wecom:wx-ext")).rejects.toMatchObject({
+    code: "AUTH_FAILED",
+  });
+  expect(f.getGrant("wecom:wx-ext")).toMatchObject({
+    principalType: "wecom_only",
+    taskNotifyAuthorized: false,
+    managerNotifyAuthorized: false,
+    taskDeadlineAdjustAuthorized: false,
+    bugNotifyAuthorized: true,
+  });
+  const alice = await f.login("alice");
+  await expect(f.adjust(alice)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  f.logout(alice);
+});
