@@ -156,7 +156,32 @@ export function assertTaskDeadlineChange(
 }
 
 export type TaskDeadlineWriteResult =
-  { state: "confirmed"; task: TaskDetail } | { state: "failed" | "unknown" };
+  | { state: "confirmed"; task: TaskDetail; zentaoActionId: number | null }
+  | { state: "failed" | "unknown" };
+
+export function latestTaskActionId(task: TaskDetail): number {
+  return task.actions.reduce((max, action) => Math.max(max, action.id), 0);
+}
+
+export function findTaskDeadlineWriteAction(
+  task: TaskDetail,
+  operatorAccount: string,
+  oldDeadline: string,
+  newDeadline: string,
+  previousMaxActionId: number | null,
+): number | null {
+  // Older receipts have no pre-write history boundary.
+  if (previousMaxActionId === null) return null;
+  const matches = task.actions.filter(
+    (action) =>
+      action.id > previousMaxActionId &&
+      action.actor === operatorAccount &&
+      action.deadlineHistory.some(
+        ({ old, new: next }) => old === oldDeadline && next === newDeadline,
+      ),
+  );
+  return matches.length === 1 ? (matches[0]?.id ?? null) : null;
+}
 
 export async function updateTaskDeadline(
   client: ZentaoReadClient,
@@ -242,7 +267,17 @@ export async function updateTaskDeadline(
       task.deadline === newDeadline &&
       comparable.every((field) => before?.[field] === task[field])
     )
-      return { state: "confirmed", task };
+      return {
+        state: "confirmed",
+        task,
+        zentaoActionId: findTaskDeadlineWriteAction(
+          task,
+          account,
+          before.deadline ?? "",
+          newDeadline,
+          latestTaskActionId(before),
+        ),
+      };
   } catch {
     // 派发后读不到任务时只保留未决回执。
   }

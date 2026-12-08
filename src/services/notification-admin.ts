@@ -26,6 +26,7 @@ import {
   type NotificationAdminConfigStore,
 } from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
+import { deadlineChangeRequestId } from "../core/task-deadline.ts";
 import { wecomUserIdSchema } from "../core/wecom-identity.ts";
 import {
   buildBugAcceptedMessage,
@@ -594,7 +595,10 @@ export function createNotificationAdmin(options: {
       }
       case "deadline-remediate": {
         const { requestId, recipientKey } = parse(
-          z.strictObject({ requestId: text, recipientKey: text.optional() }),
+          z.strictObject({
+            requestId: deadlineChangeRequestId,
+            recipientKey: text.optional(),
+          }),
           body,
         );
         const result = await context.remediate(requestId, recipientKey);

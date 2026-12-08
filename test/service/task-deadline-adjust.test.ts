@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { ZentaoReadClient } from "../../src/api/client.ts";
 import type { WecomApplicationWithVisibility } from "../../src/api/wecom-application.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
@@ -11,13 +12,55 @@ import {
   buildTaskDeadlineChangedMessage,
   createTaskDeadlineAdjustService,
 } from "../../src/services/task-deadline-adjust.ts";
+import { scanTaskInventory } from "../../src/services/task-deadline-notify.ts";
 import { createTargetWriteCoordinator } from "../../src/services/write-coordinator.ts";
 import {
   activeNotification,
   changeRequest,
+  deadlineAction,
   fakeDeadlineApi,
   taskNow,
 } from "../helpers/task-deadline-fixture.ts";
+
+it("WP-M1-A baselines complete inventory silently and routes every later native edit", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31)!;
+  const round = async () =>
+    fx.service.discoverNativeDeadlineChanges([
+      { scope: fx.scope, inventory: await scanTaskInventory(fx.scope) },
+    ]);
+  task.actions.push(deadlineAction(10, "", task.deadline, "pm"));
+  await round();
+  expect(fx.send).not.toHaveBeenCalled();
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 10),
+  ).toBeUndefined();
+  task.actions.unshift(
+    deadlineAction(13, task.deadline, "", "pm"),
+    deadlineAction(12, "2026-12-04", task.deadline, "pm", "   "),
+    deadlineAction(11, task.deadline, "2026-12-04", "pm", "联调改期"),
+  );
+  task.deadline = "";
+  await round();
+  await round();
+  expect(fx.send).toHaveBeenCalledTimes(3);
+  for (const id of [11, 12, 13])
+    expect(
+      fx.hub.findDeadlineChangeByZentaoAction("instanceA", id),
+    ).toMatchObject({
+      source: "zentao_native",
+      operatorAccount: "pm",
+      actionLinkState: "linked",
+      writeState: "confirmed",
+      notifyState: "accepted",
+    });
+  expect(fx.hub.findDeadlineChangeByZentaoAction("instanceA", 12)?.reason).toBe(
+    "未填写（禅道原生修改）",
+  );
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 13)?.newDeadline,
+  ).toBe("");
+});
 
 let resources: DisposableStack;
 beforeEach(() => {
@@ -110,8 +153,257 @@ function fixture(
     checkRecipientVisible,
     cancelObsolete,
     invalidate,
+    async nativeRound(
+      options: Partial<typeof scope & { includeParentTasks: boolean }> = {},
+    ) {
+      const current = { ...scope, ...options };
+      const inventory = await scanTaskInventory(current);
+      await service.discoverNativeDeadlineChanges([
+        { scope: current, inventory },
+      ]);
+      return inventory;
+    },
   };
 }
+
+it("WP-M1-A keeps its last complete watermark when another task in the execution cannot be read", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31)!;
+  fx.tasks.set(33, { ...task, id: 33, actions: [] });
+  const delayed = fx.tasks.get(33)!;
+  const key = "native-deadline-actions:instanceA:send";
+  const snapshot = z.object({
+    establishedAt: z.number(),
+    baselineActionId: z.number(),
+  });
+  const blocked = "/api.php/v1/tasks/33";
+  fx.fall.set(blocked, 403);
+  task.actions.push(deadlineAction(20, "", task.deadline, "pm"));
+  await fx.nativeRound();
+  expect(fx.hub.getBaseline(key, snapshot)).toBeUndefined();
+  fx.fall.delete(blocked);
+  await fx.nativeRound();
+  expect(fx.hub.getBaseline(key, snapshot)).toEqual({
+    establishedAt: taskNow,
+    baselineActionId: 20,
+  });
+  fx.fall.set(blocked, 403);
+  delayed.actions.push(deadlineAction(21, "", delayed.deadline, "pm"));
+  task.actions.push(
+    deadlineAction(22, "2026-12-01", task.deadline, "pm", "电话 13800000000"),
+  );
+  const result = await fx.nativeRound();
+  expect(result.completeness).toBe("partial");
+  expect(fx.hub.getBaseline(key, snapshot)?.baselineActionId).toBe(20);
+  expect(fx.hub.findDeadlineChangeByZentaoAction("instanceA", 22)?.reason).toBe(
+    "详情请在禅道查看",
+  );
+  expect(fx.send).toHaveBeenCalledTimes(1);
+  fx.fall.delete(blocked);
+  await fx.nativeRound();
+  expect(fx.hub.getBaseline(key, snapshot)?.baselineActionId).toBe(22);
+  expect(fx.send).toHaveBeenCalledTimes(2);
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 21)?.notifyState,
+  ).toBe("accepted");
+});
+
+it.each([
+  { matches: 0, unknown: false, state: "needs_review" },
+  { matches: 1, unknown: false, state: "linked" },
+  { matches: 1, unknown: true, state: "linked" },
+  { matches: 2, unknown: false, state: "needs_review" },
+] as const)(
+  "WP-M1-A links workbench readback only with one exact action ($matches, unknown=$unknown)",
+  async ({ matches, unknown, state }) => {
+    const fx = fixture();
+    const task = fx.tasks.get(31)!;
+    const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+    task.actions.push(deadlineAction(100, old, next));
+    await fx.nativeRound();
+    if (unknown) fx.failReadback(500);
+    const handle = fx.handler.getMockImplementation()!;
+    fx.handler.mockImplementation(async (url, init) => {
+      const response = await handle(url, init);
+      if (init?.method === "PUT") {
+        task.actions.push(
+          deadlineAction(101, next, old),
+          deadlineAction(102, old, next, "pm"),
+        );
+        for (let i = 0; i < matches; i++)
+          task.actions.push({
+            ...deadlineAction(103 + i, old, next),
+            date: "2026-12-03 11:00:00",
+          });
+      }
+      return response;
+    });
+    let receipt = await fx.service.change(fx.scope, changeRequest);
+    if (unknown) {
+      expect(receipt).toMatchObject({
+        writeState: "unknown",
+        previousMaxActionId: 100,
+      });
+      fx.fall.clear();
+      await fx.nativeRound();
+      expect(
+        fx.hub.findDeadlineChangeByZentaoAction("instanceA", 103),
+      ).toMatchObject({
+        source: "zentao_native",
+        actionLinkState: "needs_review",
+        notifyState: "skipped",
+      });
+      receipt = await fx.service.change(fx.scope, changeRequest);
+      expect(
+        fx.hub.listDeadlineChangeNotifications("zentao-action:instanceA:103"),
+      ).toMatchObject([{ state: "remediated" }]);
+    }
+    expect(receipt).toMatchObject({
+      source: "bzt_workbench",
+      writeState: "confirmed",
+      previousMaxActionId: 100,
+      actionLinkState: state,
+      zentaoActionId: matches === 1 ? 103 : null,
+    });
+    await fx.nativeRound();
+    expect(fx.puts).toHaveLength(1);
+    expect(fx.send).toHaveBeenCalledTimes(3);
+    if (matches === 1) {
+      expect(
+        fx.hub.findDeadlineChangeByZentaoAction("instanceA", 103)?.requestId,
+      ).toBe(changeRequest.requestId);
+    } else if (matches === 2) {
+      const review = fx.service.listDeadlineNotificationsForRemediation({
+        ...fx.scope,
+        account: "admin",
+      });
+      expect(review).toEqual(
+        expect.arrayContaining(
+          [103, 104].map((id) =>
+            expect.objectContaining({
+              requestId: "zentao-action:instanceA:" + id,
+              source: "zentao_native",
+              actionLinkState: "needs_review",
+              state: "unrouted",
+              recipientKey: "__review__",
+              reasonCode: "ambiguous_bzt_action_link",
+            }),
+          ),
+        ),
+      );
+      await expect(
+        fx.service.remediateDeadlineChangeNotifications(
+          { ...fx.scope, account: "admin" },
+          "zentao-action:instanceA:103",
+        ),
+      ).rejects.toMatchObject({ code: "PLAN_STALE" });
+    }
+  },
+);
+
+it("WP-M1-A dry-run baselines separately and simulates native delivery without sending", async () => {
+  const fx = fixture({ mode: "dry-run" });
+  const task = fx.tasks.get(31)!;
+  await fx.nativeRound();
+  task.actions.push(deadlineAction(300, "", task.deadline, "pm"));
+  await fx.nativeRound();
+  expect(
+    fx.hub.getBaseline("native-deadline-actions:instanceA:send", z.json()),
+  ).toBeUndefined();
+  expect(
+    fx.hub.getBaseline("native-deadline-actions:instanceA:dry-run", z.json()),
+  ).toMatchObject({ baselineActionId: 300 });
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 300)?.notifyState,
+  ).toBe("simulated");
+  expect(fx.send).not.toHaveBeenCalled();
+});
+
+it("WP-M1-A routes multi-member, linear and opted-in parent edits by responsible accounts", async () => {
+  const fx = fixture({
+    departmentForAccount: (_, account) => (account === "bob" ? 12 : null),
+    managerScopes: [
+      {
+        id: "employee",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "employees", accounts: ["alice"] },
+      },
+      {
+        id: "department",
+        instanceId: "instanceA",
+        managerAccount: "bob",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [12] },
+      },
+    ],
+    authorizedManagers: ["manager", "bob"].map((managerAccount) => ({
+      instanceId: "instanceA",
+      managerAccount,
+      products: [29],
+    })),
+  });
+  const task = fx.tasks.get(31)!;
+  const team = [
+    { account: "alice", status: "doing" },
+    { account: "bob", status: "doing" },
+  ];
+  fx.tasks.set(31, { ...task, mode: "multi", assignedTo: "pm", team });
+  fx.tasks.set(33, {
+    ...task,
+    id: 33,
+    mode: "linear",
+    assignedTo: "alice",
+    team,
+    actions: [],
+  });
+  fx.tasks.set(34, {
+    ...task,
+    id: 34,
+    isParent: true,
+    assignedTo: "",
+    team,
+    actions: [],
+  });
+  await fx.nativeRound({ includeParentTasks: true });
+  for (const id of [31, 33, 34]) {
+    const detail = fx.tasks.get(id)!;
+    detail.actions.push(deadlineAction(400 + id, "", detail.deadline, "pm"));
+  }
+  await fx.nativeRound({ includeParentTasks: true });
+  const recipients = (taskId: number) =>
+    fx.hub
+      .listDeadlineChangeNotifications(
+        "zentao-action:instanceA:" + (400 + taskId),
+      )
+      .map(({ managerAccount }) => managerAccount);
+  expect(recipients(31)).toEqual(["bob", "manager"]);
+  expect(recipients(33)).toEqual(["manager"]);
+  expect(recipients(34)).toEqual(["bob", "manager"]);
+  expect(fx.send).toHaveBeenCalledTimes(5);
+});
+
+it("WP-M1-A verifies a project route using the current execution when task detail omits project", async () => {
+  const fx = fixture({
+    managerScopes: [
+      {
+        id: "project",
+        instanceId: "instanceA",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "project_or_execution", projectId: 107 },
+      },
+    ],
+  });
+  await fx.nativeRound();
+  const task = fx.tasks.get(31)!;
+  task.actions.push(deadlineAction(500, "", task.deadline, "pm"));
+  await fx.nativeRound();
+  expect(
+    fx.hub.listDeadlineChangeNotifications("zentao-action:instanceA:500"),
+  ).toMatchObject([{ state: "accepted", matchedRuleIds: ["project"] }]);
+});
 
 it.each(["confirmed", "failed", "unknown"] as const)(
   "TD-03 备注 %s 时独立保留改期与通知回执，重放仅发一次备注",

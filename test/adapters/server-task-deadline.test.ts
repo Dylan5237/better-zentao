@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
@@ -19,6 +20,7 @@ import {
 import {
   activeNotification,
   changeRequest,
+  deadlineAction,
   deadlineTask,
   fakeDeadlineApi,
   taskNow,
@@ -354,6 +356,81 @@ it("管理员补救接口校验账号和 CSRF，补发不重复禅道写入", as
   expect((await admin.send(queue)).body).toEqual([]);
   expect(fx.fake.puts).toHaveLength(1);
   expect(fx.sends).toHaveLength(2);
+});
+
+it("WP-M1-A 只读 HTTP 服务独立扫描原生改期，并允许管理员补发旧动作", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const fx = await setup(undefined, [], "manager", true, ["bob"], {
+      readOnly: true,
+      taskNotifyPolicy: {
+        ...serverConfigSchema.shape.taskNotifyPolicy.parse(undefined),
+        enabled: false,
+      },
+      taskDeadlineAdjust: {
+        enabled: false,
+        authorizedManagers: [managerGrant("manager")],
+      },
+    });
+    const dbPath = join(fixture.root(), "data", "notifications.db");
+    const queue = "/api/tasks/deadline-notifications";
+    const admin = browser(fx.server);
+    await login(admin, "instanceA", "bob");
+    const task = fx.fake.tasks.get(31)!;
+    task.actions.push(deadlineAction(810, "", task.deadline, "pm"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(
+      () => {
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          expect(
+            db
+              .prepare(
+                "SELECT snapshot_json FROM notification_baselines WHERE scope_key = ?",
+              )
+              .get("native-deadline-actions:instanceA:send"),
+          ).toBeDefined();
+        } finally {
+          db.close();
+        }
+      },
+      { timeout: 5_000 },
+    );
+    expect(fx.sends).toEqual([]);
+    const old = task.deadline;
+    task.actions.push(deadlineAction(811, old, "2026-12-08", "pm"));
+    task.deadline = "2026-12-08";
+    fx.setSendCode(81013);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const requestId = "zentao-action:instanceA:811";
+    await vi.waitFor(
+      async () => {
+        expect((await admin.send(queue)).body).toMatchObject([
+          {
+            requestId,
+            source: "zentao_native",
+            actionLinkState: "linked",
+            state: "failed",
+          },
+        ]);
+      },
+      { timeout: 5_000 },
+    );
+    task.actions.push(deadlineAction(812, task.deadline, "", "pm"));
+    task.deadline = "";
+    fx.setSendCode(0);
+    expect(await admin.send(queue + "/remediate", { requestId })).toMatchObject(
+      {
+        status: 200,
+        body: { writeState: "confirmed", notifyState: "accepted" },
+      },
+    );
+    expect(fx.sends).toHaveLength(2);
+    expect(fx.fake.puts).toEqual([]);
+    expect(fx.fake.comments).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("无员工会话时只读授权来源可汇总，逐任务权限撤销后不发送", async () => {
@@ -873,12 +950,13 @@ it("后台读取缺口只审计受约束字段，改期成功当日立即重算�
       fx.paths.filter((path) => path === "/api.php/v2/executions").length;
     expect(fullScans()).toBe(2);
     await runtime.runTaskDeadlineScheduler();
-    expect(fullScans()).toBe(2);
+    // 原生历史持续轮询，并与需要重算的个人风险复用任务清单。
+    expect(fullScans()).toBe(3);
     expect(
       await runtime.submitDeadlineAdjust(sessionId, changeRequest),
     ).toMatchObject({ writeState: "confirmed" });
     await runtime.runTaskDeadlineScheduler();
-    expect(fullScans()).toBe(3);
+    expect(fullScans()).toBe(4);
     expect(logs.map((line) => JSON.parse(line))).toContainEqual(
       expect.objectContaining({
         scenario: "task_due_soon",

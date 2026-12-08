@@ -1,4 +1,5 @@
 import { FIXTURE_TEXT } from "./fixture-text.ts";
+import { deadlineHistoryEntryDto } from "../../core/dto/action.ts";
 
 function words(text: string): Set<string> {
   return new Set(text.trim().split(/\s+/u));
@@ -176,6 +177,15 @@ export function fixtureArrayItemContext(
     return { ...context, field: "" };
   }
   return context;
+}
+
+export function fixtureDeadlineHistoryEntry(
+  context: FixtureFieldContext,
+  value: unknown,
+) {
+  if (context.field !== "history") return;
+  const parsed = deadlineHistoryEntryDto.safeParse(value);
+  if (parsed.success) return parsed.data;
 }
 
 export function isSchemaFixtureKey(key: string): boolean {

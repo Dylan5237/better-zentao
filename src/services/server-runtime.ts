@@ -72,12 +72,14 @@ import {
 } from "./task-deadline-adjust.ts";
 import {
   runTaskDeadlineNotifications,
+  scanTaskInventory,
   isResponsibleForTask,
   revalidateTaskRisk,
   revalidatePolicyTaskNotification,
   taskPolicyScenarios,
   taskRiskScenarios,
   type TaskDeadlineScope,
+  type TaskScan,
 } from "./task-deadline-notify.ts";
 
 export { loadServerConfig, type Clock, type ConfigEnv, type ServerConfig };
@@ -505,13 +507,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               return JSON.stringify([
                 pilotScope(instanceId),
                 requiresRecipientGrant(instanceId),
-                change && stores.grants.get(instanceId, change.operatorAccount),
+                change?.source === "bzt_workbench"
+                  ? stores.grants.get(instanceId, change.operatorAccount)
+                  : null,
                 ...(scenario === "task_deadline_changed"
                   ? [
                       [...managerRules(instanceId)].sort((a, b) =>
                         a.id.localeCompare(b.id),
                       ),
-                      change
+                      change?.source === "bzt_workbench"
                         ? (departmentForAccount(
                             instanceId,
                             change.operatorAccount,
@@ -578,11 +582,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             managerScopesFor: managerRules,
             authorizeManager,
             authorizeAdjustmentNotice: (receipt, task) =>
-              deadlineTaskAllowed(
-                receipt.instanceId,
-                receipt.operatorAccount,
-                task.product,
-              ),
+              receipt.source === "zentao_native"
+                ? pilotAllowsProduct(receipt.instanceId, task.product)
+                : deadlineTaskAllowed(
+                    receipt.instanceId,
+                    receipt.operatorAccount,
+                    task.product,
+                  ),
             departmentForAccount,
             authorizedManagers: config.taskDeadlineAdjust.authorizedManagers,
           }),
@@ -923,7 +929,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       env: baseEnv,
       notificationPolicy: effectivePolicy(instanceId),
       includeParentTasks: parentNotificationsEnabled(instanceId),
-      includesProduct: (product) => pilotAllowsProduct(instanceId, product),
+      includesProduct: (product) =>
+        typeof product === "number" &&
+        collectorConfig?.instances[instanceId]?.products.includes(product) ===
+          true &&
+        pilotAllowsProduct(instanceId, product),
       riskControl: notification?.control,
       invalidate: () => {},
       isAuthorized: () =>
@@ -1095,6 +1105,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     const scopes = new Map<string, TaskDeadlineScope>();
     const operatorScopes = new Map<string, TaskDeadlineAdjustScope>();
     const backgroundReaders = new Map<string, TaskDeadlineAdjustScope>();
+    const nativeOnlineScopes = new Map<string, TaskDeadlineAdjustScope>();
+    const nativeScans = new Map<
+      string,
+      { scope: TaskDeadlineAdjustScope; inventory: TaskScan }[]
+    >();
+    function addNativeScan(
+      scope: TaskDeadlineAdjustScope,
+      inventory: TaskScan,
+    ) {
+      const scans = nativeScans.get(scope.instanceId) ?? [];
+      scans.push({ scope, inventory });
+      nativeScans.set(scope.instanceId, scans);
+    }
     const blocked = new Set<string>();
     const online = [...sessions.values()].sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
@@ -1103,7 +1126,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       if (closed) return;
       if (isManaged(session.instanceId)) continue;
       const scopeKey = key(session.instanceId, session.account);
-      if (scopes.has(scopeKey)) continue;
+      if (operatorScopes.has(scopeKey)) continue;
       try {
         getActiveSession(session.sessionId, false);
         const { config: team } = await loadInstanceTeamConfig(
@@ -1112,6 +1135,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const scope = deadlineScope(session, team);
         if (!scope.isAuthorized()) continue;
         operatorScopes.set(scopeKey, scope);
+        nativeOnlineScopes.set(scopeKey, scope);
         if (taskDiscoveryAllowed(scope.instanceId, scope.account))
           scopes.set(scopeKey, scope);
       } catch {
@@ -1123,8 +1147,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       try {
         const reader = await collectorScope(instanceId);
         if (!reader) continue;
-        const evidence = await loadNotificationEvidence(reader);
+        const inventoryRead = scanTaskInventory(reader);
+        const [inventory, evidenceResult] = await Promise.allSettled([
+          inventoryRead,
+          loadNotificationEvidence(reader, inventoryRead),
+        ]);
         if (closed) return;
+        if (inventory.status === "fulfilled")
+          addNativeScan(reader, inventory.value);
+        if (evidenceResult.status === "rejected") throw evidenceResult.reason;
+        const evidence = evidenceResult.value;
         evidenceByInstance.set(instanceId, evidence);
         recentGaps.task_deadline.set(instanceId, evidence.inventory.gaps);
         if (
@@ -1197,17 +1229,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         });
       }
     }
-    if (taskPolicy.enabled && options.taskNotificationScopes && !closed) {
+    if (options.taskNotificationScopes && !closed) {
       for (const source of await options.taskNotificationScopes()) {
         const scopeKey = key(source.instanceId, source.account);
         const instance = config.instances[source.instanceId];
         if (
           !instance ||
           instance.enabled === false ||
-          scopes.has(scopeKey) ||
+          nativeOnlineScopes.has(scopeKey) ||
           blocked.has(scopeKey) ||
           isManaged(source.instanceId) ||
-          !taskDiscoveryAllowed(source.instanceId, source.account) ||
           !source.isAuthorized() ||
           source.signal?.aborted ||
           !source.authorizeRecipientTask
@@ -1217,8 +1248,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           const { config: team } = await loadInstanceTeamConfig(
             source.instanceId,
           );
-          scopes.set(scopeKey, {
+          const scope = {
             ...source,
+            instanceHash: instanceHashOf(instance.baseUrl),
+            invalidate: () => {},
             team,
             clock,
             timezone: config.notify.timezone,
@@ -1226,14 +1259,57 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             settings: taskRiskSettings,
             notificationPolicy: taskPolicy,
             includeParentTasks: parentNotificationsEnabled(source.instanceId),
-            includesProduct: (product) =>
+            includesProduct: (product: TaskDetail["product"]) =>
               pilotAllowsProduct(source.instanceId, product),
             riskControl: notification.control,
             isAuthorized: () => !closed && source.isAuthorized(),
-          });
+          };
+          nativeOnlineScopes.set(scopeKey, scope);
+          if (
+            taskPolicy.enabled &&
+            taskDiscoveryAllowed(source.instanceId, source.account)
+          )
+            scopes.set(scopeKey, scope);
         } catch {
           blocked.add(scopeKey);
         }
+      }
+    }
+    for (const [scopeKey, scope] of nativeOnlineScopes) {
+      if (closed) return;
+      const inventory = await scanTaskInventory(scope);
+      addNativeScan(scope, inventory);
+      const personal = scopes.get(scopeKey);
+      if (personal) scopes.set(scopeKey, { ...personal, inventory });
+    }
+    for (const [instanceId, scans] of nativeScans) {
+      if (closed) return;
+      const gaps = scans.flatMap(({ inventory }) =>
+        inventory.gaps.map(({ source, reasonCode }) => ({
+          source,
+          reasonCode,
+        })),
+      );
+      if (!isManaged(instanceId))
+        recentGaps.task_deadline.set(instanceId, gaps.slice(-20));
+      if (gaps.length > 0)
+        emitServerEvent({
+          event: "notification_scan",
+          scenario: "task_deadline",
+          instanceId,
+          completeness: "partial",
+          gaps: gaps.slice(-20),
+        });
+      try {
+        await notification.adjust.discoverNativeDeadlineChanges(scans);
+      } catch {
+        emitServerEvent({
+          event: "notification_scan",
+          scenario: "task_deadline",
+          instanceId,
+          completeness: "partial",
+          gaps: [{ source: "改期历史", reasonCode: "read_unavailable" }],
+        });
       }
     }
     for (const [scopeKey, scope] of scopes) {
@@ -1355,14 +1431,21 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         blocked.add(scopeKey);
       }
     }
-    for (const [instanceId, gaps] of legacyRoundGaps)
-      recentGaps.task_deadline.set(instanceId, gaps);
+    for (const [instanceId, gaps] of legacyRoundGaps) {
+      const combined = [
+        ...(recentGaps.task_deadline.get(instanceId) ?? []),
+        ...gaps,
+      ];
+      const unique = new Map(combined.map((gap) => [JSON.stringify(gap), gap]));
+      recentGaps.task_deadline.set(instanceId, [...unique.values()].slice(-20));
+    }
     const active = [...scopes.values()].filter((scope) => scope.isAuthorized());
     if (
       closed ||
       (active.length === 0 &&
         backgroundReaders.size === 0 &&
-        operatorScopes.size === 0)
+        operatorScopes.size === 0 &&
+        nativeScans.size === 0)
     )
       return;
     await notification.hub.flushPending({
@@ -1378,7 +1461,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           );
           if (!change)
             return { valid: false, reasonCode: "missing_deadline_change" };
-          if (!deadlineAllowed(change.instanceId, change.operatorAccount))
+          if (
+            change.source === "bzt_workbench" &&
+            !deadlineAllowed(change.instanceId, change.operatorAccount)
+          )
             return { valid: false, reasonCode: "adjustment_disabled" };
           const manager = operatorScopes.get(
             key(change.instanceId, record.recipientAccount),
@@ -1386,11 +1472,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           const operator = operatorScopes.get(
             key(change.instanceId, change.operatorAccount),
           );
-          const scope = isManaged(change.instanceId)
-            ? backgroundReaders.get(change.instanceId)
-            : manager?.isAuthorized()
-              ? manager
-              : operator;
+          const nativeReaders = nativeScans.get(change.instanceId);
+          const scope =
+            change.source === "zentao_native"
+              ? manager?.isAuthorized()
+                ? manager
+                : (nativeReaders?.find(
+                    ({ scope, inventory }) =>
+                      scope.isAuthorized() &&
+                      inventory.tasks.some(({ id }) => id === change.taskId),
+                  )?.scope ??
+                  nativeReaders?.find(({ scope }) => scope.isAuthorized())
+                    ?.scope)
+              : isManaged(change.instanceId)
+                ? backgroundReaders.get(change.instanceId)
+                : manager?.isAuthorized()
+                  ? manager
+                  : operator;
           if (!scope?.isAuthorized())
             throw new BztError(
               "AUTH_FAILED",

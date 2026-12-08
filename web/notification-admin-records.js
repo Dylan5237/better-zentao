@@ -420,11 +420,13 @@ export async function renderRecordsPage(container, ctx) {
           cell(statusBadge(row)),
           cell(formatDateTime(row.updatedAt)),
           cell(
-            remediable.has(row.state) && row.requestId
-              ? button("安全补救", () => confirmRemediation(row))
-              : row.state === "unknown"
-                ? "请在发送流水中人工核对"
-                : "—",
+            row.reasonCode === "ambiguous_bzt_action_link"
+              ? "请在禅道核对改期动作"
+              : remediable.has(row.state) && row.requestId
+                ? button("安全补救", () => confirmRemediation(row))
+                : row.state === "unknown"
+                  ? "请在发送流水中人工核对"
+                  : "—",
           ),
         ),
       ),

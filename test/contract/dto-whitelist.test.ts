@@ -7,6 +7,7 @@ import {
   listProjectBugs,
 } from "../../src/api/bug.ts";
 import type { ZentaoReadClient } from "../../src/api/client.ts";
+import { createFixtureSanitizer } from "../../src/api/internal/fixture-sanitizer.ts";
 import {
   listExecutions,
   listExecutionsIncludingClosed,
@@ -35,6 +36,7 @@ import {
   listProductStories,
 } from "../../src/api/story.ts";
 import { getTaskDetail, listExecutionTasks } from "../../src/api/task.ts";
+import { actionDtoFor } from "../../src/core/dto/action.ts";
 import {
   bugDetailDtoFor,
   bugLifecycleDtoFor,
@@ -269,6 +271,75 @@ const fixtureNames = readdirSync(
 )
   .filter((entry) => entry.isFile())
   .map((entry) => entry.name);
+
+it("CR-015A projects only validated deadline history from ZenTao actions", () => {
+  const privateText = "private-history-content-123";
+  const result = actionDtoFor("Asia/Shanghai").parse({
+    id: 700,
+    actor: "acct_001",
+    action: "edited",
+    date: "2026-12-09 09:00:00",
+    history: [
+      {
+        field: "deadline",
+        old: "0000-00-00",
+        new: "2026-12-09",
+        diff: privateText,
+      },
+      { field: "deadline", old: "2026-12-09", new: null },
+      { field: "deadline", new: "2026-12-10" },
+      { field: "deadline", old: "2026-02-30", new: "2026-12-09" },
+      { field: "deadline", old: privateText, new: "2026-12-09" },
+      { field: "field_001", old: "2026-12-09", new: "2026-12-10" },
+      ...["name", "desc", "spec"].map((field) => ({
+        field,
+        old: privateText,
+        new: privateText,
+        diff: privateText,
+      })),
+    ],
+  });
+  expect(result.deadlineHistory).toEqual([
+    { old: "", new: "2026-12-09" },
+    { old: "2026-12-09", new: "" },
+    { old: "", new: "2026-12-10" },
+  ]);
+  expect(result).not.toHaveProperty("history");
+  expect(JSON.stringify(result)).not.toContain(privateText);
+});
+
+it("CR-015A future fixture capture preserves only the structured deadline history", () => {
+  const result = createFixtureSanitizer().sanitize({
+    actions: [
+      {
+        id: 300,
+        action: "edited",
+        actor: "fixture-private-account",
+        date: "2026-12-09 09:00:00",
+        history: [
+          {
+            field: "deadline",
+            old: "",
+            new: "2026-12-09",
+            diff: "fixture private change",
+          },
+          {
+            field: "name",
+            old: "fixture private name",
+            new: "fixture private new name",
+          },
+        ],
+      },
+    ],
+  });
+  const projected = z
+    .object({ actions: z.array(actionDtoFor()) })
+    .parse(result);
+  expect(projected.actions[0]?.deadlineHistory).toEqual([
+    { old: "", new: "2026-12-09" },
+  ]);
+  expect(JSON.stringify(result)).not.toMatch(/fixture.private/u);
+});
 const idEndpoints = Object.entries(endpoints).filter(
   ([, endpoint]) => endpoint.objectId !== undefined,
 );

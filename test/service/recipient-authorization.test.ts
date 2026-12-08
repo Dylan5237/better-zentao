@@ -65,6 +65,10 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
         ALTER TABLE notification_recipient_grants DROP COLUMN task_deadline_adjust_authorized;
         ALTER TABLE task_deadline_changes DROP COLUMN comment_state;
         ALTER TABLE task_deadline_changes DROP COLUMN comment_action_id;
+        DROP INDEX deadline_change_zentao_action;
+        ALTER TABLE task_deadline_changes DROP COLUMN source;
+        ALTER TABLE task_deadline_changes DROP COLUMN action_link_state;
+        ALTER TABLE task_deadline_changes DROP COLUMN previous_max_action_id;
         ALTER TABLE task_deadline_changes DROP COLUMN zentao_action_id;
         ALTER TABLE notification_admin_audit RENAME TO notification_admin_audit_new;
         CREATE TABLE notification_admin_audit (
@@ -138,6 +142,9 @@ it("旧通知库保留授权、审计和改期数据，独立试点与改期授�
         commentState: "skipped",
         commentActionId: null,
         zentaoActionId: null,
+        source: "bzt_workbench",
+        actionLinkState: "unlinked",
+        previousMaxActionId: null,
       });
     } finally {
       store.close();
