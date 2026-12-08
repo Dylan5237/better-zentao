@@ -42,6 +42,15 @@ interface Endpoint {
   readonly call: (client: ZentaoReadClient) => Promise<object>;
 }
 
+function taskDetailEndpoint(taskId: number): Endpoint {
+  return {
+    path: "/api.php/v1/tasks/" + taskId,
+    objectId: taskId,
+    schemaField: "id",
+    call: (client) => getTaskDetail(client, taskId),
+  };
+}
+
 const endpoints: Readonly<Record<string, Endpoint>> = {
   "instance-config": {
     path: "/index.php",
@@ -173,12 +182,7 @@ const endpoints: Readonly<Record<string, Endpoint>> = {
     schemaField: "tasks",
     call: (client) => listExecutionTasks(client, 189),
   },
-  "task-detail": {
-    path: "/api.php/v1/tasks/4324",
-    objectId: 4324,
-    schemaField: "id",
-    call: (client) => getTaskDetail(client, 4324),
-  },
+  "task-detail": taskDetailEndpoint(4324),
   "product-bugs": {
     path: "/api.php/v1/products/42/bugs",
     query: { status: "unclosed" },
@@ -264,10 +268,10 @@ function malformedField(body: unknown, field: string): unknown {
 }
 
 describe("Q1/S01 WP-04 真实夹具门面白名单", () => {
-  it("登记 26 个端点并使用全部 39 份真实夹具", () => {
+  it("登记 26 个端点并使用全部 40 份真实夹具", () => {
     expect(Object.keys(endpoints)).toHaveLength(26);
     expect(idEndpoints).toHaveLength(15);
-    expect(fixtureNames).toHaveLength(39);
+    expect(fixtureNames).toHaveLength(40);
     expect(
       new Set(fixtureNames.map((name) => readFixture(name).endpoint)),
     ).toEqual(new Set(Object.keys(endpoints)));
@@ -277,7 +281,10 @@ describe("Q1/S01 WP-04 真实夹具门面白名单", () => {
     "%s 原样状态码、请求边界、具品牌 DTO 与脱敏",
     async (name) => {
       const fixture = readFixture(name);
-      const endpoint = endpoints[fixture.endpoint];
+      const endpoint =
+        name === "task-detail.5274.json"
+          ? taskDetailEndpoint(5274)
+          : endpoints[fixture.endpoint];
       if (!endpoint) throw new Error("Fixture endpoint has no read facade");
       const options = {
         path: endpoint.path,

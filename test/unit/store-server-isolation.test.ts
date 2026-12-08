@@ -33,19 +33,17 @@ const operation = {
   executedAt: now,
 } as const;
 
-let folder: string;
 let dbPath: string;
-const stores: LocalStore[] = [];
+let resources: DisposableStack;
 
 beforeEach(() => {
-  folder = mkdtempSync(join(tmpdir(), "bzt-server-store-"));
+  resources = new DisposableStack();
+  const folder = mkdtempSync(join(tmpdir(), "bzt-server-store-"));
+  resources.defer(() => rmSync(folder, { recursive: true, force: true }));
   dbPath = join(folder, "state.db");
 });
 
-afterEach(() => {
-  for (const store of stores.splice(0).reverse()) store.close();
-  rmSync(folder, { recursive: true, force: true });
-});
+afterEach(() => resources.dispose());
 
 function open(baseUrl = instanceA, account = accountA) {
   const options = {
@@ -57,7 +55,7 @@ function open(baseUrl = instanceA, account = accountA) {
     busyTimeoutMs: 1000,
   };
   const store = openLocalStore(options);
-  stores.push(store);
+  resources.defer(() => store.close());
   return store;
 }
 
@@ -69,7 +67,7 @@ function readOwners() {
 }
 
 function legacyDatabase() {
-  const db = new DatabaseSync(dbPath);
+  const db = resources.use(new DatabaseSync(dbPath));
   db.exec(`CREATE TABLE schema_migrations (
     version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL
   ) STRICT`);
@@ -81,7 +79,7 @@ function legacyDatabase() {
       now,
     );
   }
-  const store = new LocalStore(
+  return new LocalStore(
     db,
     {
       dbPath,
@@ -91,8 +89,6 @@ function legacyDatabase() {
     },
     clock,
   );
-  stores.push(store);
-  return store;
 }
 
 describe("SRV-ISO-02 服务端状态库所有者与目录隔离", () => {

@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig(({ mode }) => ({
@@ -7,6 +8,11 @@ export default defineConfig(({ mode }) => ({
         ? ["test/smoke/**/*.test.ts"]
         : ["test/{unit,contract,service,adapters}/**/*.test.ts"],
     testTimeout: mode === "smoke" ? 120_000 : 15_000,
+    // SQLite migrations and eval child processes contend for CPU and disk on Windows CI.
+    maxWorkers:
+      process.platform === "win32"
+        ? Math.max(1, Math.min(3, Math.floor(availableParallelism() / 2)))
+        : undefined,
     coverage: {
       include: ["src/**/*.ts", "scripts/**/*.ts"],
       thresholds: {

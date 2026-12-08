@@ -13,6 +13,7 @@ import {
   civilDate,
   createWorkCalendar,
   formatLocalDate,
+  isInQuietHours,
   isWorkday,
 } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
@@ -148,16 +149,7 @@ function targetsFor(item: Item): (Target | null)[] {
 }
 
 function isQuiet(clockTime: number, config: NotifyOptions["config"]): boolean {
-  const [start, end] = config.notify.quietHours;
-  const current = new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.timezone,
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(clockTime);
-  return start <= end
-    ? current >= start && current < end
-    : current >= start || current < end;
+  return isInQuietHours(clockTime, config.timezone, config.notify.quietHours);
 }
 
 interface Delivery {

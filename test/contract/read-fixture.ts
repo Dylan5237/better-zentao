@@ -12,7 +12,7 @@ const mockBaseUrl = "https://zentao.fixture.test/zentao/";
 
 export function readFixture(name: string) {
   const file = name.endsWith(".json") ? name : `${name}.json`;
-  if (!/^[a-z0-9-]+(?:\.empty)?\.json$/u.test(file))
+  if (!/^[a-z0-9-]+(?:\.(?:empty|[1-9]\d*))?\.json$/u.test(file))
     throw new Error("Invalid fixture name");
   const url = new URL(`../fixtures/zentao-22.6/${file}`, import.meta.url);
   return fixtureSchema.parse(JSON.parse(readFileSync(url, "utf8")));

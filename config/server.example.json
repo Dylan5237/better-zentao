@@ -22,7 +22,18 @@
     "authReserve": 2
   },
   "notify": {
-    "enabled": false
+    "enabled": false,
+    "timezone": "Asia/Shanghai",
+    "quietHours": ["22:00", "08:00"],
+    "identities": [],
+    "taskDeadlineNotify": { "mode": "off" },
+    "bugLifecycleNotify": { "mode": "off" }
+  },
+  "taskDeadlineAdjust": {
+    "enabled": false,
+    "allowedInstances": ["primary"],
+    "allowedAccounts": [],
+    "authorizedManagers": []
   },
   "instances": {
     "primary": {

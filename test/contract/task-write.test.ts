@@ -192,6 +192,27 @@ it.each(["wait", "doing", "pause", "changed", "cancel", "done", "closed"])(
   },
 );
 
+it("任务状态为空时拒绝关闭且只读取任务", async () => {
+  const { client, request } = setup((url, init) =>
+    url.pathname.endsWith("/cancel")
+      ? writeReply(url, init, cancel)
+      : Response.json({ ...task, id: 4873, status: "", deleted: false }),
+  );
+  await expect.soft(closeTask(client, 4873)).rejects.toMatchObject({
+    code: "ZENTAO_SCHEMA_MISMATCH",
+    message: "待关闭任务的状态为空，无法安全执行关闭。",
+  });
+  expect(
+    request.mock.calls.map(([input, init]) => [
+      init?.method,
+      new URL(String(input)).pathname,
+    ]),
+  ).toEqual([
+    ["POST", "/api.php/v1/tokens"],
+    ["GET", "/api.php/v1/tasks/4873"],
+  ]);
+});
+
 it("取消后未读到 cancel 时不发送关闭请求", async () => {
   const { client, request } = setup((url, init) =>
     url.pathname.endsWith("/cancel")

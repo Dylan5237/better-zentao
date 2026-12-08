@@ -363,7 +363,12 @@ export function useServerFixture() {
       now += ms;
     },
     logs,
-    async start(overrides: Partial<ServerConfig> = {}, timeoutMs?: string) {
+    async start(
+      overrides: Partial<ServerConfig> = {},
+      timeoutMs?: string,
+      deadlineCapabilityGuard?: () => void,
+      extraEnv?: Readonly<Record<string, string>>,
+    ) {
       const { startServer } = await import("../../src/adapters/server/http.ts");
       const { serverConfigSchema } =
         await import("../../src/core/server-config.ts");
@@ -401,8 +406,10 @@ export function useServerFixture() {
       });
       const server = await startServer({
         config,
+        deadlineCapabilityGuard,
         clock: () => now,
         env: {
+          ...extraEnv,
           BZT_HOME: root,
           BZT_LOG_LEVEL: "debug",
           ZENTAO_TIMEOUT_MS: timeoutMs,

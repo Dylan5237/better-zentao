@@ -376,5 +376,10 @@ export async function readProbeTask(client: ZentaoReadClient, id: number) {
     (task.product != null && task.product !== PROBE_PRODUCT_ID)
   )
     throw probeDenied();
+  if (task.status === "")
+    throw new BztError(
+      "ZENTAO_SCHEMA_MISMATCH",
+      "待探查任务的状态为空，无法安全执行写入。",
+    );
   return task;
 }

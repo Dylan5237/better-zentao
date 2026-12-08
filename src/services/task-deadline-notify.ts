@@ -1,0 +1,1161 @@
+import { z } from "zod";
+import type { ZentaoReadClient } from "../api/client.ts";
+import { listExecutions } from "../api/execution.ts";
+import {
+  listExecutionTasks,
+  getTaskDetail,
+  type TaskReadBoundary,
+} from "../api/task.ts";
+import {
+  createWorkCalendar,
+  countWorkdaysBetween,
+  formatLocalDate,
+  isWorkday,
+} from "../core/calendar.ts";
+import type { Clock } from "../core/clock.ts";
+import type { ConfigEnv, TeamConfig } from "../core/config.ts";
+import type { Task, TaskDetail } from "../core/dto/task.ts";
+import type {
+  TaskNotifyPolicy,
+  TaskNotifyPolicyConfig,
+} from "../core/dto/task-notification.ts";
+import { BztError } from "../core/errors.ts";
+import {
+  notificationByteLimits,
+  formatNotificationDateTime,
+  truncateNotificationText,
+  type TaskRiskGap,
+} from "../core/notification-contract.ts";
+import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
+import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
+import {
+  taskRiskBaselineKey,
+  type TaskRiskControl,
+} from "../core/store/task-notification-control.ts";
+import {
+  isTaskFinished,
+  selectLeafTasks,
+  taskTimeStatus,
+} from "../domain/task.ts";
+import {
+  matchesTaskScope,
+  type TaskScopeMembership,
+} from "../domain/manager-routing.ts";
+import {
+  resolveTaskPolicy,
+  validateTaskPolicyConfig,
+} from "../domain/task-notify-policy.ts";
+import type {
+  NotificationDeliveryResult,
+  NotificationHub,
+  NotificationMessage,
+  RevalidateDelivery,
+} from "./notification-hub.ts";
+import { resolveTaskDetailProduct } from "./task-product.ts";
+
+export const taskRiskScenarios = [
+  "task_due_soon",
+  "task_due_today",
+  "task_overdue",
+] as const;
+export const taskPolicyScenarios = [
+  "task_daily_digest",
+  "task_assigned",
+] as const;
+type Risk = (typeof taskRiskScenarios)[number];
+const riskConfig = {
+  maxPagesPerExecution: 20,
+  maxConcurrency: 4,
+  roundBudgetMs: 30_000,
+};
+
+export interface TaskDeadlineScope {
+  readonly instanceId: string;
+  readonly account: string;
+  readonly client: ZentaoReadClient;
+  readonly team: TeamConfig;
+  readonly clock: Clock;
+  readonly signal?: AbortSignal;
+  readonly isAuthorized: () => boolean;
+  readonly timezone: string;
+  readonly settings?: Exclude<TaskDeadlineNotifyConfig, { mode: "off" }>;
+  readonly env?: ConfigEnv;
+  readonly riskControl?: TaskRiskControl;
+  readonly notificationPolicy?: TaskNotifyPolicyConfig;
+  readonly membership?: TaskScopeMembership;
+  readonly authorizeRecipientTask?: (
+    task: TaskDetail,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+}
+
+type Gap = TaskRiskGap & { reason: string };
+type TaskScan = {
+  tasks: TaskDetail[];
+  gaps: Gap[];
+  completeness: "complete" | "partial";
+};
+const lastRound = z.strictObject({ day: z.iso.date() });
+
+function readBoundary(
+  scope: TaskDeadlineScope,
+): TaskReadBoundary & { signal: AbortSignal; maxPages: number } {
+  const budget = Math.min(
+    scope.settings?.roundBudgetMs ?? riskConfig.roundBudgetMs,
+    300_000,
+  );
+  const deadline = AbortSignal.timeout(budget);
+  return {
+    signal: scope.signal ? AbortSignal.any([scope.signal, deadline]) : deadline,
+    roundDeadline: scope.clock() + budget,
+    isAuthorized: scope.isAuthorized,
+    maxPages:
+      scope.settings?.maxPagesPerExecution ?? riskConfig.maxPagesPerExecution,
+  };
+}
+
+export function isResponsibleForTask(
+  task: TaskDetail,
+  account: string,
+): boolean {
+  if (
+    task.deleted ||
+    task.isParent ||
+    task.children.length > 0 ||
+    task.status === "" ||
+    isTaskFinished(task.status)
+  )
+    return false;
+  if (task.mode === "multi") {
+    return task.team.some(
+      (member) =>
+        member.account === account &&
+        member.status != null &&
+        !isTaskFinished(member.status),
+    );
+  }
+  return task.assignedTo === account;
+}
+
+const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
+  execution_list_truncated: "执行列表已截断。",
+  task_list_truncated: "任务列表已截断。",
+  acl_denied: "无法确认读取权限或对象可见性。",
+  schema_mismatch: "读取字段不完整。",
+  read_unavailable: "读取失败或超过轮次时限。",
+  ambiguous_scope: "多执行归属无法确认。",
+  round_ended: "本次扫描轮次结束。",
+  pre_delivery_acl_denied: "派发前无法确认任务读取权限。",
+  task_policy_conflict: "个人汇总策略存在冲突。",
+  recipient_acl_denied: "接收人无权查看任务。",
+};
+
+function describeGap({ source, reasonCode }: TaskRiskGap): Gap {
+  return { source, reasonCode, reason: riskGapLabels[reasonCode] };
+}
+
+function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
+  if (error instanceof BztError) {
+    if (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
+      return "acl_denied";
+    if (error.code === "ZENTAO_SCHEMA_MISMATCH") return "schema_mismatch";
+  }
+  return "read_unavailable";
+}
+
+export async function scanResponsibleTasks(
+  scope: TaskDeadlineScope,
+  boundary = readBoundary(scope),
+): Promise<TaskScan> {
+  let executions: Awaited<ReturnType<typeof listExecutions>>;
+  try {
+    executions = await listExecutions(scope.client, boundary);
+    if (executions.truncated)
+      return {
+        tasks: [],
+        gaps: [
+          describeGap({
+            source: "执行",
+            reasonCode: "execution_list_truncated",
+          }),
+        ],
+        completeness: "partial",
+      };
+  } catch (error) {
+    return {
+      tasks: [],
+      gaps: [describeGap({ source: "执行", reasonCode: gapReasonCode(error) })],
+      completeness: "partial",
+    };
+  }
+  const gaps: Gap[] = [];
+  const tasks: TaskDetail[] = [];
+  const ids = [
+    ...new Set(
+      executions.items
+        .filter(
+          ({ status }) =>
+            !["done", "closed", "cancel", "suspended"].includes(status),
+        )
+        .map(({ id }) => id),
+    ),
+  ];
+  const jobs = ids.values();
+  const workers = Math.min(
+    ids.length,
+    scope.settings?.maxConcurrency ?? riskConfig.maxConcurrency,
+    16,
+  );
+  async function readExecution(executionId: number): Promise<TaskDetail[]> {
+    const page = await listExecutionTasks(
+      scope.client,
+      executionId,
+      "all",
+      boundary,
+    );
+    if (page.truncated) {
+      gaps.push(
+        describeGap({
+          source: "执行 #" + executionId,
+          reasonCode: "task_list_truncated",
+        }),
+      );
+      return [];
+    }
+    const fromExecution = page.items.filter(
+      (task) => task.execution === executionId,
+    );
+    if (fromExecution.length !== page.items.length)
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "执行分页返回了其他执行的任务。",
+      );
+    const eligible = selectLeafTasks(fromExecution).filter(
+      (task) =>
+        task.status !== "" &&
+        !isTaskFinished(task.status) &&
+        (task.mode === "multi" || task.assignedTo === scope.account),
+    );
+    const result: TaskDetail[] = [];
+    for (const task of eligible) {
+      const detail = await getTaskDetail(scope.client, task.id, boundary);
+      if (detail.execution !== executionId || detail.id !== task.id)
+        throw new BztError(
+          "ZENTAO_SCHEMA_MISMATCH",
+          "任务详情与执行列表不一致。",
+        );
+      if (isResponsibleForTask(detail, scope.account))
+        result.push(
+          await resolveTaskDetailProduct(
+            scope.client,
+            detail,
+            boundary,
+            task.product,
+          ),
+        );
+    }
+    return result;
+  }
+  async function drain(): Promise<void> {
+    for (const id of jobs) {
+      try {
+        if (boundary.signal.aborted || !scope.isAuthorized())
+          throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
+        tasks.push(...(await readExecution(id)));
+      } catch (error) {
+        gaps.push(
+          describeGap({
+            source: "执行 #" + id,
+            reasonCode: gapReasonCode(error),
+          }),
+        );
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, () => drain()));
+  if (boundary.signal.aborted || !scope.isAuthorized())
+    return {
+      tasks: [],
+      gaps: [
+        ...gaps,
+        describeGap({ source: "轮次", reasonCode: "round_ended" }),
+      ],
+      completeness: "partial",
+    };
+  const byId = new Map<number, TaskDetail>();
+  const ambiguous = new Set<number>();
+  for (const task of tasks) {
+    if (byId.has(task.id)) ambiguous.add(task.id);
+    byId.set(task.id, task);
+  }
+  for (const id of ambiguous) {
+    byId.delete(id);
+    gaps.push(
+      describeGap({ source: "任务 #" + id, reasonCode: "ambiguous_scope" }),
+    );
+  }
+  return {
+    tasks: [...byId.values()],
+    gaps,
+    completeness: gaps.length ? "partial" : "complete",
+  };
+}
+
+export function assertSafeTaskNotificationText(
+  text: string,
+  env: ConfigEnv = {},
+): void {
+  if (!sanitizeNotificationInlineText(text, 1, env))
+    throw new BztError(
+      "INVALID_INPUT",
+      "调整原因含疑似个人资料或链接，请用工作项状态描述原因。",
+    );
+}
+
+export function safeTaskNotificationText(
+  text: string,
+  env: ConfigEnv = {},
+): string {
+  return sanitizeNotificationInlineText(text, 120, env) ?? "详情请在工作台查看";
+}
+
+export function taskNotificationProductLabel(
+  product: TaskDetail["product"],
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
+): string | undefined {
+  if (typeof product !== "number" || product <= 0) return;
+  return (
+    sanitizeNotificationInlineText(
+      scope.team.products[String(product)]?.name,
+      40,
+      scope.env,
+    ) ?? `产品 #${product}`
+  );
+}
+
+export function taskDeadlineTimeState(
+  task: Pick<Task, "status" | "deadline" | "finishedDate">,
+  scope: TaskDeadlineScope,
+) {
+  return taskTimeStatus(task, {
+    calendar: createWorkCalendar(scope.team.calendar),
+    today: formatLocalDate(scope.clock(), scope.timezone),
+    timezone: scope.timezone,
+    dueSoonWorkdays:
+      scope.settings?.dueSoonWorkdays ?? scope.team.timeState.dueSoonWorkdays,
+  }).status;
+}
+
+function riskOf(
+  task: Pick<Task, "status" | "deadline" | "finishedDate">,
+  scope: TaskDeadlineScope,
+): Risk | undefined {
+  if (task.status === "") return;
+  const status = taskDeadlineTimeState(task, scope);
+  if (status === "due_soon") return "task_due_soon";
+  if (status === "due_today") return "task_due_today";
+  if (status === "overdue") return "task_overdue";
+}
+
+export function revalidateTaskRisk(
+  scope: TaskDeadlineScope,
+): RevalidateDelivery {
+  return async (record, signal) => {
+    if (
+      record.objectType !== "task" ||
+      record.instanceId !== scope.instanceId ||
+      record.recipientAccount !== scope.account
+    )
+      return { valid: false, reasonCode: "scope_changed" };
+    if (
+      scope.settings?.workdaysOnly &&
+      !isWorkday(
+        formatLocalDate(scope.clock(), scope.timezone),
+        createWorkCalendar(scope.team.calendar),
+      )
+    )
+      throw new BztError("ZENTAO_UNAVAILABLE", "等待工作日再复核任务提醒。");
+    try {
+      const boundary = readBoundary(scope);
+      const task = await getTaskDetail(scope.client, record.objectId, {
+        ...boundary,
+        signal: AbortSignal.any([signal, boundary.signal]),
+      });
+      if (
+        task.id !== record.objectId ||
+        !isResponsibleForTask(task, scope.account)
+      )
+        return { valid: false, reasonCode: "task_owner_changed" };
+      if (
+        task.deadline !== record.eventVersion ||
+        riskOf(task, scope) !== record.scenario
+      )
+        return { valid: false, reasonCode: "task_deadline_changed" };
+      return { valid: true };
+    } catch (error) {
+      if (
+        error instanceof BztError &&
+        ["PERMISSION_DENIED", "NOT_FOUND"].includes(error.code)
+      )
+        return { valid: false, reasonCode: "acl_denied" };
+      throw error;
+    }
+  };
+}
+
+const riskReminder = {
+  task_due_soon: {
+    header: "【即将到期】任务进度提醒",
+    tag: "即将到期",
+    mdColor: "info",
+    cardClass: "normal",
+    hint: "请关注完成进度，必要时进入工作台调整计划。",
+  },
+  task_due_today: {
+    header: "【今日到期】任务提醒",
+    tag: "今日到期",
+    mdColor: "warning",
+    cardClass: "highlight",
+    hint: "请及时完成，或进入工作台调整计划。",
+  },
+  task_overdue: {
+    header: "【已逾期】任务提醒",
+    tag: "已逾期",
+    mdColor: "warning",
+    cardClass: "highlight",
+    hint: "请尽快处理，或进入工作台说明并调整计划。",
+  },
+} as const;
+
+export function buildTaskRiskReminderMessage(
+  task: Pick<TaskDetail, "id" | "name" | "product"> & {
+    readonly deadline: string;
+  },
+  risk: Risk,
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
+  workbenchUrl?: string,
+): NotificationMessage {
+  const { header, tag, mdColor, cardClass, hint } = riskReminder[risk];
+  const product = taskNotificationProductLabel(task.product, scope);
+  const safeName = safeTaskNotificationText(task.name, scope.env);
+  const date = `${task.deadline}（${tag}）`;
+  if (workbenchUrl) {
+    const prefix = `<div class="normal">任务：#${task.id} `;
+    const suffix =
+      `</div><div class="${cardClass}">截止日：${date}</div>` +
+      `<div class="gray">${product ? `${product} · ` : ""}${hint}</div>`;
+    const name = truncateNotificationText(
+      safeName,
+      notificationByteLimits.cardDescription -
+        Buffer.byteLength(prefix + suffix),
+    );
+    return {
+      type: "textcard",
+      title: truncateNotificationText(header, notificationByteLimits.cardTitle),
+      description: prefix + name + suffix,
+      url: workbenchUrl,
+      btntxt: "打开工作台",
+    };
+  }
+  const prefix = `**${header}**\n> 任务：#${task.id} `;
+  const suffix =
+    (product ? `\n> 产品：${product}` : "") +
+    `\n> 截止日：<font color="${mdColor}">${date}</font>\n<font color="comment">${hint}</font>`;
+  const name = truncateNotificationText(
+    safeName,
+    notificationByteLimits.text - Buffer.byteLength(prefix + suffix),
+  );
+  return { type: "markdown", content: prefix + name + suffix };
+}
+
+type DigestRow = { task: TaskDetail; risk: Risk };
+
+const policyRisk = z.enum(taskRiskScenarios);
+const policyTask = z.strictObject({
+  id: z.int().positive(),
+  assignedDate: z.int().nullable(),
+  deadline: z.iso.date().nullable(),
+  risk: policyRisk.nullable(),
+  overdueNoticeDay: z.iso.date().nullable(),
+});
+const policyScan = z.strictObject({
+  revision: z.int().nonnegative(),
+  tasks: z.array(policyTask),
+});
+const digestCoverage = z.array(
+  policyTask.pick({ id: true, deadline: true, risk: true }).extend({
+    covered: z.boolean(),
+  }),
+);
+
+function policyScopeKey(scope: TaskDeadlineScope) {
+  return [
+    "task-policy",
+    scope.instanceId,
+    scope.account,
+    scope.settings?.mode,
+  ].join(":");
+}
+
+function membershipForScope(scope: TaskDeadlineScope): TaskScopeMembership {
+  return {
+    teamKeys: [
+      ...Object.entries(scope.team.teams)
+        .filter(([, team]) => team.members.includes(scope.account))
+        .map(([key]) => key),
+      ...(scope.membership?.teamKeys ?? []),
+    ],
+    deptIds: scope.membership?.deptIds,
+  };
+}
+
+function policyForTask(
+  scope: TaskDeadlineScope,
+  policy: TaskNotifyPolicyConfig,
+  task: TaskDetail,
+) {
+  return resolveTaskPolicy(
+    policy.global,
+    policy.scopedOverrides,
+    {
+      ...task,
+      instanceId: scope.instanceId,
+    },
+    membershipForScope(scope),
+  );
+}
+
+function riskForPolicy(
+  task: TaskDetail,
+  scope: TaskDeadlineScope,
+  policy: TaskNotifyPolicy,
+) {
+  if (!scope.settings) return;
+  return riskOf(task, {
+    ...scope,
+    settings: { ...scope.settings, dueSoonWorkdays: policy.dueSoonWorkdays },
+  });
+}
+
+function digestMessage(
+  rows: readonly DigestRow[],
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+) {
+  const title = "【任务日报】个人任务时效汇总";
+  const labels = [
+    ["task_overdue", "已逾期"],
+    ["task_due_today", "今日到期"],
+    ["task_due_soon", "临期"],
+  ] as const;
+  const total = labels
+    .map(
+      ([risk, label]) =>
+        `${label} ${rows.filter((row) => row.risk === risk).length} 项`,
+    )
+    .join(" · ");
+  const intro = workbenchUrl
+    ? `<div class="normal">${total}</div>`
+    : `**${title}**\n> ${total}\n`;
+  const out = workbenchUrl
+    ? '<div class="gray">请进入工作台查看全部任务。</div>'
+    : '<font color="comment">请进入工作台查看全部任务。</font>';
+  const limit = workbenchUrl
+    ? notificationByteLimits.cardDescription
+    : notificationByteLimits.text;
+  let content = intro;
+  const included: DigestRow[] = [];
+  for (const [risk, label] of labels) {
+    for (const row of rows.filter((item) => item.risk === risk)) {
+      const name = truncateNotificationText(
+        safeTaskNotificationText(row.task.name, scope.env),
+        72,
+      );
+      const text = `${label} · #${row.task.id} ${name} · ${row.task.deadline}`;
+      const line = workbenchUrl
+        ? `<div class="normal">${text}</div>`
+        : `> ${text}\n`;
+      if (Buffer.byteLength(content + line + out) > limit) break;
+      content += line;
+      included.push(row);
+    }
+  }
+  const message: NotificationMessage = workbenchUrl
+    ? {
+        type: "textcard",
+        title,
+        description: content + out,
+        url: workbenchUrl,
+        btntxt: "打开工作台",
+      }
+    : { type: "markdown", content: content + out };
+  return { message, included };
+}
+
+export function buildTaskDailyDigestMessage(
+  rows: readonly DigestRow[],
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+): NotificationMessage {
+  return digestMessage(rows, scope, workbenchUrl).message;
+}
+
+export function buildTaskAssignedMessage(
+  task: TaskDetail,
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+): NotificationMessage {
+  const title = "【新任务】你有新的任务指派";
+  const label = taskNotificationProductLabel(task.product, scope);
+  const name = safeTaskNotificationText(task.name, scope.env);
+  const hint = "请进入工作台查看并安排进度。";
+  if (workbenchUrl) {
+    const start = `<div class="normal">任务：#${task.id} `;
+    const end = `</div><div class="gray">${label ? label + " · " : ""}${hint}</div>`;
+    return {
+      type: "textcard",
+      title,
+      url: workbenchUrl,
+      btntxt: "打开工作台",
+      description:
+        start +
+        truncateNotificationText(
+          name,
+          notificationByteLimits.cardDescription -
+            Buffer.byteLength(start + end),
+        ) +
+        end,
+    };
+  }
+  return {
+    type: "markdown",
+    content: `**${title}**\n> 任务：#${task.id} ${name}${label ? "\n> 产品：" + label : ""}\n<font color="comment">${hint}</font>`,
+  };
+}
+
+function digestKey(scope: TaskDeadlineScope, day: string) {
+  return [scope.instanceId, "task-digest", scope.account, day].join(":");
+}
+
+function coverageOf(
+  scope: TaskDeadlineScope,
+  hub: NotificationHub,
+  day: string,
+) {
+  const key = digestKey(scope, day);
+  const state =
+    scope.settings && hub.findDelivery(scope.settings.mode, key)?.state;
+  return state === "accepted" || state === "simulated"
+    ? (hub
+        .getBaseline(policyScopeKey(scope) + ":digest:" + day, digestCoverage)
+        ?.filter(({ covered }) => covered) ?? [])
+    : [];
+}
+
+export function revalidatePolicyTaskNotification(
+  scope: TaskDeadlineScope,
+  hub: NotificationHub,
+): RevalidateDelivery {
+  return async (record, signal) => {
+    const config = scope.notificationPolicy;
+    if (
+      !config?.enabled ||
+      record.instanceId !== scope.instanceId ||
+      record.recipientAccount !== scope.account ||
+      record.objectType !== "task"
+    )
+      return { valid: false, reasonCode: "scope_changed" };
+    if (signal.aborted || !scope.isAuthorized())
+      return { valid: false, reasonCode: "recipient_acl_denied" };
+    const day = formatLocalDate(scope.clock(), scope.timezone);
+    const businessDay = isWorkday(day, createWorkCalendar(scope.team.calendar));
+    const pendingDigest = record.scenario === "task_daily_digest";
+    const ledger = pendingDigest
+      ? hub.getBaseline(
+          policyScopeKey(scope) + ":digest:" + record.eventVersion,
+          digestCoverage,
+        )
+      : undefined;
+    if (pendingDigest && (day !== record.eventVersion || !ledger))
+      return { valid: false, reasonCode: "digest_expired" };
+    if (
+      pendingDigest &&
+      ledger?.length === 0 &&
+      config.global.workdaysOnly &&
+      !businessDay
+    )
+      return { valid: false, reasonCode: "digest_expired" };
+    const expected = ledger ?? [{ id: record.objectId }];
+    const boundary = readBoundary(scope);
+    const read = {
+      ...boundary,
+      signal: AbortSignal.any([signal, boundary.signal]),
+    };
+    try {
+      for (const item of expected) {
+        const raw = await getTaskDetail(scope.client, item.id, read);
+        if (raw.id !== item.id || !isResponsibleForTask(raw, scope.account))
+          return { valid: false, reasonCode: "task_owner_changed" };
+        const detail = await resolveTaskDetailProduct(scope.client, raw, read);
+        if (
+          scope.authorizeRecipientTask &&
+          !(await scope.authorizeRecipientTask(detail, read.signal))
+        )
+          return { valid: false, reasonCode: "recipient_acl_denied" };
+        const policy = policyForTask(scope, config, detail);
+        if (!pendingDigest && policy.workdaysOnly && !businessDay)
+          throw new BztError(
+            "ZENTAO_UNAVAILABLE",
+            "等待工作日复核个人任务通知。",
+          );
+        if (record.scenario === "task_assigned") {
+          const marker = record.eventVersion.split("|")[1];
+          if (
+            String(detail.assignedDate ?? "") !== marker ||
+            !policy.keyEvents.taskAssigned
+          )
+            return { valid: false, reasonCode: "task_assignment_changed" };
+          continue;
+        }
+        const risk = riskForPolicy(detail, scope, policy);
+        const expectedRisk = "risk" in item ? item.risk : record.scenario;
+        const deadline =
+          "deadline" in item ? item.deadline : record.eventVersion;
+        if (detail.deadline !== deadline || risk !== expectedRisk)
+          return { valid: false, reasonCode: "task_deadline_changed" };
+        if (
+          !pendingDigest &&
+          coverageOf(scope, hub, day).some(
+            (entry) =>
+              entry.id === item.id &&
+              entry.risk === risk &&
+              entry.deadline === deadline,
+          )
+        )
+          return { valid: false, reasonCode: "covered_by_digest" };
+        if (
+          !pendingDigest &&
+          risk === "task_due_today" &&
+          !policy.keyEvents.dueToday
+        )
+          return { valid: false, reasonCode: "task_policy_changed" };
+      }
+    } catch (error) {
+      if (
+        error instanceof BztError &&
+        (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
+      )
+        return { valid: false, reasonCode: "acl_denied" };
+      throw error;
+    }
+    return scope.isAuthorized() && !read.signal.aborted
+      ? { valid: true }
+      : { valid: false, reasonCode: "recipient_acl_denied" };
+  };
+}
+
+async function runTaskPolicyRound(
+  scope: TaskDeadlineScope,
+  settings: NonNullable<TaskDeadlineScope["settings"]>,
+  config: TaskNotifyPolicyConfig,
+  hub: NotificationHub,
+  workbenchUrl?: string,
+) {
+  const results: NotificationDeliveryResult[] = [];
+  const empty = { completeness: "complete" as const, gaps: [], results };
+  const now = scope.clock();
+  const day = formatLocalDate(now, scope.timezone);
+  const calendar = createWorkCalendar(scope.team.calendar);
+  const businessDay = isWorkday(day, calendar);
+  if (
+    !businessDay &&
+    config.global.workdaysOnly &&
+    !config.scopedOverrides.some(
+      (rule) =>
+        rule.instanceId === scope.instanceId &&
+        rule.policy.workdaysOnly === false,
+    )
+  )
+    return empty;
+  const key = policyScopeKey(scope);
+  const round = scope.riskControl?.getRiskRound(key, day);
+  if (round?.nextRetryAfterMs != null && now < round.nextRetryAfterMs)
+    return {
+      completeness: "partial" as const,
+      gaps: round.gaps.map(describeGap),
+      results,
+    };
+
+  const boundary = readBoundary(scope);
+  const scan = await scanResponsibleTasks(scope, boundary);
+  const partial = (gaps: Gap[]) => {
+    if (round)
+      scope.riskControl?.recordPartialRiskRound(key, day, round.revision, gaps);
+    return { completeness: "partial" as const, gaps, results };
+  };
+  if (scan.completeness === "partial") return partial(scan.gaps);
+  const membership = membershipForScope(scope);
+  const directory = scan.tasks.map((task) => ({
+    ...task,
+    ...membership,
+    instanceId: scope.instanceId,
+    account: scope.account,
+  }));
+  const overrides = config.scopedOverrides.filter(
+    (rule) => rule.instanceId === scope.instanceId,
+  );
+  const matched = overrides.filter((rule) =>
+    directory.some((task) => matchesTaskScope(task, rule.scope, task)),
+  );
+  // 一个人的一份汇总只能使用同一调度、空报告和静默策略。
+  const shared = new Set([
+    "digestRunAt",
+    "workdaysOnly",
+    "emptyDigestBehavior",
+    "quietHours",
+    "quietHoursPolicy",
+  ]);
+  const conflicts = validateTaskPolicyConfig(
+    config.global,
+    overrides,
+    directory,
+  );
+  const sharedValues = new Map<string, string>();
+  for (const rule of matched) {
+    for (const [field, value] of Object.entries(rule.policy)) {
+      if (!shared.has(field) || value === undefined) continue;
+      const previous = sharedValues.get(field);
+      if (previous !== undefined && previous !== JSON.stringify(value))
+        return partial([
+          describeGap({ source: "轮次", reasonCode: "task_policy_conflict" }),
+        ]);
+      sharedValues.set(field, JSON.stringify(value));
+    }
+  }
+  if (conflicts.length)
+    return partial([
+      describeGap({ source: "轮次", reasonCode: "task_policy_conflict" }),
+    ]);
+  const digestPolicy = matched.reduce(
+    (policy, rule) => ({
+      ...policy,
+      ...rule.policy,
+      keyEvents: policy.keyEvents,
+    }),
+    config.global,
+  );
+  const authorized: TaskDetail[] = [];
+  try {
+    for (const task of scan.tasks) {
+      if (
+        !scope.authorizeRecipientTask ||
+        (await scope.authorizeRecipientTask(task, boundary.signal))
+      )
+        authorized.push(task);
+      else
+        return partial([
+          describeGap({
+            source: "任务 #" + task.id,
+            reasonCode: "recipient_acl_denied",
+          }),
+        ]);
+    }
+  } catch {
+    return partial([
+      describeGap({ source: "轮次", reasonCode: "read_unavailable" }),
+    ]);
+  }
+  if (boundary.signal.aborted || !scope.isAuthorized())
+    return partial([
+      describeGap({ source: "轮次", reasonCode: "round_ended" }),
+    ]);
+  const previous = hub.getBaseline(key, policyScan);
+  const known = new Map(previous?.tasks.map((task) => [task.id, task]));
+  const classified = authorized
+    .sort((a, b) => a.id - b.id)
+    .map((task) => {
+      const policy = policyForTask(scope, config, task);
+      return { task, policy, risk: riskForPolicy(task, scope, policy) };
+    });
+  const dispatch = (
+    policy: TaskNotifyPolicy,
+    fields: Pick<
+      Parameters<NotificationHub["enqueueAndDeliver"]>[0],
+      "dedupeKey" | "scenario" | "objectId" | "eventVersion" | "message"
+    >,
+  ) =>
+    hub.enqueueAndDeliver(
+      {
+        ...fields,
+        instanceId: scope.instanceId,
+        recipientAccount: scope.account,
+        objectType: "task",
+        mode: settings.mode,
+        quietHours: policy.quietHours,
+        quietHoursPolicy: policy.quietHoursPolicy,
+      },
+      {
+        signal: boundary.signal,
+        revalidate: revalidatePolicyTaskNotification(scope, hub),
+      },
+    );
+  const digest = digestKey(scope, day);
+  const digestTimeReached =
+    formatNotificationDateTime(now, scope.timezone).slice(-5) >=
+    digestPolicy.digestRunAt;
+  if (
+    (!digestPolicy.workdaysOnly || businessDay) &&
+    digestTimeReached &&
+    !hub.findDelivery(settings.mode, digest)
+  ) {
+    const rows = classified.flatMap(({ task, risk }) =>
+      risk ? [{ task, risk }] : [],
+    );
+    if (rows.length || digestPolicy.emptyDigestBehavior === "send") {
+      const { message, included } = digestMessage(rows, scope, workbenchUrl);
+      const includedIds = new Set(included.map(({ task }) => task.id));
+      hub.saveBaseline(
+        key + ":digest:" + day,
+        rows.map(({ task, risk }) => ({
+          id: task.id,
+          deadline: task.deadline ?? null,
+          risk,
+          covered: includedIds.has(task.id),
+        })),
+      );
+      results.push(
+        await dispatch(digestPolicy, {
+          dedupeKey: digest,
+          scenario: "task_daily_digest",
+          objectId: 0,
+          eventVersion: day,
+          message,
+        }),
+      );
+    }
+  }
+
+  const revision = (previous?.revision ?? 0) + 1;
+  const covered = coverageOf(scope, hub, day);
+  const next = [];
+  for (const { task, risk, policy } of classified) {
+    if (boundary.signal.aborted || !scope.isAuthorized())
+      return partial([
+        describeGap({ source: "轮次", reasonCode: "round_ended" }),
+      ]);
+    const old = known.get(task.id);
+    const assignedDate = task.assignedDate ?? null;
+    const deadline = task.deadline ?? null;
+    let overdueNoticeDay =
+      old && old.deadline === deadline ? old.overdueNoticeDay : null;
+    if (!previous && risk === "task_overdue") overdueNoticeDay = day;
+    if (previous && (!policy.workdaysOnly || businessDay)) {
+      if (
+        policy.keyEvents.taskAssigned &&
+        (!old || assignedDate !== old.assignedDate)
+      )
+        results.push(
+          await dispatch(policy, {
+            dedupeKey: [key, "assigned", task.id, revision].join(":"),
+            scenario: "task_assigned",
+            objectId: task.id,
+            eventVersion: `${revision}|${assignedDate ?? ""}`,
+            message: buildTaskAssignedMessage(task, scope, workbenchUrl),
+          }),
+        );
+      if (risk && deadline && digestTimeReached) {
+        const digestCovers = covered.some(
+          (item) =>
+            item.id === task.id &&
+            item.risk === risk &&
+            item.deadline === deadline,
+        );
+        const overdue = risk === "task_overdue";
+        const firstOverdue =
+          overdue && old && old.risk !== risk && policy.keyEvents.firstOverdue;
+        const repeatOverdue =
+          overdue &&
+          old?.risk === risk &&
+          policy.ongoingOverdueMode === "every_n_workdays" &&
+          countWorkdaysBetween(overdueNoticeDay ?? deadline, day, calendar) >=
+            policy.overdueEveryNWorkdays;
+        const dueToday =
+          risk === "task_due_today" &&
+          policy.keyEvents.dueToday &&
+          (old?.risk !== risk || old.deadline !== deadline);
+        if ((dueToday || firstOverdue || repeatOverdue) && !digestCovers) {
+          const result = await dispatch(policy, {
+            dedupeKey: [key, risk, task.id, deadline, day].join(":"),
+            scenario: risk,
+            objectId: task.id,
+            eventVersion: deadline,
+            message: buildTaskRiskReminderMessage(
+              { ...task, deadline },
+              risk,
+              scope,
+              workbenchUrl,
+            ),
+          });
+          if (overdue) overdueNoticeDay = day;
+          results.push(result);
+        }
+        if (overdue && digestCovers) overdueNoticeDay = day;
+      }
+    }
+    next.push({
+      id: task.id,
+      assignedDate,
+      deadline,
+      risk: (previous && !digestTimeReached ? old?.risk : risk) ?? null,
+      overdueNoticeDay,
+    });
+  }
+  if (
+    round &&
+    scope.riskControl?.completeRiskRound(key, day, round.revision) === false
+  )
+    return empty;
+  hub.saveBaseline(key, { revision, tasks: next });
+  return empty;
+}
+
+export async function runTaskDeadlineNotifications(
+  scope: TaskDeadlineScope,
+  hub: NotificationHub,
+  workbenchUrl?: string,
+): Promise<{
+  completeness: TaskScan["completeness"];
+  gaps: Gap[];
+  results: NotificationDeliveryResult[];
+}> {
+  const results: NotificationDeliveryResult[] = [];
+  const empty = { completeness: "complete" as const, gaps: [], results };
+  const settings = scope.settings;
+  if (!settings || !scope.isAuthorized()) return empty;
+  if (scope.notificationPolicy?.enabled)
+    return runTaskPolicyRound(
+      scope,
+      settings,
+      scope.notificationPolicy,
+      hub,
+      workbenchUrl,
+    );
+  const now = scope.clock();
+  const today = formatLocalDate(now, scope.timezone);
+  const localTime = new Intl.DateTimeFormat("en-GB", {
+    timeZone: scope.timezone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+  if (
+    localTime < settings.runAt ||
+    (settings.workdaysOnly &&
+      !isWorkday(today, createWorkCalendar(scope.team.calendar)))
+  )
+    return empty;
+  const baseline = taskRiskBaselineKey(
+    scope.instanceId,
+    scope.account,
+    settings.mode,
+  );
+  const round = scope.riskControl?.getRiskRound(baseline, today);
+  if (hub.getBaseline(baseline, lastRound)?.day === today) return empty;
+  if (round?.nextRetryAfterMs != null && now < round.nextRetryAfterMs)
+    return {
+      completeness: "partial",
+      gaps: round.gaps.map(describeGap),
+      results,
+    };
+  const boundary = readBoundary(scope);
+  const scan = await scanResponsibleTasks(scope, boundary);
+  const revalidate = revalidateTaskRisk(scope);
+  const gaps = [...scan.gaps];
+  const blockedExecutions = new Set<number>();
+  const ordered = scan.tasks.sort(
+    (first, second) =>
+      (first.deadline ?? "").localeCompare(second.deadline ?? "") ||
+      first.id - second.id,
+  );
+  for (const task of ordered) {
+    if (boundary.signal.aborted || !scope.isAuthorized()) break;
+    if (blockedExecutions.has(task.execution)) continue;
+    const risk = riskOf(task, scope);
+    if (!risk || !task.deadline) continue;
+    if (risk === "task_overdue" && settings.overdueMaxPerWorkday === 0)
+      continue;
+    const suffix =
+      risk.slice("task_".length) +
+      ":dl=" +
+      task.deadline +
+      (risk === "task_due_soon" ? ":enter" : ":day=" + today);
+    const trackReadGap = (reasonCode: TaskRiskGap["reasonCode"]) => {
+      gaps.push(describeGap({ source: "执行 #" + task.execution, reasonCode }));
+      blockedExecutions.add(task.execution);
+    };
+    results.push(
+      await hub.enqueueAndDeliver(
+        {
+          scenario: risk,
+          dedupeKey: [
+            scope.instanceId,
+            "task",
+            task.id,
+            scope.account,
+            suffix,
+          ].join(":"),
+          recipientAccount: scope.account,
+          instanceId: scope.instanceId,
+          objectType: "task",
+          objectId: task.id,
+          eventVersion: task.deadline,
+          message: buildTaskRiskReminderMessage(
+            {
+              id: task.id,
+              name: task.name,
+              product: task.product,
+              deadline: task.deadline,
+            },
+            risk,
+            scope,
+            workbenchUrl,
+          ),
+          mode: settings.mode,
+        },
+        {
+          signal: boundary.signal,
+          revalidate: async (record, signal) => {
+            try {
+              const verdict = await revalidate(record, signal);
+              if (!verdict.valid && verdict.reasonCode === "acl_denied")
+                trackReadGap("pre_delivery_acl_denied");
+              return verdict;
+            } catch (error) {
+              trackReadGap(gapReasonCode(error));
+              throw error;
+            }
+          },
+        },
+      ),
+    );
+  }
+  if (boundary.signal.aborted || !scope.isAuthorized())
+    gaps.push(describeGap({ source: "轮次", reasonCode: "round_ended" }));
+  const completeness = gaps.length ? "partial" : "complete";
+  if (completeness === "complete") {
+    // 同步核对版本与写基线，调期失效不能插入这两个步骤之间。
+    if (
+      !round ||
+      scope.riskControl?.completeRiskRound(baseline, today, round.revision)
+    )
+      hub.saveBaseline(baseline, { day: today });
+  } else if (round) {
+    scope.riskControl?.recordPartialRiskRound(
+      baseline,
+      today,
+      round.revision,
+      gaps,
+    );
+  }
+  return { completeness, gaps, results };
+}

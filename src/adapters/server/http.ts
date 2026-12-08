@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { z } from "zod";
+import { taskDeadlineAdjustInput } from "../../services/task-deadline-adjust.ts";
 import { portalMonthSchema } from "../../services/portal.ts";
 import {
   createServerRuntime,
@@ -20,6 +21,7 @@ export interface StartServerOptions {
   readonly env?: ConfigEnv;
   readonly fetch?: unknown;
   readonly logSink?: (line: string) => void;
+  readonly deadlineCapabilityGuard?: () => void;
 }
 
 const loginForm = z.strictObject({
@@ -68,6 +70,7 @@ const assets = new Map<string, readonly [string, string]>([
     "daily-pages",
     "management-pages",
     "workbench-page",
+    "task-deadline",
     "review-page",
     "review-content",
   ].map((name): [string, readonly [string, string]] => [
@@ -81,6 +84,7 @@ const assets = new Map<string, readonly [string, string]>([
     "daily-pages",
     "management-pages",
     "workbench-page",
+    "task-deadline",
   ].map((name): [string, readonly [string, string]] => [
     "/" + name + ".css",
     [name + ".css", "text/css"],
@@ -155,7 +159,13 @@ export async function startServer(options: StartServerOptions) {
   const isHttps = external.protocol === "https:";
   const expectedHost = external.host.toLowerCase();
   const trustedProxies = new Set(config.trustedProxies);
-  const runtime = createServerRuntime({ config, clock, env, logSink });
+  const runtime = createServerRuntime({
+    config,
+    clock,
+    env,
+    logSink,
+    deadlineCapabilityGuard: options.deadlineCapabilityGuard,
+  });
 
   let cookieName = isHttps ? "__Host-bzt_session" : "";
 
@@ -194,7 +204,8 @@ export async function startServer(options: StartServerOptions) {
     res: ServerResponse,
   ): Promise<void> {
     setSecurityHeaders(res);
-    const path = req.url ?? "";
+    const rawPath = req.url ?? "";
+    const path = rawPath.startsWith("/?") ? "/" : rawPath;
     if (req.method === "GET" && path === "/healthz") {
       return reply(res, 200, { ok: true, mode: "server" });
     }
@@ -241,13 +252,23 @@ export async function startServer(options: StartServerOptions) {
         "/api/call",
         "/api/updates",
         "/api/roles",
+        "/api/tasks/deadline-candidates",
+        "/api/tasks/deadline-adjust",
+        "/api/tasks/deadline-notifications",
+        "/api/tasks/deadline-notifications/remediate",
       ].includes(path)
     ) {
       return failure(res, 404, "NOT_FOUND", "页面不存在。");
     }
 
-    const expectedMethod =
-      path === "/api/session" || path === "/api/startup" ? "GET" : "POST";
+    const expectedMethod = [
+      "/api/session",
+      "/api/startup",
+      "/api/tasks/deadline-candidates",
+      "/api/tasks/deadline-notifications",
+    ].includes(path)
+      ? "GET"
+      : "POST";
     if (req.method !== expectedMethod) {
       return failure(res, 405, "INVALID_INPUT", "请求方法不正确。");
     }
@@ -307,6 +328,28 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
+    if (path === "/api/tasks/deadline-candidates") {
+      try {
+        const csrf = readHeader(req.headers["x-bzt-csrf"]);
+        if (csrf !== undefined) runtime.verifyCsrf(sessionId, csrf);
+        return reply(res, 200, await runtime.getDeadlineCandidates(sessionId));
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
+
+    if (path === "/api/tasks/deadline-notifications") {
+      try {
+        return reply(
+          res,
+          200,
+          await runtime.listDeadlineNotificationRemediation(sessionId),
+        );
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
+
     // 所有认证后 POST 必须通过会话绑定 CSRF 校验。
     try {
       runtime.verifyCsrf(sessionId, readHeader(req.headers["x-bzt-csrf"]));
@@ -324,6 +367,37 @@ export async function startServer(options: StartServerOptions) {
     }
 
     const body = await readJsonBody(req);
+    if (path === "/api/tasks/deadline-notifications/remediate") {
+      const fields = taskDeadlineAdjustInput
+        .pick({ requestId: true })
+        .safeParse(body);
+      if (!fields.success)
+        return failure(res, 400, "INVALID_INPUT", "任务改期提交编号不合法。");
+      try {
+        const { writeState, notifyState, notifications } =
+          await runtime.remediateDeadlineChangeNotifications(
+            sessionId,
+            fields.data.requestId,
+          );
+        return reply(res, 200, { writeState, notifyState, notifications });
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
+    if (path === "/api/tasks/deadline-adjust") {
+      const fields = taskDeadlineAdjustInput.safeParse(body);
+      if (!fields.success)
+        return failure(res, 400, "INVALID_INPUT", "任务改期字段不合法。");
+      try {
+        return reply(
+          res,
+          200,
+          await runtime.submitDeadlineAdjust(sessionId, fields.data),
+        );
+      } catch (error) {
+        return businessError(res, runtime.projectError(error));
+      }
+    }
 
     if (path === "/api/logout") {
       if (!emptyForm.safeParse(body).success) {
@@ -401,6 +475,7 @@ export async function startServer(options: StartServerOptions) {
 
   const timer = setInterval(() => {
     runtime.pruneExpiredSessions();
+    void runtime.runTaskDeadlineScheduler().catch(() => {});
   }, 60_000);
   timer.unref();
 

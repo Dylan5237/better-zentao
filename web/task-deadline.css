@@ -1,0 +1,81 @@
+.task-deadline-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 24px;
+  color: var(--ink-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+}
+.task-deadline-dialog > button {
+  float: right;
+}
+.task-deadline-heading {
+  margin: 0;
+  font-size: 23px;
+}
+.task-deadline-muted {
+  color: var(--ink-secondary);
+}
+.task-deadline-form,
+.task-deadline-form label {
+  display: grid;
+  gap: 8px;
+}
+.task-deadline-form {
+  gap: 14px;
+}
+.task-deadline-form :is(select, input, textarea) {
+  padding: 9px 12px;
+  width: 100%;
+  font: inherit;
+  color: var(--ink-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+.task-deadline-form :is(select, input, textarea, button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.task-deadline-info,
+.task-deadline-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.task-deadline-info {
+  justify-content: space-between;
+  color: var(--ink-secondary);
+}
+.task-deadline-badge,
+.task-deadline-status {
+  padding: 7px 11px;
+  border-radius: 8px;
+  color: var(--ink-primary);
+  background: var(--bg-subtle);
+}
+.task-deadline-status[data-tone="success"] {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.task-deadline-status[data-tone="danger"],
+.task-deadline-badge[data-tone="overdue"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.task-deadline-status[data-tone="warning"],
+.task-deadline-badge[data-tone="due_today"] {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.task-deadline-history {
+  padding: 0;
+  list-style: none;
+}
+.task-deadline-history li {
+  padding: 9px 0;
+  border-top: 1px solid var(--border-hairline);
+  overflow-wrap: anywhere;
+}

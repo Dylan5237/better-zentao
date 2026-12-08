@@ -254,11 +254,16 @@ async function openSession() {
       ),
     })
     .parse(entry);
+  await using resources = new AsyncDisposableStack();
   const dir = await mkdtemp(join(tmpdir(), "bzt-offline-eval-"));
+  resources.defer(() => rm(dir, { recursive: true, force: true }));
   const config = join(dir, "team.json");
   const fake = fakeZentao();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = fake.fake;
+  resources.defer(() => {
+    globalThis.fetch = originalFetch;
+  });
   let now = time;
   const server = createMcpServer({
     env: {
@@ -272,40 +277,29 @@ async function openSession() {
     clock: () => now,
     logSink: () => undefined,
   });
+  resources.defer(() => server.close());
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "bzt-offline-eval", version: "1" });
-  const dispose = async () => {
-    try {
-      await client.close();
-      await server.close();
-    } finally {
-      globalThis.fetch = originalFetch;
-      await rm(dir, { recursive: true, force: true });
-    }
-  };
-  try {
-    await writeFile(
-      config,
-      JSON.stringify({
-        products: {
-          29: { name: "产品甲", state: "runtime" },
-          30: { name: "产品乙", state: "runtime" },
-        },
-        moduleDefaults: { 29: { designLead: "alice", devLead: "bob" } },
-        aliases: { "设计主管（前端）": "alice", "研发主管（前端）": "bob" },
-        roles: { DM: ["alice"], RM: ["bob"] },
-        teams: {
-          frontend: { name: "前端组", lead: "alice", members: ["bob"] },
-        },
-      }),
-    );
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-  } catch (error) {
-    await dispose();
-    throw error;
-  }
+  resources.defer(() => client.close());
+  await writeFile(
+    config,
+    JSON.stringify({
+      products: {
+        29: { name: "产品甲", state: "runtime" },
+        30: { name: "产品乙", state: "runtime" },
+      },
+      moduleDefaults: { 29: { designLead: "alice", devLead: "bob" } },
+      aliases: { "设计主管（前端）": "alice", "研发主管（前端）": "bob" },
+      roles: { DM: ["alice"], RM: ["bob"] },
+      teams: {
+        frontend: { name: "前端组", lead: "alice", members: ["bob"] },
+      },
+    }),
+  );
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const sessionResources = resources.move();
 
   return {
     listTools: async () =>
@@ -338,7 +332,7 @@ async function openSession() {
         .run(action, opId);
       if (update.changes !== 1) throw new Error("评测未找到已准备的计划。");
     },
-    dispose,
+    dispose: () => sessionResources.disposeAsync(),
   };
 }
 

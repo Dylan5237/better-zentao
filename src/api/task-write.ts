@@ -12,7 +12,7 @@ import { assertCapabilityExecutable } from "./capabilities.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { getStoryDetail } from "./story.ts";
-import { getTaskDetail } from "./task.ts";
+import { getTaskDetail, type TaskReadBoundary } from "./task.ts";
 
 const id = z.int().positive();
 const text = z.string().refine((value) => value.trim() !== "");
@@ -142,6 +142,11 @@ export async function closeTask(
     const task = await getTaskDetail(client, objectId);
     if (task.id !== objectId || task.deleted)
       throw new BztError("NOT_FOUND", "未找到待关闭的任务。");
+    if (task.status === "")
+      throw new BztError(
+        "ZENTAO_SCHEMA_MISMATCH",
+        "待关闭任务的状态为空，无法安全执行关闭。",
+      );
     return task.status;
   }
 
@@ -196,13 +201,17 @@ export async function closeTask(
 export async function getTaskProjectProducts(
   client: ZentaoReadClient,
   projectId: number,
-  options?: { includeClosed: boolean },
+  {
+    includeClosed,
+    ...boundary
+  }: TaskReadBoundary & { includeClosed?: boolean } = {},
 ): Promise<number[]> {
   const view = await getReadClient(client).http.read(
     {
       pathTemplate: "/api.php/v2/project/view",
       query: { projectID: projectId },
       objectId: projectId,
+      ...boundary,
     },
     probeProjectViewDto,
   );
@@ -214,7 +223,7 @@ export async function getTaskProjectProducts(
     );
   if (
     view.project.deleted ||
-    (!options?.includeClosed &&
+    (!includeClosed &&
       (!view.project.multiple ||
         !["wait", "doing"].includes(view.project.status)))
   )
