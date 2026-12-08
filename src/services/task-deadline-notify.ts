@@ -34,6 +34,10 @@ import {
 } from "../core/notification-privacy.ts";
 import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
 import {
+  nativeDeadlineBlankReason,
+  nativeDeadlinePrivateReason,
+} from "../core/task-deadline.ts";
+import {
   taskRiskBaselineKey,
   type TaskRiskControl,
 } from "../core/store/task-notification-control.ts";
@@ -119,11 +123,10 @@ export function nativeDeadlineActions(task: TaskDetail) {
   );
 }
 
-export function nativeDeadlineReason(action: Action, env?: ConfigEnv) {
-  const comment = action.comment?.trim();
-  return comment
-    ? (sanitizeNotificationInlineText(comment, 500, env) ?? "详情请在禅道查看")
-    : "未填写（禅道原生修改）";
+export function nativeDeadlineReason(action: Action) {
+  return action.comment?.trim()
+    ? nativeDeadlinePrivateReason
+    : nativeDeadlineBlankReason;
 }
 
 function readBoundary(

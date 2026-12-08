@@ -1,3 +1,4 @@
+import { normalizeFeedbackMatchText } from "../core/principal.ts";
 import { BztError } from "../core/errors.ts";
 import {
   extractWecomUserIdFromPrincipalKey,
@@ -82,9 +83,13 @@ export function batchMatchRecipients(
     wecomCandidates,
     (row) => row.account ?? row.userId,
   );
-  const byName = indexed(wecomCandidates, (row) => row.realname.trim());
+  const byName = indexed(wecomCandidates, (row) =>
+    normalizeFeedbackMatchText(row.realname),
+  );
   const byId = indexed(wecomCandidates, (row) => row.userId.toLowerCase());
-  const userNames = indexed(zentaoUsers, (row) => row.realname.trim());
+  const userNames = indexed(zentaoUsers, (row) =>
+    normalizeFeedbackMatchText(row.realname),
+  );
   const userAccounts = indexed(zentaoUsers, (row) => row.account);
   const grants = new Map(existingGrants.map((row) => [row.account, row]));
   const owners = new Map(
@@ -97,7 +102,7 @@ export function batchMatchRecipients(
     const { account } = user;
     const existing = grants.get(account);
     const exact = byAccount.get(account);
-    const name = user.realname.trim();
+    const name = normalizeFeedbackMatchText(user.realname);
     const named = byName.get(name);
     const eligible = exact ?? named ?? [];
     const state = {
@@ -304,7 +309,8 @@ export function createRecipientAuthorization(options: {
             (candidate.status !== undefined && candidate.status !== 1) ||
             (candidate.account !== undefined &&
               candidate.account !== account) ||
-            candidate.realname.trim() !== match.realname.trim() ||
+            normalizeFeedbackMatchText(candidate.realname) !==
+              normalizeFeedbackMatchText(match.realname) ||
             !match.candidateOptions.some(({ userId }) => userId === wecomUserId)
           )
             return fail("recipient_identity_unconfirmed");
@@ -374,7 +380,8 @@ export function createRecipientAuthorization(options: {
           candidate.enabled === false ||
           (candidate.status !== undefined && candidate.status !== 1) ||
           !row.displayName.trim() ||
-          row.displayName.trim() !== candidate.realname.trim()
+          normalizeFeedbackMatchText(row.displayName) !==
+            normalizeFeedbackMatchText(candidate.realname)
         )
           return fail("recipient_identity_unconfirmed");
         try {

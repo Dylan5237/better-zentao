@@ -158,6 +158,7 @@ export const notificationAdminActions = [
   "policy_save",
   "pilot_save",
   "deadline_remediate",
+  "deadline_review_resolve",
   "collector_rotate",
   "collector_revoke",
   "receipt_confirm",

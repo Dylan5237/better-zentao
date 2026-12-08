@@ -141,6 +141,10 @@ PY
     echo "ERROR: active notifications.db cannot be a symlink: ${DATA_DIR}/notifications.db" >&2
     exit 1
   fi
+  if [[ -L "${DATA_DIR}/bug-lifecycle.db" ]]; then
+    echo "ERROR: active bug-lifecycle.db cannot be a symlink" >&2
+    exit 1
+  fi
 
   STAGE_DATA="${APP_ROOT}/.data-restore-$$"
   trap 'rm -rf "$STAGE_DATA"' EXIT
@@ -356,7 +360,7 @@ def parse_mode(payload_json):
     except Exception:
         return None
 
-def insert_compatible(dst, table, rows, required_check_extra=()):
+def insert_compatible(dst, table, rows, required_check_extra=(), *, ignore=True):
     if not rows:
         return
     dst_info = cols_info(dst, table)
@@ -371,7 +375,8 @@ def insert_compatible(dst, table, rows, required_check_extra=()):
     shared = [name for name in dst_names if name in src_set]
     quoted = ", ".join('"' + name.replace('"', '""') + '"' for name in shared)
     placeholders = ", ".join("?" for _ in shared)
-    sql = f'INSERT OR IGNORE INTO "{table}" ({quoted}) VALUES ({placeholders})'
+    conflict = " OR IGNORE" if ignore else ""
+    sql = f'INSERT{conflict} INTO "{table}" ({quoted}) VALUES ({placeholders})'
     for record in rows:
         dst.execute(sql, [record.get(name) for name in shared])
 
@@ -380,6 +385,11 @@ live_change_rows = []
 live_scope_rows = []
 live_notif_rows = []
 live_table_ddl = {}
+live_admin_rows = {}
+admin_tables = (
+    "notification_recipient_grants", "notification_admin_audit",
+    "recipient_grant_audits", "notification_baselines",
+)
 live_index_ddls = {}
 if live_path.is_symlink():
     sys.exit(f"ERROR: symlink not allowed at {live_path}")
@@ -392,6 +402,7 @@ if live_path.is_file():
                 "task_deadline_changes",
                 "task_deadline_change_scopes",
                 "task_deadline_change_notifications",
+                *admin_tables,
             ):
                 ddl_row = live_db.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
@@ -404,6 +415,7 @@ if live_path.is_file():
                     (tbl,),
                 ).fetchall()
                 live_index_ddls[tbl] = [r[0] for r in idx_rows if r and isinstance(r[0], str)]
+            live_admin_rows = {table: fetch_rows(live_db, table)[1] for table in admin_tables if table in live_table_ddl}
             live_has_outbox = table_exists(live_db, "notification_outbox")
             live_outbox_rows = fetch_rows(live_db, "notification_outbox")[1] if live_has_outbox else []
             live_has_changes = table_exists(live_db, "task_deadline_changes")
@@ -428,6 +440,7 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
         "task_deadline_changes",
         "task_deadline_change_scopes",
         "task_deadline_change_notifications",
+        *admin_tables,
     ):
         if not table_exists(db, tbl) and tbl in live_table_ddl:
             ddl = live_table_ddl[tbl].strip()
@@ -442,6 +455,8 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
             db.execute(ddl)
             for idx_sql in live_index_ddls.get(tbl, []):
                 cleaned_idx = idx_sql.strip()
+                if tbl == "task_deadline_changes" and "deadline_change_zentao_action" in cleaned_idx:
+                    continue
                 if not re.match(r'^CREATE\s+(?:UNIQUE\s+)?INDEX\s+', cleaned_idx, re.IGNORECASE):
                     raise RuntimeError(f"invalid live index DDL for {tbl}")
                 cleaned_idx = re.sub(
@@ -455,7 +470,7 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
 
     if table_exists(db, "task_deadline_changes"):
         existing_change_cols = {c[1] for c in cols_info(db, "task_deadline_changes")}
-        m0_change_alter_ddls = (
+        change_alter_ddls = (
             (
                 "comment_state",
                 "ALTER TABLE task_deadline_changes ADD COLUMN comment_state TEXT NOT NULL DEFAULT 'skipped' "
@@ -464,10 +479,142 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
             ("comment_action_id", "ALTER TABLE task_deadline_changes ADD COLUMN comment_action_id INTEGER"),
             ("zentao_action_id", "ALTER TABLE task_deadline_changes ADD COLUMN zentao_action_id INTEGER"),
             ("outbox_id", "ALTER TABLE task_deadline_changes ADD COLUMN outbox_id INTEGER REFERENCES notification_outbox(id)"),
+            ("source", "ALTER TABLE task_deadline_changes ADD COLUMN source TEXT NOT NULL DEFAULT 'bzt_workbench' CHECK (source IN ('bzt_workbench','zentao_native'))"),
+            ("action_link_state", "ALTER TABLE task_deadline_changes ADD COLUMN action_link_state TEXT NOT NULL DEFAULT 'unlinked' CHECK (action_link_state IN ('linked','unlinked','needs_review'))"),
+            ("previous_max_action_id", "ALTER TABLE task_deadline_changes ADD COLUMN previous_max_action_id INTEGER"),
+            ("delivery_mode", "ALTER TABLE task_deadline_changes ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'send' CHECK (delivery_mode IN ('send','dry-run'))"),
+
         )
-        for col_name, alter_sql in m0_change_alter_ddls:
+        for col_name, alter_sql in change_alter_ddls:
             if col_name not in existing_change_cols:
                 db.execute(alter_sql)
+
+        db.execute("DROP INDEX IF EXISTS deadline_change_zentao_action")
+        db.execute("CREATE UNIQUE INDEX deadline_change_zentao_action "
+                   "ON task_deadline_changes(instance_id, delivery_mode, zentao_action_id) "
+                   "WHERE zentao_action_id IS NOT NULL")
+        # Release old owners before attaching actions to their current owners.
+        live_owners = {
+            (row["instance_id"], row.get("delivery_mode", "send"), row["zentao_action_id"]): row["request_id"]
+            for row in live_change_rows if row.get("zentao_action_id") is not None
+        }
+        for row in fetch_rows(db, "task_deadline_changes")[1]:
+            rid = row["request_id"]
+            current = live_changes_by_id.get(rid)
+            saved_key = (row["instance_id"], row["delivery_mode"], row["zentao_action_id"])
+            if row["zentao_action_id"] is not None and (
+                live_owners.get(saved_key, rid) != rid or
+                (current is not None and "action_link_state" in current and
+                 saved_key[1:] != (current.get("delivery_mode", "send"), current.get("zentao_action_id")))
+            ):
+                db.execute("UPDATE task_deadline_changes SET zentao_action_id=NULL, action_link_state='unlinked' "
+                           "WHERE request_id=?", (rid,))
+
+    grant_table = "notification_recipient_grants"
+    if table_exists(db, grant_table):
+        grant_columns = {row[1] for row in cols_info(db, grant_table)}
+        for name, definition in (
+            ("task_deadline_adjust_authorized", "INTEGER NOT NULL DEFAULT 0 CHECK (task_deadline_adjust_authorized IN (0,1))"),
+            ("principal_type", "TEXT NOT NULL DEFAULT 'zentao' CHECK (principal_type IN ('zentao','wecom_only'))"),
+            ("display_name", "TEXT"),
+            ("feedback_aliases_json", "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(feedback_aliases_json) AND json_type(feedback_aliases_json) = 'array')"),
+        ):
+            if name not in grant_columns:
+                db.execute(f"ALTER TABLE {grant_table} ADD COLUMN {name} {definition}")
+        flags = ("task_notify_authorized", "bug_notify_authorized", "bug_minimal_disclosure_approved",
+                 "manager_notify_authorized", "task_deadline_adjust_authorized")
+        key = lambda row: (row["instance_id"], row["zentao_account"])
+        live_grants = {key(row): row for row in live_admin_rows.get(grant_table, [])}
+        for saved in fetch_rows(db, grant_table)[1]:
+            current = live_grants.pop(key(saved), None)
+            if not live_path.is_file():
+                continue
+            revoked = (
+                saved["mapping_status"] == "revoked" or current is None or
+                current["mapping_status"] != "approved" or
+                saved["wecom_user_id"] != current["wecom_user_id"] or
+                saved["principal_type"] != current.get("principal_type", "zentao")
+            )
+            patch = {flag: int(not revoked and saved[flag] and current.get(flag, 0)) for flag in flags}
+            if revoked:
+                patch.update(mapping_status="revoked", revoked_at=max(
+                    saved.get("revoked_at") or 0, (current or {}).get("revoked_at") or 0,
+                ) or now_ms)
+            else:
+                saved_products = json.loads(saved["allowed_products_json"])
+                active_products = json.loads(current["allowed_products_json"])
+                products = active_products if saved_products == "*" else saved_products
+                if saved_products != "*" and active_products != "*":
+                    products = sorted(set(saved_products) & set(active_products))
+                active_aliases = set(json.loads(current.get("feedback_aliases_json", "[]")))
+                aliases = [value for value in json.loads(saved["feedback_aliases_json"]) if value in active_aliases]
+                patch.update(allowed_products_json=json.dumps(products, separators=(",", ":")),
+                             feedback_aliases_json=json.dumps(aliases, separators=(",", ":")))
+                if saved["display_name"] != current.get("display_name"):
+                    # The old display name is itself an exact-match authorization.
+                    patch.update(mapping_status="revoked", revoked_at=now_ms, **dict.fromkeys(flags, 0))
+            patch["updated_at"] = max(saved["updated_at"], (current or {}).get("updated_at", 0),
+                                      patch.get("revoked_at", 0))
+            db.execute(f"UPDATE {grant_table} SET " + ", ".join(f"{name}=?" for name in patch)
+                       + " WHERE instance_id=? AND zentao_account=?", (*patch.values(), *key(saved)))
+        insert_compatible(db, grant_table, [row for row in live_grants.values()
+                          if row["mapping_status"] == "revoked"], ignore=False)
+
+    for table in ("notification_admin_audit", "recipient_grant_audits"):
+        if not table_exists(db, table) or not live_admin_rows.get(table):
+            continue
+        # Audit IDs can overlap across restored snapshots. Compare the complete event.
+        _, saved_audits = fetch_rows(db, table)
+        columns = [column[1] for column in cols_info(db, table) if column[1] != "id"]
+        saved_keys = {tuple(row.get(column) for column in columns) for row in saved_audits}
+        additions = [row for row in live_admin_rows[table] if
+                     tuple(row.get(column) for column in columns) not in saved_keys]
+        if additions and table == "notification_admin_audit" and "deadline_review_resolve" in {
+            row.get("action") for row in additions
+        }:
+            ddl = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+            if "CHECK" in ddl and "'deadline_review_resolve'" not in ddl:
+                # Reuse the newer audit constraints so the review decision fits the restored schema.
+                db.execute("ALTER TABLE notification_admin_audit RENAME TO restored_audit")
+                db.execute(live_table_ddl[table])
+                insert_compatible(db, table, saved_audits, ignore=False)
+                db.execute("DROP TABLE restored_audit")
+        insert_compatible(db, table, additions, ignore=False)
+
+    def merge_native_baseline(saved, current):
+        def decode(row):
+            if row.get("version") == 2:
+                return row["taskWatermarks"], row.get("legacyFloorActionId"), True
+            return {}, row["baselineActionId"], False
+        old_tasks, old_floor, old_v2 = decode(saved)
+        new_tasks, new_floor, new_v2 = decode(current)
+        established = min(saved["establishedAt"], current["establishedAt"])
+        if not old_v2 and not new_v2:
+            return {"establishedAt": established, "baselineActionId": max(old_floor, new_floor)}
+        tasks = dict(old_tasks)
+        for task, watermark in new_tasks.items():
+            tasks[task] = max(tasks.get(task, 0), watermark)
+        merged = {"version": 2, "establishedAt": established, "taskWatermarks": tasks}
+        completed = (old_v2 and old_floor is None) or (new_v2 and new_floor is None)
+        if not completed:
+            merged["legacyFloorActionId"] = max(value for value in (old_floor, new_floor) if value is not None)
+        return merged
+
+    if table_exists(db, "notification_baselines"):
+        table = "notification_baselines"
+        saved_baselines = {row["scope_key"]: row for row in fetch_rows(db, table)[1]}
+        for current in live_admin_rows.get(table, []):
+            key = current["scope_key"]
+            saved = saved_baselines.get(key)
+            if saved is None:
+                insert_compatible(db, table, [current], ignore=False)
+                continue
+            payload = current["snapshot_json"] if current["updated_at"] >= saved["updated_at"] else saved["snapshot_json"]
+            if key.startswith("native-deadline-actions:"):
+                payload = json.dumps(merge_native_baseline(json.loads(saved["snapshot_json"]),
+                                                           json.loads(current["snapshot_json"])), separators=(",", ":"))
+            db.execute("UPDATE notification_baselines SET snapshot_json=?, updated_at=? WHERE scope_key=?",
+                       (payload, max(saved["updated_at"], current["updated_at"]), key))
 
     # 1. Reconcile notification_outbox across ALL states (prevent reopening failed/cancelled -> accepted/pending)
     if table_exists(db, "notification_outbox"):
@@ -591,16 +738,21 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 int(c.get("updated_at") or 0),
             )
             nw, ncs, nca, nza, nns, noid, nu = w, cs, ca, za, ns, oid, u
+            m1 = {name: c[name] for name in ("source", "action_link_state", "previous_max_action_id", "delivery_mode")}
             if live is not None:
                 lw = live["write_state"]
                 lcs = live.get("comment_state", "skipped")
                 lca = live.get("comment_action_id")
                 lza = live.get("zentao_action_id")
                 lns = live["notify_state"]
+                m1.update({name: live[name] for name in m1 if name in live})
+                if "action_link_state" in live:
+                    nza = lza
                 nu = max(u, int(live.get("updated_at") or 0))
                 if w == "confirmed" or lw == "confirmed":
                     nw = "confirmed"
-                    nza = lza if (lw == "confirmed" and lza is not None) else (za if za is not None else lza)
+                    if "action_link_state" not in live:
+                        nza = lza if (lw == "confirmed" and lza is not None) else (za if za is not None else lza)
                 elif w in ("pending", "unknown") or lw in ("pending", "unknown"):
                     nw = "unknown"
                     nu = max(nu, now_ms)
@@ -639,7 +791,7 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                     nns = linked_o_state
                     nu = max(nu, now_ms)
 
-            if (nw, ncs, nca, nza, nns, noid, nu) != (w, cs, ca, za, ns, oid, u):
+            if (nw, ncs, nca, nza, nns, noid, nu) != (w, cs, ca, za, ns, oid, u) or any(c[k] != v for k, v in m1.items()):
                 assignments = ["write_state = ?", "notify_state = ?", "updated_at = ?"]
                 params = [nw, nns, nu]
                 if has_comment_state:
@@ -654,6 +806,8 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 if has_outbox_id:
                     assignments.append("outbox_id = ?")
                     params.append(noid)
+                assignments.extend(f"{name} = ?" for name in m1)
+                params.extend(m1.values())
                 params.append(rid)
                 db.execute(
                     f"UPDATE task_deadline_changes SET {', '.join(assignments)} WHERE request_id = ?",
@@ -678,7 +832,23 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
             values["outbox_id"] = remap_outbox_id(values.get("outbox_id"))
             new_live_changes.append(values)
-        insert_compatible(db, "task_deadline_changes", new_live_changes, ("request_id", "write_state", "notify_state"))
+        insert_compatible(db, "task_deadline_changes", new_live_changes, ("request_id", "write_state", "notify_state"), ignore=False)
+
+        if "reason" in restored_change_col_set:
+            private_reason = "详情请在禅道查看"
+            fixed_reasons = ("未填写（禅道原生修改）", private_reason)
+            unsafe_reason = "source='zentao_native' AND reason NOT IN (?, ?)"
+            outbox_columns = {column[1] for column in cols_info(db, "notification_outbox")}
+            if {"scenario", "instance_id", "event_version", "payload_json"} <= outbox_columns:
+                db.execute(
+                    "UPDATE notification_outbox AS o SET payload_json=json_set(payload_json, '$.message.content', ?) "
+                    "WHERE scenario='task_deadline_changed' AND EXISTS ("
+                    "SELECT 1 FROM task_deadline_changes c WHERE c.instance_id=o.instance_id "
+                    f"AND c.request_id=o.event_version AND {unsafe_reason})",
+                    (private_reason, *fixed_reasons),
+                )
+            db.execute(f"UPDATE task_deadline_changes SET reason=? WHERE {unsafe_reason}",
+                       (private_reason, *fixed_reasons))
 
         if table_exists(db, "task_deadline_change_scopes") and live_scope_rows:
             existing_scopes = {row[0] for row in db.execute("SELECT request_id FROM task_deadline_change_scopes")}
@@ -775,19 +945,80 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
             new_live_notifs.append(values)
         insert_compatible(db, "task_deadline_change_notifications", new_live_notifs, ("request_id", "recipient_key", "state"))
 
+    if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        raise RuntimeError("restored notifications.db failed validation")
     db.commit()
+PY
+  fi
+
+  if [[ -f "${DATA_DIR}/bug-lifecycle.db" ]]; then
+    python3 - "$STAGE_DATA/data/bug-lifecycle.db" "${DATA_DIR}/bug-lifecycle.db" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+restored, live = map(Path, sys.argv[1:])
+with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+    with closing(sqlite3.connect(restored, timeout=10)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            source.backup(db)
+            db.execute("PRAGMA journal_mode = DELETE")
+        else:
+            db.execute("BEGIN IMMEDIATE")
+            boundaries = "bug_launch_boundaries"
+            tracks = "bug_lifecycle_tracks"
+            baselines = "bug_lifecycle_baselines"
+            for table in (boundaries, tracks, baselines):
+                ddl = source.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if ddl is None:
+                    continue
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    db.execute(ddl[0])
+                saved_cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                live_cols = [row[1] for row in source.execute(f"PRAGMA table_info({table})")]
+                if table == tracks and "pre_launch_excluded" not in saved_cols:
+                    db.execute(f"ALTER TABLE {tracks} ADD COLUMN pre_launch_excluded INTEGER NOT NULL DEFAULT 0 CHECK (pre_launch_excluded IN (0,1))")
+                    saved_cols.add("pre_launch_excluded")
+                columns = [column for column in live_cols if column in saved_cols]
+                quoted = ",".join('"' + name.replace('"', '""') + '"' for name in columns)
+                order = ",".join("?" for _ in columns)
+                if table == boundaries:
+                    conflict = (
+                        "scope_key) DO UPDATE SET enabled_at=MIN(enabled_at, excluded.enabled_at), "
+                        "baseline_completed_at=COALESCE(MIN(baseline_completed_at, excluded.baseline_completed_at), baseline_completed_at, excluded.baseline_completed_at), "
+                        "max_historical_bug_id=COALESCE(MAX(max_historical_bug_id, excluded.max_historical_bug_id), max_historical_bug_id, excluded.max_historical_bug_id)"
+                    )
+                elif table == tracks:
+                    monotonic = ["accepted_notified", "released_notified", "updated_at", "pre_launch_excluded"]
+                    assignments = [f"{col}=MAX({col}, excluded.{col})" for col in monotonic if col in columns]
+                    if "feedback_by" in columns:
+                        assignments.append("feedback_by=CASE WHEN MAX(pre_launch_excluded, excluded.pre_launch_excluded)=1 THEN NULL ELSE feedback_by END")
+                    conflict = "scope_key,bug_id) DO UPDATE SET " + ",".join(assignments)
+                else:
+                    conflict = "scope_key) DO UPDATE SET established_at=MIN(established_at, excluded.established_at)"
+                db.executemany(f"INSERT INTO {table} ({quoted}) VALUES ({order}) ON CONFLICT({conflict}",
+                               source.execute(f"SELECT {quoted} FROM {table}"))
+            db.commit()
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise RuntimeError("restored bug-lifecycle.db failed validation")
 PY
   fi
 
   SAFETY_DIR="${APP_ROOT}/backups/pre-rollback-data-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$SAFETY_DIR"
-  if [[ -d "$DATA_DIR" ]]; then
-    mv "$DATA_DIR" "${SAFETY_DIR}/data"
-  fi
   chown -R better-zentao:better-zentao "$STAGE_DATA/data"
   chmod 0700 "$STAGE_DATA/data"
   mkdir -p "$(dirname "$DATA_DIR")"
-  mv "$STAGE_DATA/data" "$DATA_DIR"
+  if [[ -d "$DATA_DIR" ]]; then
+    mv "$DATA_DIR" "${SAFETY_DIR}/data"
+  fi
+  if ! mv "$STAGE_DATA/data" "$DATA_DIR"; then
+    if [[ -d "${SAFETY_DIR}/data" ]]; then
+      mv "${SAFETY_DIR}/data" "$DATA_DIR"
+    fi
+    exit 1
+  fi
   echo "[rollback] data restored atomically (previous data preserved at ${SAFETY_DIR}/data)"
 fi
 

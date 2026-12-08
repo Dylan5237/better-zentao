@@ -1,3 +1,4 @@
+import { taskResponsibleAccounts } from "../domain/manager-routing.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -119,6 +120,15 @@ export function projectServerError(
     return { body, statusCode: 409 };
   if (body.code === "AUTH_FAILED") return { body, statusCode: 401 };
   if (body.code === "PERMISSION_DENIED") return { body, statusCode: 403 };
+  if (
+    body.code === "RULE_VIOLATION" &&
+    error instanceof BztError &&
+    error.details?.reasonCode === "managed_collector_required"
+  )
+    return {
+      body: { ...body, details: { reasonCode: "managed_collector_required" } },
+      statusCode: 400,
+    };
   return { body, statusCode: body.retryable ? 503 : 400 };
 }
 
@@ -405,6 +415,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     const persisted = stores?.grants.list(instanceId) ?? [];
     const pilot = pilotScope(instanceId);
     const mapped = persisted.flatMap((grant): WecomIdentityMapping[] =>
+      (grant.principalType === "zentao" || collectors.has(instanceId)) &&
       grant.wecomUserId &&
       grant.mappingStatus === "approved" &&
       (!pilot?.enabled || pilot.accounts.includes(grant.account))
@@ -459,17 +470,70 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     bug_lifecycle: new Map<string, { source: string; reasonCode: string }[]>(),
   };
   const evidenceByInstance = new Map<string, NotificationEvidence>();
+  type DepartmentDirectory = Awaited<
+    ReturnType<typeof loadNotificationDirectory>
+  >;
+  const departmentDirectories = new Map<
+    string,
+    DepartmentDirectory & { readAt: number }
+  >();
+  function rememberDepartmentDirectory(
+    instanceId: string,
+    directory: DepartmentDirectory,
+  ) {
+    departmentDirectories.set(instanceId, { ...directory, readAt: clock() });
+  }
+  const departmentAttempts = new Set<string>();
+  const nativeResponsibility = new Map<string, Map<number, string[]>>();
+
+  function departmentRuleEnabled(instanceId: string): boolean {
+    return managerRules(instanceId).some(
+      ({ enabled, revokedAt, scope }) =>
+        enabled &&
+        !revokedAt &&
+        scope.type === "team_or_department" &&
+        Boolean(scope.deptIds?.length),
+    );
+  }
+
+  function departmentDirectoryAvailable(
+    instanceId: string,
+    source: "bzt_workbench" | "zentao_native" = "zentao_native",
+    operatorAccount?: string,
+  ): boolean {
+    return (
+      departmentDirectories.get(instanceId)?.departmentDirectoryComplete ===
+        true ||
+      (source === "bzt_workbench" &&
+        !departmentAttempts.has(instanceId) &&
+        operatorAccount !== undefined &&
+        latestVerifiedSession(instanceId, operatorAccount)?.viewer.dept != null)
+    );
+  }
+
   function departmentForAccount(
     instanceId: string,
     account: string,
-  ): number | null | undefined {
-    const evidence = evidenceByInstance.get(instanceId);
-    return (
-      latestVerifiedSession(instanceId, account)?.viewer.dept ??
-      (evidence?.departmentDirectoryComplete
-        ? evidence.directory.get(account)?.dept
-        : undefined)
-    );
+    source: "bzt_workbench" | "zentao_native",
+  ): number | undefined {
+    const evidence = departmentDirectories.get(instanceId);
+    if (
+      source === "bzt_workbench" &&
+      departmentDirectoryAvailable(instanceId, source, account)
+    ) {
+      const verified = latestVerifiedSession(instanceId, account);
+      if (verified && (!evidence || verified.createdAt > evidence.readAt))
+        return verified.viewer.dept ?? undefined;
+    }
+    if (!evidence?.departmentDirectoryComplete) return;
+    const person = evidence.directory.get(account);
+    if (!person || person.deleted || person.enabled === false || !person.dept)
+      return;
+    return flattenDepartments(evidence.departments).some(
+      ({ id }) => id === person.dept,
+    )
+      ? person.dept
+      : undefined;
   }
   const collectors = new Map<
     string,
@@ -495,6 +559,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         quietHours: config.notify.quietHours,
         identityResolver: identities,
         channel,
+        alwaysRevalidateBeforeDispatch: ({ scenario, instanceId }) =>
+          (scenario === "bug_accepted" && collectors.has(instanceId)) ||
+          scenario === "task_deadline_changed",
         sendQuotaLimit: stores
           ? (instanceId) => {
               const pilot = pilotScope(instanceId);
@@ -521,12 +588,24 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                       [...managerRules(instanceId)].sort((a, b) =>
                         a.id.localeCompare(b.id),
                       ),
-                      change?.source === "bzt_workbench"
-                        ? (departmentForAccount(
-                            instanceId,
-                            change.operatorAccount,
-                          ) ?? null)
-                        : null,
+                      departmentDirectoryAvailable(
+                        instanceId,
+                        change?.source,
+                        change?.operatorAccount,
+                      ),
+                      (change?.source === "bzt_workbench"
+                        ? [change.operatorAccount]
+                        : (nativeResponsibility
+                            .get(instanceId)
+                            ?.get(change?.taskId ?? 0) ?? [])
+                      ).map((account) => [
+                        account,
+                        departmentForAccount(
+                          instanceId,
+                          account,
+                          change?.source ?? "zentao_native",
+                        ) ?? null,
+                      ]),
                     ]
                   : []),
                 ...(scenario === "bug_accepted" || scenario === "bug_released"
@@ -601,6 +680,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                     task.product,
                   ),
             departmentForAccount,
+            departmentDirectoryAvailable,
             authorizedManagers: config.taskDeadlineAdjust.authorizedManagers,
           }),
         };
@@ -865,7 +945,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   function latestVerifiedSession(instanceId: string, account: string) {
     const now = clock();
-    const session = [...sessions.values()]
+    return [...sessions.values()]
       .reverse()
       .filter(
         (entry) =>
@@ -875,7 +955,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           !sessionExpiryReason(entry, now),
       )
       .sort((first, second) => second.createdAt - first.createdAt)[0];
-    return closed ? undefined : session;
   }
 
   function managerScope(instanceId: string, account: string) {
@@ -898,6 +977,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       settings: taskRiskSettings,
       notificationPolicy: effectivePolicy(session.instanceId),
       includeParentTasks: parentNotificationsEnabled(session.instanceId),
+      isParentTasksEnabled: () =>
+        parentNotificationsEnabled(session.instanceId),
       includesProduct: (product) =>
         pilotAllowsProduct(session.instanceId, product),
       membership: { deptIds: session.viewer.dept ? [session.viewer.dept] : [] },
@@ -940,6 +1021,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       env: baseEnv,
       notificationPolicy: effectivePolicy(instanceId),
       includeParentTasks: parentNotificationsEnabled(instanceId),
+      isParentTasksEnabled: () => parentNotificationsEnabled(instanceId),
       includesProduct: (product) =>
         typeof product === "number" &&
         collectorConfig?.instances[instanceId]?.products.includes(product) ===
@@ -1112,6 +1194,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   async function scheduleDeadlineRound(): Promise<void> {
     if (!notification || !taskRiskSettings || closed) return;
+    departmentDirectories.clear();
+    for (const instanceId of Object.keys(config.instances)) {
+      if (departmentRuleEnabled(instanceId)) departmentAttempts.add(instanceId);
+    }
+    nativeResponsibility.clear();
     const key = (instanceId: string, account: string) =>
       JSON.stringify([instanceId, account]);
     const scopes = new Map<string, TaskDeadlineScope>();
@@ -1156,6 +1243,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
     for (const instanceId of collectors.keys()) {
       if (closed) return;
+      departmentAttempts.add(instanceId);
+      evidenceByInstance.delete(instanceId);
       try {
         const reader = await collectorScope(instanceId);
         if (!reader) continue;
@@ -1170,6 +1259,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         if (evidenceResult.status === "rejected") throw evidenceResult.reason;
         const evidence = evidenceResult.value;
         evidenceByInstance.set(instanceId, evidence);
+        rememberDepartmentDirectory(instanceId, evidence);
         recentGaps.task_deadline.set(instanceId, evidence.inventory.gaps);
         if (
           evidence.inventory.gaps.some(
@@ -1271,6 +1361,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             settings: taskRiskSettings,
             notificationPolicy: taskPolicy,
             includeParentTasks: parentNotificationsEnabled(source.instanceId),
+            isParentTasksEnabled: () =>
+              parentNotificationsEnabled(source.instanceId),
             includesProduct: (product: TaskDetail["product"]) =>
               pilotAllowsProduct(source.instanceId, product),
             riskControl: notification.control,
@@ -1289,13 +1381,38 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
     for (const [scopeKey, scope] of nativeOnlineScopes) {
       if (closed) return;
+      const directoryRead =
+        departmentRuleEnabled(scope.instanceId) &&
+        !departmentDirectoryAvailable(scope.instanceId)
+          ? loadNotificationDirectory(scope).catch(() => undefined)
+          : undefined;
       const inventory = await scanTaskInventory(scope);
+      const directory = await directoryRead;
+      if (directory?.departmentDirectoryComplete)
+        rememberDepartmentDirectory(scope.instanceId, directory);
       addNativeScan(scope, inventory);
       const personal = scopes.get(scopeKey);
       if (personal) scopes.set(scopeKey, { ...personal, inventory });
     }
     for (const [instanceId, scans] of nativeScans) {
       if (closed) return;
+      nativeResponsibility.set(
+        instanceId,
+        new Map(
+          scans.flatMap(({ inventory }) =>
+            inventory.tasks.map(
+              (task) =>
+                [
+                  task.id,
+                  taskResponsibleAccounts(
+                    task,
+                    task.isParent || task.children.length > 0,
+                  ),
+                ] as const,
+            ),
+          ),
+        ),
+      );
       const gaps = scans.flatMap(({ inventory }) =>
         inventory.gaps.map(({ source, reasonCode }) => ({
           source,
@@ -1860,6 +1977,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           },
         };
       };
+      async function refreshManagerDirectory() {
+        if (!departmentRuleEnabled(instanceId)) return;
+        departmentAttempts.add(instanceId);
+        departmentDirectories.delete(instanceId);
+        const directory = await loadNotificationDirectory(
+          adminScanScope(await reader()),
+        );
+        rememberDepartmentDirectory(instanceId, directory);
+      }
       const launchStore =
         (action === "state" || action === "bugs") &&
         existsSync(join(config.dataDir, "bug-lifecycle.db"))
@@ -1871,6 +1997,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           {
             scope,
             collector: collectors.get(instanceId),
+            managedAuthorization: collectors.has(instanceId),
             recentCollectorEvents: collectorEvents.get(instanceId) ?? [],
             recentGaps: [
               ...(recentGaps.task_deadline.get(instanceId) ?? []),
@@ -1964,12 +2091,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               }
               return { ...detail, project: execution.project };
             },
-            remediate: (id, recipientKey) =>
-              notification.adjust.remediateDeadlineChangeNotifications(
+            remediate: async (id, recipientKey) => {
+              await refreshManagerDirectory();
+              return notification.adjust.remediateDeadlineChangeNotifications(
                 scope,
                 id,
                 recipientKey,
-              ),
+              );
+            },
+            resolveDeadlineReview: async (input) => {
+              if (input.resolution === "confirm_native")
+                await refreshManagerDirectory();
+              return notification.adjust.resolveDeadlineReview(scope, input);
+            },
             catalogReader: async () => adminScanScope(await reader()),
             simulate: async () => simulateNotificationRound(await reader()),
           },

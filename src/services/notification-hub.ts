@@ -1,3 +1,4 @@
+import type { DeadlineReviewInput } from "../core/task-deadline.ts";
 import { z } from "zod";
 import type {
   WecomApplicationChannel,
@@ -116,6 +117,7 @@ export interface NotificationHub {
   findDeadlineChangeByZentaoAction(
     instanceId: string,
     actionId: number,
+    deliveryMode?: DeadlineChange["deliveryMode"],
   ): DeadlineChange | undefined;
   listUnlinkedBztDeadlineChanges(
     instanceId: string,
@@ -125,6 +127,11 @@ export interface NotificationHub {
     requestId: string,
     patch: DeadlineChangePatch,
   ): DeadlineChange | undefined;
+  resolveDeadlineReview(
+    instanceId: string,
+    actor: string,
+    input: DeadlineReviewInput,
+  ): DeadlineChange;
   claimDeadlineComment(requestId: string): boolean;
   listDeadlineChangesForOperator(
     instanceId: string,
@@ -192,6 +199,9 @@ export interface NotificationHubOptions {
   readonly grantFingerprint?: (
     record: NotificationDeliveryRecord,
   ) => string | undefined;
+  readonly alwaysRevalidateBeforeDispatch?: (
+    record: NotificationDeliveryRecord,
+  ) => boolean;
   readonly sendQuotaLimit?: (instanceId: string) => number | undefined;
 }
 
@@ -514,10 +524,10 @@ export function createNotificationHub(
             return abortedReason;
           }
           if (
-            options.grantFingerprint &&
-            options.grantFingerprint(recordFields) !== grantBefore
+            options.alwaysRevalidateBeforeDispatch?.(recordFields) ||
+            options.grantFingerprint?.(recordFields) !== grantBefore
           ) {
-            const nextGrant = options.grantFingerprint(recordFields);
+            const nextGrant = options.grantFingerprint?.(recordFields);
             try {
               const verdict = revalidationSchema.parse(
                 await untilAbort(revalidate(recordFields, signal), signal),
@@ -533,14 +543,12 @@ export function createNotificationHub(
                 );
                 return abortedReason;
               }
-              if (options.grantFingerprint(recordFields) !== nextGrant) {
+              if (options.grantFingerprint?.(recordFields) !== nextGrant) {
                 revalidationDeferred = true;
                 return "revalidation_unavailable";
               }
-              // The channel already holds the old Bug title. Rebuild it on a
-              // fresh attempt if a new identity changes the privacy filter.
+              // The channel already holds this attempt?s message.
               if (
-                row.scenario === "bug_accepted" &&
                 verdict.message !== undefined &&
                 JSON.stringify(verdict.message) !== JSON.stringify(message)
               ) {
@@ -713,6 +721,7 @@ export function createNotificationHub(
     findDeadlineChangeByZentaoAction: store.findDeadlineChangeByZentaoAction,
     listUnlinkedBztDeadlineChanges: store.listUnlinkedBztDeadlineChanges,
     updateDeadlineChange: store.updateDeadlineChange,
+    resolveDeadlineReview: store.resolveDeadlineReview,
     claimDeadlineComment: store.claimDeadlineComment,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,
     listDeadlineChangeNotifications: store.listDeadlineChangeNotifications,

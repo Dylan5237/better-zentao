@@ -75,6 +75,20 @@ it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理
   expect(
     (await admin.send(prefix + "state", undefined, adminGet(admin))).status,
   ).toBe(200);
+  expect(
+    (await admin.send(prefix + "recipients/wecom-only/confirm", {})).body,
+  ).toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "managed_collector_required" },
+  });
+  expect(
+    (
+      await admin.send(prefix + "deadline-review/resolve", {
+        requestId: "zentao-action:instanceA:999",
+        resolution: "confirm_native",
+      })
+    ).body,
+  ).toMatchObject({ code: "NOT_FOUND" });
   for (const asset of ["/notification-admin.js", "/notification-admin.css"]) {
     const response = await admin.send(asset);
     expect(response.status).toBe(200);
@@ -928,7 +942,15 @@ it("试点范围配置可读写、按规范归一化并跨重启落账，接收�
 
 it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTTP", async () => {
   taskDirectory();
-  const server = await fixture.start({ notify: enabled });
+  const server = await fixture.start({
+    notify: serverConfigSchema.shape.notify.parse({
+      ...enabled,
+      collectorAuth: {
+        enabled: true,
+        instances: { instanceA: { products: [29], projects: [107] } },
+      },
+    }),
+  });
   const client = browser(server);
   await login(client, "instanceA", "alice");
   const action = prefix + "recipients/wecom-only/confirm";
@@ -982,6 +1004,7 @@ it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTT
     };
   const approved = await state();
   expect(approved.capabilities).toMatchObject({
+    managedAuthorization: true,
     bugReleaseNotifyEnabled: false,
   });
   expect(approved.grants[0]).toMatchObject({

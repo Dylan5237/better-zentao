@@ -48,6 +48,7 @@ const auditLabels = {
   policy_save: "保存通知策略",
   pilot_save: "保存试点范围",
   deadline_remediate: "补救改期通知",
+  deadline_review_resolve: "改期核对结案",
   collector_rotate: "轮换采集凭据",
   collector_revoke: "撤销采集凭据",
   receipt_confirm: "登记实际收件",
@@ -421,8 +422,12 @@ export async function renderRecordsPage(container, ctx) {
           cell(formatDateTime(row.updatedAt)),
           cell(
             row.reasonCode === "ambiguous_bzt_action_link"
-              ? "请在禅道核对改期动作"
-              : remediable.has(row.state) && row.requestId
+              ? row.deliveryMode === "send"
+                ? button("核对并结案", () => confirmDeadlineReview(row))
+                : "试运行记录"
+              : row.deliveryMode === "send" &&
+                  remediable.has(row.state) &&
+                  row.requestId
                 ? button("安全补救", () => confirmRemediation(row))
                 : row.state === "unknown"
                   ? "请在发送流水中人工核对"
@@ -626,6 +631,48 @@ export async function renderRecordsPage(container, ctx) {
         });
         drawer?.close();
         await refreshAfterAction("已处理补救请求，请核对更新后的发送状态。");
+      },
+    });
+  }
+
+  function confirmDeadlineReview(row) {
+    const resolution = el(
+      "select",
+      null,
+      el("option", { value: "link_workbench" }, "关联已确认的工作台回执"),
+      el("option", { value: "confirm_native" }, "确认独立的禅道改期"),
+    );
+    const workbenchId = el("input", { type: "text", maxLength: 100 });
+    const workbenchField = el("label", null, "工作台请求编号", workbenchId);
+    resolution.addEventListener("change", () => {
+      workbenchField.hidden = resolution.value !== "link_workbench";
+    });
+    openConfirmModal({
+      title: "改期核对结案",
+      description:
+        "请先在禅道核对任务、操作人和日期。确认独立改期后，系统按现行授权处理主管通知。",
+      confirmLabel: "确认结案",
+      buildContent: () =>
+        el(
+          "div",
+          null,
+          el("p", null, "任务 #" + row.taskId),
+          el("label", null, "结案方式", resolution),
+          workbenchField,
+        ),
+      async onConfirm() {
+        const request = {
+          requestId: row.requestId,
+          resolution: resolution.value,
+        };
+        if (resolution.value === "link_workbench") {
+          const id = workbenchId.value.trim();
+          if (!/^[A-Za-z0-9_-]{8,100}$/u.test(id))
+            throw new Error("请输入有效的工作台请求编号。");
+          request.workbenchRequestId = id;
+        }
+        await ctx.request("deadline-review/resolve", request);
+        await refreshAfterAction("已登记改期结案。");
       },
     });
   }

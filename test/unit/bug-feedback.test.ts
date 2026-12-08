@@ -16,6 +16,44 @@ const directory = [
   { account: "wangwu", realname: "工作五" },
 ];
 
+it("treats NFC and NFD spellings as the same identity evidence across directories", () => {
+  expect(
+    resolveBugFeedbackReporters(
+      "Cafe\u0301, Café",
+      [{ account: "alice", realname: "Café" }],
+      false,
+      [
+        {
+          principalKey: "wecom:external",
+          displayName: "External",
+          aliases: ["Cafe\u0301"],
+        },
+      ],
+    ),
+  ).toEqual({
+    resolved: [],
+    unresolved: [
+      {
+        token: "Café",
+        reason: "ambiguous",
+        candidates: ["alice", "wecom:external"],
+      },
+    ],
+  });
+  expect(
+    resolveBugFeedbackReporter("Cafe\u0301", [
+      { account: "alice", realname: "Café" },
+    ]),
+  ).toEqual({ status: "resolved", account: "alice" });
+  expect(
+    resolveBugFeedbackReporter(
+      "Cafe\u0301",
+      [{ account: "alice", realname: "Café" }],
+      [{ principalKey: "wecom:external", displayName: "Café", aliases: [] }],
+    ),
+  ).toEqual({ status: "ambiguous", candidates: ["alice", "wecom:external"] });
+});
+
 it("M1-B joins exact identities without preferring any source on collision", () => {
   const users = [...directory, { account: "other", realname: "zhangsan" }];
   const external = [

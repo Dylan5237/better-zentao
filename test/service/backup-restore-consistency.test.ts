@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -37,6 +39,106 @@ const historicalBug = {
   releaseId: null,
   terminalClosed: false,
 };
+
+it("reopens rollback databases with the transferred deadline action, revoked grant and historical Bug boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bzt-m1-rollback-"));
+  const live = join(root, "live");
+  const restored = join(root, "restored");
+  const rollback = readFileSync(
+    new URL(
+      "../../ops/skills/better-zentao-release/scripts/remote/rollback.sh",
+      import.meta.url,
+    ),
+    "utf8",
+  ).replace(/\r\n/gu, "\n");
+  const merge = (file: string) => {
+    const marker = '"${DATA_DIR}/' + file + "\" <<'PY'\n";
+    const script = rollback.split(marker)[1]?.split("\nPY")[0];
+    expect(script).toBeDefined();
+    execFileSync(
+      process.platform === "win32" ? "python" : "python3",
+      ["-", join(restored, file), join(live, file)],
+      {
+        input: script,
+        encoding: "utf8",
+      },
+    );
+  };
+  try {
+    mkdirSync(live);
+    mkdirSync(restored);
+    const changes = openNotificationStore({ dataDir: live, clock });
+    const grants = openRecipientGrantStore({ dataDir: live, clock });
+    const bugs = openBugLifecycleStore({ dataDir: live, clock });
+    try {
+      const input = {
+        instanceId,
+        taskId: 31,
+        operatorAccount: "alice",
+        managerAccount: "manager",
+        oldDeadline: "2026-12-03",
+        newDeadline: "2026-12-08",
+        reason: "离线改期",
+        changedAt: now,
+        writeState: "confirmed",
+        notifyState: "skipped",
+      } as const;
+      changes.recordDeadlineChange({
+        ...input,
+        requestId: "zentao-action:primary:99",
+        source: "zentao_native",
+        zentaoActionId: 99,
+        actionLinkState: "needs_review",
+      });
+      changes.recordDeadlineChange({ ...input, requestId: "workbench-99" });
+      grants.confirm(instanceId, "admin", [recipient("alice")]);
+      bugs.beginLaunch(scopeKey);
+      for (const file of ["notifications.db", "bug-lifecycle.db"]) {
+        using db = new DatabaseSync(join(live, file));
+        await backup(db, join(restored, file));
+      }
+      changes.resolveDeadlineReview(instanceId, "admin", {
+        requestId: "zentao-action:primary:99",
+        resolution: "link_workbench",
+        workbenchRequestId: "workbench-99",
+      });
+      grants.revoke(instanceId, "admin", "alice");
+      bugs.upsertTracks([historicalBug], scopeKey, true);
+    } finally {
+      changes.close();
+      grants.close();
+      bugs.close();
+    }
+    merge("notifications.db");
+    merge("bug-lifecycle.db");
+    const changesAfter = openNotificationStore({ dataDir: restored, clock });
+    const grantsAfter = openRecipientGrantStore({ dataDir: restored, clock });
+    const bugsAfter = openBugLifecycleStore({ dataDir: restored, clock });
+    try {
+      expect(
+        changesAfter.findDeadlineChangeByZentaoAction(instanceId, 99),
+      ).toMatchObject({ requestId: "workbench-99" });
+      expect(grantsAfter.get(instanceId, "alice")).toMatchObject({
+        mappingStatus: "revoked",
+      });
+      expect(grantsAfter.audit(instanceId).map(({ action }) => action)).toEqual(
+        expect.arrayContaining(["deadline_review_resolve", "revoke"]),
+      );
+      expect(bugsAfter.getLaunchBoundary(scopeKey)?.baselineCompletedAt).toBe(
+        now,
+      );
+      expect(
+        bugsAfter.get(scopeKey, historicalBug.bugId)?.preLaunchExcluded,
+      ).toBe(true);
+    } finally {
+      changesAfter.close();
+      grantsAfter.close();
+      bugsAfter.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function recipient(account: string) {
   return {

@@ -27,14 +27,22 @@ import {
   type NotificationAdminConfigStore,
 } from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
-import { deadlineChangeRequestId } from "../core/task-deadline.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
+import {
+  deadlineChangeRequestId,
+  deadlineReviewInput,
+  type DeadlineReviewInput,
+} from "../core/task-deadline.ts";
 import { wecomUserIdSchema } from "../core/wecom-identity.ts";
 import {
   buildBugAcceptedMessage,
   extractHistoricalFeedbackHint,
   safeBugTitleForNotification,
 } from "../domain/bug-feedback.ts";
-import { previewManagerRouting } from "../domain/manager-routing.ts";
+import {
+  previewManagerRouting,
+  taskResponsibleAccounts,
+} from "../domain/manager-routing.ts";
 import {
   summarizeTaskPolicyForMembers,
   validateTaskPolicyConfig,
@@ -77,6 +85,7 @@ export const notificationAdminActions = [
   "manager-scopes/preview",
   "pilot-scope",
   "deadline-remediate",
+  "deadline-review/resolve",
   "policy",
   "policy/preview",
   "simulate",
@@ -167,6 +176,7 @@ export function taskPolicyConflicts(
 
 interface AdminContext {
   readonly scope: TaskDeadlineScope;
+  readonly managedAuthorization: boolean;
   readonly collector?: ReturnType<typeof createBackgroundCollectorAuth>;
   readonly recentCollectorEvents: readonly unknown[];
   readonly recentGaps: readonly { source: string; reasonCode: string }[];
@@ -191,6 +201,9 @@ interface AdminContext {
   readonly remediate: (
     requestId: string,
     recipientKey?: string,
+  ) => Promise<unknown>;
+  readonly resolveDeadlineReview: (
+    input: DeadlineReviewInput,
   ) => Promise<unknown>;
   readonly catalogReader: () => Promise<TaskDeadlineScope>;
   readonly simulate: () => Promise<unknown>;
@@ -222,6 +235,7 @@ export function createNotificationAdmin(options: {
       assertSafeNotificationData(body, scope.env);
     const capabilities = async () => ({
       collectorConfigured: Boolean(context.collector),
+      managedAuthorization: context.managedAuthorization,
       collectorCanRotate: (await context.collector?.canRotate()) ?? false,
       collectorCanRevoke: Boolean(context.collector),
       wecomChannelConfigured: context.wecomChannelConfigured,
@@ -524,6 +538,14 @@ export function createNotificationAdmin(options: {
         };
       }
       case "recipients/wecom-only/confirm": {
+        if (!context.managedAuthorization)
+          throw new BztError(
+            "RULE_VIOLATION",
+            "纯企微反馈主体仅支持托管采集实例。",
+            {
+              reasonCode: "managed_collector_required",
+            },
+          );
         const { candidates, confirmations } = parse(
           z.strictObject({
             candidates: matching.shape.candidates,
@@ -556,9 +578,15 @@ export function createNotificationAdmin(options: {
       }
       case "manager-scopes": {
         const input = parse(scopesInput, body);
-        if ("rules" in input)
+        if ("rules" in input) {
+          if (
+            input.rules.some(({ managerAccount }) =>
+              isWecomOnlyPrincipalKey(managerAccount),
+            )
+          )
+            throw new BztError("INVALID_INPUT", "主管必须使用禅道账号。");
           settings.saveManagerScopes(instanceId, account, input.rules);
-        else
+        } else
           settings.revokeManagerScope(instanceId, account, input.revokeRuleId);
         return {
           saved: true,
@@ -584,22 +612,40 @@ export function createNotificationAdmin(options: {
       }
       case "manager-scopes/preview": {
         const input = parse(sampleTask, body);
-        const task = input.taskId
+        const detail = input.taskId
           ? await context.readTask(input.taskId)
-          : input;
-        const cached = await context.evidence(false);
-        const evidence =
-          input.taskId && !cached ? await context.evidence(true) : cached;
+          : undefined;
+        const task = detail ?? input;
+        const evidence = detail ? await context.evidence(true) : undefined;
         assertAdmin();
-        const assignee =
-          task.assignedTo && evidence?.directory.get(task.assignedTo);
-        const member = assignee
-          ? evidence?.membership(assignee)
-          : input.taskId
-            ? undefined
-            : input;
+        const responsibleAccounts = detail
+          ? taskResponsibleAccounts(
+              detail,
+              detail.isParent || detail.children.length > 0,
+            )
+          : undefined;
+        const member = responsibleAccounts
+          ? {
+              teamKeys: Object.entries(scope.team.teams)
+                .filter(([, team]) =>
+                  team.members.some((account) =>
+                    responsibleAccounts.includes(account),
+                  ),
+                )
+                .map(([key]) => key),
+              deptIds: responsibleAccounts.flatMap((account) => {
+                const person = evidence?.directory.get(account);
+                return evidence?.departmentDirectoryComplete &&
+                  person &&
+                  !person.deleted &&
+                  person.enabled !== false
+                  ? (evidence.membership(person).deptIds ?? [])
+                  : [];
+              }),
+            }
+          : input;
         const routes = previewManagerRouting(
-          { ...task, instanceId },
+          { ...task, instanceId, responsibleAccounts },
           managerScopes(),
           member,
         );
@@ -622,6 +668,8 @@ export function createNotificationAdmin(options: {
           }),
         };
       }
+      case "deadline-review/resolve":
+        return context.resolveDeadlineReview(parse(deadlineReviewInput, body));
       case "deadline-remediate": {
         const { requestId, recipientKey } = parse(
           z.strictObject({

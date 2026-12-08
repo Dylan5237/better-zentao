@@ -61,7 +61,10 @@ it("WP-M1-A upgrades existing deadline receipts and enforces instance-local acti
     db.exec(`DROP INDEX deadline_change_zentao_action;
       ALTER TABLE task_deadline_changes DROP COLUMN source;
       ALTER TABLE task_deadline_changes DROP COLUMN action_link_state;
-      ALTER TABLE task_deadline_changes DROP COLUMN previous_max_action_id;`);
+      ALTER TABLE task_deadline_changes DROP COLUMN previous_max_action_id;
+      ALTER TABLE task_deadline_changes DROP COLUMN delivery_mode;
+      CREATE UNIQUE INDEX deadline_change_zentao_action
+        ON task_deadline_changes(instance_id, zentao_action_id) WHERE zentao_action_id IS NOT NULL;`);
   } finally {
     db.close();
   }
@@ -85,6 +88,7 @@ it("WP-M1-A upgrades existing deadline receipts and enforces instance-local acti
         source: "bzt_workbench",
         actionLinkState: "unlinked",
         previousMaxActionId: null,
+        deliveryMode: "send",
       },
     ]);
     migrated.recordDeadlineChange(native);
@@ -99,6 +103,11 @@ it("WP-M1-A upgrades existing deadline receipts and enforces instance-local acti
       instanceId: "backup",
       requestId: "zentao-action:backup:451",
     });
+    migrated.recordDeadlineChange({
+      ...native,
+      deliveryMode: "dry-run",
+      requestId: "zentao-action:dry-run:primary:451",
+    });
   } finally {
     migrated.close();
   }
@@ -106,7 +115,14 @@ it("WP-M1-A upgrades existing deadline receipts and enforces instance-local acti
   try {
     expect(
       reopened.findDeadlineChangeByZentaoAction("primary", 451),
-    ).toMatchObject(native);
+    ).toMatchObject({
+      ...native,
+      reason: "详情请在禅道查看",
+      deliveryMode: "send",
+    });
+    expect(
+      reopened.findDeadlineChangeByZentaoAction("primary", 451, "dry-run"),
+    ).toMatchObject({ requestId: "zentao-action:dry-run:primary:451" });
     expect(
       reopened.findDeadlineChangeByZentaoAction("backup", 451)?.instanceId,
     ).toBe("backup");

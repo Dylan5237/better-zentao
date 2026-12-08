@@ -1,3 +1,4 @@
+import { isWecomOnlyPrincipalKey } from "../principal.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -266,6 +267,12 @@ export function openNotificationAdminConfigStore(options: {
     ): void {
       const values = rows.map((row) => validated(managerScopeRuleSchema, row));
       checkText(values);
+      if (
+        values.some(({ managerAccount }) =>
+          isWecomOnlyPrincipalKey(managerAccount),
+        )
+      )
+        throw new BztError("INVALID_INPUT", "主管必须使用禅道账号。");
       if (
         values.some((row) => row.instanceId !== instanceId) ||
         new Set(values.map(({ id }) => id)).size !== values.length

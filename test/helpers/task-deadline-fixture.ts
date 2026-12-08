@@ -83,6 +83,7 @@ export function fakeDeadlineApi() {
   const paths: string[] = [];
   let putStatus = 200;
   let applyPut = true;
+  let appendPutAction = true;
   let includeDetailProduct = true;
   let afterPutReadFailure: number | undefined;
   const handler = vi.fn<typeof fetch>(async (input, init) => {
@@ -149,7 +150,21 @@ export function fakeDeadlineApi() {
         typeof body.deadline !== "string"
       )
         return new Response(null, { status: 400 });
-      if (applyPut) task.deadline = body.deadline;
+      if (applyPut) {
+        if (appendPutAction) {
+          const actionId =
+            Math.max(
+              0,
+              ...[...tasks.values()].flatMap(({ actions }) =>
+                actions.map(({ id }) => id),
+              ),
+            ) + 1;
+          task.actions.push(
+            deadlineAction(actionId, task.deadline, body.deadline),
+          );
+        }
+        task.deadline = body.deadline;
+      }
       if (afterPutReadFailure) fall.set(url.pathname, afterPutReadFailure);
       return Response.json({ id: task.id }, { status: putStatus });
     }
@@ -172,7 +187,8 @@ export function fakeDeadlineApi() {
     omitDetailProduct: () => {
       includeDetailProduct = false;
     },
-    setPut: (status: number, apply: boolean) => {
+    setPut: (status: number, apply: boolean, appendAction = true) => {
+      appendPutAction = appendAction;
       putStatus = status;
       applyPut = apply;
     },

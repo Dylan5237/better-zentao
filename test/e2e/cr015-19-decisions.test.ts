@@ -105,6 +105,7 @@ async function setup({
   let replaceExecution = false;
   let moveBug = false;
   let missingDetail: number | undefined;
+  let directoryPeople = people;
   let beforeWecomUserCheck:
     ((userId: string) => number | undefined) | undefined;
   const bugs = new Map<
@@ -197,11 +198,17 @@ async function setup({
       if (path === "/api.php/v2/users")
         return failUsers || (denyAdminDirectory && account === "admin")
           ? Response.json({}, { status: 403 })
-          : Response.json({ users: people, total: people.length });
+          : Response.json({
+              users: directoryPeople,
+              total: directoryPeople.length,
+            });
       if (path === "/api.php/v1/departments")
         return failDepartments
           ? Response.json({}, { status: 403 })
-          : Response.json([{ id: 2, name: "离线部门", parent: 0 }]);
+          : Response.json([
+              { id: 2, name: "离线部门", parent: 0 },
+              { id: 3, name: "离线二部", parent: 0 },
+            ]);
       if (path === "/api.php/v1/products")
         return Response.json({
           products: [
@@ -399,6 +406,12 @@ async function setup({
     },
     onWecomUserCheck(callback: typeof beforeWecomUserCheck) {
       beforeWecomUserCheck = callback;
+    },
+    updateDirectory(rows: typeof people) {
+      directoryPeople = rows;
+    },
+    failDepartmentReads() {
+      failDepartments = true;
     },
     grantTask(account: string) {
       grants.confirm("primary", "admin", [
@@ -672,6 +685,126 @@ it("M1-B cancels only the affected reporter when a competing alias appears durin
           }),
         ]),
       }),
+    ],
+  });
+});
+
+it.each(["feedbackBy", "homonym", "title"] as const)(
+  "rechecks a managed Bug when %s changes during WeCom preflight",
+  async (change) => {
+    const f = await setup({ taskMode: false });
+    await f.tick();
+    const bug = f.makeBug(101, people[0]!.realname);
+    f.bugs.set(101, bug);
+    f.onWecomUserCheck(() => {
+      if (change === "feedbackBy") bug.feedbackBy = "";
+      if (change === "homonym")
+        f.updateDirectory([
+          ...people,
+          { ...people[0]!, id: 99, account: "homonym" },
+        ]);
+      if (change === "title") bug.title = "离线新标题";
+      return undefined;
+    });
+    await f.tick();
+    expect(f.sent).toEqual([]);
+    if (change === "title") {
+      f.advance(2 * clockStep);
+      await f.tick();
+      expect(f.sent).toMatchObject([
+        { message: expect.stringContaining("离线新标题") },
+      ]);
+    }
+  },
+);
+
+it("fails closed when the next native deadline scan loses its department directory", async () => {
+  const f = await setup({ taskMode: false });
+  const admin = await f.login("admin");
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "department-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [2] },
+      },
+    ],
+  });
+  await f.tick();
+  f.failDepartmentReads();
+  const task = f.fake.tasks.get(31)!;
+  task.actions.push(deadlineAction(501, "2026-12-01", task.deadline));
+  await f.tick();
+  expect(f.sent).toEqual([]);
+  expect(Object.values(f.outbox()).every((count) => count === 0)).toBe(true);
+});
+
+it("rejects external grants and external manager accounts for unmanaged instances", async () => {
+  const f = await setup({ managed: false });
+  const admin = await f.login("admin");
+  await expect(
+    f.admin(admin, "recipients/wecom-only/confirm", {}),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "managed_collector_required" },
+  });
+  expect(await f.admin(admin, "state", undefined)).toMatchObject({
+    capabilities: { managedAuthorization: false },
+  });
+  await expect(
+    f.admin(admin, "manager-scopes", {
+      rules: [
+        {
+          id: "external-manager",
+          instanceId: "primary",
+          managerAccount: "wecom:external",
+          enabled: true,
+          scope: { type: "product", productId: 29 },
+        },
+      ],
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+});
+
+it("previews task-ID manager rules using all currently responsible members", async () => {
+  const f = await setup({ taskMode: false });
+  const admin = await f.login("admin");
+  f.updateDirectory(
+    people.map((person) =>
+      person.account === "bob" ? { ...person, dept: 3 } : person,
+    ),
+  );
+  const task = f.fake.tasks.get(31)!;
+  task.mode = "multi";
+  task.team = ["alice", "bob"].map((account) => ({ account, status: "doing" }));
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "bob-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "employees", accounts: ["bob"] },
+      },
+      {
+        id: "department-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [3] },
+      },
+    ],
+  });
+  expect(
+    await f.admin(admin, "manager-scopes/preview", { taskId: 31 }),
+  ).toMatchObject({
+    managers: [
+      {
+        managerAccount: "manager",
+        matchedRuleIds: ["bob-manager", "department-manager"],
+      },
     ],
   });
 });

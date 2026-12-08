@@ -1,11 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { ZentaoReadClient } from "../../src/api/client.ts";
 import type { WecomApplicationWithVisibility } from "../../src/api/wecom-application.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
+import { openNotificationStore } from "../../src/core/store/notification-store.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { createNotificationHub } from "../../src/services/notification-hub.ts";
 import {
@@ -38,7 +40,7 @@ it("WP-M1-A baselines complete inventory silently and routes every later native 
   task.actions.unshift(
     deadlineAction(13, task.deadline, "", "pm"),
     deadlineAction(12, "2026-12-04", task.deadline, "pm", "   "),
-    deadlineAction(11, task.deadline, "2026-12-04", "pm", "联调改期"),
+    deadlineAction(11, task.deadline, "2026-12-04", "pm", "周小雪 周三复查"),
   );
   task.deadline = "";
   await round();
@@ -57,9 +59,60 @@ it("WP-M1-A baselines complete inventory silently and routes every later native 
   expect(fx.hub.findDeadlineChangeByZentaoAction("instanceA", 12)?.reason).toBe(
     "未填写（禅道原生修改）",
   );
+  expect(fx.hub.findDeadlineChangeByZentaoAction("instanceA", 11)?.reason).toBe(
+    "详情请在禅道查看",
+  );
+  expect(JSON.stringify(fx.send.mock.calls)).not.toContain("周小雪 周三复查");
+  using db = new DatabaseSync(join(fx.dataDir, "notifications.db"), {
+    readOnly: true,
+  });
+  const outbox = db
+    .prepare(
+      "SELECT payload_json FROM notification_outbox WHERE event_version = ?",
+    )
+    .get("zentao-action:instanceA:11");
+  expect(outbox?.payload_json).toEqual(
+    expect.stringContaining("详情请在禅道查看"),
+  );
+  expect(outbox?.payload_json).not.toContain("周小雪 周三复查");
   expect(
     fx.hub.findDeadlineChangeByZentaoAction("instanceA", 13)?.newDeadline,
   ).toBe("");
+});
+
+it("removes legacy native free text from rows and archived outbox payloads during migration", async () => {
+  const fx = fixture();
+  await fx.nativeRound();
+  const task = fx.tasks.get(31)!;
+  task.actions.push(deadlineAction(701, "", task.deadline));
+  await fx.nativeRound();
+  using db = new DatabaseSync(join(fx.dataDir, "notifications.db"));
+  const legacyText = "周小雪 周三复查";
+  const requestId = "zentao-action:instanceA:701";
+  db.prepare(
+    "UPDATE task_deadline_changes SET reason = ? WHERE request_id = ?",
+  ).run(legacyText, requestId);
+  db.prepare(
+    "UPDATE notification_outbox SET payload_json = json_set(payload_json, '$.message.content', ?) WHERE event_version = ?",
+  ).run(legacyText, requestId);
+  const migrated = openNotificationStore({
+    dataDir: fx.dataDir,
+    clock: () => taskNow,
+  });
+  try {
+    expect(migrated.findDeadlineChangeByRequestId(requestId)?.reason).toBe(
+      "详情请在禅道查看",
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT payload_json FROM notification_outbox WHERE event_version = ?",
+        )
+        .get(requestId)?.payload_json,
+    ).not.toContain(legacyText);
+  } finally {
+    migrated.close();
+  }
 });
 
 let resources: DisposableStack;
@@ -146,6 +199,7 @@ function fixture(
   });
   return {
     ...fake,
+    dataDir,
     service,
     hub,
     scope,
@@ -153,8 +207,40 @@ function fixture(
     checkRecipientVisible,
     cancelObsolete,
     invalidate,
+    createService: (mode: "dry-run" | "send") =>
+      createTaskDeadlineAdjustService({
+        hub,
+        identities,
+        mode,
+        channel: { checkRecipientVisible },
+        coordinator: createTargetWriteCoordinator(),
+        cancelObsolete,
+        adminAccounts: ["admin"],
+        managerScopes: [
+          {
+            id: "scope",
+            instanceId: "instanceA",
+            managerAccount: "manager",
+            enabled: true,
+            scope: { type: "employees", accounts: ["alice"] },
+          },
+        ],
+        authorizedManagers: [
+          {
+            instanceId: "instanceA",
+            managerAccount: "manager",
+            products: [29],
+          },
+        ],
+      }),
     async nativeRound(
-      options: Partial<typeof scope & { includeParentTasks: boolean }> = {},
+      options: Partial<
+        typeof scope & {
+          includeParentTasks: boolean;
+          isParentTasksEnabled: () => boolean;
+          includesProduct: (id: number | null | undefined) => boolean;
+        }
+      > = {},
     ) {
       const current = { ...scope, ...options };
       const inventory = await scanTaskInventory(current);
@@ -166,7 +252,7 @@ function fixture(
   };
 }
 
-it("WP-M1-A keeps its last complete watermark when another task in the execution cannot be read", async () => {
+it("WP-M1-FIX advances only the tasks fully processed during a partial scan", async () => {
   const fx = fixture();
   const task = fx.tasks.get(31)!;
   fx.tasks.set(33, { ...task, id: 33, actions: [] });
@@ -174,7 +260,8 @@ it("WP-M1-A keeps its last complete watermark when another task in the execution
   const key = "native-deadline-actions:instanceA:send";
   const snapshot = z.object({
     establishedAt: z.number(),
-    baselineActionId: z.number(),
+    version: z.literal(2),
+    taskWatermarks: z.record(z.string(), z.number()),
   });
   const blocked = "/api.php/v1/tasks/33";
   fx.fall.set(blocked, 403);
@@ -185,7 +272,8 @@ it("WP-M1-A keeps its last complete watermark when another task in the execution
   await fx.nativeRound();
   expect(fx.hub.getBaseline(key, snapshot)).toEqual({
     establishedAt: taskNow,
-    baselineActionId: 20,
+    version: 2,
+    taskWatermarks: { "31": 20, "32": 0, "33": 0 },
   });
   fx.fall.set(blocked, 403);
   delayed.actions.push(deadlineAction(21, "", delayed.deadline, "pm"));
@@ -194,19 +282,273 @@ it("WP-M1-A keeps its last complete watermark when another task in the execution
   );
   const result = await fx.nativeRound();
   expect(result.completeness).toBe("partial");
-  expect(fx.hub.getBaseline(key, snapshot)?.baselineActionId).toBe(20);
+  expect(fx.hub.getBaseline(key, snapshot)?.taskWatermarks).toEqual({
+    "31": 22,
+    "32": 0,
+    "33": 0,
+  });
   expect(fx.hub.findDeadlineChangeByZentaoAction("instanceA", 22)?.reason).toBe(
     "详情请在禅道查看",
   );
   expect(fx.send).toHaveBeenCalledTimes(1);
   fx.fall.delete(blocked);
   await fx.nativeRound();
-  expect(fx.hub.getBaseline(key, snapshot)?.baselineActionId).toBe(22);
+  expect(fx.hub.getBaseline(key, snapshot)?.taskWatermarks).toEqual({
+    "31": 22,
+    "32": 0,
+    "33": 21,
+  });
   expect(fx.send).toHaveBeenCalledTimes(2);
   expect(
     fx.hub.findDeadlineChangeByZentaoAction("instanceA", 21)?.notifyState,
   ).toBe("accepted");
 });
+
+it("dry-run actions do not consume real delivery or remediation identities", async () => {
+  const fx = fixture();
+  const dry = fx.createService("dry-run");
+  const round = async () =>
+    dry.discoverNativeDeadlineChanges([
+      { scope: fx.scope, inventory: await scanTaskInventory(fx.scope) },
+    ]);
+  await fx.nativeRound();
+  await round();
+  const first = fx.tasks.get(31)!;
+  const second = fx.tasks.get(32)!;
+  second.product = 29;
+  second.assignedTo = "bob";
+  first.actions.push(deadlineAction(301, "", first.deadline));
+  second.actions.push(deadlineAction(302, "", second.deadline, "bob"));
+  await round();
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 301, "dry-run"),
+  ).toMatchObject({ notifyState: "simulated" });
+  expect(
+    fx.hub.listDeadlineChangeNotifications(
+      "zentao-action:dry-run:instanceA:302",
+    ),
+  ).toMatchObject([{ state: "unrouted" }]);
+  await expect(
+    fx.service.remediateDeadlineChangeNotifications(
+      { ...fx.scope, account: "admin" },
+      "zentao-action:dry-run:instanceA:302",
+    ),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  second.assignedTo = "alice";
+  await fx.nativeRound();
+  expect(fx.send).toHaveBeenCalledTimes(2);
+});
+
+it("lets administrators link a reviewed native action to a confirmed matching workbench receipt", async () => {
+  const fx = fixture();
+  const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+  fx.setPut(200, true, false);
+  await fx.nativeRound();
+  const wb = await fx.service.change(fx.scope, changeRequest);
+  const task = fx.tasks.get(31)!;
+  task.actions.push(deadlineAction(301, old, next));
+  await fx.nativeRound();
+  const native = fx.hub.findDeadlineChangeByZentaoAction("instanceA", 301)!;
+  expect(native.actionLinkState).toBe("needs_review");
+  const input = {
+    requestId: native.requestId,
+    resolution: "link_workbench" as const,
+    workbenchRequestId: wb.requestId,
+  };
+  await expect(
+    fx.service.resolveDeadlineReview(fx.scope, input),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  await expect(
+    fx.service.resolveDeadlineReview({ ...fx.scope, account: "admin" }, input),
+  ).resolves.toMatchObject({
+    requestId: wb.requestId,
+    zentaoActionId: 301,
+    actionLinkState: "linked",
+  });
+  expect(fx.hub.findDeadlineChangeByRequestId(native.requestId)).toMatchObject({
+    zentaoActionId: null,
+    actionLinkState: "unlinked",
+  });
+  expect(fx.send).toHaveBeenCalledTimes(1);
+});
+
+it("does not let a different task's watermark suppress a later-discovered edit", async () => {
+  const fx = fixture();
+  const first = fx.tasks.get(31)!;
+  const second = fx.tasks.get(32)!;
+  first.actions.push(deadlineAction(99, "", first.deadline, "pm"));
+  await fx.nativeRound();
+  second.actions.push(deadlineAction(102, "", second.deadline, "pm"));
+  await fx.nativeRound();
+  first.actions.push(deadlineAction(101, "2026-12-01", first.deadline, "pm"));
+  await fx.nativeRound();
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 101)?.notifyState,
+  ).toBe("accepted");
+});
+
+it("silently baselines a previously unseen task, then notifies for its new edits", async () => {
+  const fx = fixture();
+  await fx.nativeRound();
+  const original = fx.tasks.get(31)!;
+  const task = {
+    ...original,
+    id: 33,
+    actions: [deadlineAction(301, "", original.deadline)],
+  };
+  fx.tasks.set(33, task);
+  await fx.nativeRound();
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 301),
+  ).toBeUndefined();
+  task.actions.push(deadlineAction(302, "2026-12-01", task.deadline));
+  await fx.nativeRound();
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 302)?.notifyState,
+  ).toBe("accepted");
+});
+
+it("silently baselines the history of an existing parent when the pilot enables parent tasks", async () => {
+  const fx = fixture();
+  const task = fx.tasks.get(31)!;
+  task.isParent = true;
+  task.actions.push(deadlineAction(301, "", task.deadline));
+  await fx.nativeRound();
+  await fx.nativeRound({ includeParentTasks: true });
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 301),
+  ).toBeUndefined();
+  task.actions.push(deadlineAction(302, "2026-12-02", task.deadline));
+  await fx.nativeRound({ includeParentTasks: true });
+  expect(
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 302)?.notifyState,
+  ).toBe("accepted");
+});
+
+it("uses the legacy floor for one complete scan and then baselines newly visible tasks", async () => {
+  const fx = fixture();
+  const key = "native-deadline-actions:instanceA:send";
+  fx.hub.saveBaseline(key, {
+    establishedAt: taskNow - 10,
+    baselineActionId: 100,
+  });
+  const task = fx.tasks.get(31)!;
+  task.actions.push(
+    deadlineAction(99, "", task.deadline),
+    deadlineAction(101, "", task.deadline),
+  );
+  await fx.nativeRound();
+  expect(fx.send).toHaveBeenCalledTimes(1);
+  expect(fx.hub.getBaseline(key, z.json())).toEqual({
+    version: 2,
+    establishedAt: taskNow - 10,
+    taskWatermarks: { "31": 101, "32": 0 },
+  });
+  fx.tasks.set(33, {
+    ...task,
+    id: 33,
+    actions: [deadlineAction(102, "", task.deadline)],
+  });
+  await fx.nativeRound();
+  expect(fx.send).toHaveBeenCalledTimes(1);
+});
+
+it.each(["disabled", "execution-only"] as const)(
+  "checks current parent eligibility before sending a native edit (%s)",
+  async (scenario) => {
+    const fx = fixture();
+    const task = fx.tasks.get(31)!;
+    let parentEnabled = scenario === "disabled";
+    const options = {
+      includeParentTasks: parentEnabled,
+      isParentTasksEnabled: () => parentEnabled,
+    };
+    if (parentEnabled) task.isParent = true;
+    await fx.nativeRound(options);
+    task.actions.push(deadlineAction(401, "", task.deadline));
+    fx.checkRecipientVisible.mockImplementationOnce(async () => {
+      if (scenario === "disabled") parentEnabled = false;
+      else fx.tasks.set(33, { ...task, id: 33, parent: 31, actions: [] });
+      return { visible: true };
+    });
+    await fx.nativeRound(options);
+    expect(fx.send).toHaveBeenCalledTimes(0);
+    expect(
+      fx.hub.listDeadlineChangeNotifications("zentao-action:instanceA:401"),
+    ).toMatchObject([{ state: "failed", reasonCode: "parent_task_blocked" }]);
+  },
+);
+
+it("confirms a reviewed native action independently and records its outcome", async () => {
+  const fx = fixture();
+  const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+  fx.setPut(503, false);
+  await fx.nativeRound();
+  await fx.service.change(fx.scope, changeRequest);
+  const task = fx.tasks.get(31)!;
+  task.actions.push(deadlineAction(401, old, next));
+  task.deadline = next;
+  await fx.nativeRound();
+  const input = {
+    requestId: "zentao-action:instanceA:401",
+    resolution: "confirm_native" as const,
+  };
+  const admin = { ...fx.scope, account: "admin" };
+  await expect(
+    fx.service.resolveDeadlineReview(admin, input),
+  ).resolves.toMatchObject({
+    source: "zentao_native",
+    actionLinkState: "linked",
+    notifyState: "accepted",
+  });
+  await expect(
+    fx.service.resolveDeadlineReview(admin, input),
+  ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).resolves.toMatchObject({ writeState: "unknown" });
+  expect(fx.send).toHaveBeenCalledTimes(1);
+  expect(fx.comments).toHaveLength(0);
+});
+
+it.each([0, 2])(
+  "keeps an unknown receipt unresolved with %i compatible operator actions",
+  async (matches) => {
+    const fx = fixture();
+    const task = fx.tasks.get(31)!;
+    fx.setPut(200, true, false);
+    fx.failReadback(500);
+    await expect(
+      fx.service.change(fx.scope, changeRequest),
+    ).resolves.toMatchObject({ writeState: "unknown" });
+    fx.fall.clear();
+    task.actions.push(
+      deadlineAction(
+        103,
+        changeRequest.expectedOldDeadline,
+        changeRequest.newDeadline,
+        "other",
+      ),
+    );
+    for (let i = 0; i < matches; i++)
+      task.actions.push(
+        deadlineAction(
+          104 + i,
+          changeRequest.expectedOldDeadline,
+          changeRequest.newDeadline,
+        ),
+      );
+    await expect(
+      fx.service.change(fx.scope, changeRequest),
+    ).resolves.toMatchObject({
+      writeState: "unknown",
+      actionLinkState: "needs_review",
+    });
+    expect(fx.comments).toHaveLength(0);
+    expect(fx.send).toHaveBeenCalledTimes(0);
+    expect(fx.puts).toHaveLength(1);
+  },
+);
 
 it.each([
   { matches: 0, unknown: false, state: "needs_review" },
@@ -219,6 +561,7 @@ it.each([
     const fx = fixture();
     const task = fx.tasks.get(31)!;
     const { expectedOldDeadline: old, newDeadline: next } = changeRequest;
+    fx.setPut(200, true, false);
     task.actions.push(deadlineAction(100, old, next));
     await fx.nativeRound();
     if (unknown) fx.failReadback(500);
@@ -245,18 +588,7 @@ it.each([
         previousMaxActionId: 100,
       });
       fx.fall.clear();
-      await fx.nativeRound();
-      expect(
-        fx.hub.findDeadlineChangeByZentaoAction("instanceA", 103),
-      ).toMatchObject({
-        source: "zentao_native",
-        actionLinkState: "needs_review",
-        notifyState: "skipped",
-      });
       receipt = await fx.service.change(fx.scope, changeRequest);
-      expect(
-        fx.hub.listDeadlineChangeNotifications("zentao-action:instanceA:103"),
-      ).toMatchObject([{ state: "remediated" }]);
     }
     expect(receipt).toMatchObject({
       source: "bzt_workbench",
@@ -296,7 +628,7 @@ it.each([
           { ...fx.scope, account: "admin" },
           "zentao-action:instanceA:103",
         ),
-      ).rejects.toMatchObject({ code: "PLAN_STALE" });
+      ).rejects.toMatchObject({ code: "RULE_VIOLATION" });
     }
   },
 );
@@ -312,9 +644,10 @@ it("WP-M1-A dry-run baselines separately and simulates native delivery without s
   ).toBeUndefined();
   expect(
     fx.hub.getBaseline("native-deadline-actions:instanceA:dry-run", z.json()),
-  ).toMatchObject({ baselineActionId: 300 });
+  ).toMatchObject({ taskWatermarks: { "31": 300 } });
   expect(
-    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 300)?.notifyState,
+    fx.hub.findDeadlineChangeByZentaoAction("instanceA", 300, "dry-run")
+      ?.notifyState,
   ).toBe("simulated");
   expect(fx.send).not.toHaveBeenCalled();
 });
@@ -800,7 +1133,12 @@ it("未确认回执反查成功再通知，不重复 PUT", async () => {
   });
   expect(fx.send).not.toHaveBeenCalled();
   const task = fx.tasks.get(31);
-  if (task) task.deadline = changeRequest.newDeadline;
+  if (task) {
+    task.actions.push(
+      deadlineAction(77, task.deadline, changeRequest.newDeadline),
+    );
+    task.deadline = changeRequest.newDeadline;
+  }
   expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
     writeState: "confirmed",
     notifyState: "accepted",
@@ -853,6 +1191,9 @@ it("较早的未知改期回读后不重复通知已由后续记录确认的相�
   });
   const task = fx.tasks.get(changeRequest.taskId);
   if (!task) throw new Error("missing task");
+  task.actions.push(
+    deadlineAction(77, task.deadline, changeRequest.newDeadline),
+  );
   task.deadline = changeRequest.newDeadline;
   expect(await fx.service.change(fx.scope, changeRequest)).toMatchObject({
     writeState: "confirmed",

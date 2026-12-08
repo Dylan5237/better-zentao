@@ -33,6 +33,10 @@ export const wecomOnlyPrincipalKeySchema = z
   .string()
   .refine((key) => extractWecomUserIdFromPrincipalKey(key) !== undefined);
 
+export function normalizeFeedbackMatchText(value: string): string {
+  return value.trim().normalize("NFC");
+}
+
 export const feedbackAliasSchema = z
   .string()
   .refine(
@@ -48,9 +52,7 @@ export const feedbackAliasSchema = z
 
 export const feedbackAliasesSchema = z
   .array(feedbackAliasSchema)
-  .transform((aliases) => [
-    ...new Set(aliases.map((alias) => alias.normalize("NFC"))),
-  ])
+  .transform((aliases) => [...new Set(aliases.map(normalizeFeedbackMatchText))])
   .pipe(z.array(feedbackAliasSchema).max(20));
 
 export function normalizeFeedbackAliases(aliases: readonly string[]): string[] {

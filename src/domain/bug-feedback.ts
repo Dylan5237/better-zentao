@@ -1,3 +1,4 @@
+import { normalizeFeedbackMatchText } from "../core/principal.ts";
 import { normalizeForPrivacyCheck } from "../core/dto/notification.ts";
 import type { BugDetail } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
@@ -18,9 +19,31 @@ function matchesExternalName(
   { displayName, aliases }: ExternalFeedbackPrincipal,
 ): boolean {
   return (
-    displayName.trim() === token ||
-    aliases.some((alias) => alias.trim() === token)
+    normalizeFeedbackMatchText(displayName) === token ||
+    aliases.some((alias) => normalizeFeedbackMatchText(alias) === token)
   );
+}
+
+function matchingFeedbackPrincipals(
+  token: string,
+  directory: readonly FeedbackDirectoryEntry[],
+  externalPrincipals: readonly ExternalFeedbackPrincipal[],
+): string[] {
+  return [
+    ...new Set([
+      ...directory
+        .filter(
+          ({ account, realname }) =>
+            account.trim() !== "" &&
+            (normalizeFeedbackMatchText(account) === token ||
+              normalizeFeedbackMatchText(realname) === token),
+        )
+        .map(({ account }) => account),
+      ...externalPrincipals
+        .filter((principal) => matchesExternalName(token, principal))
+        .map(({ principalKey }) => principalKey),
+    ]),
+  ].sort();
 }
 
 export type BugFeedbackReporter =
@@ -36,25 +59,33 @@ export type BugFeedbackReporter =
 export function resolveBugFeedbackReporter(
   feedbackBy: string | null | undefined,
   directory: readonly FeedbackDirectoryEntry[],
+  externalPrincipals: readonly ExternalFeedbackPrincipal[] = [],
 ): BugFeedbackReporter {
-  const text = typeof feedbackBy === "string" ? feedbackBy.trim() : "";
+  const text = normalizeFeedbackMatchText(feedbackBy ?? "");
   if (text === "") return { status: "missing" };
-  if (directory.some(({ account }) => account === text))
-    return { status: "resolved", account: text };
-  const matchedAccounts = [
-    ...new Set(
-      directory
-        .filter(({ realname }) => realname.trim() === text)
-        .map(({ account }) => account.trim())
-        .filter((account) => account !== ""),
-    ),
-  ];
-  if (matchedAccounts.length >= 2)
-    return { status: "ambiguous", candidates: [...matchedAccounts].sort() };
-  if (matchedAccounts.length === 1)
-    for (const account of matchedAccounts)
-      return { status: "resolved", account };
-  return { status: "unresolved" };
+  // Legacy single-recipient reads prefer an exact account. Cross-directory
+  // reads require uniqueness across all recognized matching names.
+  const exact =
+    externalPrincipals.length === 0
+      ? [
+          ...new Set(
+            directory
+              .filter(
+                ({ account }) => normalizeFeedbackMatchText(account) === text,
+              )
+              .map(({ account }) => account),
+          ),
+        ]
+      : [];
+  const candidates =
+    exact.length > 0
+      ? exact.sort()
+      : matchingFeedbackPrincipals(text, directory, externalPrincipals);
+  if (candidates.length > 1) return { status: "ambiguous", candidates };
+  const account = candidates[0];
+  return account === undefined
+    ? { status: "unresolved" }
+    : { status: "resolved", account };
 }
 
 export function resolveBugFeedbackReporters(
@@ -75,7 +106,7 @@ export function resolveBugFeedbackReporters(
   const pieces = (
     raw.match(/(?:&(?:amp|lt|gt|quot|#039);|[^,，、;；/\r\n])+/gu) ?? []
   )
-    .map((token) => token.trim())
+    .map(normalizeFeedbackMatchText)
     .filter(Boolean);
   const tokens = new Set(pieces);
   const suspectTail = length === 100 ? pieces.at(-1) : undefined;
@@ -94,20 +125,11 @@ export function resolveBugFeedbackReporters(
       unresolved.push({ token, reason: "unresolved" });
       continue;
     }
-    const candidates = [
-      ...new Set([
-        ...directory
-          .filter(
-            ({ account, realname }) =>
-              account.trim() !== "" &&
-              (account === token || realname.trim() === token),
-          )
-          .map(({ account }) => account),
-        ...externalPrincipals
-          .filter((principal) => matchesExternalName(token, principal))
-          .map(({ principalKey }) => principalKey),
-      ]),
-    ].sort();
+    const candidates = matchingFeedbackPrincipals(
+      token,
+      directory,
+      externalPrincipals,
+    );
     const account = candidates[0];
     if (candidates.length === 1 && account !== undefined) {
       const key = includeAliases ? token : account;
@@ -303,7 +325,7 @@ export function safeBugTitleForNotification(
           (account.trim() === name || realname.trim() === name),
       ) &&
         !options?.externalPrincipals?.some((principal) =>
-          matchesExternalName(name, principal),
+          matchesExternalName(normalizeFeedbackMatchText(name), principal),
         ))
     )
       break;

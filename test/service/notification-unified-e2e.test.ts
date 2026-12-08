@@ -136,6 +136,8 @@ async function setup(
   }));
 
   const upstream = createServer(async (req, res) => {
+    // Each test owns a short-lived listener. Keep its sockets out of the shared fetch pool.
+    res.setHeader("Connection", "close");
     try {
       const method = req.method ?? "GET";
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -523,7 +525,12 @@ it("04 仅写截止日期并回读，保留审计、撤销旧提醒并同日重�
     .map(({ method }) => method);
   const putIndex = detailMethods.indexOf("PUT");
   expect(putIndex).toBeGreaterThan(0);
-  expect(detailMethods.slice(putIndex + 1)).toEqual(["GET", "GET", "GET"]);
+  expect(detailMethods.slice(putIndex + 1)).toEqual([
+    "GET",
+    "GET",
+    "GET",
+    "GET",
+  ]);
   expect(f.taskApi.comments).toEqual([
     JSON.stringify({ comment: updated.reason }),
   ]);

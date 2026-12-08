@@ -519,7 +519,8 @@ export async function renderPeoplePage(container, ctx) {
         (candidate.status === undefined || candidate.status === 1) &&
         (candidate.account === undefined ||
           candidate.account === match.account) &&
-        candidate.realname.trim() === match.realname.trim(),
+        candidate.realname.trim().normalize("NFC") ===
+          match.realname.trim().normalize("NFC"),
     );
   }
 
@@ -611,18 +612,25 @@ export async function renderPeoplePage(container, ctx) {
         (status === undefined || status === 1),
     );
   }
-  const addExternal = button("添加纯企微反馈者", () => {
-    const approvedIds = new Set(
-      (state.grants ?? [])
-        .filter(({ mappingStatus }) => mappingStatus === "approved")
-        .map(({ wecomUserId }) => rosterKey(wecomUserId)),
-    );
-    const candidates = activeUniqueRoster().filter(
-      ({ userId }) => !approvedIds.has(rosterKey(userId)),
-    );
-    if (candidates.length) wecomOnlyDrawer(ctx, candidates);
-    else toast?.("请先同步或上传包含未绑定、在职成员的企微通讯录。", "warning");
-  });
+  const managedAuthorization =
+    state.capabilities?.managedAuthorization === true;
+  const addExternal = button(
+    "添加纯企微反馈者",
+    () => {
+      const approvedIds = new Set(
+        (state.grants ?? [])
+          .filter(({ mappingStatus }) => mappingStatus === "approved")
+          .map(({ wecomUserId }) => rosterKey(wecomUserId)),
+      );
+      const candidates = activeUniqueRoster().filter(
+        ({ userId }) => !approvedIds.has(rosterKey(userId)),
+      );
+      if (candidates.length) wecomOnlyDrawer(ctx, candidates);
+      else
+        toast?.("请先同步或上传包含未绑定、在职成员的企微通讯录。", "warning");
+    },
+    { disabled: !managedAuthorization },
+  );
 
   function drawExternal() {
     const rosterById = new Map(
@@ -677,14 +685,18 @@ export async function renderPeoplePage(container, ctx) {
                 el(
                   "div",
                   { class: "na-actions" },
-                  button("编辑授权", () => {
-                    if (member) wecomOnlyDrawer(ctx, [member], grant);
-                    else
-                      toast?.(
-                        "请先同步或上传包含该成员的有效企微通讯录。",
-                        "warning",
-                      );
-                  }),
+                  button(
+                    "编辑授权",
+                    () => {
+                      if (member) wecomOnlyDrawer(ctx, [member], grant);
+                      else
+                        toast?.(
+                          "请先同步或上传包含该成员的有效企微通讯录。",
+                          "warning",
+                        );
+                    },
+                    { disabled: !managedAuthorization },
+                  ),
                   approved
                     ? button("撤销授权", () =>
                         revoke({

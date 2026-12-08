@@ -37,6 +37,7 @@ import {
   taskDeadlineAdjustReplayInput,
   taskDeadlineReason,
   type TaskDeadlineAdjustInput,
+  type DeadlineReviewInput,
 } from "../core/task-deadline.ts";
 import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
 import {
@@ -75,6 +76,7 @@ export {
 
 export interface TaskDeadlineAdjustScope extends TaskDeadlineScope {
   readonly instanceHash: string;
+  readonly isParentTasksEnabled?: () => boolean;
   readonly invalidate: () => void;
   readonly backgroundRead?: true;
   readonly isAccountAllowed?: () => boolean;
@@ -112,9 +114,15 @@ interface Options {
     receipt: DeadlineChange,
     task: TaskDetail,
   ) => boolean;
+  readonly departmentDirectoryAvailable?: (
+    instanceId: string,
+    source: DeadlineChange["source"],
+    operatorAccount?: string,
+  ) => boolean;
   readonly departmentForAccount?: (
     instanceId: string,
     account: string,
+    source: DeadlineChange["source"],
   ) => number | null | undefined;
   readonly authorizedManagers?: readonly TaskDeadlineManagerAuthorization[];
   readonly coordinator: TargetWriteCoordinator;
@@ -126,10 +134,29 @@ interface Options {
   readonly capabilityGuard?: () => void;
 }
 
-const nativeDeadlineBaseline = z.strictObject({
-  establishedAt: z.int().nonnegative(),
-  baselineActionId: z.int().nonnegative(),
-});
+const actionIdWatermark = z.int().nonnegative();
+const nativeDeadlineBaseline = z.union([
+  z.strictObject({
+    version: z.literal(2),
+    establishedAt: z.int().nonnegative(),
+    taskWatermarks: z.record(z.string(), actionIdWatermark),
+    legacyFloorActionId: actionIdWatermark.optional(),
+  }),
+  z
+    .strictObject({
+      establishedAt: z.int().nonnegative(),
+      baselineActionId: actionIdWatermark,
+    })
+    .transform(({ establishedAt, baselineActionId }) => {
+      const taskWatermarks: Record<string, number> = {};
+      return {
+        version: 2 as const,
+        establishedAt,
+        taskWatermarks,
+        legacyFloorActionId: baselineActionId,
+      };
+    }),
+]);
 
 interface NativeDeadlineScan {
   readonly scope: TaskDeadlineAdjustScope;
@@ -213,6 +240,7 @@ async function verifyNotExecutionParent(
   scope: TaskDeadlineAdjustScope,
   task: TaskDetail,
   boundary: TaskReadBoundary,
+  missingIsBlocked = false,
 ): Promise<void> {
   if (task.isParent || task.children.length > 0) {
     throw new BztError("RULE_VIOLATION", "父任务请在禅道页面调整。", {
@@ -243,6 +271,10 @@ async function verifyNotExecutionParent(
   }
   const targetRows = page.items.filter((row) => row.id === task.id);
   const [targetRow] = targetRows;
+  if (missingIsBlocked && (!targetRow || targetRow.deleted === true))
+    throw new BztError("RULE_VIOLATION", "当前执行没有可通知的叶子任务。", {
+      reasonCode: "parent_task_blocked",
+    });
   if (targetRows.length !== 1 || !targetRow || targetRow.deleted === true) {
     throw new BztError(
       "RULE_VIOLATION",
@@ -279,7 +311,11 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return { instanceVersion };
   }
 
-  function managers(scope: TaskDeadlineAdjustScope, task: TaskDetail) {
+  function managers(
+    scope: TaskDeadlineAdjustScope,
+    task: TaskDetail,
+    source: DeadlineChange["source"] = "bzt_workbench",
+  ) {
     const responsibleAccounts = taskResponsibleAccounts(
       task,
       task.isParent || task.children.length > 0,
@@ -300,7 +336,11 @@ export function createTaskDeadlineAdjustService(options: Options) {
             return account === scope.account
               ? (scope.membership?.deptIds ?? [])
               : [];
-          const dept = options.departmentForAccount(scope.instanceId, account);
+          const dept = options.departmentForAccount(
+            scope.instanceId,
+            account,
+            source,
+          );
           return typeof dept === "number" && dept > 0 ? [dept] : [];
         }),
       },
@@ -311,6 +351,62 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return (
       options.managerScopesFor?.(instanceId) ?? options.managerScopes ?? []
     );
+  }
+
+  function managerDirectoryReady(
+    instanceId: string,
+    receipt?: Pick<DeadlineChange, "source" | "operatorAccount">,
+  ) {
+    return (
+      options.departmentDirectoryAvailable?.(
+        instanceId,
+        receipt?.source ?? "zentao_native",
+        receipt?.operatorAccount,
+      ) !== false ||
+      !managerRules(instanceId).some(
+        ({ enabled, revokedAt, scope }) =>
+          enabled &&
+          !revokedAt &&
+          scope.type === "team_or_department" &&
+          Boolean(scope.deptIds?.length),
+      )
+    );
+  }
+
+  function assertManagerDirectory(
+    instanceId: string,
+    receipt?: Pick<DeadlineChange, "source" | "operatorAccount">,
+  ) {
+    if (!managerDirectoryReady(instanceId, receipt))
+      throw new BztError(
+        "ZENTAO_UNAVAILABLE",
+        "通知主管所需的部门目录暂不可用。",
+      );
+  }
+
+  async function notificationLeafAllowed(
+    scope: TaskDeadlineAdjustScope,
+    reader: ManagerScope,
+    task: TaskDetail,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (scope.isParentTasksEnabled?.() ?? scope.includeParentTasks) return true;
+    try {
+      await verifyNotExecutionParent(
+        { ...scope, client: reader.client },
+        task,
+        { signal, isAuthorized: reader.isAuthorized },
+        true,
+      );
+      return true;
+    } catch (error) {
+      if (
+        error instanceof BztError &&
+        error.details?.reasonCode === "parent_task_blocked"
+      )
+        return false;
+      throw error;
+    }
   }
 
   async function nativeProject(
@@ -647,7 +743,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return async (record, signal) => {
       if (
         mode === "off" ||
-        (mode === "dry-run" && receipt.source === "bzt_workbench") ||
+        (mode === "dry-run" && receipt.deliveryMode === "send") ||
         record.scenario !== "task_deadline_changed" ||
         record.objectType !== "task" ||
         record.objectId !== receipt.taskId ||
@@ -658,6 +754,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
       )
         return { valid: false, reasonCode: "scope_changed" };
 
+      assertManagerDirectory(scope.instanceId, receipt);
       const managerAccount = record.recipientAccount;
       const reader = onlineManager(receipt.instanceId, managerAccount);
       let detail: TaskDetail | undefined;
@@ -717,13 +814,13 @@ export function createTaskDeadlineAdjustService(options: Options) {
       if (
         options.authorizeAdjustmentNotice?.(receipt, detail) === false ||
         (receipt.source === "zentao_native"
-          ? !matchesDeadlineChange(scope, detail, receipt)
+          ? !matchesDeadlineChange(detail, receipt)
           : hasLaterConfirmedChange(receipt) ||
             detail.id !== receipt.taskId ||
             detail.deleted !== false ||
             detail.assignedTo !== receipt.operatorAccount ||
             detail.deadline !== receipt.newDeadline) ||
-        !managers(scope, detail).some(
+        !managers(scope, detail, receipt.source).some(
           (route) => route.managerAccount === managerAccount,
         )
       )
@@ -733,6 +830,11 @@ export function createTaskDeadlineAdjustService(options: Options) {
         false
       )
         return { valid: false, reasonCode: "manager_acl_denied" };
+      if (
+        !(await notificationLeafAllowed(scope, reader ?? scope, detail, signal))
+      )
+        return { valid: false, reasonCode: "parent_task_blocked" };
+      assertManagerDirectory(scope.instanceId, receipt);
       if (options.authorizeAdjustmentNotice?.(receipt, detail) === false)
         return { valid: false, reasonCode: "manager_or_deadline_changed" };
       return receipt.source === "zentao_native"
@@ -756,20 +858,15 @@ export function createTaskDeadlineAdjustService(options: Options) {
     );
   }
 
-  function matchesDeadlineChange(
-    scope: TaskDeadlineAdjustScope,
-    task: TaskDetail,
-    receipt: DeadlineChange,
-  ) {
+  function matchesDeadlineChange(task: TaskDetail, receipt: DeadlineChange) {
     return (
       task.id === receipt.taskId &&
       task.deleted === false &&
       receipt.actionLinkState === "linked" &&
-      (scope.includeParentTasks ||
-        !(task.isParent || task.children.length > 0)) &&
       nativeDeadlineActions(task).some(
         ({ action, history }) =>
           action.id === receipt.zentaoActionId &&
+          (action.actor ?? "__unknown__") === receipt.operatorAccount &&
           history.old === receipt.oldDeadline &&
           history.new === receipt.newDeadline,
       )
@@ -783,7 +880,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
     remediate = false,
     recipientKey?: string,
   ) {
-    const routes = managers(scope, task);
+    assertManagerDirectory(scope.instanceId, receipt);
+    const routes = managers(scope, task, receipt.source);
     const existing = new Map(
       hub
         .listDeadlineChangeNotifications(receipt.requestId)
@@ -865,7 +963,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         });
       if (
         mode === "off" ||
-        (mode === "dry-run" && receipt.source === "bzt_workbench")
+        (mode === "dry-run" && receipt.deliveryMode === "send")
       ) {
         save(
           "skipped",
@@ -1062,6 +1160,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
     const withComment = comment
       ? await dispatchComment(scope, confirmed, task, comment.instanceVersion)
       : confirmed;
+    if (!managerDirectoryReady(scope.instanceId, receipt))
+      return summary(withComment);
     return notifyManagers(scope, withComment, task);
   }
 
@@ -1080,109 +1180,200 @@ export function createTaskDeadlineAdjustService(options: Options) {
     const { instanceId } = first.scope;
     const key = `native-deadline-actions:${instanceId}:${mode}`;
     const baseline = hub.getBaseline(key, nativeDeadlineBaseline);
-    let maxActionId = baseline?.baselineActionId ?? 0;
-    const events = scans.flatMap(({ scope, inventory }) =>
-      !isActive(scope)
-        ? []
-        : inventory.tasks.flatMap((task) => {
-            for (const action of task.actions)
-              maxActionId = Math.max(maxActionId, action.id);
-            return baseline
-              ? nativeDeadlineActions(task).flatMap((event) =>
-                  event.action.id > baseline.baselineActionId
-                    ? [{ ...event, task, scope }]
-                    : [],
-                )
-              : [];
-          }),
+    const deliveryMode = mode;
+    const actionPrefix =
+      mode === "dry-run" ? "zentao-action:dry-run" : "zentao-action";
+    const complete = scans.every(
+      ({ scope, inventory }) =>
+        isActive(scope) &&
+        inventory.gaps.every(
+          ({ reasonCode }) => reasonCode === "parent_task_unassigned",
+        ) &&
+        (inventory.completeness === "complete" || inventory.gaps.length > 0),
     );
-    events.sort((a, b) => a.action.id - b.action.id);
-    for (const { action, history, task, scope } of events) {
-      await options.coordinator.withTargets(
-        scope.instanceHash,
-        [{ type: "task", id: task.id }],
-        async () => {
-          assertActive(scope);
-          const existing = hub.findDeadlineChangeByZentaoAction(
-            instanceId,
-            action.id,
-          );
-          if (
-            existing &&
-            (existing.source === "bzt_workbench" ||
-              (existing.notifyState !== "pending" &&
-                (existing.actionLinkState !== "needs_review" ||
-                  hub.listDeadlineChangeNotifications(existing.requestId)
-                    .length > 0)))
-          )
-            return;
-          if (scope.includesProduct?.(task.product) === false) return;
+    if (!baseline && !complete) return;
 
-          const ambiguous = hub
-            .listUnlinkedBztDeadlineChanges(instanceId, task.id)
-            .some(
-              (row) =>
-                row.operatorAccount === action.actor &&
-                row.oldDeadline === history.old &&
-                row.newDeadline === history.new &&
-                action.id > (row.previousMaxActionId ?? 0),
-            );
-          const receipt =
-            existing ??
-            hub.recordDeadlineChange({
-              instanceId,
-              requestId: `zentao-action:${instanceId}:${action.id}`,
-              taskId: task.id,
-              operatorAccount: action.actor ?? "__unknown__",
-              managerAccount: "__unrouted__",
-              oldDeadline: history.old,
-              newDeadline: history.new,
-              reason: nativeDeadlineReason(action, scope.env),
-              changedAt: Math.max(0, action.date ?? 0),
-              source: "zentao_native",
-              zentaoActionId: action.id,
-              actionLinkState: ambiguous ? "needs_review" : "linked",
-              writeState: "confirmed",
-              commentState: "skipped",
-              notifyState: ambiguous ? "skipped" : "pending",
-            }).row;
-          hub.recordDeadlineChangeScope(receipt.requestId, task);
-          if (receipt.actionLinkState === "needs_review") {
-            hub.saveDeadlineChangeNotification({
-              requestId: receipt.requestId,
-              instanceId,
-              taskId: receipt.taskId,
-              managerAccount: null,
-              recipientKey: "__review__",
-              matchedRuleIds: [],
-              state: "unrouted",
-              reasonCode: "ambiguous_bzt_action_link",
-            });
-            return;
-          }
-          if (mode === "send")
-            options.cancelObsolete(instanceId, task.id, history.old);
-          await notifyManagers(scope, receipt, task);
-        },
-        { signal: scope.signal },
-      );
+    const tasks = new Map<
+      number,
+      { scope: TaskDeadlineAdjustScope; task: TaskDetail }[]
+    >();
+    for (const { scope, inventory } of scans) {
+      if (!isActive(scope)) continue;
+      for (const task of inventory.tasks) {
+        if (
+          scope.includesProduct?.(task.product) === false ||
+          (!(scope.isParentTasksEnabled?.() ?? scope.includeParentTasks) &&
+            (task.isParent || task.children.length > 0))
+        )
+          continue;
+        const visible = tasks.get(task.id) ?? [];
+        visible.push({ scope, task });
+        tasks.set(task.id, visible);
+      }
     }
-    // Partial scans can persist individual actions, but cannot advance the watermark.
-    if (
-      scans.every(
-        ({ scope, inventory }) =>
-          isActive(scope) &&
-          inventory.gaps.every(
-            ({ reasonCode }) => reasonCode === "parent_task_unassigned",
-          ) &&
-          (inventory.completeness === "complete" || inventory.gaps.length > 0),
-      )
-    ) {
-      const latest = hub.getBaseline(key, nativeDeadlineBaseline);
+    // No task advances while department-scoped routing cannot be evaluated.
+    assertManagerDirectory(instanceId);
+    const taskWatermarks = { ...baseline?.taskWatermarks };
+    let allProcessed = true;
+    for (const [taskId, visible] of tasks) {
+      const current = visible[0];
+      if (!current) continue;
+      const taskKey = String(taskId);
+      try {
+        const processed = await options.coordinator.withTargets(
+          current.scope.instanceHash,
+          [{ type: "task", id: taskId }],
+          async () => {
+            const maxActionId = Math.max(
+              ...visible.map(({ task }) => latestTaskActionId(task)),
+            );
+            const watermark =
+              taskWatermarks[taskKey] ?? baseline?.legacyFloorActionId;
+            if (watermark === undefined) {
+              taskWatermarks[taskKey] = maxActionId;
+              return true;
+            }
+            const events = new Map<
+              number,
+              {
+                action: TaskDetail["actions"][number];
+                history: ReturnType<
+                  typeof nativeDeadlineActions
+                >[number]["history"];
+                scope: TaskDeadlineAdjustScope;
+                task: TaskDetail;
+              }
+            >();
+            for (const { scope, task } of visible) {
+              for (const event of nativeDeadlineActions(task)) {
+                if (event.action.id > watermark && !events.has(event.action.id))
+                  events.set(event.action.id, { ...event, scope, task });
+              }
+            }
+            for (const event of [...events.values()].sort(
+              (a, b) => a.action.id - b.action.id,
+            )) {
+              if (!(await processEvent(event))) return false;
+            }
+            taskWatermarks[taskKey] = Math.max(
+              taskWatermarks[taskKey] ?? 0,
+              maxActionId,
+            );
+            return true;
+          },
+          { signal: current.scope.signal },
+        );
+        if (!processed) allProcessed = false;
+      } catch {
+        allProcessed = false;
+      }
+    }
+    const legacyFloorActionId =
+      complete && allProcessed ? undefined : baseline?.legacyFloorActionId;
+    if (baseline || scans.every(({ scope }) => isActive(scope))) {
       hub.saveBaseline(key, {
-        establishedAt: latest?.establishedAt ?? first.scope.clock(),
-        baselineActionId: Math.max(maxActionId, latest?.baselineActionId ?? 0),
+        version: 2,
+        establishedAt: baseline?.establishedAt ?? first.scope.clock(),
+        taskWatermarks,
+        ...(legacyFloorActionId === undefined ? {} : { legacyFloorActionId }),
       });
+    }
+    if (!allProcessed)
+      throw new BztError(
+        "ZENTAO_UNAVAILABLE",
+        "部分任务的原生改期需要后续轮次复核。",
+      );
+
+    async function processEvent({
+      action,
+      history,
+      task,
+      scope,
+    }: {
+      action: TaskDetail["actions"][number];
+      history: ReturnType<typeof nativeDeadlineActions>[number]["history"];
+      task: TaskDetail;
+      scope: TaskDeadlineAdjustScope;
+    }) {
+      assertActive(scope);
+      const existing = hub.findDeadlineChangeByZentaoAction(
+        instanceId,
+        action.id,
+        deliveryMode,
+      );
+      if (
+        deliveryMode === "dry-run" &&
+        hub.findDeadlineChangeByZentaoAction(instanceId, action.id)?.source ===
+          "bzt_workbench"
+      )
+        return true;
+      if (
+        existing &&
+        (existing.source === "bzt_workbench" ||
+          (existing.notifyState !== "pending" &&
+            !hub
+              .listDeadlineChangeNotifications(existing.requestId)
+              .some(
+                ({ reasonCode }) =>
+                  reasonCode === "manager_authorization_unavailable",
+              ) &&
+            (existing.actionLinkState !== "needs_review" ||
+              hub.listDeadlineChangeNotifications(existing.requestId).length >
+                0)))
+      )
+        return true;
+
+      const ambiguous = hub
+        .listUnlinkedBztDeadlineChanges(instanceId, task.id)
+        .some(
+          (row) =>
+            row.operatorAccount === action.actor &&
+            row.oldDeadline === history.old &&
+            row.newDeadline === history.new &&
+            action.id > (row.previousMaxActionId ?? 0),
+        );
+      const receipt =
+        existing ??
+        hub.recordDeadlineChange({
+          instanceId,
+          requestId: [actionPrefix, instanceId, action.id].join(":"),
+          deliveryMode,
+          taskId: task.id,
+          operatorAccount: action.actor ?? "__unknown__",
+          managerAccount: "__unrouted__",
+          oldDeadline: history.old,
+          newDeadline: history.new,
+          reason: nativeDeadlineReason(action),
+          changedAt: Math.max(0, action.date ?? 0),
+          source: "zentao_native",
+          zentaoActionId: action.id,
+          actionLinkState: ambiguous ? "needs_review" : "linked",
+          writeState: "confirmed",
+          commentState: "skipped",
+          notifyState: ambiguous ? "skipped" : "pending",
+        }).row;
+      hub.recordDeadlineChangeScope(receipt.requestId, task);
+      if (receipt.actionLinkState === "needs_review") {
+        hub.saveDeadlineChangeNotification({
+          requestId: receipt.requestId,
+          instanceId,
+          taskId: receipt.taskId,
+          managerAccount: null,
+          recipientKey: "__review__",
+          matchedRuleIds: [],
+          state: "unrouted",
+          reasonCode: "ambiguous_bzt_action_link",
+        });
+        return true;
+      }
+      if (deliveryMode === "send")
+        options.cancelObsolete(instanceId, task.id, history.old);
+      const result = await notifyManagers(scope, receipt, task);
+      return !result.notifications.some(
+        ({ state, reasonCode }) =>
+          state === "pending" ||
+          reasonCode === "manager_authorization_unavailable",
+      );
     }
   }
 
@@ -1195,7 +1386,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
     const receipt = hub.findDeadlineChangeByRequestId(requestId);
     if (!receipt || receipt.instanceId !== scope.instanceId)
       throw new BztError("NOT_FOUND", "未找到当前实例的任务改期记录。");
-    if (receipt.writeState !== "confirmed")
+    if (
+      receipt.deliveryMode !== "send" ||
+      receipt.writeState !== "confirmed" ||
+      (receipt.actionLinkState === "needs_review" &&
+        receipt.source === "zentao_native")
+    )
       throw new BztError("RULE_VIOLATION", "只能补救已经确认的任务改期。");
     try {
       return await options.coordinator.withTargets(
@@ -1221,12 +1417,22 @@ export function createTaskDeadlineAdjustService(options: Options) {
             detail,
             boundary,
           );
+          assertManagerDirectory(scope.instanceId, receipt);
+          if (
+            !(await notificationLeafAllowed(
+              scope,
+              scope,
+              task,
+              boundary.signal,
+            ))
+          )
+            throw new BztError("PLAN_STALE", "父任务通知已关闭。");
           if (receipt.source === "zentao_native")
             task = await nativeProject(scope.instanceId, task, scope);
           requireAdmin(scope);
           if (
             receipt.source === "zentao_native"
-              ? !matchesDeadlineChange(scope, task, receipt) ||
+              ? !matchesDeadlineChange(task, receipt) ||
                 options.authorizeAdjustmentNotice?.(receipt, task) === false
               : task.id !== receipt.taskId ||
                 task.deleted ||
@@ -1245,6 +1451,84 @@ export function createTaskDeadlineAdjustService(options: Options) {
       assertActive(scope);
       throw error;
     }
+  }
+
+  async function resolveDeadlineReview(
+    scope: TaskDeadlineAdjustScope,
+    input: DeadlineReviewInput,
+  ) {
+    requireAdmin(scope);
+    const receipt = hub.findDeadlineChangeByRequestId(input.requestId);
+    if (!receipt || receipt.instanceId !== scope.instanceId)
+      throw new BztError("NOT_FOUND", "未找到当前实例的任务改期记录。");
+    if (
+      receipt.deliveryMode !== "send" ||
+      receipt.source !== "zentao_native" ||
+      receipt.actionLinkState !== "needs_review"
+    )
+      throw new BztError("RULE_VIOLATION", "当前改期记录不支持结案。");
+    return options.coordinator.withTargets(
+      scope.instanceHash,
+      [{ type: "task", id: receipt.taskId }],
+      async () => {
+        requireAdmin(scope);
+        if (input.resolution === "link_workbench")
+          return summary(
+            hub.resolveDeadlineReview(scope.instanceId, scope.account, input),
+          );
+
+        if (mode !== "send")
+          throw new BztError(
+            "RULE_VIOLATION",
+            "独立原生改期结案需要启用正式投递。",
+          );
+        const boundary = {
+          signal: scope.signal,
+          isAuthorized: scope.isAuthorized,
+        };
+        const detail = await getTaskDetail(
+          scope.client,
+          receipt.taskId,
+          boundary,
+        );
+        const task = await nativeProject(
+          scope.instanceId,
+          await resolveTaskDetailProduct(scope.client, detail, boundary),
+          scope,
+        );
+        assertManagerDirectory(scope.instanceId, receipt);
+        const allowed = await notificationLeafAllowed(
+          scope,
+          scope,
+          task,
+          scope.signal,
+        );
+        requireAdmin(scope);
+        if (
+          !allowed ||
+          options.authorizeAdjustmentNotice?.(receipt, task) === false ||
+          !matchesDeadlineChange(task, {
+            ...receipt,
+            actionLinkState: "linked",
+          })
+        )
+          throw new BztError("PLAN_STALE", "无法核对当前任务的原生改期证据。");
+        const resolved = hub.resolveDeadlineReview(
+          scope.instanceId,
+          scope.account,
+          input,
+        );
+        hub.recordDeadlineChangeScope(resolved.requestId, task);
+        if (mode === "send")
+          options.cancelObsolete(
+            scope.instanceId,
+            task.id,
+            receipt.oldDeadline,
+          );
+        return notifyManagers(scope, resolved, task);
+      },
+      { signal: scope.signal },
+    );
   }
 
   async function confirmReadback(
@@ -1289,8 +1573,27 @@ export function createTaskDeadlineAdjustService(options: Options) {
       receipt.operatorAccount,
       receipt.oldDeadline,
       receipt.newDeadline,
-      receipt.previousMaxActionId,
+      receipt.previousMaxActionId ?? 0,
     );
+    if (receipt.writeState === "unknown") {
+      const owner =
+        zentaoActionId === null
+          ? undefined
+          : hub.findDeadlineChangeByZentaoAction(
+              receipt.instanceId,
+              zentaoActionId,
+              "send",
+            );
+      if (
+        zentaoActionId === null ||
+        (owner && owner.requestId !== receipt.requestId)
+      ) {
+        hub.updateDeadlineChange(receipt.requestId, {
+          actionLinkState: "needs_review",
+        });
+        return;
+      }
+    }
     if (
       receipt.writeState === "unknown" &&
       hub.hasLaterConfirmedDeadlineChange(
@@ -1544,6 +1847,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
     discoverNativeDeadlineChanges,
     revalidateAdjustment,
     remediateDeadlineChangeNotifications,
+    resolveDeadlineReview,
     listDeadlineNotificationsForRemediation(scope: TaskDeadlineAdjustScope) {
       requireAdmin(scope);
       return hub.listDeadlineNotificationsForRemediation(scope.instanceId);
