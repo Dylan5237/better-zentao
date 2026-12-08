@@ -11,6 +11,7 @@ import {
   installAgent,
 } from "../../src/services/install-agent.ts";
 import { setupAgent } from "../../src/services/setup.ts";
+import { credentialReferences } from "../../src/services/setup-registration.ts";
 import { rendererSha256 } from "../../src/services/skill-assets.ts";
 import { protectFixture } from "../helpers/setup-private-file.ts";
 
@@ -47,6 +48,40 @@ function options() {
     clock: () => 0,
   };
 }
+
+it.runIf(process.platform === "win32")(
+  "resolves Windows credential paths using only the host drive or share",
+  () => {
+    const original = (value: string, cwd?: string) =>
+      credentialReferences(["--env-file", value], cwd);
+    for (const [value, cwd, expected] of [
+      ["\\accounts\\old.env", "D:\\host", "D:\\accounts\\old.env"],
+      ["/accounts/old.env", "C:\\host", "C:\\accounts\\old.env"],
+      ["D:old.env", "D:\\host", "D:\\host\\old.env"],
+      [
+        "\\accounts\\old.env",
+        "\\\\server\\share\\host",
+        "\\\\server\\share\\accounts\\old.env",
+      ],
+      ["\\\\server\\share\\old.env", undefined, "\\\\server\\share\\old.env"],
+    ] as const) {
+      expect(original(value, cwd)).toMatchObject({
+        hasUnresolved: false,
+        resolved: [{ path: expected }],
+      });
+    }
+    for (const [value, cwd] of [
+      ["\\accounts\\old.env", undefined],
+      ["\\accounts\\old.env", "\\host"],
+      ["D:old.env", "C:\\host"],
+    ] as const) {
+      expect(original(value, cwd)).toEqual({
+        hasUnresolved: true,
+        resolved: [],
+      });
+    }
+  },
+);
 
 function dependencies() {
   return {
