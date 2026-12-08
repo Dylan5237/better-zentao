@@ -1,8 +1,13 @@
-import { writeFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
+import { teamConfigSchema } from "../../src/core/config.ts";
+import { openLocalStore } from "../../src/core/store/index.ts";
 import { instanceHashOf } from "../../src/core/store/location.ts";
+import { createServerWorkbench } from "../../src/services/workbench.ts";
+import { mockReadClient } from "../contract/read-fixture.ts";
 import {
   assignment,
   assignmentPath,
@@ -97,25 +102,25 @@ it("SRV-ISO-01 两实例同账号、同编号需求在 HTTP 和 SQLite 两侧都
         .prepare("SELECT instance_hash, account FROM store_meta")
         .get();
       const cache = db
-        .prepare("SELECT instance_hash, account, value FROM cache_kv")
-        .all();
+        .prepare("SELECT key, instance_hash, account, value FROM cache_kv")
+        .all() as {
+        key: string;
+        instance_hash: string;
+        account: string;
+        value: string;
+      }[];
       expect(owner).toMatchObject({ account: "alice" });
-      const storedA =
-        owner?.instance_hash === instanceHashOf(instanceA.baseUrl);
-      expect(cache).not.toHaveLength(0);
       expect(
         cache.every(
-          ({ instance_hash, account }) =>
-            instance_hash === owner?.instance_hash && account === "alice",
+          ({ instance_hash, account, key }) =>
+            instance_hash === owner?.instance_hash &&
+            account === "alice" &&
+            key === "portal-link-route-v1",
         ),
       ).toBe(true);
       const cached = JSON.stringify(cache);
-      expect(cached).toContain(
-        storedA ? instanceA.initialTitle : instanceB.initialTitle,
-      );
-      expect(cached).not.toContain(
-        storedA ? instanceB.initialTitle : instanceA.initialTitle,
-      );
+      expect(cached).not.toContain(instanceA.initialTitle);
+      expect(cached).not.toContain(instanceB.initialTitle);
       return owner;
     } finally {
       db.close();
@@ -742,4 +747,112 @@ it("Gate C P1-4 配置版本变更作废旧预览，撤权后即使新角色共�
       input: { opId: opId2 },
     }),
   );
+});
+
+it("O-11 createServerWorkbench 默认实时读取目录并绕过既有陈旧 cache_kv，且不回写缓存", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bzt-o11-server-wb-"));
+  const baseUrl = "https://zentao.o11.fixture/";
+  const clock = () => Date.UTC(2026, 10, 30, 17);
+  const config = teamConfigSchema.parse({
+    timezone: "Asia/Shanghai",
+    teams: { be: { name: "后端", lead: "alice", members: ["alice"] } },
+    roles: { RD: ["alice"] },
+  });
+  let productName = "旧缓存产品";
+  const { client } = mockReadClient((url) => {
+    const path = url.pathname.replace(/^\/zentao/u, "");
+    if (path === "/api.php/v1/user") {
+      return Response.json({
+        profile: {
+          id: 1,
+          account: "alice",
+          realname: "人员甲",
+          dept: 0,
+          role: "dev",
+        },
+      });
+    }
+    if (path === "/api.php/v2/users") {
+      return Response.json({
+        users: [
+          {
+            id: 1,
+            account: "alice",
+            realname: "人员甲",
+            dept: 0,
+            role: "dev",
+            deleted: false,
+          },
+        ],
+        total: 1,
+      });
+    }
+    if (path === "/api.php/v1/products") {
+      return Response.json({
+        products: [
+          { id: 42, name: productName, status: "normal", deleted: false },
+        ],
+      });
+    }
+    if (path === "/api.php/v1/products/42") {
+      return Response.json({
+        id: 42,
+        moduleOptionMenu: [{ id: 0, name: "/" }],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const store = openLocalStore({
+    baseUrl,
+    account: "alice",
+    clock,
+    dbPath: join(dir, "state.db"),
+  });
+  try {
+    const cachedWb = createServerWorkbench({
+      client,
+      viewer: undefined,
+      config,
+      stateDir: dir,
+      clock,
+      baseUrl,
+      store,
+      env: {},
+      freshReads: false,
+    });
+    await expect(
+      cachedWb.directory.resolveContext({ product: "42" }),
+    ).resolves.toMatchObject({
+      data: { product: { id: 42, name: "旧缓存产品" } },
+    });
+
+    productName = "上游最新产品";
+    const serverWb = createServerWorkbench({
+      client,
+      viewer: undefined,
+      config,
+      stateDir: dir,
+      clock,
+      baseUrl,
+      store,
+      env: {},
+    });
+    await expect(
+      serverWb.directory.resolveContext({ product: "42" }),
+    ).resolves.toMatchObject({
+      data: { product: { id: 42, name: "上游最新产品" } },
+    });
+
+    const db = new DatabaseSync(join(dir, "state.db"), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT value FROM cache_kv").all();
+      expect(JSON.stringify(rows)).toContain("旧缓存产品");
+      expect(JSON.stringify(rows)).not.toContain("上游最新产品");
+    } finally {
+      db.close();
+    }
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
