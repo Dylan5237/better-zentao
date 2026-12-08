@@ -378,6 +378,32 @@ it("P1-4 跨快照已受理的出箱沿用 accepted，未决发送队列回滚�
         created: false,
         row: { state: "unknown", reasonCode: "rollback_pending_review" },
       });
+      // 真实回滚脚本测试位于 ops/skills/better-zentao-release/tests/test_bzt_release.py；
+      // 此处验证通知存储在回滚后不会重开 accepted/unknown 出箱记录或已确认/未知备注槽位。
+      const settledRow = outbox.findOutboxByKey(crossAccepted.dedupeKey);
+      expect(settledRow).toBeDefined();
+      outbox.reopenFailedDeadlineOutbox(settledRow!.id, "wx-alice");
+      expect(outbox.findOutboxByKey(crossAccepted.dedupeKey)?.state).toBe(
+        "accepted",
+      );
+      outbox.recordDeadlineChange({
+        requestId: "req-rollback-confirmed-comment",
+        instanceId,
+        taskId: 31,
+        operatorAccount: "alice",
+        managerAccount: "manager",
+        oldDeadline: "2026-12-03",
+        newDeadline: "2026-12-08",
+        reason: "环境联调",
+        changedAt: now,
+        writeState: "confirmed",
+        commentState: "confirmed",
+        commentActionId: 777,
+        notifyState: "accepted",
+      });
+      expect(
+        outbox.claimDeadlineComment("req-rollback-confirmed-comment"),
+      ).toBe(false);
     } finally {
       outbox.close();
       hub.close();

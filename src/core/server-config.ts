@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { hasAbsoluteHttpSyntax, normalizeZentaoBaseUrl } from "./base-url.ts";
 import { isIanaTimezone } from "./calendar.ts";
@@ -177,7 +178,7 @@ export const serverConfigSchema = z
       .transform((value) => parseStrictOrigin(value) ?? value),
     allowInsecureHttp: z.boolean().default(false),
     trustedProxies: z.array(text).default([]),
-    dataDir: text,
+    dataDir: text.refine(isAbsolute, "dataDir 必须是绝对路径。"),
     readOnly: z.boolean().default(true),
     session: z
       .strictObject({

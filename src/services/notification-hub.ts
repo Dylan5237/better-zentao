@@ -149,6 +149,9 @@ export interface NotificationHub {
   recordDeadlineChangeScope: ReturnType<
     typeof openNotificationStore
   >["recordDeadlineChangeScope"];
+  listDeadlineChangeProducts: ReturnType<
+    typeof openNotificationStore
+  >["listDeadlineChangeProducts"];
   hasLaterConfirmedDeadlineChange: ReturnType<
     typeof openNotificationStore
   >["hasLaterConfirmedDeadlineChange"];
@@ -688,6 +691,7 @@ export function createNotificationHub(
     recordOutboxReview: store.recordOutboxReview,
     hasLaterConfirmedDeadlineChange: store.hasLaterConfirmedDeadlineChange,
     recordDeadlineChangeScope: store.recordDeadlineChangeScope,
+    listDeadlineChangeProducts: store.listDeadlineChangeProducts,
     mappingStatus: (instanceId, account) =>
       identityResolver.resolve(instanceId, account).status,
     mappingMatches(instanceId, account, wecomUserId) {

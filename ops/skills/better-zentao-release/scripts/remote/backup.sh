@@ -55,7 +55,9 @@ app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg_path = app_root / "config" / "server.json"
 raw = None
-if cfg_path.is_file() and not cfg_path.is_symlink():
+if cfg_path.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {cfg_path}")
+if cfg_path.is_file():
     raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
 if raw is None:
     target = base_data
@@ -64,7 +66,7 @@ elif not isinstance(raw, str) or not raw.strip():
 else:
     cand = Path(raw.strip())
     if not cand.is_absolute():
-        cand = app_root / cand
+        sys.exit(f"ERROR: dataDir must be an absolute path under {base_data}: {raw!r}")
     target = Path(os.path.abspath(str(cand)))
 try:
     rel = target.relative_to(base_data)

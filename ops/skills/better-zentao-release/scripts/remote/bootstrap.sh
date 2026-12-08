@@ -60,7 +60,7 @@ elif not isinstance(raw, str) or not raw.strip():
 else:
     cand = Path(raw.strip())
     if not cand.is_absolute():
-        cand = app_root / cand
+        sys.exit(f"ERROR: dataDir must be an absolute path under {base_data}: {raw!r}")
     target = Path(os.path.abspath(str(cand)))
 try:
     rel = target.relative_to(base_data)

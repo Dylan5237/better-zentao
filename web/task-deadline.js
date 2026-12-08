@@ -84,11 +84,17 @@ export function deadlineReceiptMessage(receipt) {
   const comment =
     {
       confirmed: "改期原因已写入禅道历史。",
+      skipped: "改期原因尚未写入禅道历史，可在近期记录中补写一次。",
       failed: "改期原因写入禅道历史失败，不影响已确认的截止日期。",
       unknown: "改期原因写入结果待核对，不影响已确认的截止日期。",
     }[receipt.commentState] ?? "";
   return "禅道截止日期已更新。" + notification + comment;
 }
+
+const needsCommentReplay = (row) =>
+  row.writeState === "confirmed" &&
+  row.commentState === "skipped" &&
+  Boolean(row.requestId);
 
 export async function renderTaskDeadline(
   root,
@@ -119,7 +125,11 @@ export async function renderTaskDeadline(
       ...receipt,
       requestId: receipt.requestId ?? requestId,
     });
-    if (receipt.writeState === "confirmed" && options.onAdjusted) {
+    if (
+      receipt.writeState === "confirmed" &&
+      receipt.commentState !== "skipped" &&
+      options.onAdjusted
+    ) {
       options.onAdjusted(receipt);
       return;
     }
@@ -134,7 +144,8 @@ export async function renderTaskDeadline(
         message,
         receipt.writeState === "failed"
           ? "danger"
-          : ["accepted", "simulated"].includes(receipt.notifyState)
+          : receipt.commentState !== "skipped" &&
+              ["accepted", "simulated"].includes(receipt.notifyState)
             ? "success"
             : "warning",
       );
@@ -155,13 +166,13 @@ export async function renderTaskDeadline(
     );
   }
 
-  function addStatusCheck(line, row) {
-    const check = add(line, "button", "核对状态", "btn-secondary");
+  function addReplayAction(line, row, label, pendingText) {
+    const check = add(line, "button", label, "btn-secondary");
     check.type = "button";
     check.addEventListener("click", async () => {
       if (check.disabled || !scope.current()) return;
       check.disabled = true;
-      announce("正在反查禅道… 提交编号 " + row.requestId);
+      announce(pendingText);
       try {
         const receipt = await scope.submit({
           requestId: row.requestId,
@@ -194,7 +205,11 @@ export async function renderTaskDeadline(
       );
     if (resolved) {
       submitted = undefined;
-      if (resolved.writeState === "confirmed" && options.onAdjusted) {
+      if (
+        resolved.writeState === "confirmed" &&
+        resolved.commentState !== "skipped" &&
+        options.onAdjusted
+      ) {
         options.onAdjusted(resolved);
         return;
       }
@@ -209,6 +224,9 @@ export async function renderTaskDeadline(
         preferredTaskId != null &&
           !preferredTask &&
           "该任务不在当前可调整的本人任务范围内。",
+        resolved &&
+          needsCommentReplay(resolved) &&
+          "本次截止日期已确认，请在近期改期中点击“补写禅道备注”记录原因。",
       ]
         .filter(Boolean)
         .join(" "),
@@ -223,6 +241,7 @@ export async function renderTaskDeadline(
     if (recent.length) {
       add(content, "h2", "近期改期");
       const history = add(content, "ul", undefined, "task-deadline-history");
+      const seenConfirmedByTask = new Set();
       for (const row of recent) {
         const line = add(history, "li");
         add(
@@ -245,12 +264,34 @@ export async function renderTaskDeadline(
         if (!announcedId || row.requestId !== announcedId)
           add(line, "div", deadlineReceiptMessage(row), "task-deadline-muted");
         add(line, "div", row.reason, "task-deadline-muted");
+        const isLatestConfirmedForTask =
+          row.writeState === "confirmed" &&
+          !seenConfirmedByTask.has(row.taskId);
+        if (row.writeState === "confirmed") seenConfirmedByTask.add(row.taskId);
+        const matchedTask = data.tasks.find((t) => t.id === row.taskId);
         if (
           row.writeState === "unknown" &&
           row.requestId &&
           (!formAvailable || row.requestId !== submitted?.requestId)
-        )
-          addStatusCheck(line, row);
+        ) {
+          addReplayAction(
+            line,
+            row,
+            "核对状态",
+            "正在反查禅道… 提交编号 " + row.requestId,
+          );
+        } else if (
+          needsCommentReplay(row) &&
+          isLatestConfirmedForTask &&
+          (!matchedTask || matchedTask.deadline === row.newDeadline)
+        ) {
+          addReplayAction(
+            line,
+            row,
+            "补写禅道备注",
+            "正在补写禅道历史备注… 提交编号 " + row.requestId,
+          );
+        }
       }
     }
   }

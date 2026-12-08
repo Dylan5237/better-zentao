@@ -944,5 +944,73 @@ it("前端弹窗显示父任务或服务端返回的阻断提示，回执提示�
       notifyState: "skipped",
       commentState: "skipped",
     }),
-  ).toBe("禅道截止日期已更新。主管通知未发送。");
+  ).toBe(
+    "禅道截止日期已更新。主管通知未发送。改期原因尚未写入禅道历史，可在近期记录中补写一次。",
+  );
+});
+
+it("P1-3 企微预检等待期间管理员撤销主管路由规则后，派发前触发重查取消且零外发", async () => {
+  const fx = await setup(() => {}, ["alice", "bob"], "manager", true, ["bob"], {
+    notify: serverConfigSchema.shape.notify.parse({
+      ...activeNotification,
+      adminAccounts: ["bob"],
+      taskDeadlineNotify: { mode: "send" },
+      wecomApp: wecomConfig,
+      identities: [
+        ...(activeNotification.identities ?? []),
+        {
+          instanceId: "instanceA",
+          zentaoAccount: "bob",
+          wecomUserId: "wx-bob",
+          status: "approved",
+        },
+      ],
+    }),
+  });
+  const baseFetch = vi.mocked(globalThis.fetch).getMockImplementation()!;
+  const preflightGate = Promise.withResolvers<void>();
+  const preflightReached = Promise.withResolvers<void>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (url, init) => {
+      const parsed = new URL(String(url));
+      if (
+        parsed.hostname === "qyapi.weixin.qq.com" &&
+        parsed.pathname === "/cgi-bin/user/get"
+      ) {
+        preflightReached.resolve();
+        await preflightGate.promise;
+      }
+      return baseFetch(url, init);
+    }),
+  );
+
+  await login(fx.client);
+  const adminClient = browser(fx.server);
+  await login(adminClient, "instanceA", "bob");
+
+  const submitPromise = fx.client.send(change, changeRequest);
+  try {
+    await preflightReached.promise;
+    const revokeRes = await adminClient.send(
+      "/api/admin/notifications/manager-scopes",
+      { revokeRuleId: "route" },
+    );
+    expect(revokeRes.status).toBe(200);
+  } finally {
+    preflightGate.resolve();
+  }
+  const receipt = await submitPromise;
+  expect(receipt.status).toBe(200);
+  expect(receipt.body).toMatchObject({
+    writeState: "confirmed",
+    notifyState: "failed",
+    notifications: [
+      expect.objectContaining({
+        state: "failed",
+        reasonCode: "manager_or_deadline_changed",
+      }),
+    ],
+  });
+  expect(fx.sends).toHaveLength(0);
 });

@@ -34,6 +34,10 @@ fi
 
 if [[ "$RESTORE_DATA" == "1" ]]; then
   [[ -f "$BACKUP_DIR/data.tar.gz" ]] || { echo "ERROR: data.tar.gz missing in $BACKUP_DIR" >&2; exit 2; }
+  [[ -f "$BACKUP_DIR/data.manifest.json" && ! -L "$BACKUP_DIR/data.manifest.json" ]] || {
+    echo "ERROR: data.manifest.json missing or symlink in $BACKUP_DIR" >&2
+    exit 2
+  }
   DATA_INFO="$(python3 - "$APP_ROOT" "$BACKUP_DIR/data.manifest.json" <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -42,7 +46,9 @@ app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg_path = app_root / "config" / "server.json"
 raw = None
-if cfg_path.is_file() and not cfg_path.is_symlink():
+if cfg_path.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {cfg_path}")
+if cfg_path.is_file():
     raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
 if raw is None:
     target = base_data
@@ -51,7 +57,7 @@ elif not isinstance(raw, str) or not raw.strip():
 else:
     cand = Path(raw.strip())
     if not cand.is_absolute():
-        cand = app_root / cand
+        sys.exit(f"ERROR: dataDir must be an absolute path under {base_data}: {raw!r}")
     target = Path(os.path.abspath(str(cand)))
 try:
     rel = target.relative_to(base_data)
@@ -67,32 +73,129 @@ for part in rel.parts:
     if cursor.is_symlink():
         sys.exit(f"ERROR: symlink not allowed at {cursor}")
 
-manifest_path = Path(sys.argv[2])
-if manifest_path.is_file():
-    manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
-    if manifest.get("relativeDataDir") != rel.as_posix():
-        sys.exit(
-            f"ERROR: backup dataDir mismatch (backup={manifest.get('relativeDataDir')}, active={rel.as_posix()})"
-        )
-print(str(target))
+manifest = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+if not isinstance(manifest, dict):
+    sys.exit("ERROR: invalid data.manifest.json")
+if manifest.get("relativeDataDir") != rel.as_posix():
+    sys.exit(
+        f"ERROR: backup dataDir mismatch (backup={manifest.get('relativeDataDir')}, active={rel.as_posix()})"
+    )
+print(f"{target}\n{rel.as_posix()}")
 PY
 )"
+  DATA_DIR="$(printf '%s\n' "$DATA_INFO" | sed -n '1p')"
+  REL_DATA_DIR="$(printf '%s\n' "$DATA_INFO" | sed -n '2p')"
+  if [[ -L "$DATA_DIR" ]]; then
+    echo "ERROR: active dataDir cannot be a symlink: $DATA_DIR" >&2
+    exit 1
+  fi
+  if [[ -L "${DATA_DIR}/notifications.db" ]]; then
+    echo "ERROR: active notifications.db cannot be a symlink: ${DATA_DIR}/notifications.db" >&2
+    exit 1
+  fi
+
   STAGE_DATA="${APP_ROOT}/.data-restore-$$"
   trap 'rm -rf "$STAGE_DATA"' EXIT
   mkdir -p "$STAGE_DATA"
-  echo "[rollback] extracting data.tar.gz into staging dir first..."
+  echo "[rollback] extracting and verifying data.tar.gz against data.manifest.json before stopping service..."
   tar -xzf "$BACKUP_DIR/data.tar.gz" -C "$STAGE_DATA"
-  [[ -d "$STAGE_DATA/data" ]] || { echo "ERROR: data.tar.gz does not contain data/ directory" >&2; exit 1; }
+  [[ -d "$STAGE_DATA/data" && ! -L "$STAGE_DATA/data" ]] || {
+    echo "ERROR: data.tar.gz does not contain valid data/ directory" >&2
+    exit 1
+  }
+
+  python3 - "$STAGE_DATA/data" "$BACKUP_DIR/data.manifest.json" "$REL_DATA_DIR" <<'PY'
+from contextlib import closing
+import json
+import os
+from pathlib import Path, PurePosixPath
+import sqlite3
+import sys
+
+stage_root = Path(os.path.abspath(sys.argv[1]))
+manifest = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+rel_data_dir = sys.argv[3]
+
+if manifest.get("relativeDataDir") != rel_data_dir:
+    sys.exit(f"ERROR: manifest relativeDataDir mismatch: {manifest.get('relativeDataDir')} != {rel_data_dir}")
+
+raw_dbs = manifest.get("databases")
+if not isinstance(raw_dbs, list):
+    sys.exit("ERROR: data.manifest.json missing databases list")
+expected_dbs = []
+for entry in raw_dbs:
+    if not isinstance(entry, str) or not entry or entry.startswith("/"):
+        sys.exit(f"ERROR: invalid database entry in manifest: {entry!r}")
+    p = PurePosixPath(entry)
+    if ".." in p.parts or p.as_posix() != entry or not entry.endswith(".db"):
+        sys.exit(f"ERROR: unsafe database path in manifest: {entry!r}")
+    expected_dbs.append(entry)
+if len(expected_dbs) != len(set(expected_dbs)):
+    sys.exit("ERROR: duplicate database entries in data.manifest.json")
+
+found_dbs = []
+for dirpath, dirnames, filenames in os.walk(stage_root, followlinks=False):
+    current = Path(dirpath)
+    for d in dirnames:
+        if (current / d).is_symlink():
+            sys.exit(f"ERROR: symlink directory not allowed in restored backup: {current / d}")
+    for f in filenames:
+        candidate = current / f
+        if candidate.is_symlink():
+            sys.exit(f"ERROR: symlink file not allowed in restored backup: {candidate}")
+        if f.endswith(".db"):
+            found_dbs.append(candidate.relative_to(stage_root).as_posix())
+
+if sorted(found_dbs) != sorted(expected_dbs):
+    sys.exit(f"ERROR: restored databases {sorted(found_dbs)} do not match manifest {sorted(expected_dbs)}")
+
+for rel_db in sorted(found_dbs):
+    with closing(sqlite3.connect(stage_root / rel_db, timeout=10)) as db:
+        ok = db.execute("PRAGMA quick_check").fetchone()
+        if not ok or ok[0] != "ok":
+            sys.exit(f"ERROR: SQLite quick_check failed for {rel_db}: {ok}")
+PY
 
   echo "[rollback] stopping service before reconciling and swapping data..."
-  systemctl stop "$SERVICE_NAME" || true
-  SAFETY_DIR="${APP_ROOT}/backups/pre-rollback-data-$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "$SAFETY_DIR"
-  if [[ -d "$DATA_INFO" ]]; then
-    mv "$DATA_INFO" "${SAFETY_DIR}/data"
+  if ! systemctl stop "$SERVICE_NAME"; then
+    echo "ERROR: systemctl stop $SERVICE_NAME failed" >&2
+    exit 1
   fi
+  STOPPED="0"
+  ACTIVE_STATE=""
+  for _ in $(seq 1 30); do
+    ACTIVE_STATE="$(systemctl show "$SERVICE_NAME" -p ActiveState --value 2>/dev/null || true)"
+    if [[ "$ACTIVE_STATE" == "inactive" || "$ACTIVE_STATE" == "failed" ]]; then
+      STOPPED="1"
+      break
+    fi
+    if [[ -z "$ACTIVE_STATE" ]] && ! systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+      STOPPED="1"
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$STOPPED" != "1" ]]; then
+    echo "ERROR: service $SERVICE_NAME failed to stop cleanly (state=${ACTIVE_STATE:-active})" >&2
+    exit 1
+  fi
+
+  if [[ -f "${DATA_DIR}/notifications.db" && ! -f "$STAGE_DATA/data/notifications.db" ]]; then
+    python3 - "${DATA_DIR}/notifications.db" "$STAGE_DATA/data/notifications.db" <<'PY'
+from contextlib import closing
+import sqlite3
+import sys
+
+with closing(sqlite3.connect(sys.argv[1] + "?mode=rw", uri=True, timeout=10)) as src:
+    src.execute("PRAGMA query_only = ON")
+    with closing(sqlite3.connect(sys.argv[2])) as dst:
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode = DELETE")
+PY
+  fi
+
   if [[ -f "$STAGE_DATA/data/notifications.db" ]]; then
-    python3 - "$STAGE_DATA/data/notifications.db" "${SAFETY_DIR}/data/notifications.db" <<'PY'
+    python3 - "$STAGE_DATA/data/notifications.db" "${DATA_DIR}/notifications.db" <<'PY'
 from contextlib import closing
 import json
 from pathlib import Path
@@ -101,127 +204,395 @@ import sys
 import time
 
 restored_path = Path(sys.argv[1])
-pre_path = Path(sys.argv[2])
-settled_states = ("accepted", "cancelled", "failed", "unknown", "simulated")
-settled_by_key = {}
-pre_col_names = []
-pre_rows = []
-
-if pre_path.is_file() and not pre_path.is_symlink():
-    try:
-        with closing(sqlite3.connect(pre_path.as_uri() + "?mode=rw", uri=True, timeout=10)) as pre_db:
-            pre_db.execute("PRAGMA query_only = ON")
-            has_table = pre_db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notification_outbox'"
-            ).fetchone()
-            if has_table:
-                pre_col_names = [
-                    col[1]
-                    for col in pre_db.execute("PRAGMA table_info(notification_outbox)")
-                ]
-                for row in pre_db.execute("SELECT * FROM notification_outbox"):
-                    record = dict(zip(pre_col_names, row))
-                    pre_rows.append(record)
-                    if record.get("state") in settled_states:
-                        settled_by_key[record["dedupe_key"]] = (
-                            record.get("state"),
-                            record.get("reason_code"),
-                            record.get("attempt_count"),
-                            record.get("sent_at"),
-                            record.get("updated_at"),
-                        )
-    except sqlite3.Error as exc:
-        print(f"[rollback] warning: pre-rollback notifications.db unreadable ({exc}); failing closed to unknown", file=sys.stderr)
-
+live_path = Path(sys.argv[2])
+settled_outbox_states = ("accepted", "cancelled", "failed", "unknown", "simulated")
+settled_notif_states = ("accepted", "remediated", "unknown", "cancelled", "failed", "simulated", "skipped", "unauthorized", "mapping_missing")
 now_ms = int(time.time() * 1000)
+
+def table_exists(conn, name):
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+def cols_info(conn, name):
+    return conn.execute(f'PRAGMA table_info("{name}")').fetchall()
+
+def fetch_rows(conn, name):
+    cols = [c[1] for c in cols_info(conn, name)]
+    rows = [dict(zip(cols, row)) for row in conn.execute(f'SELECT * FROM "{name}"').fetchall()]
+    return cols, rows
+
+def parse_mode(payload_json):
+    try:
+        return json.loads(payload_json or "{}").get("mode")
+    except Exception:
+        return None
+
+def insert_compatible(dst, table, rows, required_check_extra=()):
+    if not rows:
+        return
+    dst_info = cols_info(dst, table)
+    dst_names = [c[1] for c in dst_info if c[1] != "id"]
+    required_dst = {c[1] for c in dst_info if c[3] == 1 and c[4] is None and c[1] != "id"}
+    src_set = set(rows[0].keys())
+    if not required_dst.issubset(src_set):
+        raise RuntimeError(f"incompatible live {table} schema: missing {sorted(required_dst - src_set)}")
+    for req in required_check_extra:
+        if req not in src_set or req not in dst_names:
+            raise RuntimeError(f"missing required column {req} in {table}")
+    shared = [name for name in dst_names if name in src_set]
+    quoted = ", ".join('"' + name.replace('"', '""') + '"' for name in shared)
+    placeholders = ", ".join("?" for _ in shared)
+    sql = f'INSERT OR IGNORE INTO "{table}" ({quoted}) VALUES ({placeholders})'
+    for record in rows:
+        dst.execute(sql, [record.get(name) for name in shared])
+
+live_outbox_rows = []
+live_change_rows = []
+live_scope_rows = []
+live_notif_rows = []
+if live_path.is_symlink():
+    sys.exit(f"ERROR: symlink not allowed at {live_path}")
+if live_path.is_file():
+    try:
+        with closing(sqlite3.connect(live_path.as_uri() + "?mode=rw", uri=True, timeout=10)) as live_db:
+            live_db.execute("PRAGMA query_only = ON")
+            live_has_outbox = table_exists(live_db, "notification_outbox")
+            live_outbox_rows = fetch_rows(live_db, "notification_outbox")[1] if live_has_outbox else []
+            live_has_changes = table_exists(live_db, "task_deadline_changes")
+            live_change_rows = fetch_rows(live_db, "task_deadline_changes")[1] if live_has_changes else []
+            live_has_scopes = table_exists(live_db, "task_deadline_change_scopes")
+            live_scope_rows = fetch_rows(live_db, "task_deadline_change_scopes")[1] if live_has_scopes else []
+            live_has_notifs = table_exists(live_db, "task_deadline_change_notifications")
+            live_notif_rows = fetch_rows(live_db, "task_deadline_change_notifications")[1] if live_has_notifs else []
+    except sqlite3.Error as exc:
+        sys.exit(f"ERROR: failed to inspect live notifications.db before swap ({exc})")
+
+live_outbox_by_key = {r["dedupe_key"]: r for r in live_outbox_rows}
+live_outbox_id_to_key = {r["id"]: r["dedupe_key"] for r in live_outbox_rows}
+live_changes_by_id = {r["request_id"]: r for r in live_change_rows}
+live_notifs_by_key = {(r["request_id"], r["recipient_key"]): r for r in live_notif_rows}
+
 with closing(sqlite3.connect(restored_path, timeout=10)) as db:
-    has_table = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notification_outbox'"
-    ).fetchone()
-    if has_table:
-        rows = db.execute(
-            "SELECT id, dedupe_key, state, reason_code, attempt_count, sent_at, updated_at, payload_json "
-            "FROM notification_outbox WHERE state IN ('pending','sending')"
-        ).fetchall()
-        for row_id, dedupe_key, state, reason_code, attempt_count, sent_at, updated_at, payload_json in rows:
-            if dedupe_key in settled_by_key:
-                new_state, new_reason, new_attempts, new_sent_at, new_updated_at = settled_by_key[dedupe_key]
-                if new_state not in settled_states:
-                    continue
-                db.execute(
-                    "UPDATE notification_outbox SET state = ?, reason_code = ?, "
-                    "attempt_count = MAX(attempt_count, ?), "
-                    "sent_at = COALESCE(?, sent_at), updated_at = MAX(updated_at, ?) WHERE id = ?",
-                    (new_state, new_reason, new_attempts, new_sent_at, new_updated_at, row_id),
-                )
+    db.execute("BEGIN IMMEDIATE")
+
+    # 1. Reconcile notification_outbox across ALL states (prevent reopening failed/cancelled -> accepted/pending)
+    if table_exists(db, "notification_outbox"):
+        _, restored_outbox = fetch_rows(db, "notification_outbox")
+        existing_outbox_keys = set()
+        for r in restored_outbox:
+            key = r["dedupe_key"]
+            existing_outbox_keys.add(key)
+            r_state = r["state"]
+            r_reason = r.get("reason_code")
+            r_attempts = int(r.get("attempt_count") or 0)
+            r_sent = r.get("sent_at")
+            r_updated = int(r.get("updated_at") or 0)
+            mode = parse_mode(r.get("payload_json"))
+            live = live_outbox_by_key.get(key)
+
+            new_state = r_state
+            new_reason = r_reason
+            new_attempts = r_attempts
+            new_sent = r_sent
+            new_updated = r_updated
+
+            if live is not None:
+                l_state = live["state"]
+                l_reason = live.get("reason_code")
+                l_attempts = int(live.get("attempt_count") or 0)
+                l_sent = live.get("sent_at")
+                l_updated = int(live.get("updated_at") or 0)
+                l_mode = parse_mode(live.get("payload_json"))
+                effective_mode = mode if mode is not None else l_mode
+                new_attempts = max(r_attempts, l_attempts)
+                new_updated = max(r_updated, l_updated)
+
+                if r_state == "accepted" or l_state == "accepted":
+                    new_state = "accepted"
+                    new_reason = l_reason if l_state == "accepted" else r_reason
+                    new_sent = l_sent if (l_state == "accepted" and l_sent is not None) else (r_sent if r_sent is not None else l_sent)
+                elif r_state == "unknown" or l_state == "unknown":
+                    new_state = "unknown"
+                    new_reason = (l_reason if l_state == "unknown" else r_reason) or l_reason or r_reason or "rollback_pending_review"
+                    new_sent = r_sent if r_sent is not None else l_sent
+                elif r_state in ("pending", "sending") and l_state in ("cancelled", "failed", "simulated"):
+                    new_state = l_state
+                    new_reason = l_reason
+                    new_sent = l_sent if l_sent is not None else r_sent
+                elif r_state in ("failed", "cancelled") and l_state in ("pending", "sending"):
+                    if l_state == "sending" or effective_mode != "dry-run":
+                        new_state = "unknown"
+                        new_reason = l_reason or "rollback_pending_review"
+                        new_updated = max(new_updated, now_ms)
+                elif r_state in ("pending", "sending") and (r_state == "sending" or l_state == "sending" or effective_mode != "dry-run"):
+                    new_state = "unknown"
+                    new_reason = l_reason or r_reason or "rollback_pending_review"
+                    new_updated = max(new_updated, now_ms)
             else:
-                mode = None
-                try:
-                    mode = json.loads(payload_json).get("mode")
-                except Exception:
-                    mode = None
+                if r_state in ("pending", "sending") and (r_state == "sending" or mode != "dry-run"):
+                    new_state = "unknown"
+                    new_reason = r_reason or "rollback_pending_review"
+                    new_updated = max(r_updated, now_ms)
+
+            if (new_state, new_reason, new_attempts, new_sent, new_updated) != (r_state, r_reason, r_attempts, r_sent, r_updated):
+                db.execute(
+                    "UPDATE notification_outbox SET state = ?, reason_code = ?, attempt_count = ?, sent_at = ?, updated_at = ? WHERE id = ?",
+                    (new_state, new_reason, new_attempts, new_sent, new_updated, r["id"]),
+                )
+
+        new_live_outbox = []
+        for record in live_outbox_rows:
+            if record["dedupe_key"] in existing_outbox_keys:
+                continue
+            values = dict(record)
+            state = values.get("state")
+            if state not in settled_outbox_states:
+                mode = parse_mode(values.get("payload_json"))
                 if state == "sending" or mode != "dry-run":
-                    db.execute(
-                        "UPDATE notification_outbox SET state = 'unknown', "
-                        "reason_code = COALESCE(reason_code, 'rollback_pending_review'), "
-                        "updated_at = MAX(updated_at, ?) WHERE id = ?",
-                        (now_ms, row_id),
-                    )
-        restored_cols = db.execute("PRAGMA table_info(notification_outbox)").fetchall()
-        restored_names = [col[1] for col in restored_cols if col[1] != "id"]
-        pre_name_set = {name for name in pre_col_names if name != "id"}
-        required_restored = {
-            col[1]
-            for col in restored_cols
-            if col[3] == 1 and col[4] is None and col[1] != "id"
-        }
-        shared_cols = [name for name in restored_names if name in pre_name_set]
-        if (
-            pre_rows
-            and required_restored.issubset(pre_name_set)
-            and "dedupe_key" in shared_cols
-            and "state" in shared_cols
-        ):
-            existing_keys = {
-                row[0]
-                for row in db.execute("SELECT dedupe_key FROM notification_outbox")
-            }
-            quoted_cols = ", ".join(
-                '"' + name.replace('"', '""') + '"' for name in shared_cols
+                    values["state"] = "unknown"
+                    if not values.get("reason_code"):
+                        values["reason_code"] = "rollback_pending_review"
+                    values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            new_live_outbox.append(values)
+        insert_compatible(db, "notification_outbox", new_live_outbox, ("dedupe_key", "state"))
+
+        restored_outbox_key_to_id = {}
+        restored_outbox_key_to_state = {}
+        restored_outbox_id_to_state = {}
+        for oid, okey, ostate in db.execute("SELECT id, dedupe_key, state FROM notification_outbox"):
+            restored_outbox_key_to_id[okey] = oid
+            restored_outbox_key_to_state[okey] = ostate
+            restored_outbox_id_to_state[oid] = ostate
+    else:
+        restored_outbox_key_to_id = {}
+        restored_outbox_key_to_state = {}
+        restored_outbox_id_to_state = {}
+
+    def remap_outbox_id(live_oid):
+        if live_oid is None:
+            return None
+        key = live_outbox_id_to_key.get(live_oid)
+        return restored_outbox_key_to_id.get(key) if key is not None else None
+
+    # 2. Reconcile task_deadline_changes (preserve write_state, comment_state anti-replay, notify_state)
+    if table_exists(db, "task_deadline_changes"):
+        restored_change_cols, restored_changes = fetch_rows(db, "task_deadline_changes")
+        restored_change_col_set = set(restored_change_cols)
+        has_comment_state = "comment_state" in restored_change_col_set
+        has_comment_action = "comment_action_id" in restored_change_col_set
+        has_zentao_action = "zentao_action_id" in restored_change_col_set
+        has_outbox_id = "outbox_id" in restored_change_col_set
+        restored_change_ids = set()
+        for c in restored_changes:
+            rid = c["request_id"]
+            restored_change_ids.add(rid)
+            live = live_changes_by_id.get(rid)
+            w, cs, ca, za, ns, oid, u = (
+                c["write_state"],
+                c.get("comment_state", "skipped"),
+                c.get("comment_action_id"),
+                c.get("zentao_action_id"),
+                c["notify_state"],
+                c.get("outbox_id"),
+                int(c.get("updated_at") or 0),
             )
-            placeholders = ", ".join("?" for _ in shared_cols)
-            insert_sql = (
-                f"INSERT OR IGNORE INTO notification_outbox ({quoted_cols}) "
-                f"VALUES ({placeholders})"
-            )
-            for record in pre_rows:
-                dedupe_key = record.get("dedupe_key")
-                if dedupe_key in existing_keys:
-                    continue
-                values = dict(record)
-                state = values.get("state")
-                if state not in settled_states:
-                    mode = None
-                    try:
-                        mode = json.loads(values.get("payload_json") or "{}").get("mode")
-                    except Exception:
-                        mode = None
-                    if state == "sending" or mode != "dry-run":
-                        values["state"] = "unknown"
-                        if not values.get("reason_code"):
-                            values["reason_code"] = "rollback_pending_review"
-                        if "updated_at" in shared_cols:
-                            values["updated_at"] = max(
-                                int(values.get("updated_at") or 0), now_ms
-                            )
-                db.execute(insert_sql, [values.get(name) for name in shared_cols])
-        db.commit()
+            nw, ncs, nca, nza, nns, noid, nu = w, cs, ca, za, ns, oid, u
+            if live is not None:
+                lw = live["write_state"]
+                lcs = live.get("comment_state", "skipped")
+                lca = live.get("comment_action_id")
+                lza = live.get("zentao_action_id")
+                lns = live["notify_state"]
+                nu = max(u, int(live.get("updated_at") or 0))
+                if w == "confirmed" or lw == "confirmed":
+                    nw = "confirmed"
+                    nza = lza if (lw == "confirmed" and lza is not None) else (za if za is not None else lza)
+                elif w in ("pending", "unknown") or lw in ("pending", "unknown"):
+                    nw = "unknown"
+                    nu = max(nu, now_ms)
+
+                if cs == "confirmed" or lcs == "confirmed":
+                    ncs = "confirmed"
+                    nca = lca if (lcs == "confirmed" and lca is not None) else (ca if ca is not None else lca)
+                elif cs in ("unknown", "pending") or lcs in ("unknown", "pending"):
+                    ncs = "unknown"
+                    nca = ca if ca is not None else lca
+                    nu = max(nu, now_ms)
+                elif cs == "skipped" and lcs == "failed":
+                    ncs = "failed"
+
+                if ns == "accepted" or lns == "accepted":
+                    nns = "accepted"
+                elif ns == "unknown" or lns == "unknown":
+                    nns = "unknown"
+                elif ns == "pending" and lns in ("failed", "cancelled", "simulated", "skipped"):
+                    nns = lns
+                elif ns == "pending" or (ns in ("failed", "cancelled", "skipped") and lns == "pending"):
+                    nns = "unknown"
+                    nu = max(nu, now_ms)
+
+                if noid is None:
+                    noid = remap_outbox_id(live.get("outbox_id"))
+            else:
+                if w == "pending":
+                    nw = "unknown"
+                    nu = max(nu, now_ms)
+                if cs == "pending":
+                    ncs = "unknown"
+                    nu = max(nu, now_ms)
+                linked_o_state = restored_outbox_id_to_state.get(noid) if noid is not None else None
+                if nns == "pending" and linked_o_state in ("accepted", "unknown", "cancelled", "failed", "simulated"):
+                    nns = linked_o_state
+                    nu = max(nu, now_ms)
+
+            if (nw, ncs, nca, nza, nns, noid, nu) != (w, cs, ca, za, ns, oid, u):
+                assignments = ["write_state = ?", "notify_state = ?", "updated_at = ?"]
+                params = [nw, nns, nu]
+                if has_comment_state:
+                    assignments.append("comment_state = ?")
+                    params.append(ncs)
+                if has_comment_action:
+                    assignments.append("comment_action_id = ?")
+                    params.append(nca)
+                if has_zentao_action:
+                    assignments.append("zentao_action_id = ?")
+                    params.append(nza)
+                if has_outbox_id:
+                    assignments.append("outbox_id = ?")
+                    params.append(noid)
+                params.append(rid)
+                db.execute(
+                    f"UPDATE task_deadline_changes SET {', '.join(assignments)} WHERE request_id = ?",
+                    params,
+                )
+
+        new_live_changes = []
+        for record in live_change_rows:
+            rid = record["request_id"]
+            if rid in restored_change_ids:
+                continue
+            restored_change_ids.add(rid)
+            values = dict(record)
+            if values.get("write_state") == "pending":
+                values["write_state"] = "unknown"
+                values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            if values.get("comment_state") == "pending":
+                values["comment_state"] = "unknown"
+                values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            if values.get("notify_state") == "pending":
+                values["notify_state"] = "unknown"
+                values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            values["outbox_id"] = remap_outbox_id(values.get("outbox_id"))
+            new_live_changes.append(values)
+        insert_compatible(db, "task_deadline_changes", new_live_changes, ("request_id", "write_state", "notify_state"))
+
+        if table_exists(db, "task_deadline_change_scopes") and live_scope_rows:
+            existing_scopes = {row[0] for row in db.execute("SELECT request_id FROM task_deadline_change_scopes")}
+            new_scopes = [dict(r) for r in live_scope_rows if r["request_id"] in restored_change_ids and r["request_id"] not in existing_scopes]
+            insert_compatible(db, "task_deadline_change_scopes", new_scopes, ("request_id",))
+    else:
+        restored_change_ids = set()
+
+    # 3. Reconcile task_deadline_change_notifications against live rows and reconciled outbox
+    if table_exists(db, "task_deadline_change_notifications"):
+        _, restored_notifs = fetch_rows(db, "task_deadline_change_notifications")
+        used_notif_outbox_ids = {n["outbox_id"] for n in restored_notifs if n.get("outbox_id") is not None}
+        existing_notif_keys = set()
+        for n in restored_notifs:
+            key = (n["request_id"], n["recipient_key"])
+            existing_notif_keys.add(key)
+            r_state = n["state"]
+            r_reason = n.get("reason_code")
+            r_oid = n.get("outbox_id")
+            r_rules = n.get("matched_rule_ids_json")
+            r_updated = int(n.get("updated_at") or 0)
+            live = live_notifs_by_key.get(key)
+
+            new_state, new_reason, new_oid, new_rules, new_updated = r_state, r_reason, r_oid, r_rules, r_updated
+            if live is not None:
+                l_state = live["state"]
+                l_reason = live.get("reason_code")
+                new_updated = max(r_updated, int(live.get("updated_at") or 0))
+                if new_oid is None:
+                    cand_oid = remap_outbox_id(live.get("outbox_id"))
+                    if cand_oid is not None and cand_oid not in used_notif_outbox_ids:
+                        new_oid = cand_oid
+                        used_notif_outbox_ids.add(cand_oid)
+                if r_state == "accepted" or l_state == "accepted":
+                    new_state = "accepted"
+                    new_reason = None
+                    new_rules = live["matched_rule_ids_json"] if l_state == "accepted" else r_rules
+                elif r_state == "remediated" or l_state == "remediated":
+                    new_state = "remediated"
+                    new_reason = None
+                    new_rules = live["matched_rule_ids_json"] if l_state == "remediated" else r_rules
+                elif r_state == "unknown" or l_state == "unknown":
+                    new_state = "unknown"
+                    new_reason = l_reason if l_state == "unknown" else r_reason
+                elif r_state == "pending" and l_state in ("failed", "simulated", "skipped", "unauthorized", "mapping_missing"):
+                    new_state = l_state
+                    new_reason = l_reason
+                elif r_state in ("failed", "unrouted", "unauthorized", "mapping_missing", "skipped") and l_state == "pending":
+                    new_state = "unknown"
+                    new_reason = l_reason or r_reason or "rollback_pending_review"
+                    new_updated = max(new_updated, now_ms)
+
+            dedupe = f"send:deadline-change:{n['request_id']}:{n['task_id']}:{n['recipient_key']}"
+            linked_state = (restored_outbox_id_to_state.get(new_oid) if new_oid is not None else None) or restored_outbox_key_to_state.get(dedupe)
+            if linked_state == "accepted" and new_state != "remediated":
+                new_state = "accepted"
+                new_reason = None
+            elif linked_state == "unknown" and new_state not in ("accepted", "remediated"):
+                new_state = "unknown"
+                new_updated = max(new_updated, now_ms)
+            elif new_state == "pending" and linked_state in ("cancelled", "failed", "simulated"):
+                new_state = "failed" if linked_state == "cancelled" else linked_state
+
+            if (new_state, new_reason, new_oid, new_rules, new_updated) != (r_state, r_reason, r_oid, r_rules, r_updated):
+                db.execute(
+                    "UPDATE task_deadline_change_notifications SET state = ?, reason_code = ?, outbox_id = ?, "
+                    "matched_rule_ids_json = ?, updated_at = ? WHERE request_id = ? AND recipient_key = ?",
+                    (new_state, new_reason, new_oid, new_rules, new_updated, n["request_id"], n["recipient_key"]),
+                )
+
+        new_live_notifs = []
+        for record in live_notif_rows:
+            key = (record["request_id"], record["recipient_key"])
+            if key in existing_notif_keys or record["request_id"] not in restored_change_ids:
+                continue
+            values = dict(record)
+            cand_oid = remap_outbox_id(values.get("outbox_id"))
+            if cand_oid is not None and cand_oid not in used_notif_outbox_ids:
+                values["outbox_id"] = cand_oid
+                used_notif_outbox_ids.add(cand_oid)
+            else:
+                values["outbox_id"] = None
+            dedupe = f"send:deadline-change:{values['request_id']}:{values['task_id']}:{values['recipient_key']}"
+            linked_state = (restored_outbox_id_to_state.get(values["outbox_id"]) if values["outbox_id"] is not None else None) or restored_outbox_key_to_state.get(dedupe)
+            if linked_state == "accepted" and values.get("state") != "remediated":
+                values["state"] = "accepted"
+                values["reason_code"] = None
+            elif linked_state == "unknown" and values.get("state") not in ("accepted", "remediated"):
+                values["state"] = "unknown"
+                values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            elif values.get("state") == "pending":
+                values["state"] = "unknown"
+                values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
+            new_live_notifs.append(values)
+        insert_compatible(db, "task_deadline_change_notifications", new_live_notifs, ("request_id", "recipient_key", "state"))
+
+    db.commit()
 PY
+  fi
+
+  SAFETY_DIR="${APP_ROOT}/backups/pre-rollback-data-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$SAFETY_DIR"
+  if [[ -d "$DATA_DIR" ]]; then
+    mv "$DATA_DIR" "${SAFETY_DIR}/data"
   fi
   chown -R better-zentao:better-zentao "$STAGE_DATA/data"
   chmod 0700 "$STAGE_DATA/data"
-  mkdir -p "$(dirname "$DATA_INFO")"
-  mv "$STAGE_DATA/data" "$DATA_INFO"
+  mkdir -p "$(dirname "$DATA_DIR")"
+  mv "$STAGE_DATA/data" "$DATA_DIR"
   echo "[rollback] data restored atomically (previous data preserved at ${SAFETY_DIR}/data)"
 fi
 

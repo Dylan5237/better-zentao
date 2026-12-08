@@ -314,8 +314,33 @@ class TestRemoteScripts(unittest.TestCase):
         return subprocess.run(
             cmd,
             env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}"),
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, timeout=30,
         )
+
+    def _stub_systemctl(self, stop_exit=0, final_state="inactive"):
+        state_file = self.root / "systemctl.state"
+        state_file.write_text("active", encoding="utf-8")
+        self.stub("systemctl", f"""case "$1" in
+  stop)
+    echo stop >> "{self.root}/systemctl.log"
+    if [ "{stop_exit}" -ne 0 ]; then exit {stop_exit}; fi
+    printf '%s' "{final_state}" > "{state_file}"
+    exit 0
+    ;;
+  restart)
+    printf '%s' "active" > "{state_file}"
+    exit 0
+    ;;
+  show)
+    cat "{state_file}" 2>/dev/null || echo active
+    ;;
+  is-active)
+    [ "$(cat "{state_file}" 2>/dev/null)" = "active" ]
+    ;;
+  *)
+    exit 0
+    ;;
+esac""")
 
     def test_backup_preserves_live_uncheckpointed_and_checkpointed_databases(self):
         nested = self.data / "users" / "instance" / "account"
@@ -438,6 +463,10 @@ esac""")
         bad_dir = self.run_script("bootstrap.sh", *args)
         self.assertNotEqual(bad_dir.returncode, 0)
         self.assertIn("dataDir must stay under", bad_dir.stderr)
+        server.write_text(json.dumps({"readOnly": True, "dataDir": "data/prod-v1"}), encoding="utf-8")
+        rel_dir = self.run_script("bootstrap.sh", *args)
+        self.assertNotEqual(rel_dir.returncode, 0)
+        self.assertIn("absolute path", rel_dir.stderr)
 
     def test_backup_probe_and_rollback_resolve_custom_datadir_and_reconcile_outbox(self):
         custom_data = self.data / "prod-v1"
@@ -459,11 +488,54 @@ esac""")
                   updated_at INTEGER NOT NULL,
                   sent_at INTEGER
                 ) STRICT;
+                CREATE TABLE task_deadline_changes (
+                  id INTEGER PRIMARY KEY,
+                  request_id TEXT NOT NULL UNIQUE,
+                  instance_id TEXT NOT NULL,
+                  task_id INTEGER NOT NULL,
+                  operator_account TEXT NOT NULL,
+                  manager_account TEXT NOT NULL,
+                  old_deadline TEXT NOT NULL,
+                  new_deadline TEXT NOT NULL,
+                  reason TEXT NOT NULL,
+                  changed_at INTEGER NOT NULL,
+                  write_state TEXT NOT NULL,
+                  comment_state TEXT NOT NULL DEFAULT 'skipped',
+                  comment_action_id INTEGER,
+                  zentao_action_id INTEGER,
+                  notify_state TEXT NOT NULL,
+                  outbox_id INTEGER REFERENCES notification_outbox(id),
+                  updated_at INTEGER NOT NULL
+                ) STRICT;
+                CREATE TABLE task_deadline_change_notifications (
+                  request_id TEXT NOT NULL REFERENCES task_deadline_changes(request_id),
+                  recipient_key TEXT NOT NULL,
+                  instance_id TEXT NOT NULL,
+                  task_id INTEGER NOT NULL,
+                  manager_account TEXT,
+                  matched_rule_ids_json TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  reason_code TEXT,
+                  outbox_id INTEGER UNIQUE REFERENCES notification_outbox(id),
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL,
+                  PRIMARY KEY (request_id, recipient_key)
+                ) STRICT;
                 INSERT INTO notification_outbox (id, dedupe_key, payload_json, state, reason_code, attempt_count, updated_at, sent_at)
                 VALUES
                   (1, 'k-cross-accepted', '{"mode":"send"}', 'pending', NULL, 0, 100, NULL),
                   (2, 'k-still-pending', '{"mode":"send"}', 'pending', NULL, 0, 100, NULL),
-                  (3, 'k-dry-run', '{"mode":"dry-run"}', 'pending', NULL, 0, 100, NULL);
+                  (3, 'k-dry-run', '{"mode":"dry-run"}', 'pending', NULL, 0, 100, NULL),
+                  (5, 'k-failed-to-accepted', '{"mode":"send"}', 'failed', 'network_err', 1, 100, NULL),
+                  (6, 'k-cancelled-to-accepted', '{"mode":"send"}', 'cancelled', 'revoked', 1, 100, NULL),
+                  (7, 'k-failed-to-pending', '{"mode":"send"}', 'failed', 'network_err', 1, 100, NULL);
+                INSERT INTO task_deadline_changes (id, request_id, instance_id, task_id, operator_account, manager_account, old_deadline, new_deadline, reason, changed_at, write_state, comment_state, comment_action_id, zentao_action_id, notify_state, outbox_id, updated_at)
+                VALUES
+                  (1, 'req-comment-race', 'primary', 31, 'alice', 'manager', '2026-12-03', '2026-12-08', '延期说明', 100, 'confirmed', 'skipped', NULL, NULL, 'failed', 5, 100),
+                  (2, 'req-comment-inflight', 'primary', 32, 'alice', 'manager', '2026-12-03', '2026-12-08', '并发说明', 100, 'confirmed', 'skipped', NULL, NULL, 'pending', NULL, 100);
+                INSERT INTO task_deadline_change_notifications (request_id, recipient_key, instance_id, task_id, manager_account, matched_rule_ids_json, state, reason_code, outbox_id, created_at, updated_at)
+                VALUES
+                  ('req-comment-race', 'manager', 'primary', 31, 'manager', '[]', 'failed', 'network_err', 5, 100, 100);
                 """
             )
         db.close()
@@ -478,19 +550,33 @@ esac""")
         self.assertEqual(manifest["relativeDataDir"], "prod-v1")
         self.assertEqual(manifest["databases"], ["notifications.db"])
 
-        # Snapshot taken while #1 was pending; live DB delivers #1 and creates+delivers #4 after backup.
+        # 快照后现场：#1/#5/#6 进入 accepted，#7 重开成 pending，#4 为新出箱；两条改期的备注分别进入 confirmed 与 pending。
         with sqlite3.connect(notifications) as live_db:
             live_db.execute(
-                "UPDATE notification_outbox SET state='accepted', attempt_count=1, sent_at=200, updated_at=200 WHERE dedupe_key='k-cross-accepted'"
+                "UPDATE notification_outbox SET state='accepted', reason_code=NULL, attempt_count=1, sent_at=200, updated_at=200 "
+                "WHERE dedupe_key IN ('k-cross-accepted','k-failed-to-accepted','k-cancelled-to-accepted')"
+            )
+            live_db.execute(
+                "UPDATE notification_outbox SET state='pending', attempt_count=0, reason_code=NULL, updated_at=200 WHERE dedupe_key='k-failed-to-pending'"
             )
             live_db.execute(
                 "INSERT INTO notification_outbox (id, dedupe_key, payload_json, state, reason_code, attempt_count, updated_at, sent_at) "
                 "VALUES (4, 'k-post-backup-accepted', '{\"mode\":\"send\"}', 'accepted', NULL, 1, 250, 250)"
             )
+            live_db.execute(
+                "UPDATE task_deadline_changes SET comment_state='confirmed', comment_action_id=777, notify_state='accepted', updated_at=200 "
+                "WHERE request_id='req-comment-race'"
+            )
+            live_db.execute(
+                "UPDATE task_deadline_changes SET comment_state='pending', updated_at=200 WHERE request_id='req-comment-inflight'"
+            )
+            live_db.execute(
+                "UPDATE task_deadline_change_notifications SET state='accepted', reason_code=NULL, updated_at=200 WHERE request_id='req-comment-race'"
+            )
             live_db.commit()
         live_db.close()
 
-        self.stub("systemctl", "exit 0")
+        self._stub_systemctl(stop_exit=0, final_state="inactive")
         self.stub("chown", "exit 0")
         self.stub("curl", 'printf \'{"ok":true,"mode":"server"}\'')
 
@@ -504,20 +590,128 @@ esac""")
                     "SELECT dedupe_key, state || ':' || COALESCE(reason_code, '') FROM notification_outbox"
                 ).fetchall()
             )
+            changes = dict(
+                restored_db.execute(
+                    "SELECT request_id, write_state || ':' || comment_state || ':' || COALESCE(CAST(comment_action_id AS TEXT), '') || ':' || notify_state "
+                    "FROM task_deadline_changes"
+                ).fetchall()
+            )
+            notifs = dict(
+                restored_db.execute(
+                    "SELECT request_id || ':' || recipient_key, state || ':' || COALESCE(reason_code, '') "
+                    "FROM task_deadline_change_notifications"
+                ).fetchall()
+            )
         restored_db.close()
         self.assertEqual(rows["k-cross-accepted"], "accepted:")
         self.assertEqual(rows["k-post-backup-accepted"], "accepted:")
+        self.assertEqual(rows["k-failed-to-accepted"], "accepted:")
+        self.assertEqual(rows["k-cancelled-to-accepted"], "accepted:")
+        self.assertEqual(rows["k-failed-to-pending"], "unknown:rollback_pending_review")
         self.assertEqual(rows["k-still-pending"], "unknown:rollback_pending_review")
         self.assertEqual(rows["k-dry-run"], "pending:")
+        self.assertEqual(changes["req-comment-race"], "confirmed:confirmed:777:accepted")
+        self.assertEqual(changes["req-comment-inflight"], "confirmed:unknown::unknown")
+        self.assertEqual(notifs["req-comment-race:manager"], "accepted:")
 
-        # Escaping dataDir fails closed during backup/probe/rollback.
-        (self.config / "server.json").write_text(json.dumps({"dataDir": str(self.root / "escape")}), encoding="utf-8")
-        self.assertNotEqual(self.run_script("backup.sh", "--tag", "bad").returncode, 0)
-        self.assertIn("data_dir_error=OUTSIDE_APP_ROOT_DATA", self.run_script("probe.sh").stdout)
-        self.assertNotEqual(
-            self.run_script("rollback.sh", "--backup-dir", str(self.root / "backups" / "custom"), "--restore-data").returncode,
-            0,
+        # Escaping OR relative dataDir fails closed during bootstrap/backup/probe/rollback, and probe never falls back to default dataDir.
+        for bad_dir in (str(self.root / "escape"), "data/prod-v1"):
+            with self.subTest(bad_dir=bad_dir):
+                (self.config / "server.json").write_text(json.dumps({"dataDir": bad_dir}), encoding="utf-8")
+                self.assertNotEqual(self.run_script("backup.sh", "--tag", "bad").returncode, 0)
+                probe_out = self.run_script("probe.sh").stdout
+                self.assertIn("data_dir_error=OUTSIDE_APP_ROOT_DATA", probe_out)
+                self.assertIn("active_data_dir=INVALID", probe_out)
+                self.assertNotIn("notifications_db_count", probe_out)
+                self.assertNotEqual(
+                    self.run_script("rollback.sh", "--backup-dir", str(self.root / "backups" / "custom"), "--restore-data").returncode,
+                    0,
+                )
+
+    def test_rollback_fails_before_stop_or_swap_when_manifest_missing_mismatched_or_stop_fails(self):
+        self.stub("chown", "exit 0")
+        self.stub("curl", 'printf \'{"ok":true,"mode":"server"}\'')
+        (self.config / "server.json").write_text(json.dumps({"dataDir": str(self.data)}), encoding="utf-8")
+        target_release = self.root / "releases" / "v1"
+        target_release.mkdir(parents=True)
+        (self.root / "current").symlink_to(target_release, target_is_directory=True)
+        notifications = self.data / "notifications.db"
+        with sqlite3.connect(notifications) as db:
+            db.executescript(
+                "CREATE TABLE notification_outbox (id INTEGER PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL, state TEXT NOT NULL, reason_code TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, sent_at INTEGER) STRICT;"
+                "INSERT INTO notification_outbox VALUES (1, 'k-stop-guard', '{\"mode\":\"send\"}', 'pending', NULL, 0, 100, NULL);"
+            )
+        db.close()
+
+        self.assertEqual(self.run_script("backup.sh", "--tag", "guarded").returncode, 0)
+        bdir = self.root / "backups" / "guarded"
+        self._stub_systemctl(stop_exit=0, final_state="inactive")
+
+        # Missing manifest must fail BEFORE systemctl stop is called.
+        manifest_path = bdir / "data.manifest.json"
+        saved_manifest = manifest_path.read_text(encoding="utf-8")
+        manifest_path.unlink()
+        (bdir / "SHA256SUMS").unlink()
+        subprocess.run(
+            "find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS",
+            shell=True, cwd=bdir, check=True,
         )
+        missing_res = self.run_script("rollback.sh", "--backup-dir", str(bdir), "--restore-data")
+        self.assertNotEqual(missing_res.returncode, 0)
+        self.assertFalse((self.root / "systemctl.log").exists())
+
+        # Mismatched database list in manifest must also fail BEFORE systemctl stop.
+        manifest = json.loads(saved_manifest)
+        manifest["databases"] = ["notifications.db", "extra.db"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        subprocess.run(
+            "find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS",
+            shell=True, cwd=bdir, check=True,
+        )
+        mismatch_res = self.run_script("rollback.sh", "--backup-dir", str(bdir), "--restore-data")
+        self.assertNotEqual(mismatch_res.returncode, 0)
+        self.assertIn("do not match manifest", mismatch_res.stderr)
+        self.assertFalse((self.root / "systemctl.log").exists())
+
+        # Restore valid manifest + checksums, then verify corrupt SQLite fails quick_check BEFORE systemctl stop.
+        manifest_path.write_text(saved_manifest, encoding="utf-8")
+        saved_tar = (bdir / "data.tar.gz").read_bytes()
+        bad_stage = self.root / "bad_stage"
+        (bad_stage / "data").mkdir(parents=True)
+        (bad_stage / "data" / "notifications.db").write_bytes(b"not-a-valid-sqlite-header")
+        with tarfile.open(bdir / "data.tar.gz", "w:gz") as archive:
+            archive.add(bad_stage / "data", arcname="data")
+        subprocess.run(
+            "find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS",
+            shell=True, cwd=bdir, check=True,
+        )
+        corrupt_res = self.run_script("rollback.sh", "--backup-dir", str(bdir), "--restore-data")
+        self.assertNotEqual(corrupt_res.returncode, 0)
+        self.assertFalse((self.root / "systemctl.log").exists())
+
+        # Restore valid archive + checksums, then fail systemctl stop -> must not move/replace live notifications.db.
+        (bdir / "data.tar.gz").write_bytes(saved_tar)
+        subprocess.run(
+            "find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS",
+            shell=True, cwd=bdir, check=True,
+        )
+        self._stub_systemctl(stop_exit=1, final_state="active")
+        stop_fail = self.run_script("rollback.sh", "--backup-dir", str(bdir), "--restore-data")
+        self.assertNotEqual(stop_fail.returncode, 0)
+        self.assertTrue(notifications.exists())
+        self.assertEqual(list((self.root / "backups").glob("pre-rollback-data-*")), [])
+
+        # When live notifications.db is missing, rollback must still fail closed pending send outbox rows to unknown.
+        notifications.unlink()
+        self._stub_systemctl(stop_exit=0, final_state="inactive")
+        missing_live_res = self.run_script("rollback.sh", "--backup-dir", str(bdir), "--restore-data")
+        self.assertEqual(missing_live_res.returncode, 0, missing_live_res.stderr)
+        with sqlite3.connect(notifications) as restored_db:
+            state, reason = restored_db.execute(
+                "SELECT state, COALESCE(reason_code, '') FROM notification_outbox WHERE dedupe_key='k-stop-guard'"
+            ).fetchone()
+        restored_db.close()
+        self.assertEqual((state, reason), ("unknown", "rollback_pending_review"))
 
 
 class TestNginxTimeouts(unittest.TestCase):

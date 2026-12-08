@@ -696,25 +696,63 @@ it("replays an existing short Unicode receipt while rejecting a new one-characte
   expect(fx.puts).toHaveLength(0);
 });
 
-it("P1-1 候选 GET 在能力检查 await 之后复核账号与产品授权，撤销后不再泄露旧候选", async () => {
+it("P1-1 候选 GET 在能力检查 await 之后复核账号与产品授权，撤销后不再泄露旧候选与历史明细", async () => {
   let accountAllowed = true;
   let allowedProducts = new Set([29, 30]);
-  const fx = fixture({
-    capabilityGuard: () => {
-      // 模拟 await 能力/读执行列表期间权限已变化（紧贴 deadlineCapability 检查时收紧）。
-      allowedProducts = new Set([29]);
-    },
-  });
-  const scoped = {
-    ...fx.scope,
+  const fxPre = fixture();
+  const initialScope = {
+    ...fxPre.scope,
     isAccountAllowed: () => accountAllowed,
     canAdjustTask: (product?: number | null) =>
       typeof product === "number" && allowedProducts.has(product),
   };
-  await expect(fx.service.candidates(scoped)).resolves.toMatchObject({
-    tasks: [expect.objectContaining({ id: 31, product: 29 })],
-  });
+  await fxPre.service.change(initialScope, changeRequest);
+  await expect(
+    fxPre.service.change(initialScope, {
+      ...changeRequest,
+      taskId: 32,
+      requestId: "offline-request-32-confirmed",
+      reason: "产品三十首轮延期",
+    }),
+  ).resolves.toMatchObject({ writeState: "confirmed" });
+  fxPre.failReadback(500);
+  await expect(
+    fxPre.service.change(initialScope, {
+      ...changeRequest,
+      taskId: 32,
+      newDeadline: "2026-12-09",
+      expectedOldDeadline: "2026-12-08",
+      requestId: "offline-request-32-unknown",
+      reason: "产品三十敏感历史原因",
+    }),
+  ).resolves.toMatchObject({ writeState: "unknown" });
 
+  // 在同一个 hub/store 上以新 service 验证 candidates() await 之后收紧到 {29}：tasks 与 recent 都不得泄露 #32
+  const tightService = createTaskDeadlineAdjustService({
+    hub: fxPre.hub,
+    identities: createWecomIdentityResolver(
+      activeNotification.identities ?? [],
+    ),
+    mode: "send",
+    channel: { checkRecipientVisible: fxPre.checkRecipientVisible },
+    coordinator: createTargetWriteCoordinator(),
+    cancelObsolete: fxPre.cancelObsolete,
+    capabilityGuard: () => {
+      // 模拟 await 能力/读执行列表期间权限已收紧。
+      allowedProducts = new Set([29]);
+    },
+    adminAccounts: ["admin"],
+    managerScopes: [],
+    authorizedManagers: [],
+  });
+  const listed = await tightService.candidates(initialScope);
+  expect(listed.tasks.map((task) => task.id)).toEqual([31]);
+  expect(listed.recent.map((row) => row.requestId)).toEqual([
+    changeRequest.requestId,
+  ]);
+  expect(JSON.stringify(listed.recent)).not.toContain("产品三十");
+
+  allowedProducts = new Set([29, 30]);
   const fxDenied = fixture({
     capabilityGuard: () => {
       accountAllowed = false;
@@ -729,10 +767,11 @@ it("P1-1 候选 GET 在能力检查 await 之后复核账号与产品授权，�
   ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
 });
 
-it("P1-2 执行列表存在子任务或列表截断时写入门禁与候选同样阻断且零 PUT", async () => {
+it("P1-2 执行列表存在子任务、列表截断或为空缺失目标时写入门禁均阻断且零 PUT", async () => {
   const fx = fixture();
   const baseFetch = fx.handler;
   let truncated = false;
+  let emptyList = false;
   fx.tasks.set(36, { ...fx.tasks.get(31)!, id: 36, parent: 31, execution: 7 });
   await expect(
     fx.service.change(fx.scope, changeRequest),
@@ -745,13 +784,18 @@ it("P1-2 执行列表存在子任务或列表截断时写入门禁与候选同�
   fx.tasks.delete(36);
   vi.stubGlobal("fetch", (async (input, init) => {
     const url = new URL(String(input));
-    if (truncated && url.pathname === "/api.php/v1/executions/7/tasks") {
-      return Response.json({
-        tasks: [fx.tasks.get(31)],
-        page: 1,
-        limit: 100,
-        total: 2,
-      });
+    if (url.pathname === "/api.php/v1/executions/7/tasks") {
+      if (emptyList) {
+        return Response.json({ tasks: [], page: 1, limit: 100, total: 0 });
+      }
+      if (truncated) {
+        return Response.json({
+          tasks: [fx.tasks.get(31)],
+          page: 1,
+          limit: 100,
+          total: 2,
+        });
+      }
     }
     return baseFetch(input, init);
   }) satisfies typeof fetch);
@@ -771,6 +815,16 @@ it("P1-2 执行列表存在子任务或列表截断时写入门禁与候选同�
       },
       changeRequest,
     ),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "parent_task_unverified" },
+  });
+  expect(fx.puts).toHaveLength(0);
+
+  truncated = false;
+  emptyList = true;
+  await expect(
+    fx.service.change({ ...fx.scope, client: fx.client() }, changeRequest),
   ).rejects.toMatchObject({
     code: "RULE_VIOLATION",
     details: { reasonCode: "parent_task_unverified" },
@@ -877,4 +931,88 @@ it("P2-1 GET 候选先行确认改期后，同提交编号 POST 重放补写一�
   });
   expect(fx.puts).toHaveLength(1);
   expect(fx.comments).toHaveLength(1);
+});
+
+it("P2-1 重放补写备注前若禅道任务截止日已被其他会话修改，则中止 POST 并标为 failed", async () => {
+  const fx = fixture();
+  fx.failReadback(500);
+  await fx.service.change(fx.scope, changeRequest);
+  fx.fall.delete("/api.php/v1/tasks/31");
+  await expect(fx.service.candidates(fx.scope)).resolves.toMatchObject({
+    recent: [
+      expect.objectContaining({
+        requestId: changeRequest.requestId,
+        writeState: "confirmed",
+        commentState: "skipped",
+      }),
+    ],
+  });
+
+  // 第一次 GET /tasks/31 仍返回 2026-12-08，紧随其后的 commentTask pre_send 读取返回新截止日 2026-12-20。
+  const baseFetch = fx.handler;
+  let replayTaskReads = 0;
+  vi.stubGlobal("fetch", (async (input, init) => {
+    const url = new URL(String(input));
+    if (
+      url.pathname === "/api.php/v1/tasks/31" &&
+      (!init?.method || init.method === "GET") &&
+      ++replayTaskReads === 2
+    ) {
+      fx.tasks.set(31, { ...fx.tasks.get(31)!, deadline: "2026-12-20" });
+    }
+    return baseFetch(input, init);
+  }) satisfies typeof fetch);
+
+  const replayed = await fx.service.change(
+    { ...fx.scope, client: fx.client() },
+    changeRequest,
+  );
+  expect(replayed).toMatchObject({
+    writeState: "confirmed",
+    commentState: "failed",
+  });
+  expect(fx.comments).toHaveLength(0);
+});
+
+it("P2-3 任务写锁持续被占用时候选 GET 在 roundBudgetMs 内中止锁等待并返回 ZENTAO_UNAVAILABLE", async () => {
+  const coordinator = createTargetWriteCoordinator();
+  const fx = fixture({ coordinator });
+  fx.failReadback(500);
+  await expect(
+    fx.service.change(fx.scope, changeRequest),
+  ).resolves.toMatchObject({
+    writeState: "unknown",
+  });
+  fx.fall.delete("/api.php/v1/tasks/31");
+
+  const holder = Promise.withResolvers<void>();
+  const holderStarted = Promise.withResolvers<void>();
+  const lockPromise = coordinator.withTargets(
+    fx.scope.instanceHash,
+    [{ type: "task", id: 31 }],
+    async () => {
+      holderStarted.resolve();
+      await holder.promise;
+    },
+  );
+  try {
+    await holderStarted.promise;
+    const startedAt = Date.now();
+    await expect(
+      fx.service.candidates({
+        ...fx.scope,
+        settings: {
+          mode: "send",
+          runAt: "09:00",
+          workdaysOnly: true,
+          overdueMaxPerWorkday: 1,
+          roundBudgetMs: 80,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "ZENTAO_UNAVAILABLE" });
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+  } finally {
+    holder.resolve();
+    await lockPromise;
+  }
 });

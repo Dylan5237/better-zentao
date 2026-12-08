@@ -844,7 +844,11 @@ export function openNotificationStore(config: {
     db.prepare(
       `INSERT INTO task_deadline_change_scopes
       (request_id, product_id, module_id, project_id, execution_id) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(request_id) DO NOTHING`,
+      ON CONFLICT(request_id) DO UPDATE SET
+        product_id = COALESCE(excluded.product_id, task_deadline_change_scopes.product_id),
+        module_id = COALESCE(excluded.module_id, task_deadline_change_scopes.module_id),
+        project_id = COALESCE(excluded.project_id, task_deadline_change_scopes.project_id),
+        execution_id = COALESCE(excluded.execution_id, task_deadline_change_scopes.execution_id)`,
     ).run(
       requestId,
       scope.product ?? null,
@@ -852,6 +856,33 @@ export function openNotificationStore(config: {
       scope.project ?? null,
       scope.execution ?? null,
     );
+  }
+
+  function listDeadlineChangeProducts(
+    requestIds: readonly string[],
+  ): Map<string, number | null> {
+    const result = new Map<string, number | null>();
+    if (requestIds.length === 0) return result;
+    const rowSchema = z.object({
+      requestId: metadataKey,
+      productId: id.nullable(),
+    });
+    const unique = [...new Set(requestIds)];
+    for (let index = 0; index < unique.length; index += 500) {
+      const chunk = unique.slice(index, index + 500);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = db
+        .prepare(
+          `SELECT request_id AS requestId, product_id AS productId
+          FROM task_deadline_change_scopes WHERE request_id IN (${placeholders})`,
+        )
+        .all(...chunk);
+      for (const raw of rows) {
+        const row = validate(rowSchema, raw);
+        result.set(row.requestId, row.productId);
+      }
+    }
+    return result;
   }
 
   function hasLaterConfirmedDeadlineChange(
@@ -1101,6 +1132,7 @@ export function openNotificationStore(config: {
     recordOutboxReview,
     hasLaterConfirmedDeadlineChange,
     recordDeadlineChangeScope,
+    listDeadlineChangeProducts,
     close: () => db.close(),
   };
 }

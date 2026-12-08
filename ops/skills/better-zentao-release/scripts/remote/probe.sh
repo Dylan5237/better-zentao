@@ -111,7 +111,9 @@ app_root = Path(os.path.abspath(sys.argv[1]))
 base_data = app_root / "data"
 cfg_path = app_root / "config" / "server.json"
 raw = None
-if cfg_path.is_file() and not cfg_path.is_symlink():
+if cfg_path.is_symlink():
+    sys.exit(1)
+if cfg_path.is_file():
     try:
         raw = json.load(open(cfg_path, "r", encoding="utf-8")).get("dataDir")
     except Exception:
@@ -123,7 +125,7 @@ elif not isinstance(raw, str) or not raw.strip():
 else:
     cand = Path(raw.strip())
     if not cand.is_absolute():
-        cand = app_root / cand
+        sys.exit(1)
     target = Path(os.path.abspath(str(cand)))
 try:
     rel = target.relative_to(base_data)
@@ -143,20 +145,21 @@ PY
 )"
 if [[ -z "$ACTIVE_DATA_DIR" ]]; then
   echo "data_dir_error=OUTSIDE_APP_ROOT_DATA"
-  ACTIVE_DATA_DIR="$APP_ROOT/data"
-fi
-echo "active_data_dir=$ACTIVE_DATA_DIR"
-if [[ -d "$ACTIVE_DATA_DIR" ]]; then
-  du -sh "$ACTIVE_DATA_DIR" 2>/dev/null || true
-  for db in state notifications bug-lifecycle; do
-    depth=()
-    if [[ "$db" != "state" ]]; then depth=(-maxdepth 1); fi
-    find "$ACTIVE_DATA_DIR" "${depth[@]}" -type f -name "$db.db" -printf '%s\n' 2>/dev/null \
-      | awk -v label="${db//-/_}" '{ bytes += $1 } END { printf "%s_db_count=%d\n%s_db_bytes=%.0f\n", label, NR, label, bytes }'
-  done
-  echo "lock_present=$([[ -f "$ACTIVE_DATA_DIR/.server.lock" ]] && echo yes || echo no)"
+  echo "active_data_dir=INVALID"
 else
-  echo "data_dir=MISSING"
+  echo "active_data_dir=$ACTIVE_DATA_DIR"
+  if [[ -d "$ACTIVE_DATA_DIR" ]]; then
+    du -sh "$ACTIVE_DATA_DIR" 2>/dev/null || true
+    for db in state notifications bug-lifecycle; do
+      depth=()
+      if [[ "$db" != "state" ]]; then depth=(-maxdepth 1); fi
+      find "$ACTIVE_DATA_DIR" "${depth[@]}" -type f -name "$db.db" -printf '%s\n' 2>/dev/null \
+        | awk -v label="${db//-/_}" '{ bytes += $1 } END { printf "%s_db_count=%d\n%s_db_bytes=%.0f\n", label, NR, label, bytes }'
+    done
+    echo "lock_present=$([[ -f "$ACTIVE_DATA_DIR/.server.lock" ]] && echo yes || echo no)"
+  else
+    echo "data_dir=MISSING"
+  fi
 fi
 
 echo "=== NGINX ==="

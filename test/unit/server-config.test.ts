@@ -310,3 +310,17 @@ it.each([
   const file = await writeConfig(raw);
   await expect(async () => loadServerConfig(file, {})).rejects.toThrow();
 });
+
+it.each(["data/prod-v1", "./data", "../escape"])(
+  "P1-5 拒绝相对 dataDir 路径 %s 防止脚本与 systemd 工作目录错位",
+  async (relativeDir) => {
+    const { serverConfigSchema, loadServerConfig } =
+      await import("../../src/core/server-config.ts");
+    const input = { ...source(), dataDir: relativeDir };
+    expect(serverConfigSchema.safeParse(input).success).toBe(false);
+    const file = await writeConfig(JSON.stringify(input));
+    await expect(loadServerConfig(file, {})).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+  },
+);

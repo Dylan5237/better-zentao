@@ -32,7 +32,7 @@ Wave 1 将每日任务风险汇总和新任务指派纳入 CR-015A。指派读�
 
 ## M0 试行门禁、试点范围与禅道历史备注写回（Issue #17）
 
-- **TD-01 写入门禁与独立试点范围**：管理员可配置实例级试点范围（`enabled`、`accounts`、`products`、`includeParentTasks`），并独立审批接收人的 `taskDeadlineAdjustAuthorized` 与产品列表。候选读取与 `PUT deadline` 派发前（`beforeDispatch` + 权限版本校验）均复核 `readOnly`、试点范围、账号与产品授权，且仅认禅道叶子/非父任务（执行列表中含子任务或列表截断均安全阻断，零误写）。
+- **TD-01 写入门禁与独立试点范围**：管理员可配置实例级试点范围（`enabled`、`accounts`、`products`、`includeParentTasks`），并独立审批接收人的 `taskDeadlineAdjustAuthorized` 与产品列表。候选读取（含任务列表与历史改期明细）、`PUT deadline` 派发前（`beforeDispatch` + 权限版本校验）及通知派发前复核均实时校验 `readOnly`、试点范围、账号、产品授权及主管管理范围规则版本；执行列表强制要求存在且仅存在未删除的目标叶子任务（列表为空、目标缺失、含子任务或列表截断均安全阻断，零误写）。
 - **多人与父任务解耦**：仅限单人任务开放工作台改期；串行按当前未完成指派人、多人按明确未完成团队成员分别判断通知；父任务默认不触发通知，仅在试点显式勾选 `includeParentTasks` 时按负责人规则纳入提醒并展示不可改期提示。
-- **改期原因写回禅道历史**：确认 `deadline` 改期后以操作人会话调用已验证 `task.comment`；`writeState`、`commentState`、`notifyState` 三者严格独立，同 `requestId` 在 `GET candidates` 对账与 `POST` 重放间通过原子领取槽位确保最多写入一次历史备注。
-- **工作台与反代预算**：`GET /api/tasks/deadline-candidates` 应用侧总预算收敛至 `roundBudgetMs <= 300s`，`nginx.example.conf` 与 `bootstrap.sh` 统一为其配置 `310s` 读取超时；前端工作台深链冷登录鉴权后打开并在关闭/拒绝后清理地址栏参数，`bzt web` 本地个人门户同步展示新功能冻结迁移提示。
+- **改期原因写回禅道历史**：确认 `deadline` 改期后以操作人会话调用已验证 `task.comment`；`writeState`、`commentState`、`notifyState` 三者严格独立，同 `requestId` 在 `GET candidates` 对账与 `POST` 重放间通过可取消任务写锁与原子领取槽位确保最多写入一次历史备注，工作台在 `confirmed + skipped` 时保留“补写禅道备注”入口并在派发备注前再次核对禅道实时截止日期与权限。
+- **工作台与反代预算**：`GET /api/tasks/deadline-candidates` 应用侧任务扫描与写锁等待共用总预算（`roundBudgetMs <= 300s`，任务写锁支持 `AbortSignal` 超时取消），`nginx.example.conf` 与 `bootstrap.sh` 统一为其配置 `310s` 读取超时；前端工作台深链冷登录鉴权后打开并在关闭/拒绝后清理地址栏参数，`bzt web` 本地个人门户同步展示新功能冻结迁移提示。

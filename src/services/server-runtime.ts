@@ -451,6 +451,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     bug_lifecycle: new Map<string, { source: string; reasonCode: string }[]>(),
   };
   const evidenceByInstance = new Map<string, NotificationEvidence>();
+  function departmentForAccount(
+    instanceId: string,
+    account: string,
+  ): number | null | undefined {
+    const evidence = evidenceByInstance.get(instanceId);
+    return (
+      onlineSession(instanceId, account)?.viewer.dept ??
+      (evidence?.departmentDirectoryComplete
+        ? evidence.directory.get(account)?.dept
+        : undefined)
+    );
+  }
   const collectors = new Map<
     string,
     ReturnType<typeof createBackgroundCollectorAuth>
@@ -486,6 +498,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 pilotScope(instanceId),
                 requiresRecipientGrant(instanceId),
                 change && stores.grants.get(instanceId, change.operatorAccount),
+                ...(scenario === "task_deadline_changed"
+                  ? [
+                      [...managerRules(instanceId)].sort((a, b) =>
+                        a.id.localeCompare(b.id),
+                      ),
+                      change
+                        ? (departmentForAccount(
+                            instanceId,
+                            change.operatorAccount,
+                          ) ?? null)
+                        : null,
+                    ]
+                  : []),
                 grant && [
                   grant.mappingStatus,
                   grant.wecomUserId ?? null,
@@ -550,15 +575,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 receipt.operatorAccount,
                 task.product,
               ),
-            departmentForAccount: (instanceId, account) => {
-              const evidence = evidenceByInstance.get(instanceId);
-              return (
-                onlineSession(instanceId, account)?.viewer.dept ??
-                (evidence?.departmentDirectoryComplete
-                  ? evidence.directory.get(account)?.dept
-                  : undefined)
-              );
-            },
+            departmentForAccount,
             authorizedManagers: config.taskDeadlineAdjust.authorizedManagers,
           }),
         };

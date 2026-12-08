@@ -15,4 +15,4 @@
 
 - **企业微信只读目录同步**：管理员端通过 `agent/get` + `department/list` + `user/list`（缺失详表权限时显式降级 `user/simplelist` 与未展开标签缺口 `partial`）按 DTO 白名单投影应用可见成员，供“人员与授权”匹配预览与人工确认，同步过程不直接落盘自动审批且过滤非法/空白姓名候选。
 - **工作台直达深链校验**：`verifiedWorkbenchUrl` 基址保持严格禁止查询参数与片段；出站通知卡片 URL 额外仅放行受控深链 `?view=task-deadline`（可选正整数 `taskId`）与 `?view=notifications-preview`，在 `URL.parse()` 前拒绝 `%`、片段 `#`、开放重定向及公网域名 `erp.zoesoft.com.cn`。
-- **O-11 实时读与 TD-02 运维一致**：集中工作台默认开启实时目录与跟踪读取（不读写业务 `cache_kv`）；`backup.sh`/`rollback.sh`/`bootstrap.sh`/`probe.sh` 统一以受控 `${APP_ROOT}/data` 子目录为基准并生成在线库快照清单，回滚数据前核对跨快照已终结出箱记录并将未知 `pending` 转入 `rollback_pending_review`（`unknown`）防止重复外发。
+- **O-11 实时读与 TD-02 运维一致**：集中工作台默认开启实时目录与跟踪读取（不读写业务 `cache_kv`）；`server.json` 强制使用绝对 `dataDir`，`backup.sh`/`rollback.sh`/`bootstrap.sh`/`probe.sh` 统一以受控 `${APP_ROOT}/data` 绝对子目录为基准并生成与核验 `data.manifest.json` 逐库校验清单；`rollback.sh` 停服前完成归档校验与逐库 `quick_check`，严格确认服务停止后在目录切换前对 `notification_outbox`、`task_deadline_changes` 及 `task_deadline_change_notifications` 三表完成防重对账（禁止 `failed`/`cancelled`/`skipped` 覆盖 `accepted`/`unknown`/`remediated`/`confirmed`，未决发送与备注转入 `unknown` / `rollback_pending_review`），并在校验失败时保持拒绝不回落默认数据目录。
