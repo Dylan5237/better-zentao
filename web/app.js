@@ -472,6 +472,62 @@ export function takeLaunchFragment(location, history) {
   return launch;
 }
 
+export function resolveDeadlineLocationAction(location, identity) {
+  const isDeadlineHash = location.hash === "#task-deadline";
+  const isDeadlineQuery = location.searchParams.get("view") === "task-deadline";
+  if ((!isDeadlineHash && !isDeadlineQuery) || !identity) {
+    return { kind: "none" };
+  }
+  if (!identity.taskDeadlineAdjust) {
+    return { kind: "denied", message: "当前账号或环境未开通改期入口。" };
+  }
+  const rawId = location.searchParams.get("taskId");
+  const taskId =
+    rawId &&
+    /^[1-9]\d{0,9}$/u.test(rawId) &&
+    Number.isSafeInteger(Number(rawId))
+      ? Number(rawId)
+      : undefined;
+  return { kind: "open", taskId };
+}
+
+export function clearDeadlineLocation(location, history) {
+  const url = new URL(location.href);
+  let changed = false;
+  if (url.hash === "#task-deadline") {
+    url.hash = "";
+    url.searchParams.delete("taskId");
+    changed = true;
+  }
+  if (url.searchParams.get("view") === "task-deadline") {
+    url.searchParams.delete("view");
+    url.searchParams.delete("taskId");
+    changed = true;
+  }
+  if (changed && history?.replaceState) {
+    history.replaceState(history.state, "", url.href);
+  }
+  return changed;
+}
+
+export function aboutModeText(identity) {
+  if (identity.readOnly) return "集中只读工作台";
+  if (identity.instanceId) return "团队集中工作台";
+  return "本机门户（已冻结新功能，请迁移至团队集中工作台）";
+}
+
+export function loginModeNoteText(info, canSetBaseUrl, needsBaseUrl) {
+  if (Array.isArray(info?.instances)) {
+    return info.readOnly
+      ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
+      : "当前为团队集中工作台，请使用本人禅道账号登录。";
+  }
+  if (canSetBaseUrl || !needsBaseUrl) {
+    return "本机门户（已冻结新功能，仅作兼容过渡）；凭据仅用于连接当前禅道实例，请逐步迁移至团队集中工作台。";
+  }
+  return undefined;
+}
+
 export function watchLaunchFragment(browser, onLaunch) {
   browser.addEventListener("hashchange", () => {
     const launch = takeLaunchFragment(browser.location, browser.history);
@@ -1268,11 +1324,7 @@ function mountPortal(
     }
     accountDisplay.textContent = "当前账号 · " + identity.account;
     if (aboutMode) {
-      aboutMode.textContent = identity.readOnly
-        ? "集中只读工作台"
-        : identity.instanceId
-          ? "团队集中工作台"
-          : "本机门户";
+      aboutMode.textContent = aboutModeText(identity);
     }
     passwordInput.value = "";
     showRoleOptions(identity, role);
@@ -1350,24 +1402,30 @@ function mountPortal(
   let openedDeadlineLocation;
   function openDeadlineFromLocation() {
     const location = new URL(window.location.href);
-    if (
-      location.hash !== "#task-deadline" &&
-      location.searchParams.get("view") !== "task-deadline"
-    ) {
+    const action = resolveDeadlineLocationAction(location, session.identity);
+    if (action.kind === "none") {
       openedDeadlineLocation = undefined;
       return;
     }
-    const identity = session.identity;
-    if (!identity?.taskDeadlineAdjust) return;
     const marker = JSON.stringify([
-      identity.instanceId,
-      identity.account,
+      session.identity.instanceId,
+      session.identity.account,
       location.href,
     ]);
     if (marker === openedDeadlineLocation) return;
     openedDeadlineLocation = marker;
-    const id = Number(location.searchParams.get("taskId"));
-    openDeadlineAdjust(Number.isSafeInteger(id) && id > 0 ? id : undefined);
+    if (action.kind === "denied") {
+      clearDeadlineLocation(window.location, window.history);
+      openedDeadlineLocation = undefined;
+      shell.toast(action.message, "warning");
+      return;
+    }
+    openDeadlineAdjust(action.taskId);
+  }
+
+  function finishDeadlineModal() {
+    clearDeadlineLocation(window.location, window.history);
+    openedDeadlineLocation = undefined;
   }
 
   function openDeadlineAdjust(taskId) {
@@ -1383,6 +1441,7 @@ function mountPortal(
     overlay = { dialog, controller };
     dialog.addEventListener("close", () => {
       if (overlay?.dialog === dialog) closeOverlay();
+      finishDeadlineModal();
     });
     const body = make("div", undefined, "task-deadline-body");
     dialog.append(body);
@@ -1392,10 +1451,14 @@ function mountPortal(
     void runView(
       (content, ctx) =>
         renderTaskDeadline(content, ctx, taskId, {
-          onClose: () => closeOverlay(),
+          onClose: () => {
+            closeOverlay();
+            finishDeadlineModal();
+          },
           onAdjusted(receipt) {
             needsSectionRefresh = true;
             closeOverlay({ readMode: "sync" });
+            finishDeadlineModal();
             shell.toast(
               deadlineReceiptMessage(receipt),
               ["accepted", "simulated"].includes(receipt.notifyState)
@@ -1602,13 +1665,9 @@ function mountPortal(
       launchRequired.hidden = isServer || !needsBaseUrl || canSetBaseUrl;
       loginForm.hidden = !launchRequired.hidden;
       if (loginModeNote) {
-        if (isServer) {
-          loginModeNote.textContent = info.readOnly
-            ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
-            : "当前为团队集中工作台，请使用本人禅道账号登录。";
-          loginModeNote.hidden = false;
-        } else if (canSetBaseUrl || !needsBaseUrl) {
-          loginModeNote.textContent = "本机门户，凭据仅用于连接当前禅道实例。";
+        const noteText = loginModeNoteText(info, canSetBaseUrl, needsBaseUrl);
+        if (noteText) {
+          loginModeNote.textContent = noteText;
           loginModeNote.hidden = false;
         } else {
           loginModeNote.hidden = true;

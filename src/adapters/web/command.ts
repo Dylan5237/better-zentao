@@ -74,6 +74,10 @@ export async function runWebCommand(
   } catch {
     runtime.stderr("无法保存双击启动入口，请打开终端显示的本机链接。\n");
   }
-  runtime.stdout("本地禅道工作台 " + portal.launchUrl + " （Ctrl+C 关闭）\n");
+  runtime.stdout(
+    "本地禅道工作台 " +
+      portal.launchUrl +
+      " （Ctrl+C 关闭；本地单人门户已冻结新功能，请逐步迁移至团队集中工作台）\n",
+  );
   return 0;
 }

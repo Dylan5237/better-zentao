@@ -144,11 +144,26 @@ export const notificationMessageSchema = z.discriminatedUnion("type", [
 
 export type NotificationMessage = z.infer<typeof notificationMessageSchema>;
 
-function workbenchUrl(value: string): URL | undefined {
-  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\?#]/u.test(value))
+const allowedWorkbenchSearch =
+  /^(?:\?view=task-deadline(?:&taskId=[1-9]\d{0,9})?|\?view=notifications-preview)$/u;
+
+function parseWorkbenchUrl(
+  value: string,
+  allowQuery: boolean,
+): URL | undefined {
+  if (!/^https?:\/\/[^/\\\s]/iu.test(value) || /[\s\\#]/u.test(value))
     return undefined;
+  if (!allowQuery && /\?/u.test(value)) return undefined;
   const url = URL.parse(value);
-  if (!url || url.username || url.password || /%/u.test(url.pathname))
+  if (
+    !url ||
+    url.username ||
+    url.password ||
+    /%/u.test(url.pathname) ||
+    /%/u.test(url.search)
+  )
+    return undefined;
+  if (value.includes("?") && !allowedWorkbenchSearch.test(url.search))
     return undefined;
   const host = url.hostname.replace(/\.$/u, "");
   if (host === "erp.zoesoft.com.cn" || host.endsWith(".erp.zoesoft.com.cn"))
@@ -170,7 +185,7 @@ export function isVerifiedWorkbenchBase(
   value: string,
   allowInsecureHttp: boolean,
 ): boolean {
-  const url = workbenchUrl(value);
+  const url = parseWorkbenchUrl(value, false);
   return (
     url !== undefined &&
     (url.protocol === "https:" ||
@@ -184,9 +199,38 @@ export function isVerifiedWorkbenchLink(
   allowInsecureHttp: boolean,
 ): boolean {
   if (!base || !isVerifiedWorkbenchBase(base, allowInsecureHttp)) return false;
-  const root = workbenchUrl(base);
-  const link = workbenchUrl(value);
+  const root = parseWorkbenchUrl(base, false);
+  const link = parseWorkbenchUrl(value, true);
   if (!root || !link || root.origin !== link.origin) return false;
   const prefix = root.pathname.replace(/\/$/u, "");
   return link.pathname === prefix || link.pathname.startsWith(prefix + "/");
+}
+
+export type WorkbenchDeepLinkTarget =
+  | { view: "task-deadline"; taskId?: number }
+  | { view: "notifications-preview" };
+
+/** 构造经白名单校验的工作台直达链接；基准地址不合法时返回空。 */
+export function buildVerifiedWorkbenchLink(
+  base: string | undefined,
+  target?: WorkbenchDeepLinkTarget,
+  allowInsecureHttp = false,
+): string | undefined {
+  if (!base || !isVerifiedWorkbenchBase(base, allowInsecureHttp))
+    return undefined;
+  const url = parseWorkbenchUrl(base, false);
+  if (!url) return undefined;
+  if (!target) return url.href;
+  url.searchParams.set("view", target.view);
+  if (
+    target.view === "task-deadline" &&
+    target.taskId !== undefined &&
+    Number.isSafeInteger(target.taskId) &&
+    target.taskId > 0
+  ) {
+    url.searchParams.set("taskId", String(target.taskId));
+  }
+  return isVerifiedWorkbenchLink(url.href, base, allowInsecureHttp)
+    ? url.href
+    : undefined;
 }
