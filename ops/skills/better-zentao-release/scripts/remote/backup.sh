@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 APP_ROOT="/opt/better-zentao"
 SERVICE_NAME="better-zentao.service"
@@ -18,7 +19,8 @@ done
 
 [[ -n "$TAG" ]] || TAG="manual-$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="${APP_ROOT}/backups/${TAG}"
-mkdir -p "$BACKUP_DIR"
+mkdir -p "$APP_ROOT/backups"
+mkdir "$BACKUP_DIR"
 
 if [[ -L "$APP_ROOT/current" ]]; then
   readlink -f "$APP_ROOT/current" >"$BACKUP_DIR/current.link"
@@ -26,44 +28,63 @@ else
   echo "NONE" >"$BACKUP_DIR/current.link"
 fi
 
-[[ -f "$APP_ROOT/deployment.json" ]] && cp -a "$APP_ROOT/deployment.json" "$BACKUP_DIR/deployment.json"
-[[ -d "$APP_ROOT/config" ]] && cp -a "$APP_ROOT/config" "$BACKUP_DIR/config"
-[[ -f "/etc/systemd/system/${SERVICE_NAME}" ]] && cp -a "/etc/systemd/system/${SERVICE_NAME}" "$BACKUP_DIR/${SERVICE_NAME}"
-[[ -f "/etc/nginx/sites-available/${NGINX_SITE}" ]] && cp -a "/etc/nginx/sites-available/${NGINX_SITE}" "$BACKUP_DIR/nginx-site.conf"
+copy_regular_file() {
+  if [[ -f "$1" && ! -L "$1" ]]; then
+    cp -a -- "$1" "$2"
+  fi
+}
+copy_regular_file "$APP_ROOT/deployment.json" "$BACKUP_DIR/deployment.json"
+copy_regular_file "/etc/systemd/system/${SERVICE_NAME}" "$BACKUP_DIR/${SERVICE_NAME}"
+copy_regular_file "/etc/nginx/sites-available/${NGINX_SITE}" "$BACKUP_DIR/nginx-site.conf"
 
-if [[ -d "$APP_ROOT/data" ]]; then
+# Back up only service configuration. Credential files and symlinks stay outside the snapshot.
+if [[ -d "$APP_ROOT/config" && ! -L "$APP_ROOT/config" ]]; then
+  mkdir "$BACKUP_DIR/config"
+  (
+    cd "$APP_ROOT/config"
+    find . -type f \( -path './server.json' -o -name 'team.*.json' \) -print0 \
+      | xargs -0 -r cp --parents -a -t "$BACKUP_DIR/config" --
+  )
+fi
+
+if [[ -d "$APP_ROOT/data" && ! -L "$APP_ROOT/data" ]]; then
   SNAP_TMP="$(mktemp -d)"
   trap 'rm -rf "$SNAP_TMP"' EXIT
   mkdir -p "$SNAP_TMP/data"
   python3 - "$APP_ROOT/data" "$SNAP_TMP/data" <<'PY'
-import os, shutil, sqlite3, sys
-src_root, dst_root = sys.argv[1], sys.argv[2]
-for dirpath, dirnames, filenames in os.walk(src_root):
-    rel_dir = os.path.relpath(dirpath, src_root)
-    out_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
-    os.makedirs(out_dir, exist_ok=True)
-    for fn in filenames:
-        if fn == ".server.lock" or fn.endswith("-wal") or fn.endswith("-shm"):
-            continue
-        src_p = os.path.join(dirpath, fn)
-        dst_p = os.path.join(out_dir, fn)
-        if fn.endswith(".db") or fn.endswith(".sqlite"):
-            src_conn = sqlite3.connect(f"file:{src_p}?mode=ro", uri=True, timeout=10)
-            dst_conn = sqlite3.connect(dst_p)
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
-        else:
-            shutil.copy2(src_p, dst_p)
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+src_root, dst_root = (Path(arg).absolute() for arg in sys.argv[1:])
+databases = [src_root / name for name in ("state.db", "notifications.db", "bug-lifecycle.db")]
+users = src_root / "users"
+if not users.is_symlink():
+    databases.extend(users.glob("*/*/state.db"))
+for source in databases:
+    if not source.is_file() or source.is_symlink():
+        continue
+    relative = source.relative_to(src_root)
+    if any(parent.is_symlink() for parent in source.parents if parent != src_root and src_root in parent.parents):
+        continue
+    destination = dst_root / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite needs writable WAL/SHM access for recovery when sidecars are absent.
+    # Open an existing database without CREATE, and prevent application writes on this connection.
+    with closing(sqlite3.connect(source.as_uri() + "?mode=rw", uri=True, timeout=10)) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        with closing(sqlite3.connect(destination)) as snapshot:
+            reader.backup(snapshot)
+            snapshot.execute("PRAGMA journal_mode = DELETE")
 PY
   tar -czf "$BACKUP_DIR/data.tar.gz" -C "$SNAP_TMP" data
 fi
 
 (
   cd "$BACKUP_DIR"
-  find . -maxdepth 2 -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
+  find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
+  sha256sum -c SHA256SUMS >/dev/null
 )
 chmod -R go-rwx "$BACKUP_DIR"
 

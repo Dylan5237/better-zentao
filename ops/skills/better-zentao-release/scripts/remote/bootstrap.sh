@@ -40,6 +40,8 @@ if d.get("readOnly") is not True:
     sys.exit("ERROR: server.json must have readOnly=true by default (pass --allow-write-mode if explicitly authorized)")
 if (d.get("notify") or {}).get("enabled") is True:
     sys.exit("ERROR: server.json must have notify.enabled=false by default")
+if (d.get("taskDeadlineAdjust") or {}).get("enabled") is True:
+    sys.exit("ERROR: server.json must have taskDeadlineAdjust.enabled=false by default")
 PY
 fi
 
@@ -155,16 +157,21 @@ server {
     access_log /var/log/nginx/${NGINX_SITE}.access.log;
     error_log  /var/log/nginx/${NGINX_SITE}.error.log;
 
+    proxy_http_version 1.1;
+    proxy_set_header Host ${HOST_IP}:${HTTPS_PORT};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_connect_timeout 10s;
+
+    # Collector scans can use up to 300 seconds of upstream time.
+    location ~ ^/api/(admin/notifications/|call\$|notifications/preview\$) {
+        proxy_pass http://127.0.0.1:${BACKEND_PORT};
+        proxy_read_timeout 310s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:${BACKEND_PORT};
-        proxy_http_version 1.1;
-
-        proxy_set_header Host ${HOST_IP}:${HTTPS_PORT};
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For \$remote_addr;
-
         proxy_read_timeout 35s;
-        proxy_connect_timeout 10s;
     }
 }
 EOF

@@ -7,6 +7,7 @@ import { authRecheckGapCode } from "./read-gap.ts";
 const ttlMs = 7 * 24 * 60 * 60 * 1000;
 const checkIntervalMs = 5 * 60 * 1000;
 const prefix = "portal-report-v1:";
+const aclCachePrefixes = [prefix, "story:", "stories:", "resolve_context:"];
 const report = z.looseObject({
   ok: z.literal(true),
   completeness: z.enum(["complete", "partial"]),
@@ -48,7 +49,10 @@ function response(entry: Snapshot, fromCache: boolean, retained = false) {
 
 function accessGapCode(
   gaps: readonly { reason: string }[],
-): "PERMISSION_DENIED" | "NOT_FOUND" | undefined {
+): "AUTH_FAILED" | "PERMISSION_DENIED" | "NOT_FOUND" | undefined {
+  if (gaps.some(({ reason }) => reason.includes("AUTH_FAILED"))) {
+    return "AUTH_FAILED";
+  }
   if (
     gaps.some(
       ({ reason }) =>
@@ -62,6 +66,15 @@ function accessGapCode(
     return "NOT_FOUND";
   }
   return undefined;
+}
+
+function isAccessDenial(error: unknown): boolean {
+  return (
+    error instanceof BztError &&
+    (error.code === "AUTH_FAILED" ||
+      error.code === "PERMISSION_DENIED" ||
+      error.code === "NOT_FOUND")
+  );
 }
 
 export interface PortalSnapshotOptions {
@@ -86,6 +99,12 @@ export function createPortalSnapshots(
   let probe: Promise<z.infer<typeof probeRow>> | undefined;
   let generation = 0;
   let aclGeneration = 0;
+
+  function assertCurrentAcl(stamp: number) {
+    if (aclGeneration !== stamp) {
+      throw new BztError("PERMISSION_DENIED", "上游权限已变更，请重新读取。");
+    }
+  }
 
   function load<T>(key: string, schema: z.ZodType<T>): T | undefined {
     try {
@@ -130,23 +149,25 @@ export function createPortalSnapshots(
     if (disableReportCache || bypassTools?.has(tool)) {
       if (mode === "cached") return { ok: false };
       const aclStamp = aclGeneration;
+      let result: unknown;
       try {
-        const result = await fetchReport();
+        result = await fetchReport();
         const parsed = report.safeParse(result);
         if (parsed.success && parsed.data.completeness === "partial") {
-          invalidate();
+          // 普通数据缺口只使报表失效，不阻断当前请求或并发读取。
           if (disableReportCache) {
             const gaps = gapList.safeParse(result).data?.gaps ?? [];
             const gapCode = accessGapCode(gaps);
+            if (gapCode === "AUTH_FAILED") {
+              throw new BztError("AUTH_FAILED", "无法确认当前禅道会话。");
+            }
             if (gapCode === "PERMISSION_DENIED") {
-              aclGeneration++;
               throw new BztError(
                 "PERMISSION_DENIED",
                 "当前账号无权查看所请求的禅道数据。",
               );
             }
             if (gapCode === "NOT_FOUND") {
-              aclGeneration++;
               throw new BztError(
                 "NOT_FOUND",
                 "所请求的对象不存在或当前账号无权查看。",
@@ -158,27 +179,14 @@ export function createPortalSnapshots(
               if (code) throw new BztError(code, reason);
             }
           }
+          clearCache([prefix]);
         }
-        if (disableReportCache && aclGeneration !== aclStamp) {
-          throw new BztError(
-            "PERMISSION_DENIED",
-            "上游权限已变更，请重新读取。",
-          );
-        }
-        return result;
       } catch (error) {
-        if (
-          error instanceof BztError &&
-          (error.code === "AUTH_FAILED" ||
-            error.code === "PERMISSION_DENIED" ||
-            error.code === "NOT_FOUND")
-        ) {
-          // 授权优先于缓存：直读对象或报表被明确拒绝或不可见时，立即失效缓存并推进权限代次。
-          aclGeneration++;
-          invalidate();
-        }
+        if (isAccessDenial(error)) invalidate();
         throw error;
       }
+      assertCurrentAcl(aclStamp);
+      return result;
     }
     const key = prefix + hash([configRevision, role, tool, input]);
     const loaded = load(key, row);
@@ -190,6 +198,7 @@ export function createPortalSnapshots(
     const pending = inFlight.get(key);
     if (pending) return pending;
     const stamp = generation;
+    const aclStamp = aclGeneration;
     const update = (async () => {
       try {
         const result = await fetchReport();
@@ -218,22 +227,21 @@ export function createPortalSnapshots(
         }
         return response(entry, false);
       } catch (error) {
-        if (
-          error instanceof BztError &&
-          [
-            "AUTH_FAILED",
-            "PERMISSION_DENIED",
-            "INVALID_INPUT",
-            "NOT_FOUND",
-          ].includes(error.code)
-        ) {
+        if (isAccessDenial(error)) {
+          invalidate();
+          throw error;
+        }
+        if (error instanceof BztError && error.code === "INVALID_INPUT") {
           evict(key);
           throw error;
         }
         if (old) return response(old, true, true);
         throw error;
       }
-    })();
+    })().then((result) => {
+      assertCurrentAcl(aclStamp);
+      return result;
+    });
     inFlight.set(key, update);
     try {
       return await update;
@@ -282,14 +290,25 @@ export function createPortalSnapshots(
     };
   }
 
-  function invalidate() {
+  function clearCache(prefixes: readonly string[]) {
     generation++;
     inFlight.clear();
-    try {
-      cache.trimPrefix(prefix, 0);
-    } catch {
-      // 缓存清理失败不能掩盖已经完成的禅道操作。
+    for (const keyPrefix of prefixes) {
+      try {
+        cache.trimPrefix(keyPrefix, 0);
+      } catch (error) {
+        const errcode =
+          error instanceof BztError ? error.details?.errcode : undefined;
+        // SQLite 扩展错误码的低字节是主码，BUSY (5) 与 LOCKED (6) 是临时锁争用。
+        if (typeof errcode !== "number" || ![5, 6].includes(errcode & 0xff))
+          throw error;
+      }
     }
+  }
+
+  function invalidate() {
+    aclGeneration++;
+    clearCache(aclCachePrefixes);
   }
 
   function aclVersion() {

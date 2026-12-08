@@ -449,10 +449,10 @@ class TrackingRead {
     } = this.options;
     // docs/05 §8 查询最多缓存一分钟，可通过任务缓存配置缩短或关闭。
     const ttl = Math.min(60_000, config.cache.taskMinutes * 60_000);
-    if (!cache || ttl === 0) return load();
+    if (this.options.fresh || !cache || ttl === 0) return load();
     try {
       const raw = cache.get(key);
-      if (raw && !this.options.fresh) {
+      if (raw) {
         const parsed = z
           .object({ observedAt: z.int(), value: schema })
           .safeParse(JSON.parse(raw));
