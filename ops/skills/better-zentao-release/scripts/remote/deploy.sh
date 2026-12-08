@@ -104,12 +104,11 @@ if [[ "$CHECK_ONLY" == "1" ]]; then
   exit 0
 fi
 
-# Reserve a fresh backup directory before creating the immutable release.
+# Let backup.sh atomically reserve the fresh backup directory under umask 077.
 if [[ ! -f "$BACKUP_SCRIPT" ]]; then
   echo "ERROR: backup.sh missing in $APP_ROOT/incoming/" >&2
   exit 1
 fi
-mkdir -m 0700 "$BACKUP_DIR"
 bash "$BACKUP_SCRIPT" --app-root "$APP_ROOT" --service "$SERVICE_NAME" --nginx-site "$NGINX_SITE" --tag "$RELEASE-before"
 
 STAGE_DIR="$(mktemp -d "$APP_ROOT/releases/.staging-$RELEASE.XXXXXX")"

@@ -491,6 +491,76 @@ export function openNotificationStore(config: {
       .map(decodeOutbox);
   }
 
+  function countConsumedSends(instanceId: string, excludeId?: number): number {
+    const sql =
+      "SELECT COUNT(*) AS count FROM notification_outbox WHERE instance_id = ? AND json_extract(payload_json, '$.mode') = 'send' AND state IN ('sending', 'accepted', 'unknown')" +
+      (excludeId === undefined ? "" : " AND id <> ?");
+    const args =
+      excludeId === undefined ? [instanceId] : [instanceId, excludeId];
+    return Number(db.prepare(sql).get(...args)?.count ?? 0);
+  }
+
+  function claimForDelivery(
+    id: number,
+    now: number,
+    maxSendCount?: number,
+  ):
+    | { status: "missed" }
+    | { status: "quota_exceeded"; row: OutboxRow }
+    | { status: "claimed"; row: OutboxRow } {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const target = db
+        .prepare(
+          `SELECT ${outboxColumns} FROM notification_outbox
+          WHERE id = ? AND state = 'pending' AND next_attempt_at <= ? AND attempt_count < max_attempts`,
+        )
+        .get(id, now);
+      if (!target) {
+        db.exec("COMMIT");
+        return { status: "missed" };
+      }
+      const row = decodeOutbox(target);
+      if (
+        maxSendCount !== undefined &&
+        row.payload.mode === "send" &&
+        countConsumedSends(row.instanceId) >= maxSendCount
+      ) {
+        const cancelled = db
+          .prepare(
+            "UPDATE notification_outbox SET state = 'cancelled', reason_code = 'pilot_send_quota_reached', updated_at = ? WHERE id = ? AND state = 'pending' RETURNING " +
+              outboxColumns,
+          )
+          .get(now, id);
+        db.exec("COMMIT");
+        return cancelled
+          ? { status: "quota_exceeded", row: decodeOutbox(cancelled) }
+          : { status: "missed" };
+      }
+      const claimed = db
+        .prepare(
+          "UPDATE notification_outbox SET state = 'sending', attempt_count = attempt_count + 1, reason_code = NULL, updated_at = ? WHERE id = ? AND state = 'pending' AND next_attempt_at <= ? AND attempt_count < max_attempts RETURNING " +
+            outboxColumns,
+        )
+        .get(now, id, now);
+      db.exec("COMMIT");
+      return claimed
+        ? { status: "claimed", row: decodeOutbox(claimed) }
+        : { status: "missed" };
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function isWithinSendQuota(
+    instanceId: string,
+    maxSendCount: number,
+    excludeId?: number,
+  ): boolean {
+    return countConsumedSends(instanceId, excludeId) < maxSendCount;
+  }
+
   function claimDue(
     now: number,
     limit: number,
@@ -1137,6 +1207,8 @@ export function openNotificationStore(config: {
     reopenFailedDeadlineOutbox,
     listDue,
     claimDue,
+    claimForDelivery,
+    isWithinSendQuota,
     settleClaim,
     scheduleRetry,
     postpone,

@@ -14,6 +14,7 @@ import {
 } from "../../src/api/task-write.ts";
 import {
   createBackgroundCollectorAuth,
+  isAllowedCollectorCredentialFile,
   loadCollectorCredentials,
 } from "../../src/services/collector-auth.ts";
 
@@ -564,4 +565,89 @@ it("serializes collector reads through a default per-user read pool", async () =
     auth.revoke();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("Linux 下兼容 systemd LoadCredential 的 0440 root:root 挂载目录并继续拦截不安全权限", () => {
+  const credFile = (mode: number, uid = 0, gid = 0, file = true) => ({
+    isFile: () => file,
+    mode,
+    uid,
+    gid,
+  });
+  const credDir = (mode: number, uid = 0, gid = 0, symlink = false) => ({
+    isFile: () => false,
+    isDirectory: () => !symlink,
+    isSymbolicLink: () => symlink,
+    mode,
+    uid,
+    gid,
+  });
+
+  // systemd LoadCredential: /run/credentials/<unit>/collector-auth.json 为 0440 root:root，目录为 0550 root:root
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100440),
+      credDir(0o040550),
+      true,
+      "linux",
+    ),
+  ).toBe(true);
+  // 属主独占 0400/0600 仍允许
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100400, 1000, 1000),
+      credDir(0o040700, 1000, 1000),
+      true,
+      "linux",
+    ),
+  ).toBe(true);
+  // 非 CREDENTIALS_DIRECTORY 路径、非 root 属主、可写位或组外可读仍一律拒绝
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100440),
+      credDir(0o040550),
+      false,
+      "linux",
+    ),
+  ).toBe(false);
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100440, 1000, 0),
+      credDir(0o040550),
+      true,
+      "linux",
+    ),
+  ).toBe(false);
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100640),
+      credDir(0o040550),
+      true,
+      "linux",
+    ),
+  ).toBe(false);
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100444),
+      credDir(0o040550),
+      true,
+      "linux",
+    ),
+  ).toBe(false);
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100440),
+      credDir(0o040755),
+      true,
+      "linux",
+    ),
+  ).toBe(false);
+  expect(
+    isAllowedCollectorCredentialFile(
+      credFile(0o100440),
+      credDir(0o040550, 0, 0, true),
+      true,
+      "linux",
+    ),
+  ).toBe(false);
 });

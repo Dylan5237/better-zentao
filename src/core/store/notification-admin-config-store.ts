@@ -36,6 +36,7 @@ export const notificationPilotScopeSchema = z.strictObject({
   accounts: z.array(recipientGrantAccountSchema),
   products: z.array(z.int().positive()),
   includeParentTasks: z.boolean(),
+  maxSendCount: z.int().nonnegative().max(1000).nullable().optional(),
 });
 export type NotificationPilotScope = z.infer<
   typeof notificationPilotScopeSchema
@@ -219,14 +220,22 @@ export function openNotificationAdminConfigStore(options: {
         jsonRow,
         "读取通知试点范围",
       );
-      return row
-        ? validated(notificationPilotScopeSchema, JSON.parse(row.payload))
-        : {
-            enabled: false,
-            accounts: [],
-            products: [],
-            includeParentTasks: false,
-          };
+      if (!row) {
+        return {
+          enabled: false,
+          accounts: [],
+          products: [],
+          includeParentTasks: false,
+        };
+      }
+      const parsed = validated(
+        notificationPilotScopeSchema,
+        JSON.parse(row.payload),
+      );
+      const { maxSendCount, ...base } = parsed;
+      return typeof maxSendCount === "number"
+        ? { ...base, maxSendCount }
+        : base;
     },
     savePilotScope(
       instanceId: string,
@@ -234,7 +243,10 @@ export function openNotificationAdminConfigStore(options: {
       input: NotificationPilotScope,
     ): void {
       const id = validated(instance, instanceId);
-      const scope = validated(notificationPilotScopeSchema, input);
+      const parsed = validated(notificationPilotScopeSchema, input);
+      const { maxSendCount, ...base } = parsed;
+      const scope =
+        typeof maxSendCount === "number" ? { ...base, maxSendCount } : base;
       checkText(scope);
       transaction(() => {
         execute(

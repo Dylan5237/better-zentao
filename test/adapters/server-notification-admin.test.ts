@@ -777,10 +777,46 @@ it("试点范围配置可读写、按规范归一化并跨重启落账，接收�
       accounts: ["alice", "bob", "alice"],
       products: [30, 29, 30],
       includeParentTasks: true,
+      maxSendCount: 12,
     },
   });
   expect(savedPilot.status).toBe(200);
   expect(savedPilot.body).toEqual({
+    saved: true,
+    pilotScope: {
+      enabled: true,
+      accounts: ["alice", "bob"],
+      products: [29, 30],
+      includeParentTasks: true,
+      maxSendCount: 12,
+    },
+  });
+
+  expect(
+    (
+      await client.send(prefix + "pilot-scope", {
+        pilotScope: {
+          enabled: true,
+          accounts: ["alice"],
+          products: [29],
+          includeParentTasks: false,
+          maxSendCount: -1,
+        },
+      })
+    ).status,
+  ).toBe(400);
+
+  const clearedCapPilot = await client.send(prefix + "pilot-scope", {
+    pilotScope: {
+      enabled: true,
+      accounts: ["alice", "bob", "alice"],
+      products: [30, 29, 30],
+      includeParentTasks: true,
+      maxSendCount: null,
+    },
+  });
+  expect(clearedCapPilot.status).toBe(200);
+  expect(clearedCapPilot.body).toEqual({
     saved: true,
     pilotScope: {
       enabled: true,

@@ -967,8 +967,71 @@ esac""")
         self.assertEqual(conf, ("admin", "已确认收悉"))
         self.assertEqual(base, ("task:primary", '{"tasks":[1]}'))
 
+    def test_deploy_creates_pre_switch_backup_without_mkdir_collision(self):
+        self.stub("chown", "exit 0")
+        self.stub("curl", 'printf \'{"ok":true,"mode":"server"}\'')
+        self._stub_systemctl(stop_exit=0, final_state="active")
+        (self.config / "server.json").write_text(json.dumps({"dataDir": str(self.data)}), encoding="utf-8")
+        (self.root / "runtime" / "node" / "bin").mkdir(parents=True)
+        node_stub = self.root / "runtime" / "node" / "bin" / "node"
+        node_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        node_stub.chmod(0o700)
+        (self.root / "releases").mkdir(exist_ok=True)
+        prev_release = self.root / "releases" / "20261203-0000000"
+        prev_release.mkdir()
+        (self.root / "current").symlink_to(prev_release, target_is_directory=True)
+
+        source_sha = "a" * 40
+        release_id = "20261208-aaaaaaa"
+        archive_path = self.root / "incoming.tar.gz"
+        archive_path.write_bytes(b"synthetic archive")
+        archive_sha = bzt_release.sha256_file(archive_path)
+
+        verifier = self.root / "verify-package.py"
+        verifier.write_text(
+            f"""import hashlib, json, os, sys
+tree, release, sha = sys.argv[2], sys.argv[3], sys.argv[4]
+os.makedirs(tree, exist_ok=True)
+payload = os.path.join(tree, "app.txt")
+open(payload, "wb").write(b"ok")
+manifest = {{
+    "release": release,
+    "sourceSha": sha,
+    "files": {{"app.txt": hashlib.sha256(b"ok").hexdigest()}},
+}}
+open(os.path.join(tree, "release.json"), "w", encoding="utf-8").write(json.dumps(manifest))
+print("PACKAGE_STARTUP_OK")
+""",
+            encoding="utf-8",
+        )
+        backup_copy = self.root / "backup.sh"
+        bzt_release.normalize_shell_script(SCRIPT_PATH.parent / "remote" / "backup.sh", backup_copy)
+        backup_copy.chmod(0o700)
+
+        res = self.run_script(
+            "deploy.sh",
+            "--verify-package", str(verifier),
+            "--backup-script", str(backup_copy),
+            "--archive", str(archive_path),
+            "--sha256", archive_sha,
+            "--release", release_id,
+            "--source-sha", source_sha,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("BACKUP_OK", res.stdout)
+        self.assertIn("DEPLOY_OK", res.stdout)
+        backup_dir = self.root / "backups" / f"{release_id}-before"
+        self.assertTrue((backup_dir / "SHA256SUMS").is_file())
+        self.assertEqual((backup_dir / "current.link").read_text(encoding="utf-8").strip(), str(prev_release.resolve()))
+
 
 class TestNginxTimeouts(unittest.TestCase):
+    def test_deploy_delegates_backup_dir_creation_to_backup_script(self):
+        deploy_text = (SCRIPT_PATH.parent / "remote" / "deploy.sh").read_text(encoding="utf-8")
+        backup_text = (SCRIPT_PATH.parent / "remote" / "backup.sh").read_text(encoding="utf-8")
+        self.assertIn('mkdir "$BACKUP_DIR"', backup_text)
+        self.assertNotIn('mkdir -m 0700 "$BACKUP_DIR"', deploy_text)
+
     def test_long_scan_locations_keep_tls_and_forwarded_headers(self):
         root = SCRIPT_PATH.parents[4]
         for path in (SCRIPT_PATH.parent / "remote" / "bootstrap.sh", root / "docker" / "nginx.example.conf"):

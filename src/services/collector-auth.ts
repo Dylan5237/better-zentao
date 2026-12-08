@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import { platform } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
@@ -55,6 +55,40 @@ function validateCredentials(input: unknown): CollectorCredentials {
   return result.data;
 }
 
+export interface CredentialPathStat {
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  readonly mode: number;
+  readonly uid: number;
+  readonly gid: number;
+}
+
+/**
+ * 校验采集凭据文件权限：默认要求仅属主可访问，兼容 systemd LoadCredential 只读 ACL 挂载（0440 root:root）。
+ */
+export function isAllowedCollectorCredentialFile(
+  fileStat: Pick<CredentialPathStat, "isFile" | "mode" | "uid" | "gid">,
+  dirStat: CredentialPathStat | undefined,
+  fromCredentialsDir: boolean,
+  currentPlatform: NodeJS.Platform = platform(),
+): boolean {
+  if (!fileStat.isFile()) return false;
+  if (currentPlatform === "win32") return true;
+  if ((fileStat.mode & 0o077) === 0) return true;
+  if (!fromCredentialsDir || !dirStat) return false;
+  return (
+    fileStat.uid === 0 &&
+    fileStat.gid === 0 &&
+    (fileStat.mode & 0o7337) === 0 &&
+    dirStat.isDirectory() &&
+    !dirStat.isSymbolicLink() &&
+    dirStat.uid === 0 &&
+    dirStat.gid === 0 &&
+    (dirStat.mode & 0o027) === 0
+  );
+}
+
 export async function loadCollectorCredentials(
   provider: CollectorCredentialProvider,
   instanceId?: string,
@@ -68,6 +102,7 @@ export async function loadCollectorCredentials(
     return validateCredentials({ account, password });
   }
   const dir = env.CREDENTIALS_DIRECTORY;
+  const fromCredentialsDir = provider.path === undefined && dir !== undefined;
   const path =
     provider.path ?? (dir ? join(dir, "collector-auth.json") : undefined);
   if (path === undefined) return;
@@ -82,7 +117,15 @@ export async function loadCollectorCredentials(
     );
     try {
       const metadata = await file.stat();
-      if (!metadata.isFile() || (!windows && (metadata.mode & 0o077) !== 0))
+      const dirMetadata =
+        fromCredentialsDir && !windows && dir ? await lstat(dir) : undefined;
+      if (
+        !isAllowedCollectorCredentialFile(
+          metadata,
+          dirMetadata,
+          fromCredentialsDir,
+        )
+      )
         throw new BztError(
           "PERMISSION_DENIED",
           "采集凭据必须为仅属主可访问的普通文件。",

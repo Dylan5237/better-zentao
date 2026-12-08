@@ -671,3 +671,37 @@ it("revalidates a task with an omitted detail project against the execution's pr
   );
   expect(result).toMatchObject({ state: "simulated" });
 });
+
+it("C 阶段仅开启每日汇总、关闭全部单条关键事件与超期持续单发时，只产汇总不发单条任务通知", async () => {
+  const fx = fixture();
+  const scope = policyScope(fx, {
+    digestRunAt: "11:00",
+    ongoingOverdueMode: "digest_only",
+    keyEvents: {
+      firstOverdue: false,
+      dueToday: false,
+      taskAssigned: false,
+    },
+  });
+  fx.tasks.set(31, { ...deadlineTask(31), deadline: "2026-12-01" });
+  fx.tasks.set(32, { ...deadlineTask(32, 8), deadline: taskDay });
+  // 首轮建基线后推进到汇总结算时间并新增指派任务
+  await runTaskDeadlineNotifications(scope, fx.hub);
+  fx.advance(60 * 60_000);
+  fx.tasks.set(33, { ...deadlineTask(33), deadline: "2026-12-04" });
+
+  const run = await runTaskDeadlineNotifications(scope, fx.hub);
+  expect(run.results).toHaveLength(1);
+  expect(run.results[0]).toMatchObject({ state: "simulated" });
+  const digest = fx.hub.findDelivery(
+    "dry-run",
+    "instanceA:task-digest:alice:" + taskDay,
+  );
+  expect(digest?.state).toBe("simulated");
+  expect(fx.hub.listOutbox("instanceA").total).toBe(1);
+  expect(fx.hub.summary()).toMatchObject({
+    simulated: 1,
+    pending: 0,
+    cancelled: 0,
+  });
+});

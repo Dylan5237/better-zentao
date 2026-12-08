@@ -618,6 +618,17 @@ function pilotScopeCard(ctx) {
     role: "switch",
     checked: Boolean(current.includeParentTasks),
   });
+  const maxSendCount = el("input", {
+    type: "number",
+    min: "0",
+    max: "1000",
+    step: "1",
+    placeholder: "留空不限（仅约束真实发送）",
+    value:
+      typeof current.maxSendCount === "number"
+        ? String(current.maxSendCount)
+        : "",
+  });
   const accounts = createSearchablePicker({
     label: "指定试点人员",
     placeholder: "搜索姓名、账号或部门",
@@ -649,12 +660,25 @@ function pilotScopeCard(ctx) {
       status.hidden = true;
       save.disabled = true;
       try {
+        const rawCap = maxSendCount.value.trim();
+        let parsedCap;
+        if (rawCap !== "") {
+          const cap = Number(rawCap);
+          if (!Number.isInteger(cap) || cap < 0 || cap > 1000) {
+            status.textContent =
+              "累计真发上限必须为 0 到 1000 之间的整数，或留空表示不限。";
+            status.hidden = false;
+            return;
+          }
+          parsedCap = cap;
+        }
         await request("pilot-scope", {
           pilotScope: {
             enabled: enabled.checked,
             accounts: accounts.getValue(),
             products: products.getValue(),
             includeParentTasks: includeParentTasks.checked,
+            ...(parsedCap !== undefined ? { maxSendCount: parsedCap } : {}),
           },
         });
         await refresh();
@@ -683,6 +707,12 @@ function pilotScopeCard(ctx) {
       { class: "na-actions" },
       includeParentTasks,
       "允许父任务纳入提醒（仅提醒，不开放自助改期）",
+    ),
+    el(
+      "label",
+      { class: "na-field" },
+      "试点累计真发上限（留空不限）",
+      maxSendCount,
     ),
     accounts.element,
     products.element,
