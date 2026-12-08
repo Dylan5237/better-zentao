@@ -1,4 +1,5 @@
 import { assertCapabilityExecutable } from "../api/capabilities.ts";
+import { listExecutions } from "../api/execution.ts";
 import { getInstanceConfig } from "../api/org.ts";
 import {
   getTaskDetail,
@@ -9,11 +10,14 @@ import {
   assertTaskDeadlineChange,
   assertTaskDeadlineEditable,
   commentTask,
+  findTaskDeadlineWriteAction,
+  latestTaskActionId,
   updateTaskDeadline,
   type TaskCommentResult,
 } from "../api/task-deadline-write.ts";
 import type { WecomApplicationWithVisibility } from "../api/wecom-application.ts";
 import { checkZentaoVersion } from "../core/config.ts";
+import { z } from "zod";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import {
@@ -28,6 +32,7 @@ import {
 } from "../core/notification-privacy.ts";
 import type { TaskDeadlineManagerAuthorization } from "../core/server-config.ts";
 import {
+  deadlineChangeRequestId,
   taskDeadlineAdjustInput,
   taskDeadlineAdjustReplayInput,
   taskDeadlineReason,
@@ -36,6 +41,7 @@ import {
 import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
 import {
   resolveExplicitManagers,
+  taskResponsibleAccounts,
   type ManagerScopeRule,
 } from "../domain/manager-routing.ts";
 import { selectLeafTasks } from "../domain/task.ts";
@@ -48,17 +54,24 @@ import type {
 } from "./notification-hub.ts";
 import {
   assertSafeTaskNotificationText,
+  nativeDeadlineActions,
+  nativeDeadlineReason,
   safeTaskNotificationText,
   scanResponsibleTasks,
   taskNotificationProductLabel,
   taskDeadlineTimeState,
   taskPreviewScope,
   type TaskDeadlineScope,
+  type TaskScan,
 } from "./task-deadline-notify.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
 import type { TargetWriteCoordinator } from "./write-coordinator.ts";
 
-export { taskDeadlineAdjustInput, taskDeadlineAdjustReplayInput };
+export {
+  deadlineChangeRequestId,
+  taskDeadlineAdjustInput,
+  taskDeadlineAdjustReplayInput,
+};
 
 export interface TaskDeadlineAdjustScope extends TaskDeadlineScope {
   readonly instanceHash: string;
@@ -113,6 +126,16 @@ interface Options {
   readonly capabilityGuard?: () => void;
 }
 
+const nativeDeadlineBaseline = z.strictObject({
+  establishedAt: z.int().nonnegative(),
+  baselineActionId: z.int().nonnegative(),
+});
+
+interface NativeDeadlineScan {
+  readonly scope: TaskDeadlineAdjustScope;
+  readonly inventory: TaskScan;
+}
+
 export function buildTaskDeadlineChangedMessage(
   task: Pick<TaskDetail, "id" | "name" | "product" | "module">,
   receipt: Pick<
@@ -136,15 +159,16 @@ export function buildTaskDeadlineChangedMessage(
       .flatMap((label) => (label ? [escapeMarkdownField(label, 240)] : []))
       .join(" / ") || "未指定";
   const safeOperator = escapeMarkdownField(
-    safeTaskNotificationText(scope.account, scope.env),
+    scope.account === "__unknown__"
+      ? "未记录"
+      : safeTaskNotificationText(scope.account, scope.env),
     160,
   );
-  const changedAt = formatNotificationDateTime(
-    receipt.changedAt,
-    scope.timezone,
-  );
+  const changedAt = receipt.changedAt
+    ? formatNotificationDateTime(receipt.changedAt, scope.timezone)
+    : "时间未知";
   const prefix = `**【任务改期】截止日期已调整**\n> 任务：#${task.id} `;
-  const details = `\n> 归属：${scopeLabel}\n> 截止日：${receipt.oldDeadline || "未设置"} → <font color="warning">${receipt.newDeadline}</font>\n> 原因：`;
+  const details = `\n> 归属：${scopeLabel}\n> 截止日：${receipt.oldDeadline || "未设置"} → <font color="warning">${receipt.newDeadline || "未设置"}</font>\n> 原因：`;
   const suffix = `\n<font color="comment">操作人：${safeOperator} · ${changedAt}</font>`;
   const available =
     notificationByteLimits.text - Buffer.byteLength(prefix + details + suffix);
@@ -256,30 +280,64 @@ export function createTaskDeadlineAdjustService(options: Options) {
   }
 
   function managers(scope: TaskDeadlineAdjustScope, task: TaskDetail) {
-    const assigneeDept = task.assignedTo
-      ? options.departmentForAccount?.(scope.instanceId, task.assignedTo)
-      : undefined;
+    const responsibleAccounts = taskResponsibleAccounts(
+      task,
+      task.isParent || task.children.length > 0,
+    );
     return resolveExplicitManagers(
-      { ...task, instanceId: scope.instanceId },
-      options.managerScopesFor?.(scope.instanceId) ??
-        options.managerScopes ??
-        [],
+      { ...task, instanceId: scope.instanceId, responsibleAccounts },
+      managerRules(scope.instanceId),
       {
         teamKeys: Object.entries(scope.team.teams)
           .filter(([, team]) =>
-            team.members.some((account) => account === task.assignedTo),
+            team.members.some((account) =>
+              responsibleAccounts.includes(account),
+            ),
           )
           .map(([key]) => key),
-        deptIds:
-          options.departmentForAccount && task.assignedTo
-            ? typeof assigneeDept === "number" && assigneeDept > 0
-              ? [assigneeDept]
-              : []
-            : task.assignedTo === scope.account
-              ? scope.membership?.deptIds
-              : undefined,
+        deptIds: responsibleAccounts.flatMap((account) => {
+          if (!options.departmentForAccount)
+            return account === scope.account
+              ? (scope.membership?.deptIds ?? [])
+              : [];
+          const dept = options.departmentForAccount(scope.instanceId, account);
+          return typeof dept === "number" && dept > 0 ? [dept] : [];
+        }),
       },
     );
+  }
+
+  function managerRules(instanceId: string) {
+    return (
+      options.managerScopesFor?.(instanceId) ?? options.managerScopes ?? []
+    );
+  }
+
+  async function nativeProject(
+    instanceId: string,
+    task: TaskDetail,
+    reader: ManagerScope,
+    signal = reader.signal,
+  ): Promise<TaskDetail> {
+    if (
+      task.project != null ||
+      !managerRules(instanceId).some(
+        (rule) =>
+          rule.instanceId === instanceId &&
+          rule.enabled &&
+          !rule.revokedAt &&
+          rule.scope.type === "project_or_execution" &&
+          rule.scope.projectId !== undefined,
+      )
+    )
+      return task;
+    const page = await listExecutions(reader.client, {
+      signal,
+      isAuthorized: () => isActive(reader),
+    });
+    const execution = page.items.find(({ id }) => id === task.execution);
+    if (page.truncated || !execution) throw readinessError();
+    return { ...task, project: execution.project };
   }
 
   function readinessError(): BztError {
@@ -588,7 +646,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
   ): RevalidateDelivery {
     return async (record, signal) => {
       if (
-        mode !== "send" ||
+        mode === "off" ||
+        (mode === "dry-run" && receipt.source === "bzt_workbench") ||
         record.scenario !== "task_deadline_changed" ||
         record.objectType !== "task" ||
         record.objectId !== receipt.taskId ||
@@ -609,7 +668,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
       } else {
         if (
           !isActive(scope) ||
-          (!scope.backgroundRead &&
+          (receipt.source === "bzt_workbench" &&
+            !scope.backgroundRead &&
             scope.account !== receipt.operatorAccount &&
             !options.adminAccounts?.includes(scope.account))
         )
@@ -647,18 +707,22 @@ export function createTaskDeadlineAdjustService(options: Options) {
           throw new BztError("AUTH_FAILED", "等待主管独立权限核验。");
         }
       }
+      if (receipt.source === "zentao_native")
+        detail = await nativeProject(
+          scope.instanceId,
+          detail,
+          reader ?? scope,
+          signal,
+        );
       if (
         options.authorizeAdjustmentNotice?.(receipt, detail) === false ||
-        hub.hasLaterConfirmedTaskChange(
-          receipt.instanceId,
-          receipt.taskId,
-          receipt.changedAt,
-          receipt.requestId,
-        ) ||
-        detail.id !== receipt.taskId ||
-        detail.deleted !== false ||
-        detail.assignedTo !== receipt.operatorAccount ||
-        detail.deadline !== receipt.newDeadline ||
+        (receipt.source === "zentao_native"
+          ? !matchesDeadlineChange(scope, detail, receipt)
+          : hasLaterConfirmedChange(receipt) ||
+            detail.id !== receipt.taskId ||
+            detail.deleted !== false ||
+            detail.assignedTo !== receipt.operatorAccount ||
+            detail.deadline !== receipt.newDeadline) ||
         !managers(scope, detail).some(
           (route) => route.managerAccount === managerAccount,
         )
@@ -671,8 +735,45 @@ export function createTaskDeadlineAdjustService(options: Options) {
         return { valid: false, reasonCode: "manager_acl_denied" };
       if (options.authorizeAdjustmentNotice?.(receipt, detail) === false)
         return { valid: false, reasonCode: "manager_or_deadline_changed" };
-      return { valid: true };
+      return receipt.source === "zentao_native"
+        ? {
+            valid: true,
+            message: buildTaskDeadlineChangedMessage(detail, receipt, {
+              ...scope,
+              account: receipt.operatorAccount,
+            }),
+          }
+        : { valid: true };
     };
+  }
+
+  function hasLaterConfirmedChange(receipt: DeadlineChange) {
+    return hub.hasLaterConfirmedTaskChange(
+      receipt.instanceId,
+      receipt.taskId,
+      receipt.changedAt,
+      receipt.requestId,
+    );
+  }
+
+  function matchesDeadlineChange(
+    scope: TaskDeadlineAdjustScope,
+    task: TaskDetail,
+    receipt: DeadlineChange,
+  ) {
+    return (
+      task.id === receipt.taskId &&
+      task.deleted === false &&
+      receipt.actionLinkState === "linked" &&
+      (scope.includeParentTasks ||
+        !(task.isParent || task.children.length > 0)) &&
+      nativeDeadlineActions(task).some(
+        ({ action, history }) =>
+          action.id === receipt.zentaoActionId &&
+          history.old === receipt.oldDeadline &&
+          history.new === receipt.newDeadline,
+      )
+    );
   }
 
   async function notifyManagers(
@@ -762,7 +863,10 @@ export function createTaskDeadlineAdjustService(options: Options) {
           reasonCode,
           outboxId,
         });
-      if (mode !== "send") {
+      if (
+        mode === "off" ||
+        (mode === "dry-run" && receipt.source === "bzt_workbench")
+      ) {
         save(
           "skipped",
           mode === "off" ? "notification_disabled" : "manager_notify_not_live",
@@ -784,16 +888,18 @@ export function createTaskDeadlineAdjustService(options: Options) {
           save("unauthorized", proof.reasonCode);
           continue;
         }
-        const signal = isActive(scope) ? scope.signal : undefined;
-        const preflight = await channel.checkRecipientVisible(
-          identity.mapping.wecomUserId,
-          signal
-            ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-            : AbortSignal.timeout(15_000),
-        );
-        if (!preflight.visible && !preflight.retryable) {
-          save("failed", preflight.reasonCode);
-          continue;
+        if (mode === "send") {
+          const signal = isActive(scope) ? scope.signal : undefined;
+          const preflight = await channel.checkRecipientVisible(
+            identity.mapping.wecomUserId,
+            signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+              : AbortSignal.timeout(15_000),
+          );
+          if (!preflight.visible && !preflight.retryable) {
+            save("failed", preflight.reasonCode);
+            continue;
+          }
         }
 
         const request: NotificationRequest = {
@@ -931,12 +1037,14 @@ export function createTaskDeadlineAdjustService(options: Options) {
     scope: TaskDeadlineAdjustScope,
     receipt: DeadlineChange,
     task: TaskDetail,
+    zentaoActionId: number | null,
     comment?: { instanceVersion?: string },
   ) {
     hub.recordDeadlineChangeScope(receipt.requestId, task);
     const confirmed =
       hub.updateDeadlineChange(receipt.requestId, {
         writeState: "confirmed",
+        ...workbenchActionLink(zentaoActionId),
         commentState: comment ? "pending" : "skipped",
       }) ?? receipt;
     hub.saveDeadlineChangeNotification({
@@ -957,6 +1065,127 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return notifyManagers(scope, withComment, task);
   }
 
+  function workbenchActionLink(zentaoActionId: number | null) {
+    return {
+      zentaoActionId,
+      actionLinkState: zentaoActionId === null ? "needs_review" : "linked",
+    } as const;
+  }
+
+  async function discoverNativeDeadlineChanges(
+    scans: readonly NativeDeadlineScan[],
+  ) {
+    const first = scans[0];
+    if (!first || mode === "off") return;
+    const { instanceId } = first.scope;
+    const key = `native-deadline-actions:${instanceId}:${mode}`;
+    const baseline = hub.getBaseline(key, nativeDeadlineBaseline);
+    let maxActionId = baseline?.baselineActionId ?? 0;
+    const events = scans.flatMap(({ scope, inventory }) =>
+      !isActive(scope)
+        ? []
+        : inventory.tasks.flatMap((task) => {
+            for (const action of task.actions)
+              maxActionId = Math.max(maxActionId, action.id);
+            return baseline
+              ? nativeDeadlineActions(task).flatMap((event) =>
+                  event.action.id > baseline.baselineActionId
+                    ? [{ ...event, task, scope }]
+                    : [],
+                )
+              : [];
+          }),
+    );
+    events.sort((a, b) => a.action.id - b.action.id);
+    for (const { action, history, task, scope } of events) {
+      await options.coordinator.withTargets(
+        scope.instanceHash,
+        [{ type: "task", id: task.id }],
+        async () => {
+          assertActive(scope);
+          const existing = hub.findDeadlineChangeByZentaoAction(
+            instanceId,
+            action.id,
+          );
+          if (
+            existing &&
+            (existing.source === "bzt_workbench" ||
+              (existing.notifyState !== "pending" &&
+                (existing.actionLinkState !== "needs_review" ||
+                  hub.listDeadlineChangeNotifications(existing.requestId)
+                    .length > 0)))
+          )
+            return;
+          if (scope.includesProduct?.(task.product) === false) return;
+
+          const ambiguous = hub
+            .listUnlinkedBztDeadlineChanges(instanceId, task.id)
+            .some(
+              (row) =>
+                row.operatorAccount === action.actor &&
+                row.oldDeadline === history.old &&
+                row.newDeadline === history.new &&
+                action.id > (row.previousMaxActionId ?? 0),
+            );
+          const receipt =
+            existing ??
+            hub.recordDeadlineChange({
+              instanceId,
+              requestId: `zentao-action:${instanceId}:${action.id}`,
+              taskId: task.id,
+              operatorAccount: action.actor ?? "__unknown__",
+              managerAccount: "__unrouted__",
+              oldDeadline: history.old,
+              newDeadline: history.new,
+              reason: nativeDeadlineReason(action, scope.env),
+              changedAt: Math.max(0, action.date ?? 0),
+              source: "zentao_native",
+              zentaoActionId: action.id,
+              actionLinkState: ambiguous ? "needs_review" : "linked",
+              writeState: "confirmed",
+              commentState: "skipped",
+              notifyState: ambiguous ? "skipped" : "pending",
+            }).row;
+          hub.recordDeadlineChangeScope(receipt.requestId, task);
+          if (receipt.actionLinkState === "needs_review") {
+            hub.saveDeadlineChangeNotification({
+              requestId: receipt.requestId,
+              instanceId,
+              taskId: receipt.taskId,
+              managerAccount: null,
+              recipientKey: "__review__",
+              matchedRuleIds: [],
+              state: "unrouted",
+              reasonCode: "ambiguous_bzt_action_link",
+            });
+            return;
+          }
+          if (mode === "send")
+            options.cancelObsolete(instanceId, task.id, history.old);
+          await notifyManagers(scope, receipt, task);
+        },
+        { signal: scope.signal },
+      );
+    }
+    // Partial scans can persist individual actions, but cannot advance the watermark.
+    if (
+      scans.every(
+        ({ scope, inventory }) =>
+          isActive(scope) &&
+          inventory.gaps.every(
+            ({ reasonCode }) => reasonCode === "parent_task_unassigned",
+          ) &&
+          (inventory.completeness === "complete" || inventory.gaps.length > 0),
+      )
+    ) {
+      const latest = hub.getBaseline(key, nativeDeadlineBaseline);
+      hub.saveBaseline(key, {
+        establishedAt: latest?.establishedAt ?? first.scope.clock(),
+        baselineActionId: Math.max(maxActionId, latest?.baselineActionId ?? 0),
+      });
+    }
+  }
+
   async function remediateDeadlineChangeNotifications(
     scope: TaskDeadlineAdjustScope,
     requestId: string,
@@ -974,12 +1203,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
         [{ type: "task", id: receipt.taskId }],
         async () => {
           if (
-            hub.hasLaterConfirmedTaskChange(
-              receipt.instanceId,
-              receipt.taskId,
-              receipt.changedAt,
-              receipt.requestId,
-            )
+            receipt.source === "bzt_workbench" &&
+            hasLaterConfirmedChange(receipt)
           )
             return summary(receipt);
           const boundary = {
@@ -991,17 +1216,22 @@ export function createTaskDeadlineAdjustService(options: Options) {
             receipt.taskId,
             boundary,
           );
-          const task = await resolveTaskDetailProduct(
+          let task = await resolveTaskDetailProduct(
             scope.client,
             detail,
             boundary,
           );
+          if (receipt.source === "zentao_native")
+            task = await nativeProject(scope.instanceId, task, scope);
           requireAdmin(scope);
           if (
-            task.id !== receipt.taskId ||
-            task.deleted ||
-            task.assignedTo !== receipt.operatorAccount ||
-            task.deadline !== receipt.newDeadline
+            receipt.source === "zentao_native"
+              ? !matchesDeadlineChange(scope, task, receipt) ||
+                options.authorizeAdjustmentNotice?.(receipt, task) === false
+              : task.id !== receipt.taskId ||
+                task.deleted ||
+                task.assignedTo !== receipt.operatorAccount ||
+                task.deadline !== receipt.newDeadline
           )
             throw new BztError(
               "PLAN_STALE",
@@ -1054,6 +1284,13 @@ export function createTaskDeadlineAdjustService(options: Options) {
       boundary,
     ).catch(() => task);
     if (signal?.aborted || !scope.isAuthorized()) return;
+    const zentaoActionId = findTaskDeadlineWriteAction(
+      resolved,
+      receipt.operatorAccount,
+      receipt.oldDeadline,
+      receipt.newDeadline,
+      receipt.previousMaxActionId,
+    );
     if (
       receipt.writeState === "unknown" &&
       hub.hasLaterConfirmedDeadlineChange(
@@ -1067,12 +1304,19 @@ export function createTaskDeadlineAdjustService(options: Options) {
     ) {
       const confirmed = hub.updateDeadlineChange(receipt.requestId, {
         writeState: "confirmed",
+        ...workbenchActionLink(zentaoActionId),
         notifyState: "skipped",
       });
       scope.invalidate();
       if (confirmed) return summary(confirmed);
     }
-    return finish(scope, receipt, resolved, requireAssignee ? {} : undefined);
+    return finish(
+      scope,
+      receipt,
+      resolved,
+      zentaoActionId,
+      requireAssignee ? {} : undefined,
+    );
   }
 
   async function reconcileUnknown(
@@ -1238,6 +1482,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
                   operatorAccount: scope.account,
                   managerAccount: "__unrouted__",
                   oldDeadline: detailBeforeWrite.deadline ?? "",
+                  previousMaxActionId: latestTaskActionId(detailBeforeWrite),
                   newDeadline: request.newDeadline,
                   reason: request.reason,
                   changedAt: scope.clock(),
@@ -1275,6 +1520,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
                   ? current.product
                   : undefined,
               ).catch(() => write.task),
+              write.zentaoActionId,
               { instanceVersion: capability.instanceVersion },
             );
           return (
@@ -1295,6 +1541,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
   return {
     candidates,
     change,
+    discoverNativeDeadlineChanges,
     revalidateAdjustment,
     remediateDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation(scope: TaskDeadlineAdjustScope) {

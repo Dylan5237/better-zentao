@@ -5,6 +5,7 @@ import {
   accountFields,
   fixtureArrayItemContext,
   fixtureChildContext,
+  fixtureDeadlineHistoryEntry,
   fixtureKey,
   fixtureOptionMap,
   freeTextFields,
@@ -433,6 +434,8 @@ function sanitizeJson(
     );
   }
   if (!isRecord(value)) return value;
+  const deadline = fixtureDeadlineHistoryEntry(context, value);
+  if (deadline) return deadline;
 
   const { field } = context;
   const moduleMenu = isFixtureModuleMenu(field);

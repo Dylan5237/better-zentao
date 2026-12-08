@@ -27,6 +27,7 @@ import {
   type DeadlineChangePatch,
   type DeadlineNotification,
   type DeadlineNotificationInput,
+  type DeadlineRemediation,
   type NotificationState,
   type OutboxRow,
 } from "../core/store/notification-store.ts";
@@ -112,6 +113,14 @@ export interface NotificationHub {
     row: DeadlineChange;
   };
   findDeadlineChangeByRequestId(requestId: string): DeadlineChange | undefined;
+  findDeadlineChangeByZentaoAction(
+    instanceId: string,
+    actionId: number,
+  ): DeadlineChange | undefined;
+  listUnlinkedBztDeadlineChanges(
+    instanceId: string,
+    taskId: number,
+  ): DeadlineChange[];
   updateDeadlineChange(
     requestId: string,
     patch: DeadlineChangePatch,
@@ -127,7 +136,7 @@ export interface NotificationHub {
   listDeadlineNotificationsForRemediation(
     instanceId: string,
     limit?: number,
-  ): DeadlineNotification[];
+  ): DeadlineRemediation[];
   saveDeadlineChangeNotification(input: DeadlineNotificationInput): void;
   finishDeadlineNotificationRouting(requestId: string): void;
   retryFailedDeadlineNotification(
@@ -701,6 +710,8 @@ export function createNotificationHub(
     saveBaseline: store.saveBaseline,
     recordDeadlineChange: store.recordDeadlineChange,
     findDeadlineChangeByRequestId: store.findDeadlineChangeByRequestId,
+    findDeadlineChangeByZentaoAction: store.findDeadlineChangeByZentaoAction,
+    listUnlinkedBztDeadlineChanges: store.listUnlinkedBztDeadlineChanges,
     updateDeadlineChange: store.updateDeadlineChange,
     claimDeadlineComment: store.claimDeadlineComment,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,

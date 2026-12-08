@@ -142,7 +142,8 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
           " (scenario = 'task_due_soon' AND ?) OR " +
           " (scenario IN ('task_due_today', 'task_overdue') AND (instr(dedupe_key, ':task-policy:') > 0) <> ?) OR " +
           " (scenario IN ('task_daily_digest', 'task_assigned') AND NOT ?))) " +
-          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?) " +
+          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> " +
+          " CASE WHEN instr(dedupe_key, ':zentao-action:') > 0 THEN ? ELSE ? END) " +
           "OR (scenario IN ('bug_accepted', 'bug_released') AND json_extract(payload_json, '$.mode') <> ?))",
       ).run(
         clock(),
@@ -152,6 +153,7 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
         Number(unifiedPolicy),
         Number(unifiedPolicy),
         Number(unifiedPolicy),
+        riskMode,
         adjustMode,
         bugMode,
       );

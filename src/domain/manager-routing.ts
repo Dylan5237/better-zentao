@@ -1,5 +1,8 @@
 ﻿import type { ManagerScopeRule } from "../core/dto/task-notification.ts";
 
+import type { TaskDetail } from "../core/dto/task.ts";
+import { isTaskFinished } from "./task.ts";
+
 export type { ManagerScopeRule };
 export interface TaskScopeTarget {
   readonly instanceId: string;
@@ -8,10 +11,42 @@ export interface TaskScopeTarget {
   readonly project?: number | null;
   readonly execution?: number | null;
   readonly assignedTo?: string | null;
+  readonly responsibleAccounts?: readonly string[];
 }
 export interface TaskScopeMembership {
   readonly teamKeys?: readonly string[];
   readonly deptIds?: readonly number[];
+}
+
+export function taskResponsibleAccounts(
+  task: Pick<TaskDetail, "assignedTo" | "mode"> & {
+    readonly team: readonly Pick<
+      TaskDetail["team"][number],
+      "account" | "status"
+    >[];
+  },
+  parent: boolean,
+): string[] {
+  const unfinished = task.team.filter(
+    ({ status }) => status && !isTaskFinished(status),
+  );
+  if (task.mode === "linear") {
+    const current = task.assignedTo;
+    return current &&
+      (task.team.length === 0 ||
+        unfinished.some(({ account }) => account === current))
+      ? [current]
+      : [];
+  }
+  if (
+    task.mode === "multi" ||
+    (parent && !task.assignedTo && task.team.length > 0)
+  ) {
+    if (unfinished.length > 0) return unfinished.map(({ account }) => account);
+    if (!parent || task.team.some(({ account }) => account === task.assignedTo))
+      return [];
+  }
+  return task.assignedTo ? [task.assignedTo] : [];
 }
 
 export function matchesTaskScope(
@@ -31,7 +66,11 @@ export function matchesTaskScope(
           task.execution === scope.executionId)
       );
     case "employees":
-      return scope.accounts.some((account) => account === task.assignedTo);
+      return scope.accounts.some((account) =>
+        task.responsibleAccounts
+          ? task.responsibleAccounts.includes(account)
+          : account === task.assignedTo,
+      );
     case "team_or_department":
       return (
         (scope.teamKeys?.some((key) => member?.teamKeys?.includes(key)) ??

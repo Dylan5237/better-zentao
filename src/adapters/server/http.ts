@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 import { notificationAdminActions } from "../../services/notification-admin.ts";
 import {
-  taskDeadlineAdjustInput,
+  deadlineChangeRequestId,
   taskDeadlineAdjustReplayInput,
 } from "../../services/task-deadline-adjust.ts";
 import { portalMonthSchema } from "../../services/portal.ts";
@@ -421,8 +421,8 @@ export async function startServer(options: StartServerOptions) {
 
     const body = await readJsonBody(req);
     if (path === "/api/tasks/deadline-notifications/remediate") {
-      const fields = taskDeadlineAdjustInput
-        .pick({ requestId: true })
+      const fields = z
+        .strictObject({ requestId: deadlineChangeRequestId })
         .safeParse(body);
       if (!fields.success)
         return failure(res, 400, "INVALID_INPUT", "任务改期提交编号不合法。");

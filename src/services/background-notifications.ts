@@ -43,10 +43,13 @@ function deptIds(nodes: readonly DepartmentNode[]): Set<number> {
   return result;
 }
 
-export async function loadNotificationEvidence(scope: TaskDeadlineScope) {
+export async function loadNotificationEvidence(
+  scope: TaskDeadlineScope,
+  inventoryRead = scanTaskInventory(scope),
+) {
   const [directory, inventory] = await Promise.all([
     loadNotificationDirectory(scope),
-    scanTaskInventory(scope),
+    inventoryRead,
   ]);
   const validDepartments = deptIds(directory.departments);
   const membership = (user: User) => ({
