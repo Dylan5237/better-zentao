@@ -1,6 +1,7 @@
 import {
   badge,
   createFilterToolbar,
+  createMemberNameResolver,
   createSearchablePicker,
   el,
   escapeSearch,
@@ -603,10 +604,7 @@ export async function renderScopesPage(container, ctx) {
   const { state, catalog, request, refresh, toast } = ctx;
   const rules = state.managerScopes ?? [];
   const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
-  const users = new Map(
-    (catalog.users ?? []).map((user) => [user.account, user]),
-  );
-  const managerName = (account) => users.get(account)?.realname || account;
+  const managerName = createMemberNameResolver(catalog.users);
   const ruleName = (rule) =>
     rule.label || scopeSummaryText(rule, catalog) || "未命名规则";
 
@@ -621,7 +619,6 @@ export async function renderScopesPage(container, ctx) {
           scopeStatus(rule),
           el("p", null, "主管 " + managerName(rule.managerAccount)),
           el("p", null, "范围 " + scopeSummaryText(rule, catalog)),
-          el("p", null, "规则编号 " + rule.id),
           el(
             "p",
             null,
@@ -635,6 +632,12 @@ export async function renderScopesPage(container, ctx) {
                 "停用时间 " + formatDateTime(Number(rule.revokedAt)),
               )
             : null,
+          el(
+            "details",
+            null,
+            el("summary", null, "技术信息"),
+            el("p", null, "规则编号 " + rule.id),
+          ),
         ),
     });
   }
@@ -737,7 +740,7 @@ export async function renderScopesPage(container, ctx) {
         el(
           "section",
           { class: "na-form" },
-          el("h3", null, managerName(account), "（", account, "）"),
+          el("h3", null, managerName(account)),
           ruleTable(rows, true),
         ),
       ),

@@ -1,5 +1,6 @@
 import {
   badge,
+  collectorStateLabel,
   deliveryStateMeta,
   el,
   formatDateTime,
@@ -287,9 +288,13 @@ function taskPreview(value) {
                 "p",
                 muted,
                 "产品 " +
-                  (task.product ?? "未指定") +
+                  (task.productName ??
+                    (task.product != null
+                      ? "产品 #" + task.product
+                      : "未指定")) +
                   " · 模块 " +
-                  (task.module ?? "未指定") +
+                  (task.moduleName ??
+                    (task.module != null ? "模块 #" + task.module : "未指定")) +
                   " · 截止 " +
                   (task.deadline || "未设置"),
               ),
@@ -384,7 +389,11 @@ export async function renderNotificationPreview(container, scope) {
         ? [
             section(
               "管理员通知概况",
-              el("p", muted, "后台采集 " + result.collector.state),
+              el(
+                "p",
+                muted,
+                "后台采集 " + collectorStateLabel(result.collector.state),
+              ),
               el(
                 "p",
                 muted,

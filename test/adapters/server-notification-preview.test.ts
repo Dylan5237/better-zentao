@@ -171,6 +171,9 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
           id: 31,
           name: "详情请在工作台查看",
           product: 29,
+          module: 4,
+          productName: "离线产品",
+          moduleName: "模块",
           deadline: taskDay,
           timeState: "due_today",
           managerAccount: "manager",
@@ -179,7 +182,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
             content: expect.stringContaining("【今日到期】任务提醒"),
           }),
         },
-        { id: 32, product: 30 },
+        { id: 32, product: 30, productName: null, moduleName: null },
       ],
     },
     bugLifecycle: {
@@ -257,6 +260,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
   expect(taskDetails.text).toContain("任务：#31");
   expect(taskDetails.text).toContain("详情请在工作台查看");
   expect(taskDetails.text).not.toContain("SYNTHETIC_PATIENT");
+  expect(root.text).toContain("产品 离线产品 · 模块 模块");
   expect(root.text).toContain("【Bug 已受理】离线反馈组");
   expect(root.text).toContain("问题：#101（标题含敏感信息，请到工作台查看）");
   expect(root.text).toContain("模块：离线模块");

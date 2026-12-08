@@ -74,6 +74,81 @@ export function deliveryStateMeta(state, receiptConfirmed = false) {
   return { label, tone, description };
 }
 
+const collectorStateLabels = {
+  ready: "连接正常",
+  recovering: "正在恢复连接",
+  auth_failed: "认证失败",
+  suspended: "认证已暂停",
+  revoked: "会话已撤销",
+  unconfigured: "尚未建立会话",
+  unavailable: "暂不可用",
+};
+
+/** Return concise Chinese text for collector runtime states. */
+export function collectorStateLabel(state) {
+  if (!state) return "—";
+  return Object.hasOwn(collectorStateLabels, state)
+    ? collectorStateLabels[state]
+    : "状态待核对";
+}
+
+const reasonCodeLabels = {
+  recipient_scenario_denied: "接收人未获该场景通知授权",
+  recipient_not_approved: "接收人企微映射尚未审批",
+  recipient_product_denied: "接收人未获该产品通知授权",
+  recipient_minimal_disclosure_denied: "接收人未获 BUG 最小披露授权",
+  manager_not_configured: "未配置匹配的主管规则",
+  manager_ambiguous: "主管规则存在冲突",
+  manager_mapping_missing: "主管企微映射尚未审批",
+  manager_notify_not_live: "当前为试运行模式，未执行真实外发",
+  manager_acl_denied: "主管在禅道无权查看该任务",
+  manager_authorization_unverified: "发送前将核验主管禅道权限",
+  manager_authorization_unavailable: "暂无法核验主管禅道权限",
+  notification_disabled: "通知开关未启用",
+  not_visible: "接收人不在企微应用可见范围内",
+  invalid_user: "企微成员状态不可用",
+  duplicate_wecom_user: "企微账号与已有成员重复",
+  task_policy_conflict: "个人任务通知策略存在冲突，已安全隔离",
+  credential_missing: "未配置采集凭据",
+  credential_invalid: "采集凭据格式不合法",
+  unrouted: "尚未匹配到可通知的主管",
+  PERMISSION_DENIED: "当前账号无权读取该范围",
+  ZENTAO_AUTH_EXPIRED: "禅道会话已过期，需重新认证",
+  ZENTAO_UNAVAILABLE: "禅道服务暂不可用",
+};
+
+/** Translate internal reason codes into business-facing Chinese explanations. */
+export function reasonCodeLabel(code) {
+  if (!code) return "—";
+  return Object.hasOwn(reasonCodeLabels, code)
+    ? reasonCodeLabels[code]
+    : "待进一步核对";
+}
+
+/** Resolve member names cleanly while keeping duplicate realnames disambiguated. */
+export function createMemberNameResolver(users = []) {
+  const byAccount = new Map();
+  const realnameCounts = new Map();
+  for (const user of users) {
+    if (!user?.account) continue;
+    byAccount.set(user.account, user.realname);
+    if (user.realname) {
+      realnameCounts.set(
+        user.realname,
+        (realnameCounts.get(user.realname) ?? 0) + 1,
+      );
+    }
+  }
+  return (account, fallback) => {
+    if (!account) return fallback ?? "—";
+    const realname = byAccount.get(account);
+    if (!realname) return account;
+    return (realnameCounts.get(realname) ?? 0) > 1
+      ? realname + "（" + account + "）"
+      : realname;
+  };
+}
+
 export function badge(label, tone = "muted") {
   return el("span", { class: "na-badge", "data-tone": tone }, label);
 }

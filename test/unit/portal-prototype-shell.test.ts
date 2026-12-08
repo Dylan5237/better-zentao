@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 // @ts-expect-error Native browser module.
 import * as guide from "../../web/review-page.js";
+// @ts-expect-error Native browser module.
+import * as shared from "../../web/notification-admin-shared.js";
 
 it("按原型保留五个业务入口与独立的评审入口，操作受当前职责与集中只读限制", () => {
   const nav = guide.sectionsFor({
@@ -92,4 +94,50 @@ it("载入伏羲 mwskyptfsv2y4a 第 11 版的两段原始样式", async () => {
   expect(createHash("sha256").update(css).digest("hex")).toBe(
     "35ce5dbf2e1bc48939d08563cdaada3ce6c38d15d24777dda65a28b30e450ae2",
   );
+});
+
+it("通知界面将技术状态与原因码映射为中文业务说明，且唯一姓名不附带原始账号", async () => {
+  expect(shared.collectorStateLabel("ready")).toBe("连接正常");
+  expect(shared.collectorStateLabel("suspended")).toBe("认证已暂停");
+  expect(shared.collectorStateLabel("unknown_custom_state")).toBe("状态待核对");
+  expect(shared.reasonCodeLabel("recipient_scenario_denied")).toBe(
+    "接收人未获该场景通知授权",
+  );
+  expect(shared.reasonCodeLabel("manager_notify_not_live")).toBe(
+    "当前为试运行模式，未执行真实外发",
+  );
+  expect(shared.reasonCodeLabel("unregistered_code")).toBe("待进一步核对");
+  expect(shared.reasonCodeLabel(null)).toBe("—");
+
+  const nameOf = shared.createMemberNameResolver([
+    { account: "demo_rd", realname: "示例研发甲" },
+    { account: "demo_hm1", realname: "示例同名" },
+    { account: "demo_hm2", realname: "示例同名" },
+  ]);
+  expect(nameOf("demo_rd")).toBe("示例研发甲");
+  expect(nameOf("demo_hm1")).toBe("示例同名（demo_hm1）");
+  expect(nameOf("demo_hm2")).toBe("示例同名（demo_hm2）");
+  expect(nameOf("unknown_user")).toBe("unknown_user");
+
+  const forbiddenTokens = [
+    "（outboxId）",
+    "（requestId）",
+    "（recipientKey）",
+    "（wecomUserId）",
+    "（reasonCode）",
+    "（incomplete）",
+    "（departmentUnavailable）",
+    "诊断原因 ",
+  ];
+  for (const file of [
+    "web/notification-admin-bugs.js",
+    "web/notification-admin-records.js",
+    "web/notification-admin-policy.js",
+    "web/notification-admin-scopes.js",
+    "web/notification-admin-overview.js",
+    "web/notification-preview.js",
+  ]) {
+    const content = await readFile(file, "utf8");
+    for (const token of forbiddenTokens) expect(content).not.toContain(token);
+  }
 });

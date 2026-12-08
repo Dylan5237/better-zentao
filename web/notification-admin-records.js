@@ -1,11 +1,13 @@
 import {
   badge,
   createFilterToolbar,
+  createMemberNameResolver,
   deliveryStateMeta,
   el,
   formatDateTime,
   openConfirmModal,
   openDrawer,
+  reasonCodeLabel,
 } from "./notification-admin-shared.js";
 
 const limit = 20;
@@ -143,11 +145,25 @@ export async function renderRecordsPage(container, ctx) {
   let offset = 0;
   let revision = 0;
   let searchDelay;
-  const users = new Map(
-    (ctx.catalog.users ?? []).map((user) => [user.account, user.realname]),
-  );
+  const resolveName = createMemberNameResolver(ctx.catalog.users);
   const nameOf = (account, fallback = "—") =>
-    account ? users.get(account) || account : fallback;
+    account ? resolveName(account, fallback) : fallback;
+  function auditTargetLabel(row) {
+    const key = row.targetKey;
+    if (!key) return "—";
+    if (key === "policy") return "统一任务通知策略";
+    if (key === "collector") return "后台采集会话";
+    if (key === "batch") return "批量成员授权";
+    const rule = (ctx.state.managerScopes ?? []).find(
+      (entry) => String(entry.id) === String(key),
+    );
+    if (rule) return rule.label || "管理范围规则";
+    if (row.action === "confirm" || row.action === "revoke")
+      return nameOf(key, key);
+    if (row.action === "receipt_confirm" || row.action === "unknown_ack")
+      return "发送流水 #" + key;
+    return nameOf(key, key);
+  }
   const feedback = el("p", { class: "na-muted", role: "status" });
   const outboxBody = el("tbody");
   const remediationBody = el("tbody");
@@ -172,7 +188,7 @@ export async function renderRecordsPage(container, ctx) {
     ),
   );
   const toolbar = createFilterToolbar({
-    placeholder: "搜索接收账号、任务或 BUG 编号",
+    placeholder: "搜索接收人、任务或 BUG 编号",
     chips: filters,
     onFilterChange: filterChanged,
   });
@@ -423,7 +439,7 @@ export async function renderRecordsPage(container, ctx) {
           cell(formatDateTime(row.createdAt)),
           cell(nameOf(row.actorAccount)),
           cell(auditLabels[row.action] ?? row.action),
-          cell(row.targetKey, "na-cell-wrap"),
+          cell(auditTargetLabel(row), "na-cell-wrap"),
         ),
       ),
       "暂无管理员操作审计。",
@@ -436,13 +452,9 @@ export async function renderRecordsPage(container, ctx) {
       ["关联对象", objectText(row)],
       ["接收人", nameOf(row.recipientAccount)],
       ["发送状态", statusBadge(row)],
+      ["状态说明", row.reasonCode ? reasonCodeLabel(row.reasonCode) : "—"],
       ["生成时间", formatDateTime(row.createdAt)],
       ["发送时间", formatDateTime(row.sentAt)],
-      ["流水编号（outboxId）", row.outboxId ?? row.id],
-      ["改期请求编号（requestId）", row.requestId],
-      ["接收人标识（recipientKey）", row.recipientKey],
-      ["企微账号（wecomUserId）", row.wecomUserId],
-      ["原因（reasonCode）", row.reasonCode],
       ["发送尝试", row.attemptCount + " / " + row.maxAttempts],
       [
         "下次尝试时间",
@@ -450,6 +462,13 @@ export async function renderRecordsPage(container, ctx) {
           ? formatDateTime(row.nextAttemptAt)
           : "—",
       ],
+    ];
+    const technicalValues = [
+      ["流水编号", row.outboxId ?? row.id],
+      ["改期请求编号", row.requestId],
+      ["接收人标识", row.recipientKey],
+      ["企微成员标识", row.wecomUserId],
+      ["原因码", row.reasonCode],
     ];
     if (row.receiptConfirmed)
       values.push(
@@ -470,20 +489,32 @@ export async function renderRecordsPage(container, ctx) {
           ["核对时间", formatDateTime(entry.createdAt)],
         );
     }
+    const detailList = (rows) =>
+      el(
+        "dl",
+        { class: "na-form" },
+        rows.map(([label, value]) =>
+          el(
+            "div",
+            null,
+            el("dt", { class: "na-muted" }, label),
+            el("dd", null, value ?? "—"),
+          ),
+        ),
+      );
     openDrawer({
       title: "发送流水详情",
       subtitle: statusMeta(row).description,
       buildContent: () =>
         el(
-          "dl",
+          "div",
           { class: "na-form" },
-          values.map(([label, value]) =>
-            el(
-              "div",
-              null,
-              el("dt", { class: "na-muted" }, label),
-              el("dd", null, value ?? "—"),
-            ),
+          detailList(values),
+          el(
+            "details",
+            null,
+            el("summary", null, "技术追踪编号"),
+            detailList(technicalValues),
           ),
         ),
       buildFooter: (footer, drawer) => {

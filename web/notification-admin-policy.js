@@ -1,5 +1,6 @@
 import {
   badge,
+  createMemberNameResolver,
   createSearchablePicker,
   el,
   openConfirmModal,
@@ -459,13 +460,7 @@ export async function renderPolicyPage(container, ctx) {
   let preview = null;
   let blocked = false;
   let busy = false;
-  const users = new Map(
-    (ctx.catalog.users ?? []).map((user) => [user.account, user]),
-  );
-  const nameOf = (account) =>
-    users.get(account)?.realname
-      ? users.get(account).realname + "（" + account + "）"
-      : account;
+  const nameOf = createMemberNameResolver(ctx.catalog.users);
   const labelFor = (id, config = draftPolicy) => {
     if (id === "global") return "全局默认";
     const index = config.scopedOverrides.findIndex((rule) => rule.id === id);
@@ -724,14 +719,14 @@ export async function renderPolicyPage(container, ctx) {
           ? el(
               "p",
               null,
-              "任务或人员数据读取不完整，服务端无法完成覆盖校验（incomplete）。",
+              "任务或人员数据读取不完整，服务端暂无法完成覆盖校验。",
             )
           : null,
         result?.departmentUnavailable
           ? el(
               "p",
               null,
-              "部门目录不可用或读取不完整，服务端无法核对部门覆盖（departmentUnavailable）。",
+              "部门目录不可用或读取不完整，服务端暂无法核对部门覆盖。",
             )
           : null,
         conflicts.map((conflict) => {

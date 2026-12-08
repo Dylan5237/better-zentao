@@ -1,11 +1,13 @@
 import {
   badge,
+  collectorStateLabel,
   deliveryStateMeta,
   el,
   formatDateTime,
   openConfirmModal,
   openDrawer,
   productNameOf,
+  reasonCodeLabel,
 } from "./notification-admin-shared.js";
 
 const outboxStates = [
@@ -180,13 +182,27 @@ export async function renderOverviewPage(container, ctx) {
           "div",
           { class: "na-form" },
           el("h3", null, "采集器"),
-          el("p", null, connectionLabel + " · " + (collector?.state ?? "—")),
+          el(
+            "p",
+            null,
+            collector?.state &&
+              collectorStateLabel(collector.state) !== connectionLabel
+              ? connectionLabel + " · " + collectorStateLabel(collector.state)
+              : connectionLabel,
+          ),
           el(
             "p",
             null,
             "最近认证 " + formatDateTime(collector?.lastAuthenticatedAt),
           ),
-          el("p", null, "认证错误码 " + (collector?.errorCode ?? "—")),
+          el(
+            "p",
+            null,
+            "认证状态说明 " +
+              (collector?.errorCode
+                ? reasonCodeLabel(collector.errorCode)
+                : "—"),
+          ),
           el(
             "p",
             null,
@@ -203,9 +219,9 @@ export async function renderOverviewPage(container, ctx) {
               .reverse()
               .map((event) =>
                 [
-                  event.state,
+                  collectorStateLabel(event.state),
                   formatDateTime(event.lastAuthenticatedAt),
-                  event.errorCode,
+                  event.errorCode ? reasonCodeLabel(event.errorCode) : null,
                 ]
                   .filter(Boolean)
                   .join(" · "),
@@ -215,7 +231,11 @@ export async function renderOverviewPage(container, ctx) {
           el("h3", null, "读取缺口"),
           list(
             [...catalogGaps, ...collectionGaps].map((gap) =>
-              [gap.source, gap.reasonCode, gap.reason]
+              [
+                gap.source,
+                gap.reason ||
+                  (gap.reasonCode ? reasonCodeLabel(gap.reasonCode) : null),
+              ]
                 .filter(Boolean)
                 .join(" · "),
             ),

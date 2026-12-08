@@ -23,7 +23,10 @@ const managerWarnings = {
 
 export function deadlineManagerHint(task) {
   const names =
-    task.managers?.map(({ managerAccount }) => managerAccount).join("、") ||
+    task.managers
+      ?.map(({ managerName, managerAccount }) => managerName || managerAccount)
+      .join("、") ||
+    task.managerName ||
     task.managerAccount;
   return [
     names && "匹配主管 " + names,

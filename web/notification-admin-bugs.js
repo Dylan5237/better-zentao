@@ -1,12 +1,14 @@
 import {
   badge,
   createFilterToolbar,
+  createMemberNameResolver,
   createSearchablePicker,
   deliveryStateMeta,
   el,
   escapeSearch,
   formatDateTime,
   productNameOf,
+  reasonCodeLabel,
   renderWecomMessagePreview,
 } from "./notification-admin-shared.js";
 
@@ -54,20 +56,27 @@ function tokenDiagnostic(token, nameOf) {
   const state = token.deliveryState
     ? deliveryStateMeta(token.deliveryState)
     : null;
+  const resolvedLabel = token.resolvedAccount
+    ? nameOf(token.resolvedAccount)
+    : null;
   return el(
     "li",
     null,
     el(
       "p",
       null,
-      token.rawToken ? el("strong", null, token.rawToken, " ") : null,
+      token.status === "resolved" && resolvedLabel
+        ? el("strong", null, resolvedLabel, " ")
+        : token.rawToken
+          ? el("strong", null, "填写内容：", token.rawToken, " ")
+          : null,
       badge(
         tokenStates[token.status] ?? "状态未读取",
         token.status === "resolved" ? "success" : "warn",
       ),
     ),
-    token.resolvedAccount
-      ? el("p", null, "反馈人 ", nameOf(token.resolvedAccount))
+    token.status !== "resolved" && resolvedLabel
+      ? el("p", null, "反馈人 ", resolvedLabel)
       : null,
     token.candidates?.length
       ? el("p", null, "候选人 ", token.candidates.map(nameOf).join("、"))
@@ -99,7 +108,12 @@ function tokenDiagnostic(token, nameOf) {
         ? badge("暂无发送记录")
         : null,
     token.reasonCode
-      ? el("p", { class: "na-muted" }, "诊断原因 ", token.reasonCode)
+      ? el(
+          "p",
+          { class: "na-muted" },
+          "原因：",
+          reasonCodeLabel(token.reasonCode),
+        )
       : null,
   );
 }
@@ -233,11 +247,7 @@ export async function renderBugsPage(container, ctx) {
   const data = await ctx.request("bugs");
   if (!ctx.current()) return;
   const { catalog } = ctx;
-  const users = new Map(
-    (catalog.users ?? []).map((user) => [user.account, user.realname]),
-  );
-  const nameOf = (account) =>
-    users.get(account) ? users.get(account) + "（" + account + "）" : account;
+  const nameOf = createMemberNameResolver(catalog.users);
   const products = new Map(
     (data.products ?? []).map((product) => [product.id, product.name]),
   );
@@ -309,7 +319,7 @@ export async function renderBugsPage(container, ctx) {
           ...tokens.flatMap((token) => [
             token.rawToken,
             token.resolvedAccount,
-            users.get(token.resolvedAccount),
+            token.resolvedAccount ? nameOf(token.resolvedAccount) : null,
           ]),
         ].join(" "),
       ).includes(needle);
@@ -385,7 +395,7 @@ export async function renderBugsPage(container, ctx) {
                 el(
                   "li",
                   null,
-                  gap.reason ?? gap.reasonCode,
+                  gap.reason ?? reasonCodeLabel(gap.reasonCode),
                   "（",
                   gap.source,
                   "）",

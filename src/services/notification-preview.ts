@@ -87,11 +87,25 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
             "approved"
           ? "manager_mapping_missing"
           : "manager_authorization_unverified";
+      const rawProductName =
+        task.product != null
+          ? scope.team.products[String(task.product)]?.name
+          : undefined;
+      const rawModuleName =
+        task.product != null && task.module != null
+          ? scope.team.modules[`${task.product}:${task.module}`]?.name
+          : undefined;
       return {
         id: task.id,
         name: safeTaskNotificationText(task.name, scope.env),
         product: task.product ?? null,
         module: task.module ?? null,
+        productName: rawProductName
+          ? safeTaskNotificationText(rawProductName, scope.env)
+          : null,
+        moduleName: rawModuleName
+          ? safeTaskNotificationText(rawModuleName, scope.env)
+          : null,
         status: task.status,
         deadline: task.deadline,
         timeState,
