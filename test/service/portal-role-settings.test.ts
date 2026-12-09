@@ -29,7 +29,12 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.close();
   vi.unstubAllGlobals();
-  await rm(home, { recursive: true, force: true });
+  await rm(home, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  });
 });
 
 function runtime(config = join(home, "team.json"), owner?: string) {
