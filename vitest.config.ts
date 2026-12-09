@@ -7,13 +7,11 @@ export default defineConfig(({ mode }) => ({
       mode === "smoke"
         ? ["test/smoke/**/*.test.ts"]
         : ["test/{unit,contract,service,adapters,e2e}/**/*.test.ts"],
-    // Windows CI SQLite migrations, NTFS lock cleanup, and child processes run slower under concurrency.
+    // Windows CI SQLite migrations, NTFS lock cleanup, and child processes run slower under
+    // concurrency, and GitHub-hosted Windows runners stall for tens of seconds (a test that
+    // normally takes 7 s has taken 48 s). Linux keeps the tight budget and catches hangs.
     testTimeout:
-      mode === "smoke"
-        ? 120_000
-        : process.platform === "win32"
-          ? 30_000
-          : 15_000,
+      mode === "smoke" || process.platform === "win32" ? 120_000 : 15_000,
     hookTimeout: process.platform === "win32" ? 30_000 : 10_000,
     maxWorkers:
       process.platform === "win32"

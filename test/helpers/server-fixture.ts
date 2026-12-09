@@ -515,7 +515,7 @@ export function browser(server: RunningServer) {
         },
       );
       req.on("error", reject);
-      req.setTimeout(process.platform === "win32" ? 12_000 : 3500, () =>
+      req.setTimeout(process.platform === "win32" ? 30_000 : 3500, () =>
         req.destroy(new Error("回环测试请求超时。")),
       );
       req.end(serialized);
