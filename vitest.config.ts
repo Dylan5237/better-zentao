@@ -7,8 +7,14 @@ export default defineConfig(({ mode }) => ({
       mode === "smoke"
         ? ["test/smoke/**/*.test.ts"]
         : ["test/{unit,contract,service,adapters,e2e}/**/*.test.ts"],
-    testTimeout: mode === "smoke" ? 120_000 : 15_000,
-    // SQLite migrations and eval child processes contend for CPU and disk on Windows CI.
+    // Windows CI SQLite migrations, NTFS lock cleanup, and child processes run slower under concurrency.
+    testTimeout:
+      mode === "smoke"
+        ? 120_000
+        : process.platform === "win32"
+          ? 30_000
+          : 15_000,
+    hookTimeout: process.platform === "win32" ? 30_000 : 10_000,
     maxWorkers:
       process.platform === "win32"
         ? Math.max(1, Math.min(3, Math.floor(availableParallelism() / 2)))
