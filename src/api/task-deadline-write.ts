@@ -156,7 +156,31 @@ export function assertTaskDeadlineChange(
 }
 
 export type TaskDeadlineWriteResult =
-  { state: "confirmed"; task: TaskDetail } | { state: "failed" | "unknown" };
+  | { state: "confirmed"; task: TaskDetail; zentaoActionId: number | null }
+  | { state: "failed" | "unknown" };
+
+export function latestTaskActionId(task: TaskDetail): number {
+  return task.actions.reduce((max, action) => Math.max(max, action.id), 0);
+}
+
+export function findTaskDeadlineWriteAction(
+  task: TaskDetail,
+  operatorAccount: string,
+  oldDeadline: string,
+  newDeadline: string,
+  previousMaxActionId: number | null,
+): number | null {
+  if (!task.actionsPresent || previousMaxActionId === null) return null;
+  const matches = task.actions.filter(
+    (action) =>
+      action.id > previousMaxActionId &&
+      action.actor === operatorAccount &&
+      action.deadlineHistory.some(
+        ({ old, new: next }) => old === oldDeadline && next === newDeadline,
+      ),
+  );
+  return matches.length === 1 ? (matches[0]?.id ?? null) : null;
+}
 
 export async function updateTaskDeadline(
   client: ZentaoReadClient,
@@ -182,8 +206,9 @@ export async function updateTaskDeadline(
   const { account } = getReadClient(client);
   const { http } = getReadClient(client, "write");
   let before: TaskDetail | undefined;
+  let putAccepted = false;
   try {
-    await http.write(
+    const writeReceipt = await http.write(
       {
         method: "PUT",
         pathTemplate: "/api.php/v1/tasks/{id}",
@@ -204,6 +229,7 @@ export async function updateTaskDeadline(
       },
       z.object({}),
     );
+    putAccepted = writeReceipt.status === "accepted";
   } catch (error) {
     if (
       !before ||
@@ -236,13 +262,24 @@ export async function updateTaskDeadline(
       "deleted",
     ] as const;
     if (
+      putAccepted &&
       before &&
       task.id === taskId &&
       task.deleted === false &&
       task.deadline === newDeadline &&
       comparable.every((field) => before?.[field] === task[field])
     )
-      return { state: "confirmed", task };
+      return {
+        state: "confirmed",
+        task,
+        zentaoActionId: findTaskDeadlineWriteAction(
+          task,
+          account,
+          before.deadline ?? "",
+          newDeadline,
+          before.actionsPresent ? latestTaskActionId(before) : null,
+        ),
+      };
   } catch {
     // 派发后读不到任务时只保留未决回执。
   }

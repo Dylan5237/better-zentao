@@ -18,7 +18,13 @@ const layers = {
   core: ["core"],
 };
 
-const pureCore = ["dto", "clock.ts", "calendar.ts", "errors.ts"];
+const pureCore = [
+  "dto",
+  "clock.ts",
+  "calendar.ts",
+  "errors.ts",
+  "principal.ts",
+];
 const pureCoreFiles = pureCore.map((entry) =>
   entry.endsWith(".ts")
     ? "src/core/" + entry

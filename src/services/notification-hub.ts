@@ -1,3 +1,4 @@
+import type { DeadlineReviewInput } from "../core/task-deadline.ts";
 import { z } from "zod";
 import type {
   WecomApplicationChannel,
@@ -27,6 +28,7 @@ import {
   type DeadlineChangePatch,
   type DeadlineNotification,
   type DeadlineNotificationInput,
+  type DeadlineRemediation,
   type NotificationState,
   type OutboxRow,
 } from "../core/store/notification-store.ts";
@@ -112,22 +114,49 @@ export interface NotificationHub {
     row: DeadlineChange;
   };
   findDeadlineChangeByRequestId(requestId: string): DeadlineChange | undefined;
+  findDeadlineChangeByZentaoAction(
+    instanceId: string,
+    actionId: number,
+    deliveryMode?: DeadlineChange["deliveryMode"],
+  ): DeadlineChange | undefined;
+  hasNativeDeadlineCoverage(
+    instanceId: string,
+    taskId: number,
+    mode: DeadlineChange["deliveryMode"],
+  ): boolean;
+  claimNativeReviewActionForWorkbench: ReturnType<
+    typeof openNotificationStore
+  >["claimNativeReviewActionForWorkbench"];
+  listUnlinkedBztDeadlineChanges(
+    instanceId: string,
+    taskId: number,
+  ): DeadlineChange[];
   updateDeadlineChange(
     requestId: string,
     patch: DeadlineChangePatch,
   ): DeadlineChange | undefined;
-  claimDeadlineComment(requestId: string): boolean;
+  resolveDeadlineReview(
+    instanceId: string,
+    actor: string,
+    input: DeadlineReviewInput,
+  ): DeadlineChange;
+  claimDeadlineComment: ReturnType<
+    typeof openNotificationStore
+  >["claimDeadlineComment"];
   listDeadlineChangesForOperator(
     instanceId: string,
     operatorAccount: string,
     limit?: number,
     writeState?: "unknown",
   ): DeadlineChange[];
+  listPendingWorkbenchDeadlineChanges: ReturnType<
+    typeof openNotificationStore
+  >["listPendingWorkbenchDeadlineChanges"];
   listDeadlineChangeNotifications(requestId: string): DeadlineNotification[];
   listDeadlineNotificationsForRemediation(
     instanceId: string,
     limit?: number,
-  ): DeadlineNotification[];
+  ): DeadlineRemediation[];
   saveDeadlineChangeNotification(input: DeadlineNotificationInput): void;
   finishDeadlineNotificationRouting(requestId: string): void;
   retryFailedDeadlineNotification(
@@ -183,7 +212,14 @@ export interface NotificationHubOptions {
   readonly grantFingerprint?: (
     record: NotificationDeliveryRecord,
   ) => string | undefined;
+  readonly alwaysRevalidateBeforeDispatch?: (
+    record: NotificationDeliveryRecord,
+  ) => boolean;
   readonly sendQuotaLimit?: (instanceId: string) => number | undefined;
+  readonly onRecipientPendingCancelled?: (
+    instanceId: string,
+    recipientAccount: string,
+  ) => void;
 }
 
 const requestSchema = deliveryRecordSchema
@@ -358,7 +394,7 @@ export function createNotificationHub(
         ? "ambiguous_mapping"
         : "mapping_" + code;
     if (code === "missing" || code === "revoked")
-      store.cancelPendingForRecipient(
+      cancelPendingForRecipient(
         record.instanceId,
         record.recipientAccount,
         reasonCode,
@@ -505,10 +541,10 @@ export function createNotificationHub(
             return abortedReason;
           }
           if (
-            options.grantFingerprint &&
-            options.grantFingerprint(recordFields) !== grantBefore
+            options.alwaysRevalidateBeforeDispatch?.(recordFields) ||
+            options.grantFingerprint?.(recordFields) !== grantBefore
           ) {
-            const nextGrant = options.grantFingerprint(recordFields);
+            const nextGrant = options.grantFingerprint?.(recordFields);
             try {
               const verdict = revalidationSchema.parse(
                 await untilAbort(revalidate(recordFields, signal), signal),
@@ -524,7 +560,15 @@ export function createNotificationHub(
                 );
                 return abortedReason;
               }
-              if (options.grantFingerprint(recordFields) !== nextGrant) {
+              if (options.grantFingerprint?.(recordFields) !== nextGrant) {
+                revalidationDeferred = true;
+                return "revalidation_unavailable";
+              }
+              // The channel already holds this attempt?s message.
+              if (
+                verdict.message !== undefined &&
+                JSON.stringify(verdict.message) !== JSON.stringify(message)
+              ) {
                 revalidationDeferred = true;
                 return "revalidation_unavailable";
               }
@@ -660,6 +704,20 @@ export function createNotificationHub(
     });
   }
 
+  function cancelPendingForRecipient(
+    instanceId: string,
+    account: string,
+    reasonCode: string,
+  ): number {
+    const count = store.cancelPendingForRecipient(
+      instanceId,
+      account,
+      reasonCode,
+    );
+    options.onRecipientPendingCancelled?.(instanceId, account);
+    return count;
+  }
+
   function flushPending({
     signal,
     revalidate,
@@ -685,15 +743,23 @@ export function createNotificationHub(
   return {
     enqueueAndDeliver,
     flushPending,
-    cancelPendingForRecipient: store.cancelPendingForRecipient,
+    cancelPendingForRecipient,
     cancelPendingForObject: store.cancelPendingForObject,
     getBaseline: store.getBaseline,
     saveBaseline: store.saveBaseline,
     recordDeadlineChange: store.recordDeadlineChange,
     findDeadlineChangeByRequestId: store.findDeadlineChangeByRequestId,
+    findDeadlineChangeByZentaoAction: store.findDeadlineChangeByZentaoAction,
+    hasNativeDeadlineCoverage: store.hasNativeDeadlineCoverage,
+    claimNativeReviewActionForWorkbench:
+      store.claimNativeReviewActionForWorkbench,
+    listUnlinkedBztDeadlineChanges: store.listUnlinkedBztDeadlineChanges,
     updateDeadlineChange: store.updateDeadlineChange,
+    resolveDeadlineReview: store.resolveDeadlineReview,
     claimDeadlineComment: store.claimDeadlineComment,
     listDeadlineChangesForOperator: store.listDeadlineChangesForOperator,
+    listPendingWorkbenchDeadlineChanges:
+      store.listPendingWorkbenchDeadlineChanges,
     listDeadlineChangeNotifications: store.listDeadlineChangeNotifications,
     listDeadlineNotificationsForRemediation:
       store.listDeadlineNotificationsForRemediation,

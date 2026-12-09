@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -10,6 +12,8 @@ import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
+import { openNotificationAdminConfigStore } from "../../src/core/store/notification-admin-config-store.ts";
+import { taskNotifyPolicySchema } from "../../src/core/dto/task-notification.ts";
 import {
   openNotificationStore,
   type OutboxInput,
@@ -37,6 +41,239 @@ const historicalBug = {
   releaseId: null,
   terminalClosed: false,
 };
+
+it("rejects a WeCom-only manager in startup seed data", () => {
+  const root = mkdtempSync(join(tmpdir(), "bzt-manager-seed-"));
+  const settings = openNotificationAdminConfigStore({ dataDir: root, clock });
+  try {
+    expect(() =>
+      settings.seed(
+        instanceId,
+        [
+          {
+            id: "bad-rule",
+            instanceId,
+            managerAccount: "wecom:external",
+            scope: { type: "product", productId: 29 },
+            enabled: true,
+          },
+        ],
+        taskNotifyPolicySchema.parse({}),
+      ),
+    ).toThrow();
+    expect(settings.listManagerScopes(instanceId)).toEqual([]);
+  } finally {
+    settings.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("reopens rollback databases with the transferred deadline action, revoked grant and historical Bug boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bzt-m1-rollback-"));
+  const live = join(root, "live");
+  const restored = join(root, "restored");
+  const rollback = readFileSync(
+    new URL(
+      "../../ops/skills/better-zentao-release/scripts/remote/rollback.sh",
+      import.meta.url,
+    ),
+    "utf8",
+  ).replace(/\r\n/gu, "\n");
+  const merge = (file: string) => {
+    const marker = '"${DATA_DIR}/' + file + '"';
+    const command = rollback.indexOf(
+      marker + (file === "bug-lifecycle.db" ? " \\" : " <<"),
+    );
+    const script = rollback
+      .slice(command)
+      .split("<<'PY'\n")[1]
+      ?.split("\nPY")[0];
+    expect(script).toBeDefined();
+    execFileSync(
+      process.platform === "win32" ? "python" : "python3",
+      [
+        "-",
+        join(restored, file),
+        join(live, file),
+        ...(file === "bug-lifecycle.db"
+          ? [join(live, "notifications.db"), join(restored, "notifications.db")]
+          : []),
+      ],
+      {
+        input: script,
+        encoding: "utf8",
+      },
+    );
+  };
+  try {
+    mkdirSync(live);
+    mkdirSync(restored);
+    const changes = openNotificationStore({ dataDir: live, clock });
+    const grants = openRecipientGrantStore({ dataDir: live, clock });
+    const bugs = openBugLifecycleStore({ dataDir: live, clock });
+    const settings = openNotificationAdminConfigStore({ dataDir: live, clock });
+    const managerRule = {
+      id: "pilot-manager",
+      instanceId,
+      managerAccount: "manager",
+      enabled: true,
+      scope: { type: "product", productId: 29 },
+    } as const;
+    const savedPilot = {
+      enabled: true,
+      accounts: ["alice", "bob"],
+      products: [29, 30],
+      includeParentTasks: true,
+      maxSendCount: 4,
+    };
+    try {
+      const input = {
+        instanceId,
+        taskId: 31,
+        operatorAccount: "alice",
+        managerAccount: "manager",
+        oldDeadline: "2026-12-03",
+        newDeadline: "2026-12-08",
+        reason: "离线改期",
+        changedAt: now,
+        writeState: "confirmed",
+        notifyState: "skipped",
+      } as const;
+      changes.recordDeadlineChange({
+        ...input,
+        requestId: "zentao-action:primary:99",
+        source: "zentao_native",
+        zentaoActionId: 99,
+        actionLinkState: "needs_review",
+      });
+      changes.recordDeadlineChange({
+        ...input,
+        requestId: "workbench-99",
+        previousMaxActionId: 98,
+      });
+      grants.confirm(instanceId, "admin", [recipient("alice")]);
+      settings.saveManagerScopes(instanceId, "admin", [managerRule]);
+      settings.savePilotScope(instanceId, "admin", savedPilot);
+      bugs.beginLaunch(scopeKey);
+      for (const file of ["notifications.db", "bug-lifecycle.db"]) {
+        using db = new DatabaseSync(join(live, file));
+        await backup(db, join(restored, file));
+      }
+      const snapshotBugs = openBugLifecycleStore({ dataDir: restored, clock });
+      try {
+        snapshotBugs.upsertTracks([{ ...historicalBug, bugId: 125 }]);
+      } finally {
+        snapshotBugs.close();
+      }
+      changes.resolveDeadlineReview(instanceId, "admin", {
+        requestId: "zentao-action:primary:99",
+        resolution: "link_workbench",
+        workbenchRequestId: "workbench-99",
+      });
+      grants.revoke(instanceId, "admin", "alice");
+      grants.confirm("new-instance", "admin", [recipient("bob")]);
+      settings.revokeManagerScope(instanceId, "admin", managerRule.id);
+      settings.savePilotScope(instanceId, "admin", {
+        ...savedPilot,
+        accounts: ["bob"],
+        products: [29, 31],
+        includeParentTasks: false,
+        maxSendCount: 2,
+      });
+      // Only the snapshot has #125; the live launch establishes a higher boundary.
+      bugs.upsertTracks([{ ...historicalBug, bugId: 140 }], scopeKey, true);
+      const liveOutbox = changes.enqueue(notification(43)).row;
+      const staged = openNotificationStore({ dataDir: restored, clock });
+      try {
+        expect(staged.enqueue(notification(44)).row.id).toBe(liveOutbox.id);
+      } finally {
+        staged.close();
+      }
+      bugs.saveReporterNotification({
+        scopeKey,
+        bugId: 43,
+        recipientAccount: "alice",
+        eventType: "accepted",
+        state: "sending",
+        outboxId: liveOutbox.id,
+        releaseId: null,
+      });
+    } finally {
+      changes.close();
+      grants.close();
+      bugs.close();
+      settings.close();
+    }
+    merge("notifications.db");
+    merge("bug-lifecycle.db");
+    const changesAfter = openNotificationStore({ dataDir: restored, clock });
+    const grantsAfter = openRecipientGrantStore({ dataDir: restored, clock });
+    const bugsAfter = openBugLifecycleStore({ dataDir: restored, clock });
+    const settingsAfter = openNotificationAdminConfigStore({
+      dataDir: restored,
+      clock,
+    });
+    try {
+      expect(
+        changesAfter.findDeadlineChangeByZentaoAction(instanceId, 99),
+      ).toMatchObject({ requestId: "workbench-99" });
+      expect(grantsAfter.get(instanceId, "alice")).toMatchObject({
+        mappingStatus: "revoked",
+      });
+      expect(grantsAfter.hasGrants("new-instance")).toBe(true);
+      expect(grantsAfter.get("new-instance", "bob")).toMatchObject({
+        mappingStatus: "revoked",
+        allowedProducts: [],
+        taskNotifyAuthorized: false,
+      });
+      expect(settingsAfter.listManagerScopes(instanceId)).toMatchObject([
+        { id: managerRule.id, enabled: false, revokedAt: expect.any(String) },
+      ]);
+      expect(settingsAfter.getPilotScope(instanceId)).toEqual({
+        enabled: true,
+        accounts: ["bob"],
+        products: [29],
+        includeParentTasks: false,
+        maxSendCount: 2,
+      });
+      expect(grantsAfter.audit(instanceId).map(({ action }) => action)).toEqual(
+        expect.arrayContaining(["deadline_review_resolve", "revoke"]),
+      );
+      expect(bugsAfter.getLaunchBoundary(scopeKey)?.baselineCompletedAt).toBe(
+        now,
+      );
+      expect(bugsAfter.getLaunchBoundary(scopeKey)?.maxHistoricalBugId).toBe(
+        140,
+      );
+      expect(bugsAfter.get(scopeKey, 140)?.preLaunchExcluded).toBe(true);
+      expect(bugsAfter.get(scopeKey, 125)).toMatchObject({
+        preLaunchExcluded: true,
+        acceptedNotified: true,
+        releasedNotified: true,
+        feedbackBy: null,
+      });
+      const reconciledOutbox = changesAfter.findOutboxByKey(
+        notification(43).dedupeKey,
+      );
+      expect(reconciledOutbox?.id).toBeGreaterThan(1);
+      expect(bugsAfter.listReporterNotifications(scopeKey)).toMatchObject([
+        {
+          bugId: 43,
+          recipientAccount: "alice",
+          state: "unknown",
+          outboxId: reconciledOutbox?.id,
+        },
+      ]);
+    } finally {
+      changesAfter.close();
+      grantsAfter.close();
+      bugsAfter.close();
+      settingsAfter.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function recipient(account: string) {
   return {

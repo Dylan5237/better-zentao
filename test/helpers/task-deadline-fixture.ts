@@ -5,6 +5,22 @@ import { serverConfigSchema } from "../../src/core/server-config.ts";
 
 export const taskDay = "2026-12-03";
 export const taskNow = Date.parse(taskDay + "T02:00:00Z");
+export function deadlineAction(
+  id: number,
+  old: string,
+  next: string,
+  actor = "alice",
+  comment: string | null = null,
+) {
+  return {
+    id,
+    actor,
+    action: "edited",
+    date: "2026-12-03 09:00:00",
+    comment,
+    history: [{ field: "deadline", old, new: next }],
+  };
+}
 export const activeNotification = serverConfigSchema.shape.notify.parse({
   enabled: true,
   taskDeadlineNotify: { mode: "dry-run" },
@@ -46,6 +62,7 @@ export const deadlineTask = (id = 31, execution = 7) => ({
   consumed: 1,
   children: [] as { id: number }[],
   team: [] as { account: string; status: string }[],
+  actions: [] as ReturnType<typeof deadlineAction>[],
 });
 export const changeRequest = {
   taskId: 31,
@@ -66,6 +83,7 @@ export function fakeDeadlineApi() {
   const paths: string[] = [];
   let putStatus = 200;
   let applyPut = true;
+  let appendPutAction = true;
   let includeDetailProduct = true;
   let afterPutReadFailure: number | undefined;
   const handler = vi.fn<typeof fetch>(async (input, init) => {
@@ -132,7 +150,21 @@ export function fakeDeadlineApi() {
         typeof body.deadline !== "string"
       )
         return new Response(null, { status: 400 });
-      if (applyPut) task.deadline = body.deadline;
+      if (applyPut) {
+        if (appendPutAction) {
+          const actionId =
+            Math.max(
+              0,
+              ...[...tasks.values()].flatMap(({ actions }) =>
+                actions.map(({ id }) => id),
+              ),
+            ) + 1;
+          task.actions.push(
+            deadlineAction(actionId, task.deadline, body.deadline),
+          );
+        }
+        task.deadline = body.deadline;
+      }
       if (afterPutReadFailure) fall.set(url.pathname, afterPutReadFailure);
       return Response.json({ id: task.id }, { status: putStatus });
     }
@@ -155,7 +187,8 @@ export function fakeDeadlineApi() {
     omitDetailProduct: () => {
       includeDetailProduct = false;
     },
-    setPut: (status: number, apply: boolean) => {
+    setPut: (status: number, apply: boolean, appendAction = true) => {
+      appendPutAction = appendAction;
       putStatus = status;
       applyPut = apply;
     },

@@ -98,6 +98,7 @@ const reasonCodeLabels = {
   recipient_product_denied: "接收人未获该产品通知授权",
   recipient_minimal_disclosure_denied: "接收人未获 BUG 最小披露授权",
   manager_not_configured: "未配置匹配的主管规则",
+  ambiguous_bzt_action_link: "禅道动作可能对应一笔工作台改期，待人工核对",
   manager_ambiguous: "主管规则存在冲突",
   manager_mapping_missing: "主管企微映射尚未审批",
   manager_notify_not_live: "当前为试运行模式，未执行真实外发",

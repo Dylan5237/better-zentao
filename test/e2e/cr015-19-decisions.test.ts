@@ -13,6 +13,7 @@ import { openNotificationStore } from "../../src/core/store/notification-store.t
 import { createServerRuntime } from "../../src/services/server-runtime.ts";
 import {
   changeRequest,
+  deadlineAction,
   deadlineTask,
   fakeDeadlineApi,
   taskNow,
@@ -57,6 +58,8 @@ async function setup({
   denyAdminDirectory = false,
   startupPolicy = {},
   staticOnly = false,
+  readOnly = false,
+  adjustEnabled = true,
 }: {
   quiet?: boolean;
   taskMode?: boolean;
@@ -67,6 +70,8 @@ async function setup({
   denyAdminDirectory?: boolean;
   startupPolicy?: z.input<typeof taskNotifyPolicySchema>;
   staticOnly?: boolean;
+  readOnly?: boolean;
+  adjustEnabled?: boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -100,6 +105,9 @@ async function setup({
   let replaceExecution = false;
   let moveBug = false;
   let missingDetail: number | undefined;
+  let directoryPeople = people;
+  let beforeWecomUserCheck:
+    ((userId: string) => number | undefined) | undefined;
   const bugs = new Map<
     number,
     {
@@ -139,12 +147,14 @@ async function setup({
             });
           case "/cgi-bin/agent/get":
             return Response.json({ errcode: 0, agentid: 17, close: 0 });
-          case "/cgi-bin/user/get":
+          case "/cgi-bin/user/get": {
+            const userId = url.searchParams.get("userid") ?? "";
             return Response.json({
               errcode: 0,
-              status: 1,
-              userid: url.searchParams.get("userid"),
+              status: beforeWecomUserCheck?.(userId) ?? 1,
+              userid: userId,
             });
+          }
           case "/cgi-bin/message/send": {
             const { touser, markdown } = wire.parse(
               JSON.parse(String(init?.body)),
@@ -188,11 +198,17 @@ async function setup({
       if (path === "/api.php/v2/users")
         return failUsers || (denyAdminDirectory && account === "admin")
           ? Response.json({}, { status: 403 })
-          : Response.json({ users: people, total: people.length });
+          : Response.json({
+              users: directoryPeople,
+              total: directoryPeople.length,
+            });
       if (path === "/api.php/v1/departments")
         return failDepartments
           ? Response.json({}, { status: 403 })
-          : Response.json([{ id: 2, name: "离线部门", parent: 0 }]);
+          : Response.json([
+              { id: 2, name: "离线部门", parent: 0 },
+              { id: 3, name: "离线二部", parent: 0 },
+            ]);
       if (path === "/api.php/v1/products")
         return Response.json({
           products: [
@@ -247,7 +263,7 @@ async function setup({
   );
   const config = serverConfigSchema.parse({
     externalOrigin: "https://workbench.invalid",
-    readOnly: false,
+    readOnly,
     dataDir,
     instances: {
       primary: { name: "离线实例", baseUrl: base, teamConfigPath: team },
@@ -286,7 +302,7 @@ async function setup({
       bugLifecycleNotify: { mode: "send", products: [29] },
       ...(quiet && { quietHours: ["20:00", "08:30"] }),
     },
-    taskDeadlineAdjust: { enabled: true },
+    taskDeadlineAdjust: { enabled: adjustEnabled },
     taskNotifyPolicy: {
       enabled: taskMode,
       global: {},
@@ -372,6 +388,31 @@ async function setup({
     setGrant(account: string, patch: Partial<ReturnType<typeof recipient>>) {
       grants.confirm("primary", "admin", [{ ...recipient(account), ...patch }]);
     },
+    registerExternal(
+      userId: string,
+      displayName: string,
+      feedbackAliases: string[],
+    ) {
+      grants.confirmWecomOnly("primary", "admin", [
+        {
+          wecomUserId: userId,
+          displayName,
+          feedbackAliases,
+          bugNotifyAuthorized: true,
+          bugMinimalDisclosureApproved: true,
+          allowedProducts: [29],
+        },
+      ]);
+    },
+    onWecomUserCheck(callback: typeof beforeWecomUserCheck) {
+      beforeWecomUserCheck = callback;
+    },
+    updateDirectory(rows: typeof people) {
+      directoryPeople = rows;
+    },
+    failDepartmentReads() {
+      failDepartments = true;
+    },
     grantTask(account: string) {
       grants.confirm("primary", "admin", [
         { ...recipient(account), taskNotifyAuthorized: true },
@@ -442,6 +483,7 @@ async function setup({
       runtime.close();
       runtime = start();
     },
+    getGrant: (account: string) => grants.get("primary", account),
     logout: (session: string) => runtime.logout(session),
   };
 }
@@ -562,6 +604,209 @@ it("试点产品限制任务发现，静默结束时按最新试点账号复核 
   ]);
   expect(f.sent.some(({ message }) => message.includes("#32"))).toBe(false);
   expect(f.outbox().cancelled).toBeGreaterThanOrEqual(1);
+});
+
+it("M1-B applies pilot membership, visibility and quota to WeCom-only delivery without resetting history", async () => {
+  const f = await setup({ oldBug: true });
+  const pilot = {
+    enabled: true,
+    accounts: [],
+    products: [29],
+    includeParentTasks: false,
+    maxSendCount: 1,
+  };
+  f.configurePilot(pilot);
+  await f.tick();
+  f.registerExternal("wx-external", "外部反馈者", ["外部代号"]);
+  f.bugs.set(90, { ...f.bugs.get(90)!, feedbackBy: "外部代号" });
+  f.bugs.set(101, {
+    ...f.makeBug(101, "外部代号"),
+    title: "【外部代号】离线筛选异常",
+  });
+  await f.tick();
+  expect(f.sent).toEqual([]);
+  f.configurePilot({ ...pilot, accounts: ["wecom:wx-external"] });
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-external",
+      message: expect.stringContaining("#101 离线筛选异常"),
+    },
+  ]);
+  expect(f.sent[0]?.message).not.toContain("外部代号");
+  f.restart();
+  f.bugs.set(102, f.makeBug(102, "外部代号"));
+  await f.tick();
+  expect(f.sent).toHaveLength(1);
+  expect(f.logs.join("\n")).toContain("pilot_send_quota_reached");
+  f.configurePilot({
+    ...pilot,
+    accounts: ["wecom:wx-external"],
+    maxSendCount: 3,
+  });
+  f.onWecomUserCheck((userId) => (userId === "wx-external" ? 4 : undefined));
+  f.bugs.set(103, f.makeBug(103, "外部代号"));
+  await f.tick();
+  expect(f.sent).toHaveLength(1);
+  expect(f.logs.join("\n")).toContain("invalid_user");
+  await expect(f.login("wecom:wx-external")).rejects.toMatchObject({
+    code: "AUTH_FAILED",
+  });
+});
+
+it("M1-B cancels only the affected reporter when a competing alias appears during WeCom preflight", async () => {
+  const f = await setup({ taskMode: false });
+  f.registerExternal("wx-external", "外部反馈者", ["外部代号"]);
+  await f.tick();
+  f.onWecomUserCheck((userId) => {
+    if (userId === "wx-external")
+      f.registerExternal("wx-rival", "另外成员", ["外部代号"]);
+    return undefined;
+  });
+  f.bugs.set(101, f.makeBug(101, "外部代号,alice"));
+  await f.tick();
+  expect(f.sent.map(({ to }) => to)).toEqual(["wx-alice"]);
+  expect(f.logs.join("\n")).toContain("bug_reporter_changed");
+  const admin = await f.login("admin");
+  expect(await f.admin(admin, "bugs", undefined)).toMatchObject({
+    releaseDisabled: true,
+    bugs: [
+      expect.objectContaining({
+        bugId: 101,
+        feedbackByTokens: expect.arrayContaining([
+          expect.objectContaining({
+            rawToken: "外部代号",
+            status: "ambiguous",
+            candidates: ["wecom:wx-external", "wecom:wx-rival"],
+          }),
+          expect.objectContaining({
+            resolvedAccount: "alice",
+            deliveryState: "accepted",
+          }),
+        ]),
+      }),
+    ],
+  });
+});
+
+it.each(["feedbackBy", "homonym", "title"] as const)(
+  "rechecks a managed Bug when %s changes during WeCom preflight",
+  async (change) => {
+    const f = await setup({ taskMode: false });
+    await f.tick();
+    const bug = f.makeBug(101, people[0]!.realname);
+    f.bugs.set(101, bug);
+    f.onWecomUserCheck(() => {
+      if (change === "feedbackBy") bug.feedbackBy = "";
+      if (change === "homonym")
+        f.updateDirectory([
+          ...people,
+          { ...people[0]!, id: 99, account: "homonym" },
+        ]);
+      if (change === "title") bug.title = "离线新标题";
+      return undefined;
+    });
+    await f.tick();
+    expect(f.sent).toEqual([]);
+    if (change === "title") {
+      f.advance(2 * clockStep);
+      await f.tick();
+      expect(f.sent).toMatchObject([
+        { message: expect.stringContaining("离线新标题") },
+      ]);
+    }
+  },
+);
+
+it("fails closed when the next native deadline scan loses its department directory", async () => {
+  const f = await setup({ taskMode: false });
+  const admin = await f.login("admin");
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "department-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [2] },
+      },
+    ],
+  });
+  await f.tick();
+  f.failDepartmentReads();
+  const task = f.fake.tasks.get(31)!;
+  task.actions.push(deadlineAction(501, "2026-12-01", task.deadline));
+  await f.tick();
+  expect(f.sent).toEqual([]);
+  expect(Object.values(f.outbox()).every((count) => count === 0)).toBe(true);
+});
+
+it("rejects external grants and external manager accounts for unmanaged instances", async () => {
+  const f = await setup({ managed: false });
+  const admin = await f.login("admin");
+  await expect(
+    f.admin(admin, "recipients/wecom-only/confirm", {}),
+  ).rejects.toMatchObject({
+    code: "RULE_VIOLATION",
+    details: { reasonCode: "managed_collector_required" },
+  });
+  expect(await f.admin(admin, "state", undefined)).toMatchObject({
+    capabilities: { managedAuthorization: false },
+  });
+  await expect(
+    f.admin(admin, "manager-scopes", {
+      rules: [
+        {
+          id: "external-manager",
+          instanceId: "primary",
+          managerAccount: "wecom:external",
+          enabled: true,
+          scope: { type: "product", productId: 29 },
+        },
+      ],
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+});
+
+it("previews task-ID manager rules using all currently responsible members", async () => {
+  const f = await setup({ taskMode: false });
+  const admin = await f.login("admin");
+  f.updateDirectory(
+    people.map((person) =>
+      person.account === "bob" ? { ...person, dept: 3 } : person,
+    ),
+  );
+  const task = f.fake.tasks.get(31)!;
+  task.mode = "multi";
+  task.team = ["alice", "bob"].map((account) => ({ account, status: "doing" }));
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "bob-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "employees", accounts: ["bob"] },
+      },
+      {
+        id: "department-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "team_or_department", deptIds: [3] },
+      },
+    ],
+  });
+  expect(
+    await f.admin(admin, "manager-scopes/preview", { taskId: 31 }),
+  ).toMatchObject({
+    managers: [
+      {
+        managerAccount: "manager",
+        matchedRuleIds: ["bob-manager", "department-manager"],
+      },
+    ],
+  });
 });
 
 it("主管未配置也完成改期，补配合并去重，明确失败可补救而未知回执不重发", async () => {
@@ -1125,3 +1370,91 @@ it.each([false, true])(
       );
   },
 );
+
+it("M1 联合验证：只读与禁改期下原生改期、纯企微反馈与共享试点配额协同工作", async () => {
+  const f = await setup({
+    oldBug: true,
+    taskMode: false,
+    readOnly: true,
+    adjustEnabled: false,
+  });
+  f.registerExternal("wx-ext", "外部反馈者", ["外部代号"]);
+  f.configurePilot({
+    enabled: true,
+    accounts: ["manager", "wecom:wx-ext"],
+    products: [29],
+    includeParentTasks: false,
+    maxSendCount: 2,
+  });
+  const admin = await f.login("admin");
+  await f.admin(admin, "manager-scopes", {
+    rules: [
+      {
+        id: "product-29-manager",
+        instanceId: "primary",
+        managerAccount: "manager",
+        enabled: true,
+        scope: { type: "product", productId: 29 },
+      },
+    ],
+  });
+  f.logout(admin);
+  const task31 = f.fake.tasks.get(31);
+  if (!task31) throw new Error("missing fixture");
+  task31.actions.push(deadlineAction(10, "2026-12-03", "2026-12-04", "pm"));
+  task31.deadline = "2026-12-04";
+  f.bugs.set(90, { ...f.bugs.get(90)!, feedbackBy: "外部代号" });
+
+  await f.tick();
+  expect(f.sent).toEqual([]);
+
+  task31.actions.push(
+    deadlineAction(11, "2026-12-04", "2026-12-05", "pm", "   "),
+  );
+  task31.deadline = "2026-12-05";
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-manager",
+      message: expect.stringMatching(/#31[\s\S]*未填写（禅道原生修改）/u),
+    },
+  ]);
+
+  f.bugs.set(101, f.makeBug(101, "外部代号"));
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-manager",
+      message: expect.stringMatching(/#31[\s\S]*未填写（禅道原生修改）/u),
+    },
+    {
+      to: "wx-ext",
+      message: expect.stringMatching(/Bug 已受理[\s\S]*#101/u),
+    },
+  ]);
+
+  task31.actions.push(
+    deadlineAction(12, "2026-12-05", "2026-12-06", "pm", "再次延期"),
+  );
+  task31.deadline = "2026-12-06";
+  f.bugs.set(102, f.makeBug(102, "外部代号"));
+  await f.tick();
+  expect(f.sent).toHaveLength(2);
+  expect(f.logs.join("\n")).toContain("pilot_send_quota_reached");
+
+  await expect(f.login("wecom:wx-ext")).rejects.toMatchObject({
+    code: "AUTH_FAILED",
+  });
+  expect(f.getGrant("wecom:wx-ext")).toMatchObject({
+    principalType: "wecom_only",
+    taskNotifyAuthorized: false,
+    managerNotifyAuthorized: false,
+    taskDeadlineAdjustAuthorized: false,
+    bugNotifyAuthorized: true,
+  });
+  const alice = await f.login("alice");
+  await expect(f.adjust(alice)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  f.logout(alice);
+});

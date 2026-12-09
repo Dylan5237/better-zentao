@@ -1,26 +1,34 @@
 import { z } from "zod";
 import { BztError } from "./errors.ts";
+import {
+  extractWecomUserIdFromPrincipalKey,
+  isWecomOnlyPrincipalKey,
+  wecomOnlyPrincipalKeySchema,
+  wecomUserIdSchema,
+} from "./principal.ts";
+
+export { wecomUserIdSchema } from "./principal.ts";
 
 const exactAccount = z
   .string()
   .min(1)
   .max(256)
   .regex(/^[^\s\p{Cc}\p{Cf}]+$/u);
-export const wecomUserIdSchema = exactAccount.refine(
-  (id) => !/^@?all$/iu.test(id) && !id.includes("|"),
-  {
-    message: "企微成员 ID 必须为单一成员。",
-  },
-);
-
-const mappingSchema = z.strictObject({
-  instanceId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
-  zentaoAccount: exactAccount,
-  wecomUserId: wecomUserIdSchema,
-  status: z.enum(["approved", "pending", "revoked"]),
-  approvedBy: exactAccount.optional(),
-  approvedAt: z.iso.datetime({ offset: true }).optional(),
-});
+const mappingSchema = z
+  .strictObject({
+    instanceId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
+    zentaoAccount: z.union([exactAccount, wecomOnlyPrincipalKeySchema]),
+    wecomUserId: wecomUserIdSchema,
+    status: z.enum(["approved", "pending", "revoked"]),
+    approvedBy: exactAccount.optional(),
+    approvedAt: z.iso.datetime({ offset: true }).optional(),
+  })
+  .refine(
+    ({ zentaoAccount, wecomUserId }) =>
+      !isWecomOnlyPrincipalKey(zentaoAccount) ||
+      extractWecomUserIdFromPrincipalKey(zentaoAccount) === wecomUserId,
+    { path: ["zentaoAccount"], message: "纯企微身份须与成员 ID 一致。" },
+  );
 
 export const wecomIdentityMappingsSchema = z
   .array(mappingSchema)

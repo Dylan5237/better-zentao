@@ -20,7 +20,7 @@ export async function loadNotificationDirectory(scope: TaskDeadlineScope) {
   };
   const [directory, departments] = await Promise.all([
     listUsers(scope.client, boundary),
-    getDepartments(scope.client)
+    getDepartments(scope.client, boundary)
       .then((rows) => ({ rows, complete: true }))
       .catch(() => ({ rows: [], complete: false })),
   ]);
@@ -30,8 +30,13 @@ export async function loadNotificationDirectory(scope: TaskDeadlineScope) {
     directory: new Map(directory.items.map((item) => [item.account, item])),
     departments: departments.rows,
     departmentDirectoryComplete: departments.complete,
+    validDepartments: deptIds(departments.rows),
   };
 }
+
+export type NotificationDirectory = Awaited<
+  ReturnType<typeof loadNotificationDirectory>
+>;
 
 function deptIds(nodes: readonly DepartmentNode[]): Set<number> {
   const result = new Set<number>();
@@ -43,17 +48,20 @@ function deptIds(nodes: readonly DepartmentNode[]): Set<number> {
   return result;
 }
 
-export async function loadNotificationEvidence(scope: TaskDeadlineScope) {
+export async function loadNotificationEvidence(
+  scope: TaskDeadlineScope,
+  inventoryRead = scanTaskInventory(scope),
+) {
   const [directory, inventory] = await Promise.all([
     loadNotificationDirectory(scope),
-    scanTaskInventory(scope),
+    inventoryRead,
   ]);
-  const validDepartments = deptIds(directory.departments);
   const membership = (user: User) => ({
     teamKeys: Object.entries(scope.team.teams)
       .filter(([, team]) => team.members.includes(user.account))
       .map(([key]) => key),
-    deptIds: user.dept && validDepartments.has(user.dept) ? [user.dept] : [],
+    deptIds:
+      user.dept && directory.validDepartments.has(user.dept) ? [user.dept] : [],
   });
   const members: (TaskPolicyMember & { taskId?: number })[] = [];
   for (const task of inventory.tasks) {

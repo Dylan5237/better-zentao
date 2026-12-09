@@ -2,6 +2,7 @@
 import {
   previewManagerRouting,
   resolveExplicitManagers,
+  taskResponsibleAccounts,
   type ManagerScopeRule,
 } from "../../src/domain/manager-routing.ts";
 import {
@@ -31,6 +32,46 @@ const rule = (
   enabled: true,
   scope: kind,
 });
+
+it.each([
+  { mode: "linear", parent: false, assignedTo: "alice", accounts: ["alice"] },
+  { mode: "linear", parent: false, assignedTo: "closed", accounts: [] },
+  {
+    mode: "multi",
+    parent: false,
+    assignedTo: "closed",
+    accounts: ["alice", "bob"],
+  },
+  {
+    mode: "single",
+    parent: true,
+    assignedTo: null,
+    accounts: ["alice", "bob"],
+  },
+  { mode: "single", parent: false, assignedTo: "alice", accounts: ["alice"] },
+] as const)(
+  "WP-M1-A routes $mode tasks by active responsibility ($parent, $assignedTo)",
+  ({ mode, assignedTo, parent, accounts }) => {
+    const team = [
+      { account: "alice", status: "doing" },
+      { account: "bob", status: "wait" },
+      { account: "closed", status: "done" },
+      { account: "unknown", status: "" },
+    ] as const;
+    const responsibleAccounts = taskResponsibleAccounts(
+      { mode, assignedTo, team },
+      parent,
+    );
+    expect(responsibleAccounts).toEqual(accounts);
+    expect(
+      resolveExplicitManagers({ ...target, assignedTo, responsibleAccounts }, [
+        rule("bob", { type: "employees", accounts: ["bob"] }),
+      ]),
+    ).toHaveLength(
+      accounts.some((account: string) => account === "bob") ? 1 : 0,
+    );
+  },
+);
 
 it("缺少部门证据、产品不匹配或复用规则编号时保持确定性", () => {
   const dept = rule("dept", { type: "team_or_department", deptIds: [12] });

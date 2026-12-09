@@ -96,9 +96,18 @@ export function taskDetailDtoFor(timezone: string) {
         ])
         .default([]),
       children: zCollection(taskDtoFor(timezone)).default([]),
-      actions: zCollection(actionDtoFor(timezone)).default([]),
+      actions: zCollection(actionDtoFor(timezone)).optional(),
     })
-    .transform((task) => brandDto(task, taskDetailBrand));
+    .transform(({ actions, ...task }) =>
+      brandDto(
+        {
+          ...task,
+          actions: actions ?? [],
+          actionsPresent: actions !== undefined,
+        },
+        taskDetailBrand,
+      ),
+    );
 }
 
 export type TaskDetail = z.output<ReturnType<typeof taskDetailDtoFor>>;

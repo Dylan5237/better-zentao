@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { WecomApplicationChannel } from "../../src/api/wecom-application.ts";
+import { openNotificationStore } from "../../src/core/store/notification-store.ts";
+import { taskNotificationControl } from "../../src/core/store/task-notification-control.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import {
   createNotificationHub,
@@ -29,6 +31,104 @@ const dirs: string[] = [];
 let hub: NotificationHub | undefined;
 const blockedFetch = vi.fn<typeof fetch>(async () => {
   throw new Error("离线测试禁止出站。");
+});
+
+it("WP-M1-A upgrades existing deadline receipts and enforces instance-local action identity after reopening", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "bzt-action-migration-"));
+  dirs.push(dataDir);
+  const options = { dataDir, clock: () => 1700000000000 };
+  const legacy = {
+    requestId: "legacy-deadline",
+    instanceId: "primary",
+    taskId: 31,
+    operatorAccount: "alice",
+    managerAccount: "__unrouted__",
+    oldDeadline: "",
+    newDeadline: "2026-12-04",
+    reason: "离线改期",
+    changedAt: options.clock(),
+    writeState: "unknown" as const,
+    notifyState: "skipped" as const,
+  };
+  const initial = openNotificationStore(options);
+  try {
+    initial.recordDeadlineChange(legacy);
+  } finally {
+    initial.close();
+  }
+  const db = new DatabaseSync(join(dataDir, "notifications.db"));
+  try {
+    db.exec(`DROP INDEX deadline_change_zentao_action;
+      ALTER TABLE task_deadline_changes DROP COLUMN source;
+      ALTER TABLE task_deadline_changes DROP COLUMN action_link_state;
+      ALTER TABLE task_deadline_changes DROP COLUMN previous_max_action_id;
+      ALTER TABLE task_deadline_changes DROP COLUMN delivery_mode;
+      CREATE UNIQUE INDEX deadline_change_zentao_action
+        ON task_deadline_changes(instance_id, zentao_action_id) WHERE zentao_action_id IS NOT NULL;`);
+  } finally {
+    db.close();
+  }
+  const native = {
+    ...legacy,
+    requestId: "zentao-action:primary:451",
+    source: "zentao_native" as const,
+    actionLinkState: "linked" as const,
+    zentaoActionId: 451,
+    writeState: "confirmed" as const,
+    oldDeadline: legacy.newDeadline,
+    newDeadline: "",
+  };
+  const migrated = openNotificationStore(options);
+  try {
+    expect(
+      migrated.listUnlinkedBztDeadlineChanges("primary", 31),
+    ).toMatchObject([
+      {
+        requestId: legacy.requestId,
+        source: "bzt_workbench",
+        actionLinkState: "unlinked",
+        previousMaxActionId: null,
+        deliveryMode: "send",
+      },
+    ]);
+    migrated.recordDeadlineChange(native);
+    expect(() =>
+      migrated.recordDeadlineChange({
+        ...native,
+        requestId: "duplicate-action",
+      }),
+    ).toThrow(/unique constraint/iu);
+    migrated.recordDeadlineChange({
+      ...native,
+      instanceId: "backup",
+      requestId: "zentao-action:backup:451",
+    });
+    migrated.recordDeadlineChange({
+      ...native,
+      deliveryMode: "dry-run",
+      requestId: "zentao-action:dry-run:primary:451",
+    });
+  } finally {
+    migrated.close();
+  }
+  const reopened = openNotificationStore(options);
+  try {
+    expect(
+      reopened.findDeadlineChangeByZentaoAction("primary", 451),
+    ).toMatchObject({
+      ...native,
+      reason: "详情请在禅道查看",
+      deliveryMode: "send",
+    });
+    expect(
+      reopened.findDeadlineChangeByZentaoAction("primary", 451, "dry-run"),
+    ).toMatchObject({ requestId: "zentao-action:dry-run:primary:451" });
+    expect(
+      reopened.findDeadlineChangeByZentaoAction("backup", 451)?.instanceId,
+    ).toBe("backup");
+  } finally {
+    reopened.close();
+  }
 });
 beforeEach(() => {
   blockedFetch.mockClear();
@@ -103,6 +203,34 @@ function setup(
     },
   };
 }
+
+it("WP-M1-A preserves queued native notices when workbench adjustment is disabled", async () => {
+  const fx = setup(true);
+  const bzt = "deadline-change:offline-request-31:31:alice";
+  const native = "deadline-change:zentao-action:primary:800:31:alice";
+  for (const dedupeKey of [bzt, native]) {
+    expect(
+      await fx.hub.enqueueAndDeliver(
+        {
+          ...request,
+          scenario: "task_deadline_changed",
+          dedupeKey,
+        },
+        { revalidate: allow },
+      ),
+    ).toMatchObject({ state: "pending" });
+  }
+  const control = taskNotificationControl(fx.dataDir, () => 1700000000000);
+  try {
+    control.cancelIncompatible("send", "off", false, "off", "primary");
+    expect(fx.hub.findDelivery("send", bzt)?.state).toBe("cancelled");
+    expect(fx.hub.findDelivery("send", native)?.state).toBe("pending");
+    control.cancelIncompatible("dry-run", "off", false, "off", "primary");
+    expect(fx.hub.findDelivery("send", native)?.state).toBe("cancelled");
+  } finally {
+    control.close();
+  }
+});
 
 describe("通知中台离线验收", () => {
   it("直接传入超长或含凭据正文时，仅审计安全的拒绝信息", async () => {

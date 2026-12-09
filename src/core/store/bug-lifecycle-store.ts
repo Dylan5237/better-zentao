@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { Clock } from "../clock.ts";
 import { BztError } from "../errors.ts";
 import { notificationStateSchema } from "../notification-contract.ts";
+import { wecomOnlyPrincipalKeySchema } from "../principal.ts";
 import {
   execSql,
   execute,
@@ -48,6 +49,7 @@ const updateSchema = z.strictObject({
   scopeKey: scopeKeySchema,
   bugId: bugIdSchema,
   productId: productIdSchema,
+  openedAt: timestampSchema.nullish(),
   feedbackBy: feedbackSchema,
   status: statusSchema,
   resolution: resolutionSchema,
@@ -68,6 +70,7 @@ const storedSchema = z
     scopeKey: scopeKeySchema,
     bugId: bugIdSchema,
     productId: productIdSchema,
+    openedAt: timestampSchema.nullable(),
     feedbackBy: feedbackSchema,
     status: statusSchema,
     resolution: resolutionSchema,
@@ -105,6 +108,7 @@ function validate<T>(schema: z.ZodType<T>, input: unknown): T {
 }
 
 const trackMigrations = {
+  opened_at: "INTEGER",
   detail_fail_count:
     "INTEGER NOT NULL DEFAULT 0 CHECK (detail_fail_count >= 0)",
   terminal_reason: "TEXT",
@@ -166,20 +170,24 @@ const trackColumns = `scope_key AS scopeKey, bug_id AS bugId, product_id AS prod
   release_id AS releaseId, terminal_closed AS terminalClosed, updated_at AS updatedAt,
   detail_fail_count AS detailFailCount, terminal_reason AS terminalReason,
   list_fingerprint AS listFingerprint, release_fingerprint AS releaseFingerprint,
-  pre_launch_excluded AS preLaunchExcluded`;
+  pre_launch_excluded AS preLaunchExcluded, opened_at AS openedAt`;
 const launchBoundary = z.strictObject({
   enabledAt: timestampSchema,
   baselineCompletedAt: timestampSchema.nullable(),
   maxHistoricalBugId: z.int().nonnegative().nullable(),
 });
-const reporterSchema = z.strictObject({
-  scopeKey: scopeKeySchema,
-  bugId: bugIdSchema,
-  recipientAccount: z
+const recipientAccountSchema = z.union([
+  z
     .string()
     .min(1)
     .max(256)
     .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+  wecomOnlyPrincipalKeySchema,
+]);
+const reporterSchema = z.strictObject({
+  scopeKey: scopeKeySchema,
+  bugId: bugIdSchema,
+  recipientAccount: recipientAccountSchema,
   eventType: z.enum(["accepted", "released"]),
   state: notificationStateSchema,
   outboxId: bugIdSchema.nullable(),
@@ -269,8 +277,8 @@ export function openBugLifecycleStore(config: {
       const save = db.prepare(
         `INSERT INTO bug_lifecycle_tracks (scope_key, bug_id, product_id, feedback_by, status,
         resolution, resolved_build_id, accepted_notified, released_notified, release_id,
-        terminal_closed, updated_at, detail_fail_count, terminal_reason, list_fingerprint, release_fingerprint, pre_launch_excluded)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        terminal_closed, updated_at, detail_fail_count, terminal_reason, list_fingerprint, release_fingerprint, pre_launch_excluded, opened_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(scope_key, bug_id) DO UPDATE SET
         product_id = excluded.product_id, feedback_by = excluded.feedback_by,
         status = excluded.status, resolution = excluded.resolution,
@@ -281,6 +289,7 @@ export function openBugLifecycleStore(config: {
         updated_at = excluded.updated_at, detail_fail_count = excluded.detail_fail_count,
         terminal_reason = excluded.terminal_reason, list_fingerprint = excluded.list_fingerprint,
         release_fingerprint = excluded.release_fingerprint,
+        opened_at = COALESCE(excluded.opened_at, bug_lifecycle_tracks.opened_at),
         pre_launch_excluded = MAX(bug_lifecycle_tracks.pre_launch_excluded, excluded.pre_launch_excluded)`,
       );
       for (const track of tracks)
@@ -302,6 +311,7 @@ export function openBugLifecycleStore(config: {
           track.listFingerprint,
           track.releaseFingerprint,
           track.preLaunchExcluded ? 1 : 0,
+          track.openedAt ?? null,
         );
       if (baselineScope !== undefined) {
         markBaseline(baselineScope);
@@ -410,7 +420,9 @@ export function openBugLifecycleStore(config: {
       ON CONFLICT(scope_key, bug_id, recipient_account, event_type) DO UPDATE SET
       state=excluded.state, outbox_id=excluded.outbox_id, release_id=excluded.release_id, updated_at=excluded.updated_at
       WHERE (excluded.outbox_id >= bug_reporter_notifications.outbox_id OR bug_reporter_notifications.outbox_id IS NULL)
-      AND (excluded.state <> bug_reporter_notifications.state OR excluded.outbox_id IS NOT bug_reporter_notifications.outbox_id)`,
+      AND (excluded.state <> bug_reporter_notifications.state OR excluded.outbox_id IS NOT bug_reporter_notifications.outbox_id)
+      AND (bug_reporter_notifications.state <> 'cancelled' OR excluded.state NOT IN ('pending', 'sending')
+        OR excluded.outbox_id IS NOT bug_reporter_notifications.outbox_id)`,
       [
         row.scopeKey,
         row.bugId,
@@ -425,6 +437,45 @@ export function openBugLifecycleStore(config: {
     );
   }
 
+  function cancelPendingReporterNotifications(
+    scopeKey: string,
+    bugId: number,
+  ): void {
+    execute(
+      db,
+      `UPDATE bug_reporter_notifications SET state = 'cancelled', updated_at = ?
+      WHERE scope_key IN (?, ?) AND bug_id = ? AND state IN ('pending', 'sending')`,
+      [
+        clock(),
+        validate(scopeKeySchema, scopeKey),
+        scopeKey + ":dry-run",
+        validate(bugIdSchema, bugId),
+      ],
+      "取消 Bug 逐人待发通知",
+    );
+  }
+
+  function cancelPendingReporterNotificationsForRecipient(
+    instanceId: string,
+    recipientAccount: string,
+  ): void {
+    const prefix =
+      validate(
+        scopeKeySchema.refine((value) => !value.includes(":product:")),
+        instanceId,
+      ) + ":product:";
+    const account = validate(recipientAccountSchema, recipientAccount);
+    execute(
+      db,
+      `UPDATE bug_reporter_notifications SET state = 'cancelled', updated_at = ?
+      WHERE substr(scope_key, 1, ?) = ?
+        AND recipient_account = ?
+        AND state = 'pending'`,
+      [clock(), prefix.length, prefix, account],
+      "撤销接收者时取消 Bug 逐人待发通知",
+    );
+  }
+
   function updateReporterState(
     outboxId: number,
     state: z.input<typeof notificationStateSchema>,
@@ -433,8 +484,9 @@ export function openBugLifecycleStore(config: {
     execute(
       db,
       `UPDATE bug_reporter_notifications SET state = ?, updated_at = ?
-      WHERE outbox_id = ? AND state <> ?`,
-      [next, clock(), validate(bugIdSchema, outboxId), next],
+      WHERE outbox_id = ? AND state <> ?
+        AND (state <> 'cancelled' OR ? NOT IN ('pending', 'sending'))`,
+      [next, clock(), validate(bugIdSchema, outboxId), next, next],
       "同步 Bug 通知回执",
     );
   }
@@ -451,6 +503,8 @@ export function openBugLifecycleStore(config: {
     listReporterNotifications,
     saveReporterNotification,
     updateReporterState,
+    cancelPendingReporterNotifications,
+    cancelPendingReporterNotificationsForRecipient,
     listLaunchBoundaries(instanceId: string) {
       const prefix = instanceId + ":product:";
       return queryAll(

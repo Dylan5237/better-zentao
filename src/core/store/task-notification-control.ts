@@ -142,7 +142,8 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
           " (scenario = 'task_due_soon' AND ?) OR " +
           " (scenario IN ('task_due_today', 'task_overdue') AND (instr(dedupe_key, ':task-policy:') > 0) <> ?) OR " +
           " (scenario IN ('task_daily_digest', 'task_assigned') AND NOT ?))) " +
-          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> ?) " +
+          "OR (scenario = 'task_deadline_changed' AND json_extract(payload_json, '$.mode') <> " +
+          " CASE WHEN instr(dedupe_key, ':zentao-action:') > 0 THEN ? ELSE ? END) " +
           "OR (scenario IN ('bug_accepted', 'bug_released') AND json_extract(payload_json, '$.mode') <> ?))",
       ).run(
         clock(),
@@ -152,6 +153,7 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
         Number(unifiedPolicy),
         Number(unifiedPolicy),
         Number(unifiedPolicy),
+        riskMode,
         adjustMode,
         bugMode,
       );
@@ -160,6 +162,10 @@ export function taskNotificationControl(dataDir: string, clock: () => number) {
       db.prepare(
         `UPDATE task_deadline_changes AS change SET notify_state = 'unknown', updated_at = ?
          WHERE change.write_state = 'confirmed' AND change.notify_state <> 'unknown'
+           AND NOT (change.source = 'bzt_workbench' AND EXISTS (
+             SELECT 1 FROM task_deadline_change_notifications AS routing
+             WHERE routing.request_id = change.request_id AND routing.recipient_key = '__unrouted__'
+               AND routing.reason_code = 'routing_unfinished'))
            AND EXISTS (SELECT 1 FROM task_deadline_change_notifications AS notice
              JOIN notification_outbox AS item ON item.id = notice.outbox_id
              WHERE notice.request_id = change.request_id AND item.state = 'unknown')`,

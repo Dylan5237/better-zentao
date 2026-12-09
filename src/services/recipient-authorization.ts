@@ -1,10 +1,21 @@
+import { normalizeFeedbackMatchText } from "../core/principal.ts";
 import { BztError } from "../core/errors.ts";
+import {
+  extractWecomUserIdFromPrincipalKey,
+  isWecomOnlyPrincipalKey,
+  makeWecomOnlyPrincipalKey,
+} from "../core/principal.ts";
 import type {
   RecipientGrant,
   RecipientGrantConfirmation,
   RecipientGrantStore,
+  WecomOnlyGrantConfirmation,
 } from "../core/store/recipient-grant-store.ts";
 import { wecomUserIdSchema } from "../core/wecom-identity.ts";
+import {
+  resolveBugFeedbackReporters,
+  type ExternalFeedbackPrincipal,
+} from "../domain/bug-feedback.ts";
 
 export interface RecipientDirectoryEntry {
   readonly account: string;
@@ -21,6 +32,25 @@ export interface WecomRecipientCandidate {
   readonly realname: string;
   readonly enabled?: boolean;
   readonly status?: number;
+}
+
+export function externalFeedbackPrincipals(
+  grants: readonly RecipientGrant[],
+): ExternalFeedbackPrincipal[] {
+  return grants.flatMap((grant) =>
+    grant.principalType === "wecom_only" &&
+    grant.mappingStatus === "approved" &&
+    grant.matchState === "matched" &&
+    grant.displayName !== null
+      ? [
+          {
+            principalKey: grant.account,
+            displayName: grant.displayName,
+            aliases: grant.feedbackAliases,
+          },
+        ]
+      : [],
+  );
 }
 
 interface RecipientMatch extends RecipientDirectoryEntry {
@@ -53,9 +83,13 @@ export function batchMatchRecipients(
     wecomCandidates,
     (row) => row.account ?? row.userId,
   );
-  const byName = indexed(wecomCandidates, (row) => row.realname.trim());
+  const byName = indexed(wecomCandidates, (row) =>
+    normalizeFeedbackMatchText(row.realname),
+  );
   const byId = indexed(wecomCandidates, (row) => row.userId.toLowerCase());
-  const userNames = indexed(zentaoUsers, (row) => row.realname.trim());
+  const userNames = indexed(zentaoUsers, (row) =>
+    normalizeFeedbackMatchText(row.realname),
+  );
   const userAccounts = indexed(zentaoUsers, (row) => row.account);
   const grants = new Map(existingGrants.map((row) => [row.account, row]));
   const owners = new Map(
@@ -68,7 +102,7 @@ export function batchMatchRecipients(
     const { account } = user;
     const existing = grants.get(account);
     const exact = byAccount.get(account);
-    const name = user.realname.trim();
+    const name = normalizeFeedbackMatchText(user.realname);
     const named = byName.get(name);
     const eligible = exact ?? named ?? [];
     const state = {
@@ -189,7 +223,10 @@ export function hasApprovedDeadlineAdjustGrant(
   grant: RecipientGrant | undefined,
 ): grant is RecipientGrant {
   return (
-    grant?.mappingStatus === "approved" && grant.taskDeadlineAdjustAuthorized
+    grant?.principalType === "zentao" &&
+    !isWecomOnlyPrincipalKey(grant.account) &&
+    grant.mappingStatus === "approved" &&
+    grant.taskDeadlineAdjustAuthorized
   );
 }
 
@@ -244,6 +281,11 @@ export function createRecipientAuthorization(options: {
           reasonCode,
         });
         if (
+          isWecomOnlyPrincipalKey(account) ||
+          row.principalType === "wecom_only"
+        )
+          return fail("invalid_grant_payload");
+        if (
           accounts.get(account)?.length !== 1 ||
           ids.get(key)?.length !== 1 ||
           (owners.has(key) && owners.get(key) !== account)
@@ -267,7 +309,8 @@ export function createRecipientAuthorization(options: {
             (candidate.status !== undefined && candidate.status !== 1) ||
             (candidate.account !== undefined &&
               candidate.account !== account) ||
-            candidate.realname.trim() !== match.realname.trim() ||
+            normalizeFeedbackMatchText(candidate.realname) !==
+              normalizeFeedbackMatchText(match.realname) ||
             !match.candidateOptions.some(({ userId }) => userId === wecomUserId)
           )
             return fail("recipient_identity_unconfirmed");
@@ -301,6 +344,98 @@ export function createRecipientAuthorization(options: {
         results,
       };
     },
+    confirmWecomOnlyGrants(
+      instanceId: string,
+      actor: string,
+      confirmations: readonly WecomOnlyGrantConfirmation[],
+      zentaoUsers: readonly RecipientDirectoryEntry[],
+      wecomCandidates: readonly WecomRecipientCandidate[],
+    ) {
+      const candidateIds = indexed(wecomCandidates, ({ userId }) =>
+        userId.toLowerCase(),
+      );
+      const ids = indexed(confirmations, ({ wecomUserId }) =>
+        wecomUserId.toLowerCase(),
+      );
+      const results = confirmations.map((row) => {
+        const { wecomUserId } = row;
+        const key = wecomUserId.toLowerCase();
+        const parsedId = wecomUserIdSchema.safeParse(wecomUserId);
+        const account = parsedId.success
+          ? makeWecomOnlyPrincipalKey(parsedId.data)
+          : "";
+        const fail = (reasonCode: string) => ({
+          account,
+          wecomUserId,
+          status: "failed" as const,
+          reasonCode,
+        });
+        if (!parsedId.success) return fail("invalid_grant_payload");
+        const candidates = candidateIds.get(key);
+        if ((candidates?.length ?? 0) > 1 || ids.get(key)?.length !== 1)
+          return fail("duplicate_wecom_user");
+        const candidate = candidates?.[0];
+        if (
+          candidate?.userId !== wecomUserId ||
+          candidate.enabled === false ||
+          (candidate.status !== undefined && candidate.status !== 1) ||
+          !row.displayName.trim() ||
+          normalizeFeedbackMatchText(row.displayName) !==
+            normalizeFeedbackMatchText(candidate.realname)
+        )
+          return fail("recipient_identity_unconfirmed");
+        try {
+          store.confirmWecomOnly(instanceId, actor, [row]);
+          return { account, wecomUserId, status: "succeeded" as const };
+        } catch (error) {
+          if (!(error instanceof BztError)) throw error;
+          if (error.code === "PERMISSION_DENIED")
+            return fail("duplicate_wecom_user");
+          return fail(
+            error.code === "INVALID_INPUT"
+              ? "invalid_grant_payload"
+              : "grant_save_failed",
+          );
+        }
+      });
+      const saved = new Set(
+        results
+          .filter(({ status }) => status === "succeeded")
+          .map(({ account }) => account),
+      );
+      const external = externalFeedbackPrincipals(store.list(instanceId));
+      const active = zentaoUsers.filter(
+        ({ account, deleted, enabled }) =>
+          !deleted && enabled !== false && !isWecomOnlyPrincipalKey(account),
+      );
+      const collisions = external
+        .filter(({ principalKey }) => saved.has(principalKey))
+        .flatMap(({ principalKey, displayName, aliases }) =>
+          [...new Set([displayName, ...aliases])].flatMap((token) =>
+            resolveBugFeedbackReporters(token, active, false, external)
+              .unresolved.filter(
+                (result) =>
+                  result.token === token && result.reason === "ambiguous",
+              )
+              .map(({ candidates }) => ({
+                account: principalKey,
+                token,
+                candidates,
+              })),
+          ),
+        );
+      return {
+        saved: saved.size > 0,
+        summary: {
+          total: results.length,
+          succeeded: saved.size,
+          failed: results.length - saved.size,
+          skipped: 0,
+        },
+        results,
+        collisions,
+      };
+    },
     async revokeRecipientGrant(
       instanceId: string,
       actor: string,
@@ -320,17 +455,29 @@ export function createRecipientAuthorization(options: {
         productId,
         scenario,
       } = input;
+      const wecomOnly = isWecomOnlyPrincipalKey(recipientAccount);
       if (
-        directoryEntry?.account !== recipientAccount ||
-        directoryEntry.deleted ||
-        directoryEntry.enabled === false
+        wecomOnly &&
+        scenario !== "bug_accepted" &&
+        scenario !== "bug_released"
+      )
+        return { valid: false, reasonCode: "recipient_scenario_denied" };
+      if (
+        !wecomOnly &&
+        (directoryEntry?.account !== recipientAccount ||
+          directoryEntry.deleted ||
+          directoryEntry.enabled === false)
       )
         return { valid: false, reasonCode: "recipient_inactive" };
       const grant = store.get(instanceId, recipientAccount);
       if (
         grant?.mappingStatus !== "approved" ||
         grant.matchState !== "matched" ||
-        !grant.wecomUserId
+        !grant.wecomUserId ||
+        grant.principalType !== (wecomOnly ? "wecom_only" : "zentao") ||
+        (wecomOnly &&
+          grant.wecomUserId !==
+            extractWecomUserIdFromPrincipalKey(recipientAccount))
       )
         return { valid: false, reasonCode: "recipient_not_approved" };
       if (
@@ -350,6 +497,7 @@ export function createRecipientAuthorization(options: {
       scenario: "task_deadline_adjust";
       productId: number;
     }): boolean {
+      if (isWecomOnlyPrincipalKey(input.recipientAccount)) return false;
       const grant = store.get(input.instanceId, input.recipientAccount);
       return (
         hasApprovedDeadlineAdjustGrant(grant) &&

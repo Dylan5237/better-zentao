@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actionDtoFor } from "./action.ts";
+import { storyActionDtoFor } from "./action.ts";
 import {
   brandDto,
   dateTimeSchema,
@@ -199,7 +199,7 @@ function storyDetailV1Shape(timezone?: string) {
     type: z.literal("story"),
     tasks: zCollection(storyTaskDto, true).optional(),
     bugs: zCollection(storyBugDto, true).optional(),
-    actions: zCollection(actionDtoFor(timezone), true).optional(),
+    actions: zCollection(storyActionDtoFor(timezone), true).optional(),
     requirements: storyRequirements.optional(),
   });
 }
@@ -232,7 +232,7 @@ function storyDetailV2Shape<T extends "story" | "requirement">(
         tasks: z.union([groupedTasks, z.array(storyTaskDto)]).default([]),
         reviewer: reviewerAccounts.default([]),
       }),
-      actions: zCollection(actionDtoFor(timezone), true).default([]),
+      actions: zCollection(storyActionDtoFor(timezone), true).default([]),
       bugs: zCollection(storyBugDto, true).default([]),
       relations: storyRelations,
     })

@@ -16,6 +16,97 @@ const directory = [
   { account: "wangwu", realname: "工作五" },
 ];
 
+it("treats NFC and NFD spellings as the same identity evidence across directories", () => {
+  expect(
+    resolveBugFeedbackReporters(
+      "Cafe\u0301, Café",
+      [{ account: "alice", realname: "Café" }],
+      false,
+      [
+        {
+          principalKey: "wecom:external",
+          displayName: "External",
+          aliases: ["Cafe\u0301"],
+        },
+      ],
+    ),
+  ).toEqual({
+    resolved: [],
+    unresolved: [
+      {
+        token: "Café",
+        reason: "ambiguous",
+        candidates: ["alice", "wecom:external"],
+      },
+    ],
+  });
+  expect(
+    resolveBugFeedbackReporter("Cafe\u0301", [
+      { account: "alice", realname: "Café" },
+    ]),
+  ).toEqual({ status: "resolved", account: "alice" });
+  expect(
+    resolveBugFeedbackReporter(
+      "Cafe\u0301",
+      [{ account: "alice", realname: "Café" }],
+      [{ principalKey: "wecom:external", displayName: "Café", aliases: [] }],
+    ),
+  ).toEqual({ status: "ambiguous", candidates: ["alice", "wecom:external"] });
+});
+
+it("M1-B joins exact identities without preferring any source on collision", () => {
+  const users = [...directory, { account: "other", realname: "zhangsan" }];
+  const external = [
+    {
+      principalKey: "wecom:z",
+      displayName: "张三",
+      aliases: ["共享", "外部一"],
+    },
+    {
+      principalKey: "wecom:a",
+      displayName: "企微二",
+      aliases: ["共享", "企微二"],
+    },
+  ];
+  expect(
+    resolveBugFeedbackReporters(
+      "zhangsan/张三、共享,外部一；企微二,未知",
+      users,
+      false,
+      external,
+    ),
+  ).toEqual({
+    resolved: [
+      { token: "外部一", account: "wecom:z" },
+      { token: "企微二", account: "wecom:a" },
+    ],
+    unresolved: [
+      {
+        token: "zhangsan",
+        reason: "ambiguous",
+        candidates: ["other", "zhangsan"],
+      },
+      {
+        token: "张三",
+        reason: "ambiguous",
+        candidates: ["wecom:z", "zhangsan"],
+      },
+      {
+        token: "共享",
+        reason: "ambiguous",
+        candidates: ["wecom:a", "wecom:z"],
+      },
+      { token: "未知", reason: "unresolved" },
+    ],
+  });
+  expect(
+    safeBugTitleForNotification("【外部一】[企微二] 列表加载异常", {
+      directory,
+      externalPrincipals: external,
+    }),
+  ).toEqual({ text: "列表加载异常", redacted: false });
+});
+
 describe("resolveBugFeedbackReporter（反馈人只认结构化文本）", () => {
   it.each([undefined, null, "", "   ", "\t\n"])(
     "空白反馈（%s）返回 missing",

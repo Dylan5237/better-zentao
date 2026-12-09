@@ -1,4 +1,5 @@
 ﻿import { z } from "zod";
+import { isWecomOnlyPrincipalKey } from "../principal.ts";
 import { notificationTimeSchema, quietHoursSchema } from "./notification.ts";
 
 const text = z.string().trim().min(1);
@@ -31,7 +32,10 @@ export const managerScopeRuleSchema = z.strictObject({
   id: text,
   instanceId,
   managerAccount: text.refine(
-    (value) => value !== "__unrouted__" && value !== "__multiple__",
+    (value) =>
+      value !== "__unrouted__" &&
+      value !== "__multiple__" &&
+      !isWecomOnlyPrincipalKey(value),
   ),
   scope: z.discriminatedUnion("type", [
     product,

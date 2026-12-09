@@ -34,7 +34,8 @@ const grants = {
   revoked: ["已撤销", "muted"],
 };
 const failures = {
-  duplicate_wecom_user: "同一个企微账号只能绑定一个禅道账号。",
+  duplicate_wecom_user: "同一个企微账号只能绑定一个接收身份。",
+  invalid_grant_payload: "授权字段不符合要求，请检查别名和产品范围。",
   recipient_identity_unconfirmed:
     "企微身份尚未确认，或账号已停用，请重新核对通讯录。",
 };
@@ -133,14 +134,7 @@ function resultContent({ summary, results }) {
   ];
 }
 
-function approvalDrawer(ctx, options) {
-  const { catalog, request, refresh, toast } = ctx;
-  const { rows, candidates, title, existing, homonyms = [] } = options;
-  const result = el("div", { class: "na-form", role: "status", hidden: true });
-  const flags = scenarios.map(([field, label]) => [
-    field,
-    check(label, existing?.[field] === true),
-  ]);
+function productScopeFields(catalog, existing) {
   const allProducts = check(
     "全部纳管产品 (*)",
     existing?.allowedProducts === "*",
@@ -168,6 +162,25 @@ function approvalDrawer(ctx, options) {
   allProducts.input.addEventListener("change", () => {
     products.element.hidden = allProducts.input.checked;
   });
+  return {
+    allProducts,
+    products,
+    getValue: () => (allProducts.input.checked ? "*" : products.getValue()),
+  };
+}
+
+function approvalDrawer(ctx, options) {
+  const { catalog, request, refresh, toast } = ctx;
+  const { rows, candidates, title, existing, homonyms = [] } = options;
+  const result = el("div", { class: "na-form", role: "status", hidden: true });
+  const flags = scenarios.map(([field, label]) => [
+    field,
+    check(label, existing?.[field] === true),
+  ]);
+  const { allProducts, products, getValue } = productScopeFields(
+    catalog,
+    existing,
+  );
 
   const candidateOptions = homonyms.map((candidate) => {
     const input = el("input", {
@@ -254,9 +267,7 @@ function approvalDrawer(ctx, options) {
             )?.input.value;
             if (candidateOptions.length && !selectedId)
               throw new Error("请先选择已人工核实的企微成员。");
-            const allowedProducts = allProducts.input.checked
-              ? "*"
-              : products.getValue();
+            const allowedProducts = getValue();
             if (allowedProducts.length > 500)
               throw new Error("一次最多选择 500 个产品。");
             const authorization = Object.fromEntries(
@@ -345,6 +356,130 @@ function approvalDrawer(ctx, options) {
   });
 }
 
+function wecomOnlyDrawer(ctx, candidates, existing) {
+  const { catalog, request, refresh, toast } = ctx;
+  const picker = createSearchablePicker({
+    label: "企微成员",
+    placeholder: "搜索姓名或企微账号",
+    items: candidates.map(({ userId, realname }) => ({
+      value: userId,
+      label: realname + "（" + userId + "）",
+    })),
+    value: existing?.wecomUserId,
+  });
+  const aliases = el(
+    "textarea",
+    { class: "bzt-input", rows: 4 },
+    (existing?.feedbackAliases ?? []).join("\n"),
+  );
+  const bug = check("Bug 受理", existing?.bugNotifyAuthorized);
+  const minimal = check("Bug 最小披露", existing?.bugMinimalDisclosureApproved);
+  const { allProducts, products, getValue } = productScopeFields(
+    catalog,
+    existing,
+  );
+  const result = el("div", { class: "na-form", role: "status" });
+  let saved = false;
+  openDrawer({
+    title: existing ? "编辑纯企微反馈者" : "添加纯企微反馈者",
+    buildContent: () =>
+      el(
+        "div",
+        { class: "na-form" },
+        existing
+          ? el(
+              "p",
+              null,
+              candidates[0].realname + "（" + existing.wecomUserId + "）",
+            )
+          : picker.element,
+        el(
+          "label",
+          { class: "na-form" },
+          "反馈别名（每行一个，最多 20 个）",
+          aliases,
+        ),
+        bug.element,
+        minimal.element,
+        el("h3", null, "产品范围"),
+        allProducts.element,
+        products.element,
+        result,
+      ),
+    buildFooter: (_, drawer) => {
+      const save = button(
+        "确认授权",
+        () =>
+          drawer
+            .run(async () => {
+              if (saved) return;
+              const member = candidates.find(
+                ({ userId }) => userId === picker.getValue(),
+              );
+              if (!member) throw new Error("请先选择企微成员。");
+              const feedbackAliases = aliases.value
+                .split(/\r?\n/u)
+                .map((alias) => alias.normalize("NFC").trim())
+                .filter(Boolean);
+              if (
+                new Set(feedbackAliases).size > 20 ||
+                feedbackAliases.some(
+                  (alias) =>
+                    [...alias].length > 64 || /[,，、;；/]/u.test(alias),
+                )
+              )
+                throw new Error(
+                  "反馈别名最多 20 个，每个最多 64 字，不能包含反馈人分隔符。",
+                );
+              const allowedProducts = getValue();
+              if (allowedProducts.length > 500)
+                throw new Error("一次最多选择 500 个产品。");
+              const receipt = await request("recipients/wecom-only/confirm", {
+                candidates: [member],
+                confirmations: [
+                  {
+                    wecomUserId: member.userId,
+                    displayName: member.realname,
+                    feedbackAliases,
+                    bugNotifyAuthorized: bug.input.checked,
+                    bugMinimalDisclosureApproved: minimal.input.checked,
+                    allowedProducts,
+                  },
+                ],
+              });
+              if (!receipt.saved) {
+                const reason = receipt.results?.[0]?.reasonCode;
+                throw new Error(failures[reason] ?? "授权保存失败，请重试。");
+              }
+              saved = true;
+              result.replaceChildren(
+                el("strong", null, "已保存接收授权"),
+                ...(receipt.collisions ?? []).map(({ token, candidates }) =>
+                  el(
+                    "p",
+                    null,
+                    `「${token}」同时匹配 ${candidates.join("、")}。请在 Bug 反馈人字段填写唯一别名。`,
+                  ),
+                ),
+              );
+              await refresh();
+              toast?.("已保存纯企微反馈者授权", "success");
+            })
+            .finally(() => {
+              if (saved) save.disabled = true;
+            }),
+        { class: "btn-primary" },
+      );
+      return el(
+        "div",
+        { class: "na-actions" },
+        button("关闭", drawer.close),
+        save,
+      );
+    },
+  });
+}
+
 export async function renderPeoplePage(container, ctx) {
   const { scope, state, catalog, refresh, request, toast } = ctx;
   const teams = new Map(
@@ -354,7 +489,12 @@ export async function renderPeoplePage(container, ctx) {
     (catalog.users ?? []).map((user) => [user.account, user]),
   );
   const grantsByAccount = new Map(
-    (state.grants ?? []).map((grant) => [grant.account, grant]),
+    (state.grants ?? [])
+      .filter((grant) => grant.principalType !== "wecom_only")
+      .map((grant) => [grant.account, grant]),
+  );
+  const externalGrants = (state.grants ?? []).filter(
+    (grant) => grant.principalType === "wecom_only",
   );
   const selected = new Set();
   let roster = rosterByScope.get(scope);
@@ -379,7 +519,8 @@ export async function renderPeoplePage(container, ctx) {
         (candidate.status === undefined || candidate.status === 1) &&
         (candidate.account === undefined ||
           candidate.account === match.account) &&
-        candidate.realname.trim() === match.realname.trim(),
+        candidate.realname.trim().normalize("NFC") ===
+          match.realname.trim().normalize("NFC"),
     );
   }
 
@@ -447,6 +588,129 @@ export async function renderPeoplePage(container, ctx) {
         );
       },
     });
+  }
+
+  const externalTable = table([
+    "姓名 / 企微账号",
+    "反馈别名",
+    "授权状态",
+    "已授权场景",
+    "产品范围",
+    "操作",
+  ]);
+  function activeUniqueRoster() {
+    const members = roster?.candidates ?? [];
+    const counts = new Map();
+    for (const { userId } of members) {
+      const key = rosterKey(userId);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return members.filter(
+      ({ userId, enabled, status }) =>
+        counts.get(rosterKey(userId)) === 1 &&
+        enabled !== false &&
+        (status === undefined || status === 1),
+    );
+  }
+  const managedAuthorization =
+    state.capabilities?.managedAuthorization === true;
+  const addExternal = button(
+    "添加纯企微反馈者",
+    () => {
+      const approvedIds = new Set(
+        (state.grants ?? [])
+          .filter(({ mappingStatus }) => mappingStatus === "approved")
+          .map(({ wecomUserId }) => rosterKey(wecomUserId)),
+      );
+      const candidates = activeUniqueRoster().filter(
+        ({ userId }) => !approvedIds.has(rosterKey(userId)),
+      );
+      if (candidates.length) wecomOnlyDrawer(ctx, candidates);
+      else
+        toast?.("请先同步或上传包含未绑定、在职成员的企微通讯录。", "warning");
+    },
+    { disabled: !managedAuthorization },
+  );
+
+  function drawExternal() {
+    const rosterById = new Map(
+      activeUniqueRoster().map((member) => [member.userId, member]),
+    );
+    externalTable.body.replaceChildren(
+      ...(externalGrants.length
+        ? externalGrants.map((grant) => {
+            const member = rosterById.get(grant.wecomUserId);
+            const approved = grant.mappingStatus === "approved";
+            return el(
+              "tr",
+              null,
+              el(
+                "td",
+                null,
+                el("strong", null, grant.displayName),
+                el("div", { class: "na-muted" }, grant.wecomUserId),
+              ),
+              el(
+                "td",
+                { class: "na-cell-wrap" },
+                grant.feedbackAliases.join("、") || "—",
+              ),
+              el(
+                "td",
+                null,
+                badge(...(grants[grant.mappingStatus] ?? grants.pending)),
+              ),
+              el(
+                "td",
+                null,
+                [
+                  grant.bugNotifyAuthorized && "Bug 受理",
+                  grant.bugMinimalDisclosureApproved && "Bug 最小披露",
+                ]
+                  .filter(Boolean)
+                  .join("、") || "—",
+              ),
+              el(
+                "td",
+                { class: "na-cell-wrap" },
+                grant.allowedProducts === "*"
+                  ? "全部纳管产品"
+                  : grant.allowedProducts
+                      .map((id) => productNameOf(id, catalog))
+                      .join("、") || "—",
+              ),
+              el(
+                "td",
+                null,
+                el(
+                  "div",
+                  { class: "na-actions" },
+                  button(
+                    "编辑授权",
+                    () => {
+                      if (member) wecomOnlyDrawer(ctx, [member], grant);
+                      else
+                        toast?.(
+                          "请先同步或上传包含该成员的有效企微通讯录。",
+                          "warning",
+                        );
+                    },
+                    { disabled: !managedAuthorization },
+                  ),
+                  approved
+                    ? button("撤销授权", () =>
+                        revoke({
+                          account: grant.account,
+                          realname: grant.displayName,
+                        }),
+                      )
+                    : null,
+                ),
+              ),
+            );
+          })
+        : [emptyRow("还没有纯企微反馈者。", 6)]),
+    );
   }
 
   function openRoster() {
@@ -618,6 +882,7 @@ export async function renderPeoplePage(container, ctx) {
                 rosterByScope.set(scope, roster);
                 showPreview();
                 draw(filterBar.getFilters());
+                drawExternal();
               });
               if (roster) selectionChanged();
             },
@@ -844,6 +1109,7 @@ export async function renderPeoplePage(container, ctx) {
             };
             rosterByScope.set(scope, roster);
             draw(filterBar.getFilters());
+            drawExternal();
             toast?.(
               response.completeness === "partial"
                 ? "已同步企微可见目录（部分范围未展开或降级），请人工核对后确认授权"
@@ -876,6 +1142,7 @@ export async function renderPeoplePage(container, ctx) {
     ({ source }) => source === "users" || source === "departments",
   );
   draw(filterBar.getFilters());
+  drawExternal();
   container.replaceChildren(
     el(
       "section",
@@ -935,6 +1202,17 @@ export async function renderPeoplePage(container, ctx) {
         filterBar.element,
         el("div", { class: "na-actions" }, batch, selectedCount),
         people.element,
+      ),
+      el(
+        "section",
+        { class: "panel-card na-card" },
+        el(
+          "div",
+          { class: "na-head" },
+          el("h2", null, "纯企微反馈者（仅 Bug 通知，无禅道访问）"),
+          addExternal,
+        ),
+        externalTable.element,
       ),
     ),
   );

@@ -12,6 +12,7 @@ import type { BugDetail, BugLifecycleRow } from "../core/dto/bug.ts";
 import { BztError } from "../core/errors.ts";
 import type { BugLifecycleGapAudit } from "../core/notification-contract.ts";
 import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
 import {
   openBugLifecycleStore,
@@ -22,6 +23,7 @@ import {
 import {
   buildBugAcceptedMessage,
   resolveBugFeedbackReporters,
+  type ExternalFeedbackPrincipal,
 } from "../domain/bug-feedback.ts";
 import type {
   RecipientAuthorizationDecision,
@@ -79,6 +81,7 @@ export interface BugLifecycleNotifierOptions {
     input: RecipientDeliveryInput,
   ) => RecipientAuthorizationDecision | undefined;
   readonly managedAuthorization?: boolean;
+  readonly externalPrincipals?: () => readonly ExternalFeedbackPrincipal[];
   readonly recipientScope?: (
     account: string,
   ) => (BugReadBoundary & { readonly client: ZentaoReadClient }) | undefined;
@@ -129,6 +132,25 @@ interface ProductOutcome {
 function feedbackText(value: string | null | undefined): string | null {
   const text = value?.trim();
   return text === undefined || text === "" ? null : text;
+}
+
+function isHistoricalBug(
+  bug: Pick<BugLifecycleRow, "id" | "openedDate">,
+  maxHistoricalBugId: number,
+  baselineCompletedAt: number,
+): boolean {
+  return (
+    bug.id <= maxHistoricalBugId ||
+    (bug.openedDate != null && bug.openedDate <= baselineCompletedAt)
+  );
+}
+
+function missingOpenedDate(bugId: number): BugLifecycleGap {
+  return {
+    source: `bug:${bugId}`,
+    reasonCode: "schema_mismatch",
+    reason: "Bug 缺少创建时间，暂不能确认属于上线后新增。",
+  };
 }
 
 function readGap(
@@ -246,8 +268,9 @@ export function createBugLifecycleNotifier(
 
   async function directoryEntries(
     context: ScanContext,
+    state = context.directory,
+    signal = context.signal,
   ): Promise<readonly RecipientDirectoryEntry[]> {
-    const state = context.directory;
     if (state.loaded) {
       if (state.entries !== undefined) return state.entries;
       throw (
@@ -258,7 +281,7 @@ export function createBugLifecycleNotifier(
     ensureReadable(context);
     try {
       const result = await listUsers(client, {
-        signal: context.signal,
+        signal,
         isAuthorized: context.isAuthorized,
         roundDeadline: context.roundDeadline,
       });
@@ -267,7 +290,10 @@ export function createBugLifecycleNotifier(
       state.entries = result.items
         .filter(
           ({ account, deleted, enabled }) =>
-            account.trim() !== "" && !deleted && enabled !== false,
+            account.trim() !== "" &&
+            !isWecomOnlyPrincipalKey(account) &&
+            !deleted &&
+            enabled !== false,
         )
         .map(({ account, realname }) => ({
           account,
@@ -286,6 +312,8 @@ export function createBugLifecycleNotifier(
 
   const managedAuthorization =
     options.managedAuthorization ?? Boolean(options.authorizeRecipient);
+  const externalPrincipals = (): readonly ExternalFeedbackPrincipal[] =>
+    managedAuthorization ? (options.externalPrincipals?.() ?? []) : [];
   const eventVersion = managedAuthorization ? "accepted:minimal" : "accepted";
 
   function checkRecipient(
@@ -293,6 +321,11 @@ export function createBugLifecycleNotifier(
     productId: number,
     directoryEntry: RecipientDirectoryEntry | undefined,
   ): { valid: true } | { valid: false; reasonCode: string } {
+    if (
+      isWecomOnlyPrincipalKey(recipientAccount) &&
+      (!managedAuthorization || !options.authorizeRecipient)
+    )
+      return { valid: false, reasonCode: "recipient_scenario_denied" };
     if (!options.authorizeRecipient) return { valid: true };
     const verdict = options.authorizeRecipient({
       instanceId,
@@ -314,7 +347,7 @@ export function createBugLifecycleNotifier(
   function revalidateDelivery(
     context: ScanContext,
     expectedProduct?: number,
-    fallback?: Pick<BugLifecycleRow, "title" | "module">,
+    listed?: BugLifecycleRow,
   ): RevalidateDelivery {
     return async (record, deliverySignal) => {
       ensureReadable(context);
@@ -339,6 +372,11 @@ export function createBugLifecycleNotifier(
         return { valid: false, reasonCode: "bug_release_disabled" };
       if (record.eventVersion !== eventVersion)
         return { valid: false, reasonCode: "bug_delivery_policy_changed" };
+      if (
+        !managedAuthorization &&
+        isWecomOnlyPrincipalKey(record.recipientAccount)
+      )
+        return { valid: false, reasonCode: "recipient_scenario_denied" };
       const recipient =
         !managedAuthorization && options.recipientScope
           ? options.recipientScope(record.recipientAccount)
@@ -364,17 +402,49 @@ export function createBugLifecycleNotifier(
         const scopeKey = scopeOf(detail.product);
         const boundary = store.getLaunchBoundary(scopeKey);
         const track = store.get(scopeKey, detail.id);
+        const effectiveOpenedDate =
+          detail.openedDate ?? listed?.openedDate ?? track?.openedAt;
         if (
           boundary?.baselineCompletedAt == null ||
-          !track ||
-          track.preLaunchExcluded
+          boundary.maxHistoricalBugId == null ||
+          track?.preLaunchExcluded ||
+          isHistoricalBug(
+            { id: detail.id, openedDate: effectiveOpenedDate },
+            boundary.maxHistoricalBugId,
+            boundary.baselineCompletedAt,
+          )
         )
           return { valid: false, reasonCode: "bug_pre_launch" };
         if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
-        const entries = await directoryEntries(context);
+        if (effectiveOpenedDate == null)
+          throw new ProductGap(missingOpenedDate(detail.id));
+        if (!track) return { valid: false, reasonCode: "bug_pre_launch" };
+        const entries = await (
+          managedAuthorization
+            ? directoryEntries(context, { loaded: false }, signal)
+            : directoryEntries(context)
+        ).catch((error: unknown) => {
+          const gap = readGap(
+            `bug:${record.objectId}`,
+            "复核反馈人目录",
+            error,
+          );
+          if (
+            !context.gaps.some(
+              (existing) =>
+                existing.source === gap.source &&
+                existing.reasonCode === gap.reasonCode,
+            )
+          )
+            context.gaps.push(gap);
+          throw new ProductGap(gap);
+        });
+        const external = externalPrincipals();
         const { resolved } = resolveBugFeedbackReporters(
           detail.feedbackBy,
           entries,
+          false,
+          external,
         );
         signal.throwIfAborted();
         ensureReadable(context);
@@ -390,7 +460,7 @@ export function createBugLifecycleNotifier(
           entries.find(({ account }) => account === record.recipientAccount),
         );
         if (!decision.valid) return decision;
-        const moduleId = detail.module ?? fallback?.module;
+        const moduleId = detail.module;
         return {
           valid: true,
           message: buildBugAcceptedMessage(detail.id, {
@@ -399,8 +469,9 @@ export function createBugLifecycleNotifier(
               moduleId == null
                 ? undefined
                 : options.moduleNames?.[`${detail.product}:${moduleId}`],
-            title: detail.title ?? fallback?.title,
+            title: detail.title,
             directory: entries,
+            externalPrincipals: external,
             isUnsafe: (text) =>
               sanitizeNotificationInlineText(text, 120, options.env) ===
               undefined,
@@ -431,6 +502,7 @@ export function createBugLifecycleNotifier(
         scopeKey,
         bugId: bug.id,
         productId,
+        openedAt: bug.openedDate,
         feedbackBy: null,
         status: bug.status,
         resolution: null,
@@ -475,17 +547,30 @@ export function createBugLifecycleNotifier(
       store.list(scopeKey).map((track) => [track.bugId, track]),
     );
     const listedById = new Map(items.map((bug) => [bug.id, bug]));
-    const detailDisplay = new Map<
-      number,
-      Pick<BugDetail, "title" | "module">
-    >();
     const updates = new Map<number, BugLifecycleTrackUpdate>();
+    const pendingCancels: TerminalCancel[] = [];
+    function excludeHistorical(update: BugLifecycleTrackUpdate) {
+      update.preLaunchExcluded = true;
+      update.acceptedNotified = true;
+      update.releasedNotified = true;
+      update.feedbackBy = null;
+      pendingCancels.push({ bugId: update.bugId, reason: "bug_pre_launch" });
+    }
     for (const track of tracks.values()) {
-      if (track.preLaunchExcluded || track.terminalClosed) continue;
-      updates.set(track.bugId, {
+      if (track.preLaunchExcluded) continue;
+      const listed = listedById.get(track.bugId);
+      const openedAt = listed?.openedDate ?? track.openedAt;
+      const historical = isHistoricalBug(
+        { id: track.bugId, openedDate: openedAt },
+        maximum,
+        completedAt,
+      );
+      if (track.terminalClosed && !historical) continue;
+      const update: BugLifecycleTrackUpdate = {
         scopeKey,
         bugId: track.bugId,
         productId,
+        openedAt,
         feedbackBy: null,
         status: track.status,
         resolution: track.resolution,
@@ -499,39 +584,36 @@ export function createBugLifecycleNotifier(
         listFingerprint: track.listFingerprint,
         releaseFingerprint: track.releaseFingerprint,
         preLaunchExcluded: track.preLaunchExcluded,
-      });
+      };
+      if (
+        track.bugId <= maximum ||
+        (historical && (!listed || track.terminalClosed))
+      )
+        excludeHistorical(update);
+      updates.set(track.bugId, update);
     }
 
-    const terminalCancels: TerminalCancel[] = [];
     function closeTrack(
       update: BugLifecycleTrackUpdate,
       reason: NonNullable<BugLifecycleTrackUpdate["terminalReason"]>,
     ): void {
       update.terminalClosed = true;
       update.terminalReason = reason;
-      terminalCancels.push({ bugId: update.bugId, reason });
+      pendingCancels.push({ bugId: update.bugId, reason });
     }
 
     for (const bug of items) {
       const existing = tracks.get(bug.id);
       if (existing?.preLaunchExcluded || existing?.terminalClosed) continue;
       let update = updates.get(bug.id);
+      if (update?.preLaunchExcluded) continue;
       if (!update) {
-        const historical =
-          bug.id <= maximum ||
-          (bug.openedDate != null && bug.openedDate <= completedAt);
-        if (!historical && !bug.deleted && bug.openedDate == null) {
-          context.gaps.push({
-            source: `bug:${bug.id}`,
-            reasonCode: "schema_mismatch",
-            reason: "Bug 缺少创建时间，暂不能确认属于上线后新增。",
-          });
-          continue;
-        }
+        const historical = bug.id <= maximum;
         update = {
           scopeKey,
           productId,
           bugId: bug.id,
+          openedAt: bug.openedDate,
           status: bug.status,
           feedbackBy: null,
           resolution: null,
@@ -547,7 +629,10 @@ export function createBugLifecycleNotifier(
           preLaunchExcluded: historical,
         };
         updates.set(bug.id, update);
-        if (historical) continue;
+        if (historical) {
+          excludeHistorical(update);
+          continue;
+        }
       }
       if (bug.deleted) {
         closeTrack(update, "bug_deleted");
@@ -561,6 +646,7 @@ export function createBugLifecycleNotifier(
       const listed = listedById.get(update.bugId);
       return (
         !listed ||
+        update.openedAt == null ||
         (update.detailFailCount ?? 0) > 0 ||
         listed.feedbackBy === undefined ||
         listed.status !== update.status ||
@@ -593,18 +679,52 @@ export function createBugLifecycleNotifier(
       }
       awaitingDetail.delete(bugId);
       update.detailFailCount = 0;
-      update.listFingerprint = listFingerprint(listedById.get(bugId));
+      const listed = listedById.get(bugId);
+      update.listFingerprint = listFingerprint(listed);
+      update.openedAt =
+        detail.openedDate ??
+        listed?.openedDate ??
+        tracks.get(bugId)?.openedAt ??
+        null;
+      if (
+        isHistoricalBug(
+          { id: bugId, openedDate: update.openedAt },
+          maximum,
+          completedAt,
+        )
+      ) {
+        excludeHistorical(update);
+        continue;
+      }
       if (detail.deleted) {
         closeTrack(update, "bug_deleted");
         continue;
       }
-      detailDisplay.set(bugId, { title: detail.title, module: detail.module });
       update.status = detail.status;
       update.feedbackBy = feedbackText(detail.feedbackBy);
       update.resolution = detail.resolution || null;
       update.resolvedBuildId = detail.resolvedBuildId;
       if (detail.status === "closed" && detail.resolution !== "fixed")
         closeTrack(update, "bug_closed");
+    }
+
+    for (const update of updates.values()) {
+      if (update.preLaunchExcluded) continue;
+      if (
+        isHistoricalBug(
+          { id: update.bugId, openedDate: update.openedAt },
+          maximum,
+          completedAt,
+        )
+      ) {
+        excludeHistorical(update);
+      } else if (
+        !update.terminalClosed &&
+        !awaitingDetail.has(update.bugId) &&
+        update.openedAt == null
+      ) {
+        context.gaps.push(missingOpenedDate(update.bugId));
+      }
     }
 
     const changed = [...updates.values()]
@@ -622,18 +742,38 @@ export function createBugLifecycleNotifier(
     ensureReadable(context);
     // 上线分类先持久化，再派发。每次派发前重新读取分类。
     store.upsertTracks(changed);
-    for (const { bugId, reason } of terminalCancels)
+    for (const { bugId, reason } of pendingCancels) {
       hub.cancelPendingForObject(instanceId, "bug", bugId, reason);
+      store.cancelPendingReporterNotifications(
+        `${instanceId}:product:${productId}`,
+        bugId,
+      );
+    }
 
     const pending = [...updates.values()].filter(
       (row) =>
         !row.preLaunchExcluded &&
         !row.terminalClosed &&
+        row.openedAt != null &&
         !awaitingDetail.has(row.bugId) &&
         row.feedbackBy !== null,
     );
     const entries = pending.length > 0 ? await directoryEntries(context) : [];
+    const external = pending.length > 0 ? externalPrincipals() : [];
     const recipients = new Map(entries.map((entry) => [entry.account, entry]));
+    for (const prior of store
+      .listReporterNotifications(scopeKey)
+      .filter(
+        ({ eventType, outboxId, state }) =>
+          eventType === "accepted" &&
+          outboxId !== null &&
+          (state === "pending" || state === "sending"),
+      )) {
+      if (prior.outboxId === null) continue;
+      const delivery = hub.deliveryResult(prior.outboxId);
+      if (delivery && delivery.state !== prior.state)
+        store.updateReporterState(prior.outboxId, delivery.state);
+    }
     const priorEvents = new Map(
       store
         .listReporterNotifications(scopeKey)
@@ -648,10 +788,10 @@ export function createBugLifecycleNotifier(
       const { resolved, unresolved } = resolveBugFeedbackReporters(
         update.feedbackBy,
         entries,
+        false,
+        external,
       );
       undeliverable += unresolved.length;
-      const detail = detailDisplay.get(bugId);
-      const listed = listedById.get(bugId);
       let acceptedThisBug = false;
       for (const { account: recipientAccount } of resolved) {
         const prior = priorEvents.get(`${bugId}:${recipientAccount}`);
@@ -705,10 +845,7 @@ export function createBugLifecycleNotifier(
             message: buildBugAcceptedMessage(bugId),
             mode,
           },
-          revalidateDelivery(context, productId, {
-            title: detail?.title ?? listed?.title,
-            module: detail?.module ?? listed?.module,
-          }),
+          revalidateDelivery(context, productId, listedById.get(bugId)),
           context,
         );
         if (resultUndeliverable(result)) undeliverable++;

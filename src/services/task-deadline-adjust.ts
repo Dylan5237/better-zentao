@@ -1,4 +1,5 @@
 import { assertCapabilityExecutable } from "../api/capabilities.ts";
+import { listExecutions } from "../api/execution.ts";
 import { getInstanceConfig } from "../api/org.ts";
 import {
   getTaskDetail,
@@ -9,11 +10,14 @@ import {
   assertTaskDeadlineChange,
   assertTaskDeadlineEditable,
   commentTask,
+  findTaskDeadlineWriteAction,
+  latestTaskActionId,
   updateTaskDeadline,
   type TaskCommentResult,
 } from "../api/task-deadline-write.ts";
 import type { WecomApplicationWithVisibility } from "../api/wecom-application.ts";
 import { checkZentaoVersion } from "../core/config.ts";
+import { z } from "zod";
 import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import {
@@ -28,17 +32,21 @@ import {
 } from "../core/notification-privacy.ts";
 import type { TaskDeadlineManagerAuthorization } from "../core/server-config.ts";
 import {
+  deadlineChangeRequestId,
   taskDeadlineAdjustInput,
   taskDeadlineAdjustReplayInput,
   taskDeadlineReason,
   type TaskDeadlineAdjustInput,
+  type DeadlineReviewInput,
 } from "../core/task-deadline.ts";
 import type { WecomIdentityResolver } from "../core/wecom-identity.ts";
 import {
   resolveExplicitManagers,
+  taskResponsibleAccounts,
   type ManagerScopeRule,
 } from "../domain/manager-routing.ts";
 import { selectLeafTasks } from "../domain/task.ts";
+import type { NotificationDirectory } from "./background-notifications.ts";
 import type {
   DeadlineChange,
   DeadlineNotification,
@@ -48,20 +56,28 @@ import type {
 } from "./notification-hub.ts";
 import {
   assertSafeTaskNotificationText,
+  nativeDeadlineActions,
+  nativeDeadlineReason,
   safeTaskNotificationText,
   scanResponsibleTasks,
   taskNotificationProductLabel,
   taskDeadlineTimeState,
   taskPreviewScope,
   type TaskDeadlineScope,
+  type TaskScan,
 } from "./task-deadline-notify.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
 import type { TargetWriteCoordinator } from "./write-coordinator.ts";
 
-export { taskDeadlineAdjustInput, taskDeadlineAdjustReplayInput };
+export {
+  deadlineChangeRequestId,
+  taskDeadlineAdjustInput,
+  taskDeadlineAdjustReplayInput,
+};
 
 export interface TaskDeadlineAdjustScope extends TaskDeadlineScope {
   readonly instanceHash: string;
+  readonly isParentTasksEnabled?: () => boolean;
   readonly invalidate: () => void;
   readonly backgroundRead?: true;
   readonly isAccountAllowed?: () => boolean;
@@ -94,14 +110,25 @@ interface Options {
     scope: TaskDeadlineAdjustScope,
     task: TaskDetail,
     account: string,
+    directory?: NotificationDirectory,
   ) => Promise<boolean | undefined>;
+  readonly loadManagerDirectory: (
+    scope: TaskDeadlineAdjustScope,
+    signal?: AbortSignal,
+  ) => Promise<NotificationDirectory>;
   readonly authorizeAdjustmentNotice?: (
     receipt: DeadlineChange,
     task: TaskDetail,
   ) => boolean;
+  readonly departmentDirectoryAvailable?: (
+    instanceId: string,
+    source: DeadlineChange["source"],
+    operatorAccount?: string,
+  ) => boolean;
   readonly departmentForAccount?: (
     instanceId: string,
     account: string,
+    source: DeadlineChange["source"],
   ) => number | null | undefined;
   readonly authorizedManagers?: readonly TaskDeadlineManagerAuthorization[];
   readonly coordinator: TargetWriteCoordinator;
@@ -111,6 +138,41 @@ interface Options {
     oldDeadline: string,
   ) => void;
   readonly capabilityGuard?: () => void;
+}
+
+const settledDeadlineRecipients = new Set<DeadlineNotification["state"]>([
+  "accepted",
+  "remediated",
+  "unknown",
+  "simulated",
+]);
+const actionIdWatermark = z.int().nonnegative();
+const nativeDeadlineBaseline = z.union([
+  z.strictObject({
+    version: z.literal(2),
+    establishedAt: z.int().nonnegative(),
+    taskWatermarks: z.record(z.string(), actionIdWatermark),
+    legacyFloorActionId: actionIdWatermark.optional(),
+  }),
+  z
+    .strictObject({
+      establishedAt: z.int().nonnegative(),
+      baselineActionId: actionIdWatermark,
+    })
+    .transform(({ establishedAt, baselineActionId }) => {
+      const taskWatermarks: Record<string, number> = {};
+      return {
+        version: 2 as const,
+        establishedAt,
+        taskWatermarks,
+        legacyFloorActionId: baselineActionId,
+      };
+    }),
+]);
+
+interface NativeDeadlineScan {
+  readonly scope: TaskDeadlineAdjustScope;
+  readonly inventory: TaskScan;
 }
 
 export function buildTaskDeadlineChangedMessage(
@@ -136,15 +198,16 @@ export function buildTaskDeadlineChangedMessage(
       .flatMap((label) => (label ? [escapeMarkdownField(label, 240)] : []))
       .join(" / ") || "未指定";
   const safeOperator = escapeMarkdownField(
-    safeTaskNotificationText(scope.account, scope.env),
+    scope.account === "__unknown__"
+      ? "未记录"
+      : safeTaskNotificationText(scope.account, scope.env),
     160,
   );
-  const changedAt = formatNotificationDateTime(
-    receipt.changedAt,
-    scope.timezone,
-  );
+  const changedAt = receipt.changedAt
+    ? formatNotificationDateTime(receipt.changedAt, scope.timezone)
+    : "时间未知";
   const prefix = `**【任务改期】截止日期已调整**\n> 任务：#${task.id} `;
-  const details = `\n> 归属：${scopeLabel}\n> 截止日：${receipt.oldDeadline || "未设置"} → <font color="warning">${receipt.newDeadline}</font>\n> 原因：`;
+  const details = `\n> 归属：${scopeLabel}\n> 截止日：${receipt.oldDeadline || "未设置"} → <font color="warning">${receipt.newDeadline || "未设置"}</font>\n> 原因：`;
   const suffix = `\n<font color="comment">操作人：${safeOperator} · ${changedAt}</font>`;
   const available =
     notificationByteLimits.text - Buffer.byteLength(prefix + details + suffix);
@@ -189,6 +252,7 @@ async function verifyNotExecutionParent(
   scope: TaskDeadlineAdjustScope,
   task: TaskDetail,
   boundary: TaskReadBoundary,
+  missingIsBlocked = false,
 ): Promise<void> {
   if (task.isParent || task.children.length > 0) {
     throw new BztError("RULE_VIOLATION", "父任务请在禅道页面调整。", {
@@ -219,6 +283,10 @@ async function verifyNotExecutionParent(
   }
   const targetRows = page.items.filter((row) => row.id === task.id);
   const [targetRow] = targetRows;
+  if (missingIsBlocked && (!targetRow || targetRow.deleted === true))
+    throw new BztError("RULE_VIOLATION", "当前执行没有可通知的叶子任务。", {
+      reasonCode: "parent_task_blocked",
+    });
   if (targetRows.length !== 1 || !targetRow || targetRow.deleted === true) {
     throw new BztError(
       "RULE_VIOLATION",
@@ -255,31 +323,153 @@ export function createTaskDeadlineAdjustService(options: Options) {
     return { instanceVersion };
   }
 
-  function managers(scope: TaskDeadlineAdjustScope, task: TaskDetail) {
-    const assigneeDept = task.assignedTo
-      ? options.departmentForAccount?.(scope.instanceId, task.assignedTo)
-      : undefined;
+  function managers(
+    scope: TaskDeadlineAdjustScope,
+    task: TaskDetail,
+    source: DeadlineChange["source"] = "bzt_workbench",
+    directory?: NotificationDirectory,
+  ) {
+    const responsibleAccounts = taskResponsibleAccounts(
+      task,
+      task.isParent || task.children.length > 0,
+    );
     return resolveExplicitManagers(
-      { ...task, instanceId: scope.instanceId },
-      options.managerScopesFor?.(scope.instanceId) ??
-        options.managerScopes ??
-        [],
+      { ...task, instanceId: scope.instanceId, responsibleAccounts },
+      managerRules(scope.instanceId),
       {
         teamKeys: Object.entries(scope.team.teams)
           .filter(([, team]) =>
-            team.members.some((account) => account === task.assignedTo),
+            team.members.some((account) =>
+              responsibleAccounts.includes(account),
+            ),
           )
           .map(([key]) => key),
-        deptIds:
-          options.departmentForAccount && task.assignedTo
-            ? typeof assigneeDept === "number" && assigneeDept > 0
-              ? [assigneeDept]
-              : []
-            : task.assignedTo === scope.account
-              ? scope.membership?.deptIds
-              : undefined,
+        deptIds: responsibleAccounts.flatMap((account) => {
+          if (directory) {
+            const person = directory.directory.get(account);
+            return person &&
+              !person.deleted &&
+              person.enabled !== false &&
+              person.dept &&
+              directory.validDepartments.has(person.dept)
+              ? [person.dept]
+              : [];
+          }
+          if (!options.departmentForAccount)
+            return account === scope.account
+              ? (scope.membership?.deptIds ?? [])
+              : [];
+          const dept = options.departmentForAccount(
+            scope.instanceId,
+            account,
+            source,
+          );
+          return typeof dept === "number" && dept > 0 ? [dept] : [];
+        }),
       },
     );
+  }
+
+  function managerRules(instanceId: string) {
+    return (
+      options.managerScopesFor?.(instanceId) ?? options.managerScopes ?? []
+    );
+  }
+
+  function managerDirectoryReady(
+    instanceId: string,
+    receipt?: Pick<DeadlineChange, "source" | "operatorAccount">,
+    directory?: NotificationDirectory,
+  ) {
+    return (
+      (directory?.departmentDirectoryComplete ??
+        options.departmentDirectoryAvailable?.(
+          instanceId,
+          receipt?.source ?? "zentao_native",
+          receipt?.operatorAccount,
+        )) !== false ||
+      !managerRules(instanceId).some(
+        ({ enabled, revokedAt, scope }) =>
+          enabled &&
+          !revokedAt &&
+          scope.type === "team_or_department" &&
+          Boolean(scope.deptIds?.length),
+      )
+    );
+  }
+
+  function assertManagerDirectory(
+    instanceId: string,
+    receipt?: Pick<DeadlineChange, "source" | "operatorAccount">,
+    directory?: NotificationDirectory,
+  ) {
+    if (!managerDirectoryReady(instanceId, receipt, directory))
+      throw new BztError(
+        "ZENTAO_UNAVAILABLE",
+        "通知主管所需的部门目录暂不可用。",
+      );
+  }
+
+  async function freshManagerDirectory(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+    signal?: AbortSignal,
+  ) {
+    const directory = await options.loadManagerDirectory(scope, signal);
+    assertManagerDirectory(scope.instanceId, receipt, directory);
+    return directory;
+  }
+
+  async function notificationLeafAllowed(
+    scope: TaskDeadlineAdjustScope,
+    reader: ManagerScope,
+    task: TaskDetail,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (scope.isParentTasksEnabled?.() ?? scope.includeParentTasks) return true;
+    try {
+      await verifyNotExecutionParent(
+        { ...scope, client: reader.client },
+        task,
+        { signal, isAuthorized: reader.isAuthorized },
+        true,
+      );
+      return true;
+    } catch (error) {
+      if (
+        error instanceof BztError &&
+        error.details?.reasonCode === "parent_task_blocked"
+      )
+        return false;
+      throw error;
+    }
+  }
+
+  async function nativeProject(
+    instanceId: string,
+    task: TaskDetail,
+    reader: ManagerScope,
+    signal = reader.signal,
+  ): Promise<TaskDetail> {
+    if (
+      task.project != null ||
+      !managerRules(instanceId).some(
+        (rule) =>
+          rule.instanceId === instanceId &&
+          rule.enabled &&
+          !rule.revokedAt &&
+          rule.scope.type === "project_or_execution" &&
+          rule.scope.projectId !== undefined,
+      )
+    )
+      return task;
+    const page = await listExecutions(reader.client, {
+      signal,
+      isAuthorized: () => isActive(reader),
+    });
+    const execution = page.items.find(({ id }) => id === task.execution);
+    if (page.truncated || !execution) throw readinessError();
+    return { ...task, project: execution.project };
   }
 
   function readinessError(): BztError {
@@ -302,19 +492,21 @@ export function createTaskDeadlineAdjustService(options: Options) {
     );
     if (notifications.length === 0) return { ...receipt, notifications };
     const states = new Set(notifications.map(({ state }) => state));
-    const notifyState = states.has("unknown")
-      ? "unknown"
-      : states.has("pending")
-        ? "pending"
-        : states.has("failed") ||
-            states.has("mapping_missing") ||
-            states.has("unauthorized")
-          ? "failed"
-          : states.has("unrouted") || states.has("skipped")
-            ? "skipped"
-            : states.has("simulated")
-              ? "simulated"
-              : "accepted";
+    const notifyState = hasUnfinishedRouting(notifications)
+      ? "pending"
+      : states.has("unknown")
+        ? "unknown"
+        : states.has("pending")
+          ? "pending"
+          : states.has("failed") ||
+              states.has("mapping_missing") ||
+              states.has("unauthorized")
+            ? "failed"
+            : states.has("unrouted") || states.has("skipped")
+              ? "skipped"
+              : states.has("simulated")
+                ? "simulated"
+                : "accepted";
     const managerAccounts = notifications.flatMap(({ managerAccount }) =>
       managerAccount ? [managerAccount] : [],
     );
@@ -391,6 +583,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
     scope: TaskDeadlineAdjustScope,
     task: TaskDetail,
     managerAccount: string,
+    directory?: NotificationDirectory,
     signal = scope.signal,
   ): Promise<
     | { allowed: true; session?: ManagerScope }
@@ -403,6 +596,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
       scope,
       task,
       managerAccount,
+      directory,
     );
     if (granted === false)
       return { allowed: false, reasonCode: "manager_acl_denied" };
@@ -550,6 +744,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
             writeState,
             commentState,
             commentActionId,
+            commentReasonCode,
             notifyState,
             notifications,
             changedAt,
@@ -573,6 +768,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
               writeState,
               commentState,
               commentActionId,
+              commentReasonCode,
               notifyState,
               notifications,
               changedAt,
@@ -585,10 +781,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
   function revalidateAdjustment(
     scope: TaskDeadlineAdjustScope,
     receipt: DeadlineChange,
+    routingDirectory?: NotificationDirectory,
   ): RevalidateDelivery {
     return async (record, signal) => {
       if (
-        mode !== "send" ||
+        mode === "off" ||
+        mode !== receipt.deliveryMode ||
         record.scenario !== "task_deadline_changed" ||
         record.objectType !== "task" ||
         record.objectId !== receipt.taskId ||
@@ -600,6 +798,19 @@ export function createTaskDeadlineAdjustService(options: Options) {
         return { valid: false, reasonCode: "scope_changed" };
 
       const managerAccount = record.recipientAccount;
+      if (
+        hub
+          .listDeadlineChangeNotifications(receipt.requestId)
+          .some(
+            ({ recipientKey, state }) =>
+              recipientKey === managerAccount &&
+              settledDeadlineRecipients.has(state),
+          )
+      )
+        return { valid: false, reasonCode: "deadline_recipient_settled" };
+      const directory =
+        routingDirectory ??
+        (await freshManagerDirectory(scope, receipt, signal));
       const reader = onlineManager(receipt.instanceId, managerAccount);
       let detail: TaskDetail | undefined;
       if (reader) {
@@ -609,7 +820,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
       } else {
         if (
           !isActive(scope) ||
-          (!scope.backgroundRead &&
+          (receipt.source === "bzt_workbench" &&
+            !scope.backgroundRead &&
             scope.account !== receipt.operatorAccount &&
             !options.adminAccounts?.includes(scope.account))
         )
@@ -639,6 +851,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
           scope,
           detail,
           managerAccount,
+          directory,
           signal,
         );
         if (!proof.allowed) {
@@ -647,32 +860,106 @@ export function createTaskDeadlineAdjustService(options: Options) {
           throw new BztError("AUTH_FAILED", "等待主管独立权限核验。");
         }
       }
+      if (receipt.source === "zentao_native")
+        detail = await nativeProject(
+          scope.instanceId,
+          detail,
+          reader ?? scope,
+          signal,
+        );
       if (
         options.authorizeAdjustmentNotice?.(receipt, detail) === false ||
-        hub.hasLaterConfirmedTaskChange(
-          receipt.instanceId,
-          receipt.taskId,
-          receipt.changedAt,
-          receipt.requestId,
-        ) ||
-        detail.id !== receipt.taskId ||
-        detail.deleted !== false ||
-        detail.assignedTo !== receipt.operatorAccount ||
-        detail.deadline !== receipt.newDeadline ||
-        !managers(scope, detail).some(
+        (receipt.source === "zentao_native"
+          ? !matchesDeadlineChange(detail, receipt)
+          : hasLaterConfirmedChange(receipt) ||
+            detail.id !== receipt.taskId ||
+            detail.deleted !== false ||
+            detail.assignedTo !== receipt.operatorAccount ||
+            detail.deadline !== receipt.newDeadline) ||
+        !managers(scope, detail, receipt.source, directory).some(
           (route) => route.managerAccount === managerAccount,
         )
       )
         return { valid: false, reasonCode: "manager_or_deadline_changed" };
       if (
-        (await options.authorizeManager?.(scope, detail, managerAccount)) ===
-        false
+        reader &&
+        (await options.authorizeManager?.(
+          scope,
+          detail,
+          managerAccount,
+          directory,
+        )) === false
       )
         return { valid: false, reasonCode: "manager_acl_denied" };
+      if (
+        !(await notificationLeafAllowed(scope, reader ?? scope, detail, signal))
+      )
+        return { valid: false, reasonCode: "parent_task_blocked" };
+      assertManagerDirectory(scope.instanceId, receipt, directory);
       if (options.authorizeAdjustmentNotice?.(receipt, detail) === false)
         return { valid: false, reasonCode: "manager_or_deadline_changed" };
-      return { valid: true };
+      return receipt.source === "zentao_native"
+        ? {
+            valid: true,
+            message: buildTaskDeadlineChangedMessage(detail, receipt, {
+              ...scope,
+              account: receipt.operatorAccount,
+            }),
+          }
+        : { valid: true };
     };
+  }
+
+  function hasLaterConfirmedChange(receipt: DeadlineChange) {
+    return hub.hasLaterConfirmedTaskChange(
+      receipt.instanceId,
+      receipt.taskId,
+      receipt.changedAt,
+      receipt.requestId,
+    );
+  }
+
+  function canResumeComment(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+  ) {
+    return (
+      receipt.commentState === "skipped" &&
+      scope.account === receipt.operatorAccount &&
+      !scope.backgroundRead &&
+      isActive(scope) &&
+      scope.isAccountAllowed?.() !== false
+    );
+  }
+
+  function hasUnfinishedRouting(notices: readonly DeadlineNotification[]) {
+    return notices.some(
+      ({ recipientKey, reasonCode }) =>
+        recipientKey === "__unrouted__" && reasonCode === "routing_unfinished",
+    );
+  }
+
+  function needsDeadlineRouting(receipt: DeadlineChange) {
+    const notices = hub.listDeadlineChangeNotifications(receipt.requestId);
+    return (
+      hasUnfinishedRouting(notices) ||
+      (receipt.notifyState === "pending" && notices.length === 0)
+    );
+  }
+
+  function matchesDeadlineChange(task: TaskDetail, receipt: DeadlineChange) {
+    return (
+      task.id === receipt.taskId &&
+      task.deleted === false &&
+      receipt.actionLinkState === "linked" &&
+      nativeDeadlineActions(task).some(
+        ({ action, history }) =>
+          action.id === receipt.zentaoActionId &&
+          (action.actor ?? "__unknown__") === receipt.operatorAccount &&
+          history.old === receipt.oldDeadline &&
+          history.new === receipt.newDeadline,
+      )
+    );
   }
 
   async function notifyManagers(
@@ -681,8 +968,10 @@ export function createTaskDeadlineAdjustService(options: Options) {
     task: TaskDetail,
     remediate = false,
     recipientKey?: string,
+    directory?: NotificationDirectory,
   ) {
-    const routes = managers(scope, task);
+    assertManagerDirectory(scope.instanceId, receipt, directory);
+    const routes = managers(scope, task, receipt.source, directory);
     const existing = new Map(
       hub
         .listDeadlineChangeNotifications(receipt.requestId)
@@ -744,7 +1033,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         continue;
       if (
         row &&
-        (["accepted", "remediated", "unknown"].includes(row.state) ||
+        (settledDeadlineRecipients.has(row.state) ||
           (row.state === "pending" && row.outboxId !== undefined))
       )
         continue;
@@ -762,7 +1051,34 @@ export function createTaskDeadlineAdjustService(options: Options) {
           reasonCode,
           outboxId,
         });
-      if (mode !== "send") {
+      const dedupeKey = [
+        "deadline-change",
+        receipt.requestId,
+        task.id,
+        managerAccount,
+      ].join(":");
+      const priorDelivery = hub.findDelivery(receipt.deliveryMode, dedupeKey);
+      if (
+        priorDelivery?.state === "accepted" ||
+        priorDelivery?.state === "unknown" ||
+        priorDelivery?.state === "simulated"
+      ) {
+        save(
+          priorDelivery.state,
+          priorDelivery.reasonCode,
+          priorDelivery.outboxId,
+        );
+        continue;
+      }
+      if (
+        receipt.source === "bzt_workbench" &&
+        hasLaterConfirmedChange(receipt)
+      )
+        continue;
+      if (
+        mode === "off" ||
+        (mode === "dry-run" && receipt.deliveryMode === "send")
+      ) {
         save(
           "skipped",
           mode === "off" ? "notification_disabled" : "manager_notify_not_live",
@@ -779,32 +1095,35 @@ export function createTaskDeadlineAdjustService(options: Options) {
           scope,
           task,
           managerAccount,
+          directory,
         );
         if (!proof.allowed) {
           save("unauthorized", proof.reasonCode);
           continue;
         }
-        const signal = isActive(scope) ? scope.signal : undefined;
-        const preflight = await channel.checkRecipientVisible(
-          identity.mapping.wecomUserId,
-          signal
-            ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-            : AbortSignal.timeout(15_000),
-        );
-        if (!preflight.visible && !preflight.retryable) {
-          save("failed", preflight.reasonCode);
-          continue;
+        if (mode === "send") {
+          const signal = isActive(scope) ? scope.signal : undefined;
+          const preflight = await channel.checkRecipientVisible(
+            identity.mapping.wecomUserId,
+            signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+              : AbortSignal.timeout(15_000),
+          );
+          if (!preflight.visible && !preflight.retryable) {
+            save("failed", preflight.reasonCode);
+            continue;
+          }
         }
 
+        if (
+          receipt.source === "bzt_workbench" &&
+          hasLaterConfirmedChange(receipt)
+        )
+          continue;
         const request: NotificationRequest = {
           instanceId: scope.instanceId,
           recipientAccount: managerAccount,
-          dedupeKey: [
-            "deadline-change",
-            receipt.requestId,
-            task.id,
-            managerAccount,
-          ].join(":"),
+          dedupeKey,
           scenario: "task_deadline_changed",
           objectType: "task",
           objectId: task.id,
@@ -816,7 +1135,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
           quietHoursPolicy: "immediate",
           mode,
         };
-        const delivery = { revalidate: revalidateAdjustment(scope, receipt) };
+        const delivery = {
+          revalidate: revalidateAdjustment(scope, receipt, directory),
+        };
         // 持久化领取记录，子表可按同一个去重键反查已入账的出箱。
         save("pending");
         const result = remediate
@@ -931,13 +1252,14 @@ export function createTaskDeadlineAdjustService(options: Options) {
     scope: TaskDeadlineAdjustScope,
     receipt: DeadlineChange,
     task: TaskDetail,
+    zentaoActionId: number | null,
     comment?: { instanceVersion?: string },
   ) {
-    hub.recordDeadlineChangeScope(receipt.requestId, task);
     const confirmed =
       hub.updateDeadlineChange(receipt.requestId, {
         writeState: "confirmed",
-        commentState: comment ? "pending" : "skipped",
+        ...workbenchActionLink(zentaoActionId),
+        notifyState: "pending",
       }) ?? receipt;
     hub.saveDeadlineChangeNotification({
       requestId: confirmed.requestId,
@@ -949,12 +1271,348 @@ export function createTaskDeadlineAdjustService(options: Options) {
       state: "unrouted",
       reasonCode: "routing_unfinished",
     });
-    options.cancelObsolete(scope.instanceId, task.id, receipt.oldDeadline);
-    scope.invalidate();
-    const withComment = comment
-      ? await dispatchComment(scope, confirmed, task, comment.instanceVersion)
-      : confirmed;
+    return finishConfirmedWorkbench(scope, confirmed, task, comment);
+  }
+
+  async function finishConfirmedWorkbench(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+    task: TaskDetail,
+    comment?: { instanceVersion?: string },
+  ) {
+    const routingPending = needsDeadlineRouting(receipt);
+    if (routingPending) {
+      hub.recordDeadlineChangeScope(receipt.requestId, task);
+      options.cancelObsolete(scope.instanceId, task.id, receipt.oldDeadline);
+      scope.invalidate();
+    }
+    let withComment = receipt;
+    if (
+      comment &&
+      canResumeComment(scope, receipt) &&
+      scope.canAdjustTask?.(task.product) !== false
+    ) {
+      if (hasLaterConfirmedChange(receipt)) {
+        hub.claimDeadlineComment(
+          receipt.requestId,
+          "superseded_deadline_change",
+        );
+        withComment =
+          hub.findDeadlineChangeByRequestId(receipt.requestId) ?? receipt;
+      } else if (hub.claimDeadlineComment(receipt.requestId)) {
+        withComment = await dispatchComment(
+          scope,
+          { ...receipt, commentState: "pending" },
+          task,
+          comment.instanceVersion,
+        );
+      }
+    }
+    if (!routingPending)
+      return summary(withComment, receipt.notifyState === "pending");
+    if (!managerDirectoryReady(scope.instanceId, receipt))
+      return summary(withComment);
     return notifyManagers(scope, withComment, task);
+  }
+
+  async function resumeConfirmedWorkbench(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+  ) {
+    if (!isActive(scope)) return summary(receipt);
+    const routingPending = needsDeadlineRouting(receipt);
+    const commentPending = canResumeComment(scope, receipt);
+    const skipRouting = (latest: DeadlineChange) => {
+      if (!routingPending)
+        return summary(latest, latest.notifyState === "pending");
+      hub.finishDeadlineNotificationRouting(latest.requestId);
+      const settled = summary(latest);
+      const notifyState = settled.notifications.length
+        ? settled.notifyState
+        : "skipped";
+      hub.updateDeadlineChange(latest.requestId, { notifyState });
+      return { ...settled, notifyState };
+    };
+    if (hasLaterConfirmedChange(receipt)) {
+      if (commentPending)
+        hub.claimDeadlineComment(
+          receipt.requestId,
+          "superseded_deadline_change",
+        );
+      return skipRouting(
+        hub.findDeadlineChangeByRequestId(receipt.requestId) ?? receipt,
+      );
+    }
+    if (!routingPending && !commentPending)
+      return summary(receipt, receipt.notifyState === "pending");
+    const boundary = { signal: scope.signal, isAuthorized: scope.isAuthorized };
+    const current = await getTaskDetail(
+      scope.client,
+      receipt.taskId,
+      boundary,
+    ).catch(() => undefined);
+    if (
+      !current ||
+      current.id !== receipt.taskId ||
+      current.deleted === undefined
+    )
+      return summary(receipt);
+    if (
+      current.deleted ||
+      current.assignedTo !== receipt.operatorAccount ||
+      current.deadline !== receipt.newDeadline
+    )
+      return skipRouting(receipt);
+    const task = await resolveTaskDetailProduct(
+      scope.client,
+      current,
+      boundary,
+    ).catch(() => current);
+    if (!isActive(scope)) return summary(receipt);
+    const currentReceipt =
+      routingPending &&
+      options.authorizeAdjustmentNotice?.(receipt, task) === false
+        ? skipRouting(receipt)
+        : receipt;
+    return finishConfirmedWorkbench(scope, currentReceipt, task, {});
+  }
+
+  function workbenchActionLink(zentaoActionId: number | null) {
+    return {
+      zentaoActionId,
+      actionLinkState: zentaoActionId === null ? "needs_review" : "linked",
+    } as const;
+  }
+
+  async function discoverNativeDeadlineChanges(
+    scans: readonly NativeDeadlineScan[],
+    operatorScopes: readonly TaskDeadlineAdjustScope[] = [],
+  ): Promise<TaskScan["gaps"]> {
+    const first = scans[0];
+    if (!first || mode === "off") return [];
+    const { instanceId } = first.scope;
+    await reconcilePendingWorkbenchChanges(instanceId, [
+      ...operatorScopes,
+      ...scans.flatMap(({ scope }) => (scope.backgroundRead ? [scope] : [])),
+    ]);
+    const key = `native-deadline-actions:${instanceId}:${mode}`;
+    const baseline = hub.getBaseline(key, nativeDeadlineBaseline);
+    const deliveryMode = mode;
+    const actionPrefix =
+      mode === "dry-run" ? "zentao-action:dry-run" : "zentao-action";
+    const complete = scans.every(
+      ({ scope, inventory }) =>
+        isActive(scope) &&
+        inventory.gaps.every(
+          ({ reasonCode }) => reasonCode === "parent_task_unassigned",
+        ) &&
+        (inventory.completeness === "complete" || inventory.gaps.length > 0),
+    );
+    if (!baseline && !complete) return [];
+
+    const tasks = new Map<
+      number,
+      { scope: TaskDeadlineAdjustScope; task: TaskDetail }[]
+    >();
+    for (const { scope, inventory } of scans) {
+      if (!isActive(scope)) continue;
+      for (const task of inventory.tasks) {
+        if (
+          scope.includesProduct?.(task.product) === false ||
+          (!(scope.isParentTasksEnabled?.() ?? scope.includeParentTasks) &&
+            (task.isParent || task.children.length > 0))
+        )
+          continue;
+        const visible = tasks.get(task.id) ?? [];
+        visible.push({ scope, task });
+        tasks.set(task.id, visible);
+      }
+    }
+    // No task advances while department-scoped routing cannot be evaluated.
+    assertManagerDirectory(instanceId);
+    const taskWatermarks = { ...baseline?.taskWatermarks };
+    const gaps: TaskScan["gaps"] = [];
+    let processingFailed = false;
+    for (const [taskId, visible] of tasks) {
+      const actionViews = visible.filter(
+        ({ task }) => task.actionsPresent === true,
+      );
+      const current = actionViews[0];
+      if (!current) {
+        gaps.push({
+          source: `任务 #${taskId}`,
+          reasonCode: "schema_mismatch",
+          reason: "任务详情未返回改期动作视图。",
+        });
+        continue;
+      }
+      const taskKey = String(taskId);
+      try {
+        const processed = await options.coordinator.withTargets(
+          current.scope.instanceHash,
+          [{ type: "task", id: taskId }],
+          async () => {
+            const maxActionId = Math.max(
+              ...actionViews.map(({ task }) => latestTaskActionId(task)),
+            );
+            const watermark =
+              taskWatermarks[taskKey] ??
+              (baseline?.legacyFloorActionId !== undefined &&
+              hub.hasNativeDeadlineCoverage(instanceId, taskId, deliveryMode)
+                ? baseline.legacyFloorActionId
+                : undefined);
+            if (watermark === undefined) {
+              taskWatermarks[taskKey] = maxActionId;
+              return true;
+            }
+            const events = new Map<
+              number,
+              {
+                action: TaskDetail["actions"][number];
+                history: ReturnType<
+                  typeof nativeDeadlineActions
+                >[number]["history"];
+                scope: TaskDeadlineAdjustScope;
+                task: TaskDetail;
+              }
+            >();
+            for (const { scope, task } of actionViews) {
+              for (const event of nativeDeadlineActions(task)) {
+                if (event.action.id > watermark && !events.has(event.action.id))
+                  events.set(event.action.id, { ...event, scope, task });
+              }
+            }
+            for (const event of [...events.values()].sort(
+              (a, b) => a.action.id - b.action.id,
+            )) {
+              if (!(await processEvent(event))) return false;
+            }
+            taskWatermarks[taskKey] = Math.max(watermark, maxActionId);
+            return true;
+          },
+          { signal: current.scope.signal },
+        );
+        if (processed) continue;
+      } catch {
+        // Keep the watermark so this task can be reviewed again.
+      }
+      processingFailed = true;
+      gaps.push({
+        source: `任务 #${taskId}`,
+        reasonCode: "read_unavailable",
+        reason: "任务的原生改期需要后续轮次复核。",
+      });
+    }
+    const legacyFloorActionId =
+      complete && gaps.length === 0 ? undefined : baseline?.legacyFloorActionId;
+    if (baseline || scans.every(({ scope }) => isActive(scope))) {
+      hub.saveBaseline(key, {
+        version: 2,
+        establishedAt: baseline?.establishedAt ?? first.scope.clock(),
+        taskWatermarks,
+        ...(legacyFloorActionId === undefined ? {} : { legacyFloorActionId }),
+      });
+    }
+    if (processingFailed)
+      throw new BztError(
+        "ZENTAO_UNAVAILABLE",
+        "部分任务的原生改期需要后续轮次复核。",
+        { gaps },
+      );
+    return gaps;
+
+    async function processEvent({
+      action,
+      history,
+      task,
+      scope,
+    }: {
+      action: TaskDetail["actions"][number];
+      history: ReturnType<typeof nativeDeadlineActions>[number]["history"];
+      task: TaskDetail;
+      scope: TaskDeadlineAdjustScope;
+    }) {
+      assertActive(scope);
+      const existing = hub.findDeadlineChangeByZentaoAction(
+        instanceId,
+        action.id,
+        deliveryMode,
+      );
+      if (
+        deliveryMode === "dry-run" &&
+        hub.findDeadlineChangeByZentaoAction(instanceId, action.id)?.source ===
+          "bzt_workbench"
+      )
+        return true;
+      if (
+        existing &&
+        (existing.source === "bzt_workbench" ||
+          (existing.notifyState !== "pending" &&
+            !hub
+              .listDeadlineChangeNotifications(existing.requestId)
+              .some(
+                ({ reasonCode }) =>
+                  reasonCode === "manager_authorization_unavailable",
+              ) &&
+            (existing.actionLinkState !== "needs_review" ||
+              hub.listDeadlineChangeNotifications(existing.requestId).length >
+                0)))
+      )
+        return true;
+
+      const ambiguous = hub
+        .listUnlinkedBztDeadlineChanges(instanceId, task.id)
+        .some(
+          (row) =>
+            row.operatorAccount === action.actor &&
+            row.oldDeadline === history.old &&
+            row.newDeadline === history.new &&
+            (row.previousMaxActionId === null ||
+              action.id > row.previousMaxActionId),
+        );
+      const receipt =
+        existing ??
+        hub.recordDeadlineChange({
+          instanceId,
+          requestId: [actionPrefix, instanceId, action.id].join(":"),
+          deliveryMode,
+          taskId: task.id,
+          operatorAccount: action.actor ?? "__unknown__",
+          managerAccount: "__unrouted__",
+          oldDeadline: history.old,
+          newDeadline: history.new,
+          reason: nativeDeadlineReason(action),
+          changedAt: Math.max(0, action.date ?? 0),
+          source: "zentao_native",
+          zentaoActionId: action.id,
+          actionLinkState: ambiguous ? "needs_review" : "linked",
+          writeState: "confirmed",
+          commentState: "skipped",
+          notifyState: ambiguous ? "skipped" : "pending",
+        }).row;
+      hub.recordDeadlineChangeScope(receipt.requestId, task);
+      if (receipt.actionLinkState === "needs_review") {
+        hub.saveDeadlineChangeNotification({
+          requestId: receipt.requestId,
+          instanceId,
+          taskId: receipt.taskId,
+          managerAccount: null,
+          recipientKey: "__review__",
+          matchedRuleIds: [],
+          state: "unrouted",
+          reasonCode: "ambiguous_bzt_action_link",
+        });
+        return true;
+      }
+      if (deliveryMode === "send")
+        options.cancelObsolete(instanceId, task.id, history.old);
+      const result = await notifyManagers(scope, receipt, task);
+      return !result.notifications.some(
+        ({ state, reasonCode }) =>
+          state === "pending" ||
+          reasonCode === "manager_authorization_unavailable",
+      );
+    }
   }
 
   async function remediateDeadlineChangeNotifications(
@@ -962,11 +1620,18 @@ export function createTaskDeadlineAdjustService(options: Options) {
     requestId: string,
     recipientKey?: string,
   ) {
+    if (mode !== "send")
+      throw new BztError("RULE_VIOLATION", "补救改期通知需要启用正式投递。");
     requireAdmin(scope);
     const receipt = hub.findDeadlineChangeByRequestId(requestId);
     if (!receipt || receipt.instanceId !== scope.instanceId)
       throw new BztError("NOT_FOUND", "未找到当前实例的任务改期记录。");
-    if (receipt.writeState !== "confirmed")
+    if (
+      receipt.deliveryMode !== "send" ||
+      receipt.writeState !== "confirmed" ||
+      (receipt.actionLinkState === "needs_review" &&
+        receipt.source === "zentao_native")
+    )
       throw new BztError("RULE_VIOLATION", "只能补救已经确认的任务改期。");
     try {
       return await options.coordinator.withTargets(
@@ -974,12 +1639,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
         [{ type: "task", id: receipt.taskId }],
         async () => {
           if (
-            hub.hasLaterConfirmedTaskChange(
-              receipt.instanceId,
-              receipt.taskId,
-              receipt.changedAt,
-              receipt.requestId,
-            )
+            receipt.source === "bzt_workbench" &&
+            hasLaterConfirmedChange(receipt)
           )
             return summary(receipt);
           const boundary = {
@@ -991,23 +1652,49 @@ export function createTaskDeadlineAdjustService(options: Options) {
             receipt.taskId,
             boundary,
           );
-          const task = await resolveTaskDetailProduct(
+          let task = await resolveTaskDetailProduct(
             scope.client,
             detail,
             boundary,
           );
+          const directory = await freshManagerDirectory(
+            scope,
+            receipt,
+            boundary.signal,
+          );
+          if (
+            !(await notificationLeafAllowed(
+              scope,
+              scope,
+              task,
+              boundary.signal,
+            ))
+          )
+            throw new BztError("PLAN_STALE", "父任务通知已关闭。");
+          if (receipt.source === "zentao_native")
+            task = await nativeProject(scope.instanceId, task, scope);
           requireAdmin(scope);
           if (
-            task.id !== receipt.taskId ||
-            task.deleted ||
-            task.assignedTo !== receipt.operatorAccount ||
-            task.deadline !== receipt.newDeadline
+            receipt.source === "zentao_native"
+              ? !matchesDeadlineChange(task, receipt) ||
+                options.authorizeAdjustmentNotice?.(receipt, task) === false
+              : task.id !== receipt.taskId ||
+                task.deleted ||
+                task.assignedTo !== receipt.operatorAccount ||
+                task.deadline !== receipt.newDeadline
           )
             throw new BztError(
               "PLAN_STALE",
               "当前任务和原改期记录不一致，无法安全补发。",
             );
-          return notifyManagers(scope, receipt, task, true, recipientKey);
+          return notifyManagers(
+            scope,
+            receipt,
+            task,
+            true,
+            recipientKey,
+            directory,
+          );
         },
         { signal: scope.signal },
       );
@@ -1015,6 +1702,87 @@ export function createTaskDeadlineAdjustService(options: Options) {
       assertActive(scope);
       throw error;
     }
+  }
+
+  async function resolveDeadlineReview(
+    scope: TaskDeadlineAdjustScope,
+    input: DeadlineReviewInput,
+  ) {
+    if (mode !== "send")
+      throw new BztError("RULE_VIOLATION", "原生改期结案需要启用正式投递。");
+    requireAdmin(scope);
+    const receipt = hub.findDeadlineChangeByRequestId(input.requestId);
+    if (!receipt || receipt.instanceId !== scope.instanceId)
+      throw new BztError("NOT_FOUND", "未找到当前实例的任务改期记录。");
+    if (
+      receipt.deliveryMode !== "send" ||
+      receipt.source !== "zentao_native" ||
+      receipt.actionLinkState !== "needs_review"
+    )
+      throw new BztError("RULE_VIOLATION", "当前改期记录不支持结案。");
+    return options.coordinator.withTargets(
+      scope.instanceHash,
+      [{ type: "task", id: receipt.taskId }],
+      async () => {
+        requireAdmin(scope);
+        if (input.resolution === "link_workbench")
+          return summary(
+            hub.resolveDeadlineReview(scope.instanceId, scope.account, input),
+          );
+
+        const boundary = {
+          signal: scope.signal,
+          isAuthorized: scope.isAuthorized,
+        };
+        const detail = await getTaskDetail(
+          scope.client,
+          receipt.taskId,
+          boundary,
+        );
+        const task = await nativeProject(
+          scope.instanceId,
+          await resolveTaskDetailProduct(scope.client, detail, boundary),
+          scope,
+        );
+        const directory = await freshManagerDirectory(
+          scope,
+          receipt,
+          boundary.signal,
+        );
+        const allowed = await notificationLeafAllowed(
+          scope,
+          scope,
+          task,
+          scope.signal,
+        );
+        requireAdmin(scope);
+        if (
+          !allowed ||
+          options.authorizeAdjustmentNotice?.(receipt, task) === false ||
+          !matchesDeadlineChange(task, {
+            ...receipt,
+            actionLinkState: "linked",
+          })
+        )
+          throw new BztError("PLAN_STALE", "无法核对当前任务的原生改期证据。");
+        const resolved = hub.resolveDeadlineReview(
+          scope.instanceId,
+          scope.account,
+          input,
+        );
+        hub.recordDeadlineChangeScope(resolved.requestId, task);
+        options.cancelObsolete(scope.instanceId, task.id, receipt.oldDeadline);
+        return notifyManagers(
+          scope,
+          resolved,
+          task,
+          false,
+          undefined,
+          directory,
+        );
+      },
+      { signal: scope.signal },
+    );
   }
 
   async function confirmReadback(
@@ -1054,8 +1822,39 @@ export function createTaskDeadlineAdjustService(options: Options) {
       boundary,
     ).catch(() => task);
     if (signal?.aborted || !scope.isAuthorized()) return;
+    const zentaoActionId = findTaskDeadlineWriteAction(
+      resolved,
+      receipt.operatorAccount,
+      receipt.oldDeadline,
+      receipt.newDeadline,
+      receipt.previousMaxActionId,
+    );
+    const owner =
+      zentaoActionId === null
+        ? undefined
+        : hub.findDeadlineChangeByZentaoAction(
+            receipt.instanceId,
+            zentaoActionId,
+            "send",
+          );
+    const confirmed =
+      zentaoActionId === null
+        ? undefined
+        : hub.claimNativeReviewActionForWorkbench(
+            receipt.requestId,
+            owner?.requestId,
+            zentaoActionId,
+            resolved,
+          );
+    if (!confirmed) {
+      hub.updateDeadlineChange(receipt.requestId, {
+        writeState: "unknown",
+        actionLinkState: "needs_review",
+        notifyState: "skipped",
+      });
+      return;
+    }
     if (
-      receipt.writeState === "unknown" &&
       hub.hasLaterConfirmedDeadlineChange(
         receipt.instanceId,
         receipt.taskId,
@@ -1065,14 +1864,65 @@ export function createTaskDeadlineAdjustService(options: Options) {
         receipt.requestId,
       )
     ) {
-      const confirmed = hub.updateDeadlineChange(receipt.requestId, {
-        writeState: "confirmed",
+      hub.finishDeadlineNotificationRouting(receipt.requestId);
+      const skipped = hub.updateDeadlineChange(receipt.requestId, {
         notifyState: "skipped",
       });
       scope.invalidate();
-      if (confirmed) return summary(confirmed);
+      return summary(skipped ?? confirmed);
     }
-    return finish(scope, receipt, resolved, requireAssignee ? {} : undefined);
+    return finishConfirmedWorkbench(
+      scope,
+      confirmed,
+      resolved,
+      requireAssignee ? {} : undefined,
+    );
+  }
+
+  async function reconcilePendingWorkbenchChanges(
+    instanceId: string,
+    scopes: readonly TaskDeadlineAdjustScope[],
+  ) {
+    const timer = AbortSignal.timeout(15_000);
+    const operators = scopes.filter(
+      (scope) =>
+        scope.instanceId === instanceId &&
+        !scope.backgroundRead &&
+        isActive(scope) &&
+        scope.isAccountAllowed?.() !== false,
+    );
+    for (const row of hub.listPendingWorkbenchDeadlineChanges(
+      instanceId,
+      operators.map(({ account }) => account),
+    )) {
+      if (timer.aborted) break;
+      const scope =
+        operators.find((reader) => reader.account === row.operatorAccount) ??
+        scopes.find(
+          (reader) =>
+            reader.instanceId === instanceId &&
+            reader.backgroundRead &&
+            isActive(reader),
+        );
+      if (!scope) continue;
+      const signal = scope.signal
+        ? AbortSignal.any([timer, scope.signal])
+        : timer;
+      await options.coordinator
+        .withTargets(
+          scope.instanceHash,
+          [{ type: "task", id: row.taskId }],
+          async () => {
+            const latest = hub.findDeadlineChangeByRequestId(row.requestId);
+            if (latest?.writeState === "confirmed")
+              await resumeConfirmedWorkbench({ ...scope, signal }, latest);
+          },
+          { signal },
+        )
+        .catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        });
+    }
   }
 
   async function reconcileUnknown(
@@ -1146,53 +1996,8 @@ export function createTaskDeadlineAdjustService(options: Options) {
                 "提交编号已用于其他请求，请刷新后重试。",
               );
             if (existing.writeState === "failed") return summary(existing);
-            if (existing.writeState === "confirmed") {
-              if (
-                existing.commentState !== "skipped" ||
-                hub.hasLaterConfirmedTaskChange(
-                  existing.instanceId,
-                  existing.taskId,
-                  existing.changedAt,
-                  existing.requestId,
-                ) ||
-                scope.isAccountAllowed?.() === false
-              )
-                return summary(existing);
-              const current = await getTaskDetail(
-                scope.client,
-                existing.taskId,
-                boundary,
-              ).catch(() => undefined);
-              if (
-                !current ||
-                current.id !== existing.taskId ||
-                current.deleted !== false ||
-                current.assignedTo !== scope.account ||
-                current.deadline !== existing.newDeadline
-              )
-                return summary(existing);
-              const resolved = await resolveTaskDetailProduct(
-                scope.client,
-                current,
-                boundary,
-              ).catch(() => current);
-              if (
-                scope.isAccountAllowed?.() === false ||
-                scope.canAdjustTask?.(resolved.product) === false ||
-                !hub.claimDeadlineComment(existing.requestId)
-              )
-                return summary(
-                  hub.findDeadlineChangeByRequestId(existing.requestId) ??
-                    existing,
-                );
-              return summary(
-                await dispatchComment(
-                  scope,
-                  { ...existing, commentState: "pending" },
-                  resolved,
-                ),
-              );
-            }
+            if (existing.writeState === "confirmed")
+              return resumeConfirmedWorkbench(scope, existing);
             const confirmed = await confirmReadback(scope, existing, {
               signal: scope.signal,
               requireAssignee: true,
@@ -1238,6 +2043,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
                   operatorAccount: scope.account,
                   managerAccount: "__unrouted__",
                   oldDeadline: detailBeforeWrite.deadline ?? "",
+                  previousMaxActionId: detailBeforeWrite.actionsPresent
+                    ? latestTaskActionId(detailBeforeWrite)
+                    : null,
                   newDeadline: request.newDeadline,
                   reason: request.reason,
                   changedAt: scope.clock(),
@@ -1275,6 +2083,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
                   ? current.product
                   : undefined,
               ).catch(() => write.task),
+              write.zentaoActionId,
               { instanceVersion: capability.instanceVersion },
             );
           return (
@@ -1295,8 +2104,10 @@ export function createTaskDeadlineAdjustService(options: Options) {
   return {
     candidates,
     change,
+    discoverNativeDeadlineChanges,
     revalidateAdjustment,
     remediateDeadlineChangeNotifications,
+    resolveDeadlineReview,
     listDeadlineNotificationsForRemediation(scope: TaskDeadlineAdjustScope) {
       requireAdmin(scope);
       return hub.listDeadlineNotificationsForRemediation(scope.instanceId);

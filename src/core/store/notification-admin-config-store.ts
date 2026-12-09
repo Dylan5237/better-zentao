@@ -1,3 +1,4 @@
+import { isWecomOnlyPrincipalKey } from "../principal.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -135,11 +136,12 @@ export function openNotificationAdminConfigStore(options: {
         pending.push(...Object.entries(item));
     }
   }
-  function saveRule(rule: ManagerScopeRule): void {
+  function saveRule(rule: ManagerScopeRule, preserveExisting = false): void {
     execute(
       db,
       `INSERT INTO notification_manager_scopes (instance_id, rule_id, payload) VALUES (?, ?, ?)
-      ON CONFLICT(instance_id, rule_id) DO UPDATE SET payload=excluded.payload`,
+      ON CONFLICT(instance_id, rule_id)
+        ${preserveExisting ? "DO NOTHING" : "DO UPDATE SET payload=excluded.payload"}`,
       [rule.instanceId, rule.id, JSON.stringify(rule)],
       "保存管理范围",
     );
@@ -198,7 +200,7 @@ export function openNotificationAdminConfigStore(options: {
             scope,
             label,
           });
-          saveRule(rule);
+          saveRule(validated(managerScopeRuleSchema, rule), true);
         }
         const seed = validated(legacyTaskNotifyPolicySchema, {
           ...policy,
@@ -266,6 +268,12 @@ export function openNotificationAdminConfigStore(options: {
     ): void {
       const values = rows.map((row) => validated(managerScopeRuleSchema, row));
       checkText(values);
+      if (
+        values.some(({ managerAccount }) =>
+          isWecomOnlyPrincipalKey(managerAccount),
+        )
+      )
+        throw new BztError("INVALID_INPUT", "主管必须使用禅道账号。");
       if (
         values.some((row) => row.instanceId !== instanceId) ||
         new Set(values.map(({ id }) => id)).size !== values.length

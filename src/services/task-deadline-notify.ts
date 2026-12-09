@@ -14,6 +14,7 @@ import {
 } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import type { ConfigEnv, TeamConfig } from "../core/config.ts";
+import type { Action } from "../core/dto/action.ts";
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import type {
   TaskNotifyPolicy,
@@ -33,6 +34,10 @@ import {
 } from "../core/notification-privacy.ts";
 import type { TaskDeadlineNotifyConfig } from "../core/server-config.ts";
 import {
+  nativeDeadlineBlankReason,
+  nativeDeadlinePrivateReason,
+} from "../core/task-deadline.ts";
+import {
   taskRiskBaselineKey,
   type TaskRiskControl,
 } from "../core/store/task-notification-control.ts";
@@ -41,7 +46,10 @@ import {
   selectLeafTasks,
   taskTimeStatus,
 } from "../domain/task.ts";
-import { type TaskScopeMembership } from "../domain/manager-routing.ts";
+import {
+  taskResponsibleAccounts,
+  type TaskScopeMembership,
+} from "../domain/manager-routing.ts";
 import {
   resolveTaskPolicy,
   summarizeTaskPolicyForMembers,
@@ -99,12 +107,27 @@ export interface TaskDeadlineScope {
 }
 
 type Gap = TaskRiskGap & { reason: string };
-type TaskScan = {
+export type TaskScan = {
   tasks: TaskDetail[];
   gaps: Gap[];
   completeness: "complete" | "partial";
+  blockedExecutionIds?: readonly number[];
 };
 const lastRound = z.strictObject({ day: z.iso.date() });
+
+export function nativeDeadlineActions(task: TaskDetail) {
+  return task.actions.flatMap((action) =>
+    action.deadlineHistory
+      .filter(({ old, new: next }) => old !== next)
+      .map((history) => ({ action, history })),
+  );
+}
+
+export function nativeDeadlineReason(action: Action) {
+  return action.comment?.trim()
+    ? nativeDeadlinePrivateReason
+    : nativeDeadlineBlankReason;
+}
 
 function readBoundary(
   scope: TaskDeadlineScope,
@@ -136,30 +159,7 @@ export function isResponsibleForTask(
     isTaskFinished(task.status)
   )
     return false;
-  return responsibleAccounts(task, parent).includes(account);
-}
-
-function responsibleAccounts(task: TaskDetail, parent: boolean): string[] {
-  const unfinished = task.team.filter(
-    ({ status }) => status && !isTaskFinished(status),
-  );
-  if (task.mode === "linear") {
-    const current = task.assignedTo;
-    return current &&
-      (task.team.length === 0 ||
-        unfinished.some(({ account }) => account === current))
-      ? [current]
-      : [];
-  }
-  if (
-    task.mode === "multi" ||
-    (parent && !task.assignedTo && task.team.length > 0)
-  ) {
-    if (unfinished.length > 0) return unfinished.map(({ account }) => account);
-    if (!parent || task.team.some(({ account }) => account === task.assignedTo))
-      return [];
-  }
-  return task.assignedTo ? [task.assignedTo] : [];
+  return taskResponsibleAccounts(task, parent).includes(account);
 }
 
 const riskGapLabels: Record<TaskRiskGap["reasonCode"], string> = {
@@ -199,8 +199,10 @@ export async function scanResponsibleTasks(
   if (scope.inventory)
     return {
       ...scope.inventory,
-      tasks: scope.inventory.tasks.filter((task) =>
-        isResponsibleForTask(task, scope.account, scope.includeParentTasks),
+      tasks: scope.inventory.tasks.filter(
+        (task) =>
+          !scope.inventory?.blockedExecutionIds?.includes(task.execution) &&
+          isResponsibleForTask(task, scope.account, scope.includeParentTasks),
       ),
     };
   return scanTaskInventory(scope, scope.account, boundary);
@@ -234,6 +236,7 @@ export async function scanTaskInventory(
   }
   const gaps: Gap[] = [];
   const tasks: TaskDetail[] = [];
+  const blockedExecutions = new Set<number>();
   const activeExecutions = new Map(
     executions.items
       .filter(
@@ -292,47 +295,58 @@ export async function scanTaskInventory(
     );
     const result: TaskDetail[] = [];
     for (const task of eligible) {
-      const raw = await getTaskDetail(scope.client, task.id, boundary);
-      const detail = leafIds.has(task.id) ? raw : { ...raw, isParent: true };
-      if (
-        detail.execution !== executionId ||
-        detail.id !== task.id ||
-        (detail.project != null && detail.project !== project)
-      )
-        throw new BztError(
-          "ZENTAO_SCHEMA_MISMATCH",
-          "任务详情与执行列表不一致。",
-          { reasonCode: "execution_mismatch" },
+      try {
+        const raw = await getTaskDetail(scope.client, task.id, boundary);
+        const detail = leafIds.has(task.id) ? raw : { ...raw, isParent: true };
+        if (
+          detail.execution !== executionId ||
+          detail.id !== task.id ||
+          (detail.project != null && detail.project !== project)
+        )
+          throw new BztError(
+            "ZENTAO_SCHEMA_MISMATCH",
+            "任务详情与执行列表不一致。",
+            { reasonCode: "execution_mismatch" },
+          );
+        const parent = detail.isParent || detail.children.length > 0;
+        if (
+          detail.deleted ||
+          detail.status === "" ||
+          isTaskFinished(detail.status) ||
+          (parent && !scope.includeParentTasks)
+        )
+          continue;
+        const resolved = await resolveTaskDetailProduct(
+          scope.client,
+          { ...detail, project },
+          boundary,
+          task.product,
         );
-      const parent = detail.isParent || detail.children.length > 0;
-      if (
-        detail.deleted ||
-        detail.status === "" ||
-        isTaskFinished(detail.status) ||
-        (parent && !scope.includeParentTasks)
-      )
-        continue;
-      const resolved = await resolveTaskDetailProduct(
-        scope.client,
-        { ...detail, project },
-        boundary,
-        task.product,
-      );
-      if (scope.includesProduct?.(resolved.product) === false) continue;
-      if (parent && responsibleAccounts(resolved, true).length === 0) {
+        if (scope.includesProduct?.(resolved.product) === false) continue;
+        if (parent && taskResponsibleAccounts(resolved, true).length === 0) {
+          gaps.push(
+            describeGap({
+              source: "任务 #" + task.id,
+              reasonCode: "parent_task_unassigned",
+            }),
+          );
+          if (account !== undefined) continue;
+        }
+        if (
+          account === undefined ||
+          isResponsibleForTask(resolved, account, scope.includeParentTasks)
+        )
+          result.push(resolved);
+      } catch (error) {
+        if (account !== undefined) throw error;
+        blockedExecutions.add(executionId);
         gaps.push(
           describeGap({
-            source: "任务 #" + task.id,
-            reasonCode: "parent_task_unassigned",
+            source: "执行 #" + executionId,
+            reasonCode: gapReasonCode(error),
           }),
         );
-        continue;
       }
-      if (
-        account === undefined ||
-        isResponsibleForTask(resolved, account, scope.includeParentTasks)
-      )
-        result.push(resolved);
     }
     return result;
   }
@@ -378,6 +392,9 @@ export async function scanTaskInventory(
     tasks: [...byId.values()],
     gaps,
     completeness: gaps.length ? "partial" : "complete",
+    ...(blockedExecutions.size > 0
+      ? { blockedExecutionIds: [...blockedExecutions] }
+      : {}),
   };
 }
 

@@ -76,11 +76,13 @@ export async function getRequiredFields(
 
 export async function getDepartments(
   client: ZentaoReadClient,
+  boundary: UserDirectoryReadBoundary = {},
 ): Promise<DepartmentNode[]> {
   return getReadClient(client).http.read(
     {
       pathTemplate: "/api.php/v1/departments",
       schemaFields: ["id", "name", "parent", "items"],
+      ...boundary,
     },
     z.array(departmentNodeDto),
   );
