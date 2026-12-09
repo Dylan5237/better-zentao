@@ -8,8 +8,10 @@ import { createScopedCollectorClient } from "../../src/api/client.ts";
 import { createWecomIdentityResolver } from "../../src/core/wecom-identity.ts";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { openNotificationStore } from "../../src/core/store/notification-store.ts";
+import { resolveBugFeedbackReporters } from "../../src/domain/bug-feedback.ts";
 import {
   createRecipientAuthorization,
+  externalFeedbackPrincipals,
   type RecipientAuthorizationDecision,
   type RecipientDeliveryInput,
 } from "../../src/services/recipient-authorization.ts";
@@ -638,6 +640,147 @@ describe("Bug 生命周期通知服务", () => {
             expect.objectContaining({ deliveryState: "cancelled" }),
           ],
         }),
+      ]);
+    } finally {
+      grants.close();
+      outbox.close();
+      store.close();
+    }
+  });
+
+  it("纯企微反馈者被直接撤销授权后同步取消出箱与逐人回执，且不再进入后续已解析反馈人集合", async () => {
+    const extAccount = "wecom:wx-ext";
+    const outboxEarly = new Map<
+      string,
+      ReturnType<typeof openNotificationStore>
+    >();
+    const grantsEarly = new Map<
+      string,
+      ReturnType<typeof openRecipientGrantStore>
+    >();
+    const fx = setup({
+      bugs: [],
+      mappings: [
+        { account: extAccount, wecomUserId: "wx-ext", status: "approved" },
+      ],
+      externalPrincipals: () =>
+        externalFeedbackPrincipals(grantsEarly.get("main")!.list("primary")),
+      authorizeRecipient: (input) =>
+        createRecipientAuthorization({
+          store: grantsEarly.get("main")!,
+          cancelPending: outboxEarly.get("main")!.cancelPendingForRecipient,
+        }).authorizeDelivery(input),
+    });
+    const store = openBugLifecycleStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    const outbox = openNotificationStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    const grants = openRecipientGrantStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    outboxEarly.set("main", outbox);
+    grantsEarly.set("main", grants);
+    const scopeKey = "primary:product:42";
+    try {
+      grants.confirmWecomOnly("primary", "admin", [
+        {
+          wecomUserId: "wx-ext",
+          displayName: "外部张三",
+          feedbackAliases: ["张外部"],
+          bugNotifyAuthorized: true,
+          bugMinimalDisclosureApproved: true,
+          allowedProducts: [42],
+        },
+      ]);
+      // 先建立历史基线
+      await fx.scan();
+      fx.advance(60_000);
+
+      // 模拟此前已对 Bug #126 进入 pending 出箱与逐人回执，另有不可变终态记录
+      const { row } = outbox.enqueue({
+        dedupeKey: "fixture-bug-126-wecom-only",
+        instanceId: "primary",
+        recipientAccount: extAccount,
+        wecomUserId: "wx-ext",
+        scenario: "bug_accepted",
+        objectType: "bug",
+        objectId: 126,
+        eventVersion: "accepted",
+        maxAttempts: 3,
+        nextAttemptAt: 0,
+        payload: {
+          mode: "send",
+          quietHoursPolicy: "immediate",
+          message: { type: "markdown", content: "Bug #126" },
+        },
+      });
+      for (const [bugId, state, outboxId] of [
+        [126, "pending", row.id],
+        [124, "accepted", null],
+        [125, "unknown", null],
+      ] as const) {
+        store.saveReporterNotification({
+          scopeKey,
+          bugId,
+          recipientAccount: extAccount,
+          eventType: "accepted",
+          state,
+          outboxId,
+          releaseId: null,
+        });
+      }
+
+      // 管理员直接撤销纯企微反馈者授权，即使未触发运行期回调，仅按出箱取消与撤权落库
+      grants.revoke("primary", "admin", extAccount);
+      outbox.cancelPendingForRecipient(
+        "primary",
+        extAccount,
+        "mapping_revoked",
+      );
+      fx.setMappings([
+        { account: extAccount, wecomUserId: "wx-ext", status: "revoked" },
+      ]);
+
+      // 验证被撤权主体立即离开外部反馈主体列表且无法进入后续 resolved 集合
+      const principalsAfter = externalFeedbackPrincipals(
+        grants.list("primary"),
+      );
+      expect(principalsAfter).toEqual([]);
+      expect(
+        resolveBugFeedbackReporters(
+          "外部张三, 张外部",
+          [],
+          false,
+          principalsAfter,
+        ).resolved,
+      ).toEqual([]);
+
+      // 新旧 Bug 出现时重新扫描：既能通过出箱对账同步取消 Bug #126 逐人回执，也不向被撤权主体外发新通知
+      fx.state.bugs.push(
+        bug(126, "active", "外部张三"),
+        bug(127, "active", "张外部"),
+      );
+      const result = await fx.scan();
+      expect(result.acceptedNotified).toBe(0);
+      expect(fx.send).not.toHaveBeenCalled();
+      expect(outbox.findOutbox(row.id)).toMatchObject({
+        state: "cancelled",
+        reasonCode: "mapping_revoked",
+      });
+      expect(
+        store
+          .listReporterNotifications(scopeKey)
+          .map(({ bugId, state }): [number, string] => [bugId, state])
+          .sort(([a], [b]) => a - b),
+      ).toEqual([
+        [124, "accepted"],
+        [125, "unknown"],
+        [126, "cancelled"],
       ]);
     } finally {
       grants.close();

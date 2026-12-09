@@ -607,6 +607,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               ]);
             }
           : undefined,
+        onRecipientPendingCancelled: (instanceId, recipientAccount) => {
+          if (!existsSync(join(config.dataDir, "bug-lifecycle.db"))) return;
+          const bugStore = openBugLifecycleStore(databaseOptions);
+          try {
+            bugStore.cancelPendingReporterNotificationsForRecipient(
+              instanceId,
+              recipientAccount,
+            );
+          } finally {
+            bugStore.close();
+          }
+        },
       });
       const control = taskNotificationControl(config.dataDir, clock);
       try {

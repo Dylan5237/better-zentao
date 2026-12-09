@@ -1,4 +1,8 @@
+import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
 import { openNotificationStore } from "../../src/core/store/notification-store.ts";
+import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import { resolveBugFeedbackReporters } from "../../src/domain/bug-feedback.ts";
+import { externalFeedbackPrincipals } from "../../src/services/recipient-authorization.ts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -1205,8 +1209,16 @@ it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTT
     dataDir: join(fixture.root(), "data"),
     clock: () => taskNow,
   });
+  const bugStore = openBugLifecycleStore({
+    dataDir: join(fixture.root(), "data"),
+    clock: () => taskNow,
+  });
+  const grantStore = openRecipientGrantStore({
+    dataDir: join(fixture.root(), "data"),
+    clock: () => taskNow,
+  });
   try {
-    ledger.enqueue({
+    const { row } = ledger.enqueue({
       scenario: "bug_accepted",
       instanceId: "instanceA",
       recipientAccount: account,
@@ -1223,6 +1235,22 @@ it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTT
         quietHoursPolicy: "defer",
       },
     });
+    for (const [scopeKey, bugId, receiptState, outboxId] of [
+      ["instanceA:product:29", 91, "pending", row.id],
+      ["instanceA:product:29:dry-run", 92, "pending", null],
+      ["instanceA:product:29", 93, "accepted", null],
+      ["instanceA:product:29", 94, "unknown", null],
+    ] as const) {
+      bugStore.saveReporterNotification({
+        scopeKey,
+        bugId,
+        recipientAccount: account,
+        eventType: "accepted",
+        state: receiptState,
+        outboxId,
+        releaseId: null,
+      });
+    }
     expect(ledger.countsByState("instanceA").pending).toBe(1);
     expect(
       (await client.send(prefix + "recipients/revoke", { account })).status,
@@ -1231,7 +1259,39 @@ it("M1-B validates, persists and revokes a WeCom-only reporter through admin HTT
       pending: 0,
       cancelled: 1,
     });
+    expect(
+      bugStore
+        .listReporterNotifications("instanceA:product:29")
+        .map(({ bugId, state: receiptState }): [number, string] => [
+          bugId,
+          receiptState,
+        ])
+        .sort(([a], [b]) => a - b),
+    ).toEqual([
+      [91, "cancelled"],
+      [93, "accepted"],
+      [94, "unknown"],
+    ]);
+    expect(
+      bugStore
+        .listReporterNotifications("instanceA:product:29:dry-run")
+        .map(({ bugId, state: receiptState }) => [bugId, receiptState]),
+    ).toEqual([[92, "cancelled"]]);
+    const principalsAfterRevoke = externalFeedbackPrincipals(
+      grantStore.list("instanceA"),
+    );
+    expect(principalsAfterRevoke).toEqual([]);
+    expect(
+      resolveBugFeedbackReporters(
+        "外部反馈者, 反馈代号",
+        [],
+        false,
+        principalsAfterRevoke,
+      ).resolved,
+    ).toEqual([]);
   } finally {
+    grantStore.close();
+    bugStore.close();
     ledger.close();
   }
   expect((await state()).grants[0]).toMatchObject({

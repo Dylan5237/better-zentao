@@ -761,6 +761,19 @@ export function createBugLifecycleNotifier(
     const entries = pending.length > 0 ? await directoryEntries(context) : [];
     const external = pending.length > 0 ? externalPrincipals() : [];
     const recipients = new Map(entries.map((entry) => [entry.account, entry]));
+    for (const prior of store
+      .listReporterNotifications(scopeKey)
+      .filter(
+        ({ eventType, outboxId, state }) =>
+          eventType === "accepted" &&
+          outboxId !== null &&
+          (state === "pending" || state === "sending"),
+      )) {
+      if (prior.outboxId === null) continue;
+      const delivery = hub.deliveryResult(prior.outboxId);
+      if (delivery && delivery.state !== prior.state)
+        store.updateReporterState(prior.outboxId, delivery.state);
+    }
     const priorEvents = new Map(
       store
         .listReporterNotifications(scopeKey)

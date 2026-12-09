@@ -176,17 +176,18 @@ const launchBoundary = z.strictObject({
   baselineCompletedAt: timestampSchema.nullable(),
   maxHistoricalBugId: z.int().nonnegative().nullable(),
 });
+const recipientAccountSchema = z.union([
+  z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+  wecomOnlyPrincipalKeySchema,
+]);
 const reporterSchema = z.strictObject({
   scopeKey: scopeKeySchema,
   bugId: bugIdSchema,
-  recipientAccount: z.union([
-    z
-      .string()
-      .min(1)
-      .max(256)
-      .regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
-    wecomOnlyPrincipalKeySchema,
-  ]),
+  recipientAccount: recipientAccountSchema,
   eventType: z.enum(["accepted", "released"]),
   state: notificationStateSchema,
   outboxId: bugIdSchema.nullable(),
@@ -454,6 +455,27 @@ export function openBugLifecycleStore(config: {
     );
   }
 
+  function cancelPendingReporterNotificationsForRecipient(
+    instanceId: string,
+    recipientAccount: string,
+  ): void {
+    const prefix =
+      validate(
+        scopeKeySchema.refine((value) => !value.includes(":product:")),
+        instanceId,
+      ) + ":product:";
+    const account = validate(recipientAccountSchema, recipientAccount);
+    execute(
+      db,
+      `UPDATE bug_reporter_notifications SET state = 'cancelled', updated_at = ?
+      WHERE substr(scope_key, 1, ?) = ?
+        AND recipient_account = ?
+        AND state = 'pending'`,
+      [clock(), prefix.length, prefix, account],
+      "撤销接收者时取消 Bug 逐人待发通知",
+    );
+  }
+
   function updateReporterState(
     outboxId: number,
     state: z.input<typeof notificationStateSchema>,
@@ -482,6 +504,7 @@ export function openBugLifecycleStore(config: {
     saveReporterNotification,
     updateReporterState,
     cancelPendingReporterNotifications,
+    cancelPendingReporterNotificationsForRecipient,
     listLaunchBoundaries(instanceId: string) {
       const prefix = instanceId + ":product:";
       return queryAll(

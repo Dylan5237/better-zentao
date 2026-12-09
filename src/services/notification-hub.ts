@@ -216,6 +216,10 @@ export interface NotificationHubOptions {
     record: NotificationDeliveryRecord,
   ) => boolean;
   readonly sendQuotaLimit?: (instanceId: string) => number | undefined;
+  readonly onRecipientPendingCancelled?: (
+    instanceId: string,
+    recipientAccount: string,
+  ) => void;
 }
 
 const requestSchema = deliveryRecordSchema
@@ -390,7 +394,7 @@ export function createNotificationHub(
         ? "ambiguous_mapping"
         : "mapping_" + code;
     if (code === "missing" || code === "revoked")
-      store.cancelPendingForRecipient(
+      cancelPendingForRecipient(
         record.instanceId,
         record.recipientAccount,
         reasonCode,
@@ -700,6 +704,20 @@ export function createNotificationHub(
     });
   }
 
+  function cancelPendingForRecipient(
+    instanceId: string,
+    account: string,
+    reasonCode: string,
+  ): number {
+    const count = store.cancelPendingForRecipient(
+      instanceId,
+      account,
+      reasonCode,
+    );
+    options.onRecipientPendingCancelled?.(instanceId, account);
+    return count;
+  }
+
   function flushPending({
     signal,
     revalidate,
@@ -725,7 +743,7 @@ export function createNotificationHub(
   return {
     enqueueAndDeliver,
     flushPending,
-    cancelPendingForRecipient: store.cancelPendingForRecipient,
+    cancelPendingForRecipient,
     cancelPendingForObject: store.cancelPendingForObject,
     getBaseline: store.getBaseline,
     saveBaseline: store.saveBaseline,
