@@ -13,6 +13,9 @@ import {
   type RecipientAuthorizationDecision,
   type RecipientDeliveryInput,
 } from "../../src/services/recipient-authorization.ts";
+import { teamConfigSchema } from "../../src/core/config.ts";
+import { openBugLifecycleStore } from "../../src/core/store/bug-lifecycle-store.ts";
+import { notificationBugDiagnostics } from "../../src/services/notification-admin-views.ts";
 import type { BugLifecycleNotifyConfig } from "../../src/core/server-config.ts";
 import {
   createBugLifecycleNotifier,
@@ -46,7 +49,7 @@ interface FakeBug {
   readonly feedbackBy?: string | null;
   readonly deleted?: boolean;
   readonly listBuild?: string;
-  readonly openedDate?: string;
+  readonly openedDate?: string | null;
   readonly detail?: FakeDetail;
 }
 
@@ -201,7 +204,10 @@ function router(state: FakeState) {
               feedbackBy: entry.feedbackBy,
               deleted: entry.deleted ?? false,
               resolvedBuild: entry.listBuild,
-              openedDate: entry.openedDate ?? "2026-12-03 10:00:01",
+              openedDate:
+                entry.openedDate === undefined
+                  ? "2026-12-03 10:00:01"
+                  : entry.openedDate,
             })),
         },
         { status: 200 },
@@ -454,6 +460,26 @@ function setup(input: SetupInput = {}): Harness {
   return harness;
 }
 
+function enqueueBug(outbox: ReturnType<typeof openNotificationStore>) {
+  return outbox.enqueue({
+    dedupeKey: "fixture-bug-125",
+    instanceId: "primary",
+    recipientAccount: "alice",
+    wecomUserId: "wx-alice",
+    scenario: "bug_accepted",
+    objectType: "bug",
+    objectId: 125,
+    eventVersion: "accepted",
+    maxAttempts: 3,
+    nextAttemptAt: 0,
+    payload: {
+      mode: "send",
+      quietHoursPolicy: "immediate",
+      message: { type: "markdown", content: "Bug #125" },
+    },
+  });
+}
+
 function trackRows(dataDir: string) {
   const db = new DatabaseSync(join(dataDir, "bug-lifecycle.db"));
   try {
@@ -468,6 +494,158 @@ function trackRows(dataDir: string) {
 }
 
 describe("Bug 生命周期通知服务", () => {
+  it("R4-P1-4 postpones an existing Bug without creation time and excludes it when historical time is recovered", async () => {
+    const fx = setup({ bugs: [bug(100, "active", null)] });
+    await fx.scan();
+    fx.state.bugs.push(bug(125, "active", null));
+    await fx.scan();
+    const tracks = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"));
+    const outbox = openNotificationStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    try {
+      // Simulate an upgraded track whose previous schema did not store opened_at.
+      if (
+        tracks
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('bug_lifecycle_tracks') WHERE name='opened_at'",
+          )
+          .get()
+      )
+        tracks
+          .prepare(
+            "UPDATE bug_lifecycle_tracks SET opened_at=NULL WHERE bug_id=125",
+          )
+          .run();
+      fx.state.bugs[1] = bug(125, "active", "alice", undefined, {
+        openedDate: null,
+      });
+      const { row } = enqueueBug(outbox);
+      expect(await fx.flushPending()).toMatchObject([
+        { state: "pending", reasonCode: "revalidation_unavailable" },
+      ]);
+      expect(await fx.scan()).toMatchObject({
+        completeness: "partial",
+        gaps: [
+          expect.objectContaining({
+            source: "bug:125",
+            reasonCode: "schema_mismatch",
+          }),
+        ],
+        acceptedNotified: 0,
+      });
+      expect(outbox.findOutbox(row.id)?.state).toBe("pending");
+
+      tracks
+        .prepare(
+          "UPDATE bug_lifecycle_tracks SET opened_at=(SELECT baseline_completed_at FROM bug_launch_boundaries) WHERE bug_id=125",
+        )
+        .run();
+      expect(await fx.scan()).toMatchObject({
+        completeness: "complete",
+        acceptedNotified: 0,
+      });
+      expect(outbox.findOutbox(row.id)).toMatchObject({
+        state: "cancelled",
+        reasonCode: "bug_pre_launch",
+      });
+      expect(fx.send).not.toHaveBeenCalled();
+    } finally {
+      outbox.close();
+      tracks.close();
+    }
+  });
+
+  it("R4-P2-5 cancels only pending and sending reporter receipts and reflects cancellation in the admin view", async () => {
+    const fx = setup({ bugs: [bug(125, "active", "alice")] });
+    await fx.scan();
+    const store = openBugLifecycleStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    const outbox = openNotificationStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    const grants = openRecipientGrantStore({
+      dataDir: fx.dataDir,
+      clock: () => 0,
+    });
+    const scopeKey = "primary:product:42";
+    try {
+      const { row } = enqueueBug(outbox);
+      for (const [recipientAccount, state, outboxId] of [
+        ["alice", "pending", row.id],
+        ["bob", "sending", null],
+        ["carol", "accepted", null],
+        ["david", "unknown", null],
+      ] as const)
+        store.saveReporterNotification({
+          scopeKey,
+          bugId: 125,
+          recipientAccount,
+          eventType: "accepted",
+          state,
+          outboxId,
+          releaseId: null,
+        });
+      // The boundary expands during a restore, leaving a previously live track to be excluded.
+      const db = new DatabaseSync(join(fx.dataDir, "bug-lifecycle.db"));
+      try {
+        db.exec(
+          "UPDATE bug_lifecycle_tracks SET pre_launch_excluded=0 WHERE bug_id=125",
+        );
+      } finally {
+        db.close();
+      }
+      await fx.scan();
+      expect(outbox.findOutbox(row.id)?.state).toBe("cancelled");
+      // A deferred result arriving from an in-flight check cannot reopen the cancelled receipt.
+      store.updateReporterState(row.id, "pending");
+      expect(
+        store
+          .listReporterNotifications(scopeKey)
+          .map(({ recipientAccount, state }) => [recipientAccount, state])
+          .sort(),
+      ).toEqual([
+        ["alice", "cancelled"],
+        ["bob", "cancelled"],
+        ["carol", "accepted"],
+        ["david", "unknown"],
+      ]);
+      const { client } = mockReadClient(router(fx.state));
+      const diagnostics = await notificationBugDiagnostics(
+        {
+          client,
+          account: "alice",
+          instanceId: "primary",
+          team: teamConfigSchema.parse({}),
+          timezone: "Asia/Shanghai",
+          clock: () => 0,
+          isAuthorized: () => true,
+        },
+        { mode: "send", products: [42] },
+        [],
+        grants,
+        () => store.listReporterNotifications(scopeKey),
+        () => store.get(scopeKey, 125)?.preLaunchExcluded,
+      );
+      expect(diagnostics.bugs).toEqual([
+        expect.objectContaining({
+          bugId: 125,
+          feedbackByTokens: [
+            expect.objectContaining({ deliveryState: "cancelled" }),
+          ],
+        }),
+      ]);
+    } finally {
+      grants.close();
+      outbox.close();
+      store.close();
+    }
+  });
+
   it("首次完整基线只建立跟踪，不发历史通知", async () => {
     const fx = setup({
       bugs: [
@@ -584,6 +762,7 @@ describe("Bug 生命周期通知服务", () => {
     ["时间", "扫描"],
     ["编号", "派发复核"],
     ["时间", "派发复核"],
+    ["账本时间", "派发复核"],
   ] as const)(
     "已有跟踪进入合并后的%s边界时由%s拦截",
     async (boundary, entry) => {
@@ -630,7 +809,7 @@ describe("Bug 生命周期通知服务", () => {
             },
           });
           fx.state.bugs[1] = bug(125, "active", "alice", undefined, {
-            openedDate: "2026-12-03 10:00:01",
+            openedDate: boundary === "账本时间" ? null : "2026-12-03 10:00:01",
           });
           if (entry === "扫描") {
             expect((await fx.scan()).acceptedNotified).toBe(0);

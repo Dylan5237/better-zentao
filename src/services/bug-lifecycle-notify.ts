@@ -145,6 +145,14 @@ function isHistoricalBug(
   );
 }
 
+function missingOpenedDate(bugId: number): BugLifecycleGap {
+  return {
+    source: `bug:${bugId}`,
+    reasonCode: "schema_mismatch",
+    reason: "Bug 缺少创建时间，暂不能确认属于上线后新增。",
+  };
+}
+
 function readGap(
   source: string,
   action: string,
@@ -339,6 +347,7 @@ export function createBugLifecycleNotifier(
   function revalidateDelivery(
     context: ScanContext,
     expectedProduct?: number,
+    listed?: BugLifecycleRow,
   ): RevalidateDelivery {
     return async (record, deliverySignal) => {
       ensureReadable(context);
@@ -393,19 +402,23 @@ export function createBugLifecycleNotifier(
         const scopeKey = scopeOf(detail.product);
         const boundary = store.getLaunchBoundary(scopeKey);
         const track = store.get(scopeKey, detail.id);
+        const effectiveOpenedDate =
+          detail.openedDate ?? listed?.openedDate ?? track?.openedAt;
         if (
           boundary?.baselineCompletedAt == null ||
           boundary.maxHistoricalBugId == null ||
-          !track ||
-          track.preLaunchExcluded ||
+          track?.preLaunchExcluded ||
           isHistoricalBug(
-            detail,
+            { id: detail.id, openedDate: effectiveOpenedDate },
             boundary.maxHistoricalBugId,
             boundary.baselineCompletedAt,
           )
         )
           return { valid: false, reasonCode: "bug_pre_launch" };
         if (detail.deleted) return { valid: false, reasonCode: "bug_deleted" };
+        if (effectiveOpenedDate == null)
+          throw new ProductGap(missingOpenedDate(detail.id));
+        if (!track) return { valid: false, reasonCode: "bug_pre_launch" };
         const entries = await (
           managedAuthorization
             ? directoryEntries(context, { loaded: false }, signal)
@@ -489,6 +502,7 @@ export function createBugLifecycleNotifier(
         scopeKey,
         bugId: bug.id,
         productId,
+        openedAt: bug.openedDate,
         feedbackBy: null,
         status: bug.status,
         resolution: null,
@@ -545,14 +559,18 @@ export function createBugLifecycleNotifier(
     for (const track of tracks.values()) {
       if (track.preLaunchExcluded) continue;
       const listed = listedById.get(track.bugId);
-      const historical =
-        track.bugId <= maximum ||
-        (listed !== undefined && isHistoricalBug(listed, maximum, completedAt));
+      const openedAt = listed?.openedDate ?? track.openedAt;
+      const historical = isHistoricalBug(
+        { id: track.bugId, openedDate: openedAt },
+        maximum,
+        completedAt,
+      );
       if (track.terminalClosed && !historical) continue;
       const update: BugLifecycleTrackUpdate = {
         scopeKey,
         bugId: track.bugId,
         productId,
+        openedAt,
         feedbackBy: null,
         status: track.status,
         resolution: track.resolution,
@@ -567,7 +585,11 @@ export function createBugLifecycleNotifier(
         releaseFingerprint: track.releaseFingerprint,
         preLaunchExcluded: track.preLaunchExcluded,
       };
-      if (historical) excludeHistorical(update);
+      if (
+        track.bugId <= maximum ||
+        (historical && (!listed || track.terminalClosed))
+      )
+        excludeHistorical(update);
       updates.set(track.bugId, update);
     }
 
@@ -586,19 +608,12 @@ export function createBugLifecycleNotifier(
       let update = updates.get(bug.id);
       if (update?.preLaunchExcluded) continue;
       if (!update) {
-        const historical = isHistoricalBug(bug, maximum, completedAt);
-        if (!historical && !bug.deleted && bug.openedDate == null) {
-          context.gaps.push({
-            source: `bug:${bug.id}`,
-            reasonCode: "schema_mismatch",
-            reason: "Bug 缺少创建时间，暂不能确认属于上线后新增。",
-          });
-          continue;
-        }
+        const historical = bug.id <= maximum;
         update = {
           scopeKey,
           productId,
           bugId: bug.id,
+          openedAt: bug.openedDate,
           status: bug.status,
           feedbackBy: null,
           resolution: null,
@@ -614,7 +629,10 @@ export function createBugLifecycleNotifier(
           preLaunchExcluded: historical,
         };
         updates.set(bug.id, update);
-        if (historical) continue;
+        if (historical) {
+          excludeHistorical(update);
+          continue;
+        }
       }
       if (bug.deleted) {
         closeTrack(update, "bug_deleted");
@@ -628,6 +646,7 @@ export function createBugLifecycleNotifier(
       const listed = listedById.get(update.bugId);
       return (
         !listed ||
+        update.openedAt == null ||
         (update.detailFailCount ?? 0) > 0 ||
         listed.feedbackBy === undefined ||
         listed.status !== update.status ||
@@ -660,8 +679,20 @@ export function createBugLifecycleNotifier(
       }
       awaitingDetail.delete(bugId);
       update.detailFailCount = 0;
-      update.listFingerprint = listFingerprint(listedById.get(bugId));
-      if (isHistoricalBug(detail, maximum, completedAt)) {
+      const listed = listedById.get(bugId);
+      update.listFingerprint = listFingerprint(listed);
+      update.openedAt =
+        detail.openedDate ??
+        listed?.openedDate ??
+        tracks.get(bugId)?.openedAt ??
+        null;
+      if (
+        isHistoricalBug(
+          { id: bugId, openedDate: update.openedAt },
+          maximum,
+          completedAt,
+        )
+      ) {
         excludeHistorical(update);
         continue;
       }
@@ -675,6 +706,25 @@ export function createBugLifecycleNotifier(
       update.resolvedBuildId = detail.resolvedBuildId;
       if (detail.status === "closed" && detail.resolution !== "fixed")
         closeTrack(update, "bug_closed");
+    }
+
+    for (const update of updates.values()) {
+      if (update.preLaunchExcluded) continue;
+      if (
+        isHistoricalBug(
+          { id: update.bugId, openedDate: update.openedAt },
+          maximum,
+          completedAt,
+        )
+      ) {
+        excludeHistorical(update);
+      } else if (
+        !update.terminalClosed &&
+        !awaitingDetail.has(update.bugId) &&
+        update.openedAt == null
+      ) {
+        context.gaps.push(missingOpenedDate(update.bugId));
+      }
     }
 
     const changed = [...updates.values()]
@@ -692,13 +742,19 @@ export function createBugLifecycleNotifier(
     ensureReadable(context);
     // 上线分类先持久化，再派发。每次派发前重新读取分类。
     store.upsertTracks(changed);
-    for (const { bugId, reason } of pendingCancels)
+    for (const { bugId, reason } of pendingCancels) {
       hub.cancelPendingForObject(instanceId, "bug", bugId, reason);
+      store.cancelPendingReporterNotifications(
+        `${instanceId}:product:${productId}`,
+        bugId,
+      );
+    }
 
     const pending = [...updates.values()].filter(
       (row) =>
         !row.preLaunchExcluded &&
         !row.terminalClosed &&
+        row.openedAt != null &&
         !awaitingDetail.has(row.bugId) &&
         row.feedbackBy !== null,
     );
@@ -776,7 +832,7 @@ export function createBugLifecycleNotifier(
             message: buildBugAcceptedMessage(bugId),
             mode,
           },
-          revalidateDelivery(context, productId),
+          revalidateDelivery(context, productId, listedById.get(bugId)),
           context,
         );
         if (resultUndeliverable(result)) undeliverable++;

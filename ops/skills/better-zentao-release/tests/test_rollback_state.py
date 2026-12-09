@@ -106,6 +106,91 @@ class TestRollbackState(unittest.TestCase):
                     "version": 2, "establishedAt": 10, "taskWatermarks": {"31": 99},
                 })
 
+    def test_unfinished_deadline_routing_survives_rollback(self):
+        with tempfile.TemporaryDirectory() as root:
+            restored, live = (Path(root, name) for name in ("restored", "live"))
+            for path in (restored, live):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.executescript("""
+                        CREATE TABLE task_deadline_changes (
+                          id INTEGER PRIMARY KEY, request_id TEXT UNIQUE, instance_id TEXT,
+                          task_id INTEGER, changed_at INTEGER, write_state TEXT, notify_state TEXT,
+                          updated_at INTEGER);
+                        INSERT INTO task_deadline_changes VALUES
+                          (1, 'unfinished', 'one', 31, 10, 'confirmed', 'pending', 10),
+                          (2, 'uncertain', 'one', 32, 10, 'confirmed', 'pending', 10);
+                        CREATE TABLE task_deadline_change_notifications (
+                          request_id TEXT, recipient_key TEXT, instance_id TEXT, task_id INTEGER,
+                          manager_account TEXT, matched_rule_ids_json TEXT, state TEXT, reason_code TEXT,
+                          outbox_id INTEGER, created_at INTEGER, updated_at INTEGER,
+                          PRIMARY KEY(request_id, recipient_key));
+                        INSERT INTO task_deadline_change_notifications VALUES
+                          ('unfinished', '__unrouted__', 'one', 31, NULL, '[]',
+                           'unrouted', 'routing_unfinished', NULL, 10, 10),
+                          ('unfinished', 'manager', 'one', 31, 'manager', '[]',
+                           'accepted', NULL, NULL, 10, 10);
+                    """)
+            self.run_merge('"${DATA_DIR}/notifications.db" <<', restored, live)
+            with closing(sqlite3.connect(restored)) as db:
+                self.assertEqual(db.execute("SELECT request_id, notify_state FROM task_deadline_changes ORDER BY id").fetchall(),
+                                 [("unfinished", "pending"), ("uncertain", "unknown")])
+                self.assertEqual(db.execute("SELECT recipient_key, state FROM task_deadline_change_notifications ORDER BY recipient_key").fetchall(),
+                                 [("__unrouted__", "unrouted"), ("manager", "accepted")])
+
+    def test_bug_created_time_survives_rollback_and_cancels_only_unsent_receipts(self):
+        with tempfile.TemporaryDirectory() as root:
+            restored, live, restored_outbox, live_outbox = (
+                Path(root, name) for name in ("restored", "live", "reconciled-outbox", "live-outbox"))
+            scope = "one:product:42"
+            for path in (restored, live):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.executescript("""
+                        CREATE TABLE bug_launch_boundaries (
+                          scope_key TEXT PRIMARY KEY, enabled_at INTEGER, baseline_completed_at INTEGER,
+                          max_historical_bug_id INTEGER);
+                        CREATE TABLE bug_lifecycle_tracks (
+                          scope_key TEXT, bug_id INTEGER, accepted_notified INTEGER, released_notified INTEGER,
+                          updated_at INTEGER, pre_launch_excluded INTEGER DEFAULT 0, feedback_by TEXT,
+                          PRIMARY KEY(scope_key, bug_id));
+                    """)
+                    db.execute("INSERT INTO bug_launch_boundaries VALUES (?, 100, 200, 30)", (scope,))
+                    db.executemany("INSERT INTO bug_lifecycle_tracks VALUES (?, ?, 0, 0, 10, 0, NULL)",
+                                   [(scope, 125), (scope, 126)])
+                    if path == live:
+                        db.execute("ALTER TABLE bug_lifecycle_tracks ADD COLUMN opened_at INTEGER")
+                        db.execute("UPDATE bug_lifecycle_tracks SET opened_at=200 WHERE bug_id=125")
+            # This snapshot contains pending rows, distinct from uncertain in-flight sends.
+            with closing(sqlite3.connect(restored_outbox)) as db, db:
+                db.executescript("""
+                    CREATE TABLE notification_outbox (
+                       id INTEGER PRIMARY KEY, dedupe_key TEXT UNIQUE, state TEXT, instance_id TEXT,
+                       object_type TEXT, object_id INTEGER, reason_code TEXT, updated_at INTEGER);
+                    INSERT INTO notification_outbox VALUES
+                       (1, 'past', 'pending', 'one', 'bug', 125, 'rollback_bug_pending_check', 10),
+                       (2, 'uncertain', 'unknown', 'one', 'bug', 125, NULL, 10),
+                       (3, 'different-instance', 'pending', 'two', 'bug', 125, NULL, 10),
+                       (4, 'unknown-created', 'pending', 'one', 'bug', 126, 'rollback_bug_pending_check', 10);
+                """)
+            with closing(sqlite3.connect(restored)) as db, db:
+                db.executescript("""
+                    CREATE TABLE bug_reporter_notifications (
+                       scope_key TEXT, bug_id INTEGER, recipient_account TEXT, event_type TEXT,
+                       state TEXT, outbox_id INTEGER, release_id INTEGER, updated_at INTEGER,
+                       PRIMARY KEY(scope_key, bug_id, recipient_account, event_type));
+                """)
+                db.executemany("INSERT INTO bug_reporter_notifications VALUES (?, 125, ?, 'accepted', ?, ?, NULL, 10)",
+                               [(scope, "alice", "pending", 1), (scope, "bob", "unknown", 2)])
+            self.run_merge(BUG_MERGE_MARKER, restored, live, live_outbox, restored_outbox)
+            with closing(sqlite3.connect(restored)) as db:
+                self.assertEqual(db.execute("""SELECT bug_id, opened_at, pre_launch_excluded
+                    FROM bug_lifecycle_tracks ORDER BY bug_id""").fetchall(),
+                    [(125, 200, 1), (126, None, 0)])
+                self.assertEqual(db.execute("""SELECT recipient_account, state FROM bug_reporter_notifications
+                    ORDER BY recipient_account""").fetchall(), [("alice", "cancelled"), ("bob", "unknown")])
+            with closing(sqlite3.connect(restored_outbox)) as db:
+                self.assertEqual(db.execute("SELECT id, state, reason_code FROM notification_outbox ORDER BY id").fetchall(),
+                    [(1, "cancelled", "bug_pre_launch"), (2, "unknown", None), (3, "pending", None), (4, "unknown", "rollback_pending_review")])
+
     def test_bug_launch_and_exclusion_survive_rollback_even_when_snapshot_lacks_database(self):
         with tempfile.TemporaryDirectory() as root:
             restored, live, missing = (Path(root, name) for name in ("restored", "live", "missing"))
@@ -137,7 +222,7 @@ class TestRollbackState(unittest.TestCase):
                     expected = [("one", 31, 1, 1, 20, 1, None)]
                     if target == restored:
                         expected.extend([("one", 125, 1, 1, 10, 1, None), ("one", 141, 0, 0, 10, 0, None)])
-                    self.assertEqual(db.execute("SELECT * FROM bug_lifecycle_tracks ORDER BY bug_id").fetchall(), expected)
+                    self.assertEqual(db.execute("SELECT scope_key, bug_id, accepted_notified, released_notified, updated_at, pre_launch_excluded, feedback_by FROM bug_lifecycle_tracks ORDER BY bug_id").fetchall(), expected)
 
     def test_manager_revocations_and_most_restrictive_pilot_survive_rollback(self):
         with tempfile.TemporaryDirectory() as root:

@@ -29,6 +29,7 @@ import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
+import { taskRiskGapSchema } from "../core/notification-contract.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 import { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
@@ -1396,8 +1397,39 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           reasonCode,
         })),
       );
-      if (!isManaged(instanceId))
-        recentGaps.task_deadline.set(instanceId, gaps.slice(-20));
+      const inventoryGapCount = gaps.length;
+      try {
+        const nativeGaps =
+          await notification.adjust.discoverNativeDeadlineChanges(
+            scans,
+            [...operatorScopes.values()].filter(
+              (scope) => scope.instanceId === instanceId,
+            ),
+          );
+        gaps.push(
+          ...nativeGaps.map(({ source, reasonCode }) => ({
+            source,
+            reasonCode,
+          })),
+        );
+      } catch (error) {
+        const reported =
+          error instanceof BztError
+            ? z.array(taskRiskGapSchema).safeParse(error.details?.gaps).data
+            : undefined;
+        gaps.push(
+          ...(reported ?? [
+            { source: "改期历史", reasonCode: "read_unavailable" },
+          ]),
+        );
+      }
+      const recent = isManaged(instanceId)
+        ? [
+            ...(recentGaps.task_deadline.get(instanceId) ?? []),
+            ...gaps.slice(inventoryGapCount),
+          ]
+        : gaps;
+      recentGaps.task_deadline.set(instanceId, recent.slice(-20));
       if (gaps.length > 0)
         emitServerEvent({
           event: "notification_scan",
@@ -1406,22 +1438,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           completeness: "partial",
           gaps: gaps.slice(-20),
         });
-      try {
-        await notification.adjust.discoverNativeDeadlineChanges(
-          scans,
-          [...operatorScopes.values()].filter(
-            (scope) => scope.instanceId === instanceId,
-          ),
-        );
-      } catch {
-        emitServerEvent({
-          event: "notification_scan",
-          scenario: "task_deadline",
-          instanceId,
-          completeness: "partial",
-          gaps: [{ source: "改期历史", reasonCode: "read_unavailable" }],
-        });
-      }
     }
     for (const [scopeKey, scope] of scopes) {
       if (isManaged(scope.instanceId)) continue;

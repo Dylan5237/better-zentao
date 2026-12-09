@@ -347,6 +347,7 @@ settled_outbox_states = ("accepted", "cancelled", "failed", "unknown", "simulate
 settled_notif_states = ("accepted", "remediated", "unknown", "cancelled", "failed", "simulated", "skipped", "unauthorized", "mapping_missing")
 now_ms = int(time.time() * 1000)
 notifications_copied = os.environ.get("BZT_ROLLBACK_NOTIFICATIONS_COPIED") == "1"
+merge_bug_boundary = live_path.with_name("bug-lifecycle.db").is_file()
 
 def table_exists(conn, name):
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
@@ -572,6 +573,7 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 "CHECK (comment_state IN ('pending','confirmed','failed','unknown','skipped'))",
             ),
             ("comment_action_id", "ALTER TABLE task_deadline_changes ADD COLUMN comment_action_id INTEGER"),
+            ("comment_reason_code", "ALTER TABLE task_deadline_changes ADD COLUMN comment_reason_code TEXT"),
             ("zentao_action_id", "ALTER TABLE task_deadline_changes ADD COLUMN zentao_action_id INTEGER"),
             ("outbox_id", "ALTER TABLE task_deadline_changes ADD COLUMN outbox_id INTEGER REFERENCES notification_outbox(id)"),
             ("source", "ALTER TABLE task_deadline_changes ADD COLUMN source TEXT NOT NULL DEFAULT 'bzt_workbench' CHECK (source IN ('bzt_workbench','zentao_native'))"),
@@ -845,6 +847,10 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                         new_state = "unknown"
                         new_reason = l_reason or "rollback_pending_review"
                         new_updated = max(new_updated, now_ms)
+                elif (merge_bug_boundary and r.get("object_type") == "bug"
+                      and r_state == l_state == "pending" and effective_mode != "dry-run"):
+                    # Preserve proof of a queued Bug until the next, still staged, boundary merge.
+                    new_reason = "rollback_bug_pending_check"
                 elif r_state in ("pending", "sending") and (r_state == "sending" or l_state == "sending" or effective_mode != "dry-run"):
                     new_state = "unknown"
                     new_reason = l_reason or r_reason or "rollback_pending_review"
@@ -869,7 +875,10 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
             state = values.get("state")
             if state not in settled_outbox_states:
                 mode = parse_mode(values.get("payload_json"))
-                if state == "sending" or mode != "dry-run":
+                if (merge_bug_boundary and values.get("object_type") == "bug"
+                        and state == "pending" and mode != "dry-run"):
+                    values["reason_code"] = "rollback_bug_pending_check"
+                elif state == "sending" or mode != "dry-run":
                     values["state"] = "unknown"
                     if not values.get("reason_code"):
                         values["reason_code"] = "rollback_pending_review"
@@ -918,6 +927,7 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 int(c.get("updated_at") or 0),
             )
             nw, ncs, nca, nza, nns, noid, nu = w, cs, ca, za, ns, oid, u
+            comment_reason = c.get("comment_reason_code")
             m1 = {name: c[name] for name in ("source", "action_link_state", "previous_max_action_id", "delivery_mode")}
             if live is not None:
                 lw = live["write_state"]
@@ -946,6 +956,8 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                     nu = max(nu, now_ms)
                 elif cs == "skipped" and lcs == "failed":
                     ncs = "failed"
+                if ncs == "failed" and lcs == "failed":
+                    comment_reason = live.get("comment_reason_code") or comment_reason
 
                 if ns == "accepted" or lns == "accepted":
                     nns = "accepted"
@@ -973,12 +985,16 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                     nns = linked_o_state
                     nu = max(nu, now_ms)
 
-            if (nw, ncs, nca, nza, nns, noid, nu) != (w, cs, ca, za, ns, oid, u) or any(c[k] != v for k, v in m1.items()):
+            if ncs != "failed":
+                comment_reason = None
+            if ((nw, ncs, nca, nza, nns, noid, nu, comment_reason)
+                    != (w, cs, ca, za, ns, oid, u, c.get("comment_reason_code"))
+                    or any(c[k] != v for k, v in m1.items())):
                 assignments = ["write_state = ?", "notify_state = ?", "updated_at = ?"]
                 params = [nw, nns, nu]
                 if has_comment_state:
-                    assignments.append("comment_state = ?")
-                    params.append(ncs)
+                    assignments.extend(("comment_state = ?", "comment_reason_code = ?"))
+                    params.extend((ncs, comment_reason))
                 if has_comment_action:
                     assignments.append("comment_action_id = ?")
                     params.append(nca)
@@ -1044,6 +1060,8 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
         _, restored_notifs = fetch_rows(db, "task_deadline_change_notifications")
         used_notif_outbox_ids = {n["outbox_id"] for n in restored_notifs if n.get("outbox_id") is not None}
         existing_notif_keys = set()
+        modes_by_request = dict(db.execute("SELECT request_id, delivery_mode FROM task_deadline_changes"))
+        terminal_notices = ("accepted", "remediated", "unknown", "simulated")
         for n in restored_notifs:
             key = (n["request_id"], n["recipient_key"])
             existing_notif_keys.add(key)
@@ -1064,7 +1082,9 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                     if cand_oid is not None and cand_oid not in used_notif_outbox_ids:
                         new_oid = cand_oid
                         used_notif_outbox_ids.add(cand_oid)
-                if r_state == "accepted" or l_state == "accepted":
+                if key[1] == "__unrouted__" and "routing_unfinished" in (r_reason, l_reason):
+                    new_state, new_reason = "unrouted", "routing_unfinished"
+                elif r_state == "accepted" or l_state == "accepted":
                     new_state = "accepted"
                     new_reason = None
                     new_rules = live["matched_rule_ids_json"] if l_state == "accepted" else r_rules
@@ -1075,6 +1095,9 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 elif r_state == "unknown" or l_state == "unknown":
                     new_state = "unknown"
                     new_reason = l_reason if l_state == "unknown" else r_reason
+                elif r_state == "simulated" or l_state == "simulated":
+                    new_state = "simulated"
+                    new_reason = l_reason if l_state == "simulated" else r_reason
                 elif r_state == "cancelled" or l_state == "cancelled":
                     new_state = "cancelled"
                     new_reason = l_reason if l_state == "cancelled" else r_reason
@@ -1086,16 +1109,15 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                     new_reason = l_reason or r_reason or "rollback_pending_review"
                     new_updated = max(new_updated, now_ms)
 
-            dedupe = f"send:deadline-change:{n['request_id']}:{n['task_id']}:{n['recipient_key']}"
+            mode = modes_by_request[n["request_id"]]
+            dedupe = f"{mode}:deadline-change:{n['request_id']}:{n['task_id']}:{n['recipient_key']}"
             linked_state = (restored_outbox_id_to_state.get(new_oid) if new_oid is not None else None) or restored_outbox_key_to_state.get(dedupe)
-            if linked_state == "accepted" and new_state != "remediated":
-                new_state = "accepted"
-                new_reason = None
-            elif linked_state == "unknown" and new_state not in ("accepted", "remediated"):
-                new_state = "unknown"
+            if new_state not in terminal_notices and linked_state in terminal_notices:
+                new_state = linked_state
+                new_reason = None if linked_state == "accepted" else new_reason
                 new_updated = max(new_updated, now_ms)
-            elif new_state == "pending" and linked_state in ("cancelled", "failed", "simulated"):
-                new_state = "failed" if linked_state == "cancelled" else linked_state
+            elif new_state == "pending" and linked_state in ("cancelled", "failed"):
+                new_state = "failed"
 
             if (new_state, new_reason, new_oid, new_rules, new_updated) != (r_state, r_reason, r_oid, r_rules, r_updated):
                 db.execute(
@@ -1116,19 +1138,26 @@ with closing(sqlite3.connect(restored_path, timeout=10)) as db:
                 used_notif_outbox_ids.add(cand_oid)
             else:
                 values["outbox_id"] = None
-            dedupe = f"send:deadline-change:{values['request_id']}:{values['task_id']}:{values['recipient_key']}"
+            mode = modes_by_request[values["request_id"]]
+            dedupe = f"{mode}:deadline-change:{values['request_id']}:{values['task_id']}:{values['recipient_key']}"
             linked_state = (restored_outbox_id_to_state.get(values["outbox_id"]) if values["outbox_id"] is not None else None) or restored_outbox_key_to_state.get(dedupe)
-            if linked_state == "accepted" and values.get("state") != "remediated":
-                values["state"] = "accepted"
-                values["reason_code"] = None
-            elif linked_state == "unknown" and values.get("state") not in ("accepted", "remediated"):
-                values["state"] = "unknown"
+            if values.get("state") not in terminal_notices and linked_state in terminal_notices:
+                values["state"] = linked_state
+                if linked_state == "accepted":
+                    values["reason_code"] = None
                 values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
             elif values.get("state") == "pending":
                 values["state"] = "unknown"
                 values["updated_at"] = max(int(values.get("updated_at") or 0), now_ms)
             new_live_notifs.append(values)
         insert_compatible(db, "task_deadline_change_notifications", new_live_notifs, ("request_id", "recipient_key", "state"))
+        if table_exists(db, "task_deadline_changes"):
+            db.execute("""UPDATE task_deadline_changes AS c
+                SET notify_state='pending', updated_at=MAX(updated_at, ?)
+                WHERE c.source='bzt_workbench' AND c.write_state='confirmed' AND c.notify_state<>'pending'
+                  AND EXISTS (SELECT 1 FROM task_deadline_change_notifications AS n
+                    WHERE n.request_id=c.request_id AND n.recipient_key='__unrouted__'
+                      AND n.reason_code='routing_unfinished')""", (now_ms,))
 
     if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
         raise RuntimeError("restored notifications.db failed validation")
@@ -1143,6 +1172,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 restored, live, live_notifications, reconciled_notifications = map(Path, sys.argv[1:])
 
@@ -1218,22 +1248,33 @@ with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=10)) 
         if copied:
             source.backup(db)
             db.execute("PRAGMA journal_mode = DELETE")
+        if reconciled_notifications.is_file():
+            db.execute("ATTACH DATABASE ? AS notifications", (str(reconciled_notifications),))
         db.execute("BEGIN IMMEDIATE")
+        boundaries = "bug_launch_boundaries"
+        tracks = "bug_lifecycle_tracks"
+        baselines = "bug_lifecycle_baselines"
+
+        def ensure_track_columns():
+            columns = {row[1] for row in db.execute("PRAGMA table_info(bug_lifecycle_tracks)")}
+            if columns and "pre_launch_excluded" not in columns:
+                db.execute("ALTER TABLE bug_lifecycle_tracks ADD COLUMN pre_launch_excluded "
+                           "INTEGER NOT NULL DEFAULT 0 CHECK (pre_launch_excluded IN (0,1))")
+            if columns and "opened_at" not in columns:
+                db.execute("ALTER TABLE bug_lifecycle_tracks ADD COLUMN opened_at INTEGER")
+
+        ensure_track_columns()
         if not copied:
-            boundaries = "bug_launch_boundaries"
-            tracks = "bug_lifecycle_tracks"
-            baselines = "bug_lifecycle_baselines"
             for table in (boundaries, tracks, baselines):
                 ddl = source.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
                 if ddl is None:
                     continue
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     db.execute(ddl[0])
+                    if table == tracks:
+                        ensure_track_columns()
                 saved_cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 live_cols = [row[1] for row in source.execute(f"PRAGMA table_info({table})")]
-                if table == tracks and "pre_launch_excluded" not in saved_cols:
-                    db.execute(f"ALTER TABLE {tracks} ADD COLUMN pre_launch_excluded INTEGER NOT NULL DEFAULT 0 CHECK (pre_launch_excluded IN (0,1))")
-                    saved_cols.add("pre_launch_excluded")
                 columns = [column for column in live_cols if column in saved_cols]
                 quoted = ",".join('"' + name.replace('"', '""') + '"' for name in columns)
                 order = ",".join("?" for _ in columns)
@@ -1246,6 +1287,8 @@ with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=10)) 
                 elif table == tracks:
                     monotonic = ["accepted_notified", "released_notified", "updated_at", "pre_launch_excluded"]
                     assignments = [f"{col}=MAX({col}, excluded.{col})" for col in monotonic if col in columns]
+                    if "opened_at" in columns:
+                        assignments.append("opened_at=COALESCE(excluded.opened_at, opened_at)")
                     if "feedback_by" in columns:
                         assignments.append("feedback_by=CASE WHEN MAX(pre_launch_excluded, excluded.pre_launch_excluded)=1 THEN NULL ELSE feedback_by END")
                     conflict = "scope_key,bug_id) DO UPDATE SET " + ",".join(assignments)
@@ -1253,14 +1296,39 @@ with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=10)) 
                     conflict = "scope_key) DO UPDATE SET established_at=MIN(established_at, excluded.established_at)"
                 db.executemany(f"INSERT INTO {table} ({quoted}) VALUES ({order}) ON CONFLICT({conflict}",
                                source.execute(f"SELECT {quoted} FROM {table}"))
-        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bug_launch_boundaries'").fetchone()
-                and "pre_launch_excluded" in {row[1] for row in db.execute("PRAGMA table_info(bug_lifecycle_tracks)")}):
+        if exists(db, boundaries) and exists(db, tracks):
             db.execute("""UPDATE bug_lifecycle_tracks AS t
                 SET pre_launch_excluded=1, accepted_notified=1, released_notified=1, feedback_by=NULL
                 WHERE EXISTS (SELECT 1 FROM bug_launch_boundaries AS b
                     WHERE b.scope_key=t.scope_key AND b.max_historical_bug_id IS NOT NULL
-                      AND t.bug_id <= b.max_historical_bug_id)""")
+                      AND (t.bug_id <= b.max_historical_bug_id OR
+                        (t.opened_at IS NOT NULL AND t.opened_at <= b.baseline_completed_at)))""")
+        now_ms = int(time.time() * 1000)
+        outbox_cols = ({row[1] for row in db.execute("PRAGMA notifications.table_info(notification_outbox)")}
+                       if reconciled_notifications.is_file() else set())
+        if {"state", "instance_id", "object_type", "object_id", "reason_code", "updated_at"} <= outbox_cols:
+            if exists(db, tracks):
+                db.execute("""UPDATE notifications.notification_outbox AS o
+                    SET state='cancelled', reason_code='bug_pre_launch', updated_at=MAX(updated_at, ?)
+                    WHERE o.state='pending' AND o.object_type='bug' AND EXISTS (
+                        SELECT 1 FROM bug_lifecycle_tracks AS t
+                        WHERE t.bug_id=o.object_id AND t.pre_launch_excluded=1
+                          AND substr(t.scope_key, 1, instr(t.scope_key, ':product:') - 1)=o.instance_id)""",
+                    (now_ms,))
+            # Preserve the normal rollback review boundary for every other queued send.
+            db.execute("""UPDATE notifications.notification_outbox
+                SET state='unknown', reason_code='rollback_pending_review', updated_at=MAX(updated_at, ?)
+                WHERE state='pending' AND object_type='bug' AND reason_code='rollback_bug_pending_check'""",
+                (now_ms,))
+            reconciled_states.update(db.execute("SELECT id, state FROM notifications.notification_outbox"))
         merge_reporters(db, source, copied)
+        if exists(db, tracks):
+            db.execute("""UPDATE bug_reporter_notifications AS r
+                SET state='cancelled', updated_at=MAX(updated_at, ?)
+                WHERE r.state IN ('pending', 'sending') AND EXISTS (
+                    SELECT 1 FROM bug_lifecycle_tracks AS t
+                    WHERE t.scope_key=r.scope_key AND t.bug_id=r.bug_id AND t.pre_launch_excluded=1)""",
+                (now_ms,))
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise RuntimeError("restored bug-lifecycle.db failed validation")
         db.commit()

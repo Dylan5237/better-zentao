@@ -140,6 +140,12 @@ interface Options {
   readonly capabilityGuard?: () => void;
 }
 
+const settledDeadlineRecipients = new Set<DeadlineNotification["state"]>([
+  "accepted",
+  "remediated",
+  "unknown",
+  "simulated",
+]);
 const actionIdWatermark = z.int().nonnegative();
 const nativeDeadlineBaseline = z.union([
   z.strictObject({
@@ -486,9 +492,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
     );
     if (notifications.length === 0) return { ...receipt, notifications };
     const states = new Set(notifications.map(({ state }) => state));
-    const notifyState = notifications.some(
-      ({ reasonCode }) => reasonCode === "routing_unfinished",
-    )
+    const notifyState = hasUnfinishedRouting(notifications)
       ? "pending"
       : states.has("unknown")
         ? "unknown"
@@ -740,6 +744,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
             writeState,
             commentState,
             commentActionId,
+            commentReasonCode,
             notifyState,
             notifications,
             changedAt,
@@ -763,6 +768,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
               writeState,
               commentState,
               commentActionId,
+              commentReasonCode,
               notifyState,
               notifications,
               changedAt,
@@ -791,10 +797,20 @@ export function createTaskDeadlineAdjustService(options: Options) {
       )
         return { valid: false, reasonCode: "scope_changed" };
 
+      const managerAccount = record.recipientAccount;
+      if (
+        hub
+          .listDeadlineChangeNotifications(receipt.requestId)
+          .some(
+            ({ recipientKey, state }) =>
+              recipientKey === managerAccount &&
+              settledDeadlineRecipients.has(state),
+          )
+      )
+        return { valid: false, reasonCode: "deadline_recipient_settled" };
       const directory =
         routingDirectory ??
         (await freshManagerDirectory(scope, receipt, signal));
-      const managerAccount = record.recipientAccount;
       const reader = onlineManager(receipt.instanceId, managerAccount);
       let detail: TaskDetail | undefined;
       if (reader) {
@@ -903,6 +919,34 @@ export function createTaskDeadlineAdjustService(options: Options) {
     );
   }
 
+  function canResumeComment(
+    scope: TaskDeadlineAdjustScope,
+    receipt: DeadlineChange,
+  ) {
+    return (
+      receipt.commentState === "skipped" &&
+      scope.account === receipt.operatorAccount &&
+      !scope.backgroundRead &&
+      isActive(scope) &&
+      scope.isAccountAllowed?.() !== false
+    );
+  }
+
+  function hasUnfinishedRouting(notices: readonly DeadlineNotification[]) {
+    return notices.some(
+      ({ recipientKey, reasonCode }) =>
+        recipientKey === "__unrouted__" && reasonCode === "routing_unfinished",
+    );
+  }
+
+  function needsDeadlineRouting(receipt: DeadlineChange) {
+    const notices = hub.listDeadlineChangeNotifications(receipt.requestId);
+    return (
+      hasUnfinishedRouting(notices) ||
+      (receipt.notifyState === "pending" && notices.length === 0)
+    );
+  }
+
   function matchesDeadlineChange(task: TaskDetail, receipt: DeadlineChange) {
     return (
       task.id === receipt.taskId &&
@@ -989,7 +1033,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         continue;
       if (
         row &&
-        (["accepted", "remediated", "unknown"].includes(row.state) ||
+        (settledDeadlineRecipients.has(row.state) ||
           (row.state === "pending" && row.outboxId !== undefined))
       )
         continue;
@@ -1007,6 +1051,30 @@ export function createTaskDeadlineAdjustService(options: Options) {
           reasonCode,
           outboxId,
         });
+      const dedupeKey = [
+        "deadline-change",
+        receipt.requestId,
+        task.id,
+        managerAccount,
+      ].join(":");
+      const priorDelivery = hub.findDelivery(receipt.deliveryMode, dedupeKey);
+      if (
+        priorDelivery?.state === "accepted" ||
+        priorDelivery?.state === "unknown" ||
+        priorDelivery?.state === "simulated"
+      ) {
+        save(
+          priorDelivery.state,
+          priorDelivery.reasonCode,
+          priorDelivery.outboxId,
+        );
+        continue;
+      }
+      if (
+        receipt.source === "bzt_workbench" &&
+        hasLaterConfirmedChange(receipt)
+      )
+        continue;
       if (
         mode === "off" ||
         (mode === "dry-run" && receipt.deliveryMode === "send")
@@ -1047,15 +1115,15 @@ export function createTaskDeadlineAdjustService(options: Options) {
           }
         }
 
+        if (
+          receipt.source === "bzt_workbench" &&
+          hasLaterConfirmedChange(receipt)
+        )
+          continue;
         const request: NotificationRequest = {
           instanceId: scope.instanceId,
           recipientAccount: managerAccount,
-          dedupeKey: [
-            "deadline-change",
-            receipt.requestId,
-            task.id,
-            managerAccount,
-          ].join(":"),
+          dedupeKey,
           scenario: "task_deadline_changed",
           objectType: "task",
           objectId: task.id,
@@ -1212,11 +1280,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
     task: TaskDetail,
     comment?: { instanceVersion?: string },
   ) {
-    const notices = hub.listDeadlineChangeNotifications(receipt.requestId);
-    const routingPending =
-      receipt.notifyState === "pending" &&
-      (notices.length === 0 ||
-        notices.some(({ reasonCode }) => reasonCode === "routing_unfinished"));
+    const routingPending = needsDeadlineRouting(receipt);
     if (routingPending) {
       hub.recordDeadlineChangeScope(receipt.requestId, task);
       options.cancelObsolete(scope.instanceId, task.id, receipt.oldDeadline);
@@ -1225,21 +1289,24 @@ export function createTaskDeadlineAdjustService(options: Options) {
     let withComment = receipt;
     if (
       comment &&
-      receipt.commentState === "skipped" &&
-      scope.account === receipt.operatorAccount &&
-      !scope.backgroundRead &&
-      isActive(scope) &&
-      scope.isAccountAllowed?.() !== false &&
-      scope.canAdjustTask?.(task.product) !== false &&
-      !hasLaterConfirmedChange(receipt) &&
-      hub.claimDeadlineComment(receipt.requestId)
+      canResumeComment(scope, receipt) &&
+      scope.canAdjustTask?.(task.product) !== false
     ) {
-      withComment = await dispatchComment(
-        scope,
-        { ...receipt, commentState: "pending" },
-        task,
-        comment.instanceVersion,
-      );
+      if (hasLaterConfirmedChange(receipt)) {
+        hub.claimDeadlineComment(
+          receipt.requestId,
+          "superseded_deadline_change",
+        );
+        withComment =
+          hub.findDeadlineChangeByRequestId(receipt.requestId) ?? receipt;
+      } else if (hub.claimDeadlineComment(receipt.requestId)) {
+        withComment = await dispatchComment(
+          scope,
+          { ...receipt, commentState: "pending" },
+          task,
+          comment.instanceVersion,
+        );
+      }
     }
     if (!routingPending)
       return summary(withComment, receipt.notifyState === "pending");
@@ -1252,23 +1319,32 @@ export function createTaskDeadlineAdjustService(options: Options) {
     scope: TaskDeadlineAdjustScope,
     receipt: DeadlineChange,
   ) {
-    const skipRouting = () => {
-      if (receipt.notifyState !== "pending") return summary(receipt);
-      hub.finishDeadlineNotificationRouting(receipt.requestId);
-      return summary(
-        hub.updateDeadlineChange(receipt.requestId, {
-          notifyState: "skipped",
-        }) ?? receipt,
-      );
+    if (!isActive(scope)) return summary(receipt);
+    const routingPending = needsDeadlineRouting(receipt);
+    const commentPending = canResumeComment(scope, receipt);
+    const skipRouting = (latest: DeadlineChange) => {
+      if (!routingPending)
+        return summary(latest, latest.notifyState === "pending");
+      hub.finishDeadlineNotificationRouting(latest.requestId);
+      const settled = summary(latest);
+      const notifyState = settled.notifications.length
+        ? settled.notifyState
+        : "skipped";
+      hub.updateDeadlineChange(latest.requestId, { notifyState });
+      return { ...settled, notifyState };
     };
-    if (hasLaterConfirmedChange(receipt)) return skipRouting();
-    if (
-      !isActive(scope) ||
-      (receipt.notifyState !== "pending" &&
-        (receipt.commentState !== "skipped" ||
-          scope.isAccountAllowed?.() === false))
-    )
-      return summary(receipt);
+    if (hasLaterConfirmedChange(receipt)) {
+      if (commentPending)
+        hub.claimDeadlineComment(
+          receipt.requestId,
+          "superseded_deadline_change",
+        );
+      return skipRouting(
+        hub.findDeadlineChangeByRequestId(receipt.requestId) ?? receipt,
+      );
+    }
+    if (!routingPending && !commentPending)
+      return summary(receipt, receipt.notifyState === "pending");
     const boundary = { signal: scope.signal, isAuthorized: scope.isAuthorized };
     const current = await getTaskDetail(
       scope.client,
@@ -1286,16 +1362,19 @@ export function createTaskDeadlineAdjustService(options: Options) {
       current.assignedTo !== receipt.operatorAccount ||
       current.deadline !== receipt.newDeadline
     )
-      return skipRouting();
+      return skipRouting(receipt);
     const task = await resolveTaskDetailProduct(
       scope.client,
       current,
       boundary,
     ).catch(() => current);
     if (!isActive(scope)) return summary(receipt);
-    if (options.authorizeAdjustmentNotice?.(receipt, task) === false)
-      return skipRouting();
-    return finishConfirmedWorkbench(scope, receipt, task, {});
+    const currentReceipt =
+      routingPending &&
+      options.authorizeAdjustmentNotice?.(receipt, task) === false
+        ? skipRouting(receipt)
+        : receipt;
+    return finishConfirmedWorkbench(scope, currentReceipt, task, {});
   }
 
   function workbenchActionLink(zentaoActionId: number | null) {
@@ -1308,9 +1387,9 @@ export function createTaskDeadlineAdjustService(options: Options) {
   async function discoverNativeDeadlineChanges(
     scans: readonly NativeDeadlineScan[],
     operatorScopes: readonly TaskDeadlineAdjustScope[] = [],
-  ) {
+  ): Promise<TaskScan["gaps"]> {
     const first = scans[0];
-    if (!first || mode === "off") return;
+    if (!first || mode === "off") return [];
     const { instanceId } = first.scope;
     await reconcilePendingWorkbenchChanges(instanceId, [
       ...operatorScopes,
@@ -1329,7 +1408,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
         ) &&
         (inventory.completeness === "complete" || inventory.gaps.length > 0),
     );
-    if (!baseline && !complete) return;
+    if (!baseline && !complete) return [];
 
     const tasks = new Map<
       number,
@@ -1352,10 +1431,21 @@ export function createTaskDeadlineAdjustService(options: Options) {
     // No task advances while department-scoped routing cannot be evaluated.
     assertManagerDirectory(instanceId);
     const taskWatermarks = { ...baseline?.taskWatermarks };
-    let allProcessed = true;
+    const gaps: TaskScan["gaps"] = [];
+    let processingFailed = false;
     for (const [taskId, visible] of tasks) {
-      const current = visible[0];
-      if (!current) continue;
+      const actionViews = visible.filter(
+        ({ task }) => task.actionsPresent === true,
+      );
+      const current = actionViews[0];
+      if (!current) {
+        gaps.push({
+          source: `任务 #${taskId}`,
+          reasonCode: "schema_mismatch",
+          reason: "任务详情未返回改期动作视图。",
+        });
+        continue;
+      }
       const taskKey = String(taskId);
       try {
         const processed = await options.coordinator.withTargets(
@@ -1363,7 +1453,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
           [{ type: "task", id: taskId }],
           async () => {
             const maxActionId = Math.max(
-              ...visible.map(({ task }) => latestTaskActionId(task)),
+              ...actionViews.map(({ task }) => latestTaskActionId(task)),
             );
             const watermark =
               taskWatermarks[taskKey] ??
@@ -1386,7 +1476,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
                 task: TaskDetail;
               }
             >();
-            for (const { scope, task } of visible) {
+            for (const { scope, task } of actionViews) {
               for (const event of nativeDeadlineActions(task)) {
                 if (event.action.id > watermark && !events.has(event.action.id))
                   events.set(event.action.id, { ...event, scope, task });
@@ -1402,13 +1492,19 @@ export function createTaskDeadlineAdjustService(options: Options) {
           },
           { signal: current.scope.signal },
         );
-        if (!processed) allProcessed = false;
+        if (processed) continue;
       } catch {
-        allProcessed = false;
+        // Keep the watermark so this task can be reviewed again.
       }
+      processingFailed = true;
+      gaps.push({
+        source: `任务 #${taskId}`,
+        reasonCode: "read_unavailable",
+        reason: "任务的原生改期需要后续轮次复核。",
+      });
     }
     const legacyFloorActionId =
-      complete && allProcessed ? undefined : baseline?.legacyFloorActionId;
+      complete && gaps.length === 0 ? undefined : baseline?.legacyFloorActionId;
     if (baseline || scans.every(({ scope }) => isActive(scope))) {
       hub.saveBaseline(key, {
         version: 2,
@@ -1417,11 +1513,13 @@ export function createTaskDeadlineAdjustService(options: Options) {
         ...(legacyFloorActionId === undefined ? {} : { legacyFloorActionId }),
       });
     }
-    if (!allProcessed)
+    if (processingFailed)
       throw new BztError(
         "ZENTAO_UNAVAILABLE",
         "部分任务的原生改期需要后续轮次复核。",
+        { gaps },
       );
+    return gaps;
 
     async function processEvent({
       action,
@@ -1786,16 +1884,20 @@ export function createTaskDeadlineAdjustService(options: Options) {
     scopes: readonly TaskDeadlineAdjustScope[],
   ) {
     const timer = AbortSignal.timeout(15_000);
-    for (const row of hub.listPendingWorkbenchDeadlineChanges(instanceId)) {
+    const operators = scopes.filter(
+      (scope) =>
+        scope.instanceId === instanceId &&
+        !scope.backgroundRead &&
+        isActive(scope) &&
+        scope.isAccountAllowed?.() !== false,
+    );
+    for (const row of hub.listPendingWorkbenchDeadlineChanges(
+      instanceId,
+      operators.map(({ account }) => account),
+    )) {
       if (timer.aborted) break;
       const scope =
-        scopes.find(
-          (reader) =>
-            reader.instanceId === instanceId &&
-            reader.account === row.operatorAccount &&
-            !reader.backgroundRead &&
-            isActive(reader),
-        ) ??
+        operators.find((reader) => reader.account === row.operatorAccount) ??
         scopes.find(
           (reader) =>
             reader.instanceId === instanceId &&
@@ -1812,10 +1914,7 @@ export function createTaskDeadlineAdjustService(options: Options) {
           [{ type: "task", id: row.taskId }],
           async () => {
             const latest = hub.findDeadlineChangeByRequestId(row.requestId);
-            if (
-              latest?.writeState === "confirmed" &&
-              latest.notifyState === "pending"
-            )
+            if (latest?.writeState === "confirmed")
               await resumeConfirmedWorkbench({ ...scope, signal }, latest);
           },
           { signal },

@@ -152,6 +152,7 @@ const deadlineRow = deadlineInput.extend({
   id,
   commentState: deadlineComment,
   commentActionId: id.nullable(),
+  commentReasonCode: z.literal("superseded_deadline_change").nullable(),
   zentaoActionId: id.nullable(),
   source: deadlineSource,
   deliveryMode: deadlineDeliveryMode,
@@ -211,15 +212,16 @@ const deadlineNotificationColumns = `n.request_id AS requestId, n.instance_id AS
   n.task_id AS taskId, n.recipient_key AS recipientKey, n.manager_account AS managerAccount,
   n.matched_rule_ids_json AS matchedRuleIdsJson, n.created_at AS createdAt,
   max(n.updated_at, coalesce(o.updated_at, 0)) AS updatedAt, o.id AS outboxId,
-  CASE o.state
+  CASE WHEN n.state IN ('accepted', 'unknown', 'simulated', 'remediated') THEN n.state
+  ELSE CASE o.state
     WHEN 'sending' THEN 'pending'
     WHEN 'cancelled' THEN CASE
       WHEN o.reason_code LIKE 'mapping_%' THEN 'mapping_missing'
       WHEN o.reason_code = 'manager_acl_denied' THEN 'unauthorized'
       ELSE 'failed' END
-    WHEN 'accepted' THEN CASE WHEN n.state = 'remediated' THEN n.state ELSE o.state END
-    ELSE coalesce(o.state, n.state) END AS state,
-  coalesce(o.reason_code, n.reason_code) AS reasonCode`;
+    ELSE coalesce(o.state, n.state) END END AS state,
+  CASE WHEN n.state IN ('accepted', 'unknown', 'simulated', 'remediated') THEN n.reason_code
+    ELSE coalesce(o.reason_code, n.reason_code) END AS reasonCode`;
 
 const schemaSql = `
 CREATE TABLE IF NOT EXISTS notification_outbox (
@@ -270,6 +272,7 @@ CREATE TABLE IF NOT EXISTS task_deadline_changes (
   changed_at INTEGER NOT NULL,
   write_state TEXT NOT NULL CHECK (write_state IN ('pending','confirmed','failed','unknown')),
   ${commentStateColumn},
+  comment_reason_code TEXT,
   comment_action_id INTEGER,
   zentao_action_id INTEGER,
   notify_state TEXT NOT NULL CHECK (notify_state IN ('pending','accepted','failed','unknown','cancelled','simulated','skipped')),
@@ -338,6 +341,7 @@ const deadlineColumns = `id, request_id AS requestId, instance_id AS instanceId,
   operator_account AS operatorAccount, manager_account AS managerAccount, old_deadline AS oldDeadline,
   new_deadline AS newDeadline, reason, changed_at AS changedAt, write_state AS writeState,
   comment_state AS commentState, comment_action_id AS commentActionId,
+  comment_reason_code AS commentReasonCode,
   zentao_action_id AS zentaoActionId, source, delivery_mode AS deliveryMode, action_link_state AS actionLinkState,
   previous_max_action_id AS previousMaxActionId, notify_state AS notifyState, outbox_id AS outboxId, updated_at AS updatedAt`;
 
@@ -506,6 +510,7 @@ export function openNotificationStore(config: {
       const hadDeliveryModeColumn = Boolean(column.get("delivery_mode"));
       for (const [name, definition] of [
         ["comment_state", commentStateColumn],
+        ["comment_reason_code", "comment_reason_code TEXT"],
         ["comment_action_id", "comment_action_id INTEGER"],
         ["zentao_action_id", "zentao_action_id INTEGER"],
         [
@@ -1287,14 +1292,17 @@ export function openNotificationStore(config: {
     return row && validate(deadlineRow, row);
   }
 
-  function claimDeadlineComment(requestId: string): boolean {
+  function claimDeadlineComment(
+    requestId: string,
+    reason?: "superseded_deadline_change",
+  ): boolean {
     const result = db
       .prepare(
         `UPDATE task_deadline_changes
-        SET comment_state = 'pending', updated_at = ?
+        SET comment_state = ?, comment_reason_code = ?, updated_at = ?
         WHERE request_id = ? AND write_state = 'confirmed' AND comment_state = 'skipped'`,
       )
-      .run(clock(), requestId);
+      .run(reason ? "failed" : "pending", reason ?? null, clock(), requestId);
     return Number(result.changes) > 0;
   }
 
@@ -1316,7 +1324,8 @@ export function openNotificationStore(config: {
 
   const deadlineNotificationsSelect = `SELECT ${deadlineNotificationColumns}
     FROM task_deadline_change_notifications n LEFT JOIN notification_outbox o ON o.id = n.outbox_id OR
-      (n.outbox_id IS NULL AND o.dedupe_key = 'send:deadline-change:' || n.request_id || ':' || n.task_id || ':' || n.recipient_key)`;
+      (n.outbox_id IS NULL AND o.dedupe_key = (SELECT delivery_mode FROM task_deadline_changes WHERE request_id = n.request_id)
+        || ':deadline-change:' || n.request_id || ':' || n.task_id || ':' || n.recipient_key)`;
 
   function listDeadlineChangeNotifications(
     requestId: string,
@@ -1368,7 +1377,7 @@ export function openNotificationStore(config: {
         matched_rule_ids_json = excluded.matched_rule_ids_json, state = excluded.state,
         reason_code = excluded.reason_code, updated_at = excluded.updated_at,
         outbox_id = coalesce(excluded.outbox_id, task_deadline_change_notifications.outbox_id)
-      WHERE task_deadline_change_notifications.state NOT IN ('accepted', 'unknown', 'remediated', 'cancelled')`,
+      WHERE task_deadline_change_notifications.state NOT IN ('accepted', 'unknown', 'simulated', 'remediated', 'cancelled')`,
     ).run(
       row.requestId,
       row.recipientKey,
@@ -1413,17 +1422,33 @@ export function openNotificationStore(config: {
       .map((row) => validate(deadlineRow, row));
   }
 
+  const laterConfirmedTaskChange = `SELECT 1 FROM task_deadline_changes AS later
+    WHERE later.instance_id = c.instance_id AND later.task_id = c.task_id
+      AND later.write_state = 'confirmed' AND later.delivery_mode = 'send'
+      AND (later.source = 'bzt_workbench' OR later.action_link_state = 'linked')
+      AND (later.changed_at > c.changed_at
+        OR (later.changed_at = c.changed_at AND later.id > c.id))`;
+
+  // Reconnected operators also settle their own superseded skipped comments.
   function listPendingWorkbenchDeadlineChanges(
     instanceId: string,
+    operatorAccounts: readonly string[] = [],
   ): DeadlineChange[] {
     return db
       .prepare(
-        `SELECT ${deadlineColumns} FROM task_deadline_changes
-        WHERE instance_id = ? AND source = 'bzt_workbench'
-          AND write_state = 'confirmed' AND notify_state = 'pending'
+        `SELECT ${deadlineColumns} FROM task_deadline_changes AS c
+        WHERE instance_id = ? AND source = 'bzt_workbench' AND write_state = 'confirmed'
+          AND (notify_state = 'pending' OR EXISTS (
+            SELECT 1 FROM task_deadline_change_notifications AS routing
+            WHERE routing.request_id = c.request_id
+              AND routing.recipient_key = '__unrouted__' AND routing.reason_code = 'routing_unfinished'
+          ) OR (comment_state = 'skipped' AND (
+            operator_account IN (SELECT value FROM json_each(?))
+            OR NOT EXISTS (${laterConfirmedTaskChange})
+          )))
         ORDER BY changed_at, id`,
       )
-      .all(instanceId)
+      .all(instanceId, JSON.stringify(operatorAccounts))
       .map((row) => validate(deadlineRow, row));
   }
 

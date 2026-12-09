@@ -217,7 +217,12 @@ function fixture(
     checkRecipientVisible,
     cancelObsolete,
     invalidate,
-    createService: (mode: "dry-run" | "send") =>
+    createService: (
+      mode: "dry-run" | "send",
+      overrides: Partial<
+        Parameters<typeof createTaskDeadlineAdjustService>[0]
+      > = {},
+    ) =>
       createTaskDeadlineAdjustService({
         hub,
         identities,
@@ -243,6 +248,7 @@ function fixture(
             products: [29],
           },
         ],
+        ...overrides,
       }),
     async nativeRound(
       options: Partial<
@@ -313,6 +319,53 @@ it("WP-M1-FIX advances only the tasks fully processed during a partial scan", as
   expect(
     fx.hub.findDeadlineChangeByZentaoAction("instanceA", 21)?.notifyState,
   ).toBe("accepted");
+});
+
+it("R4-P1-1 reports missing action views and preserves the legacy floor until recovery", async () => {
+  const fx = fixture();
+  const inventory = await scanTaskInventory(fx.scope);
+  const task = inventory.tasks.find(({ id }) => id === 31)!;
+  const key = "native-deadline-actions:instanceA:send";
+  const snapshot = z.object({
+    version: z.literal(2),
+    taskWatermarks: z.record(z.string(), z.number()),
+    legacyFloorActionId: z.number().optional(),
+  });
+  const round = (tasks: typeof inventory.tasks) =>
+    fx.service.discoverNativeDeadlineChanges([
+      { scope: fx.scope, inventory: { ...inventory, tasks } },
+    ]);
+  fx.hub.saveBaseline(key, { establishedAt: taskNow, baselineActionId: 12 });
+  await expect(
+    round([{ ...task, actionsPresent: false, actions: [] }]),
+  ).resolves.toContainEqual(
+    expect.objectContaining({
+      source: "任务 #31",
+      reasonCode: "schema_mismatch",
+    }),
+  );
+  expect(fx.hub.getBaseline(key, snapshot)).toEqual({
+    version: 2,
+    taskWatermarks: {},
+    legacyFloorActionId: 12,
+  });
+  fx.tasks
+    .get(31)!
+    .actions.push(deadlineAction(20, "", task.deadline ?? "", "pm"));
+  const recovered = await scanTaskInventory(fx.scope);
+  await expect(round(recovered.tasks)).resolves.toEqual([]);
+  expect(fx.hub.getBaseline(key, snapshot)?.taskWatermarks["31"]).toBe(20);
+  expect(
+    fx.hub.getBaseline(key, snapshot)?.legacyFloorActionId,
+  ).toBeUndefined();
+  expect(fx.send).not.toHaveBeenCalled();
+
+  fx.hub.saveBaseline(key, { establishedAt: taskNow, baselineActionId: 12 });
+  await expect(round([])).resolves.toEqual([]);
+  expect(fx.hub.getBaseline(key, snapshot)).toEqual({
+    version: 2,
+    taskWatermarks: {},
+  });
 });
 
 it("dry-run actions do not consume real delivery or remediation identities", async () => {
@@ -812,6 +865,214 @@ it.each([
     expect(fx.puts).toHaveLength(1);
     expect(fx.comments).toHaveLength(commentInterrupted ? 0 : 1);
     expect(fx.send).toHaveBeenCalledTimes(1);
+  },
+);
+
+function recordInput(
+  row: NonNullable<
+    ReturnType<
+      ReturnType<typeof fixture>["hub"]["findDeadlineChangeByRequestId"]
+    >
+  >,
+) {
+  const {
+    id: _id,
+    updatedAt: _updatedAt,
+    commentReasonCode: _commentReasonCode,
+    ...input
+  } = row;
+  return input;
+}
+
+it.each([false, true])(
+  "R4-P1-2 restores a skipped comment after background routing (superseded: %s)",
+  async (superseded) => {
+    const fx = fixture();
+    fx.failReadback(500);
+    await fx.service.change(fx.scope, changeRequest);
+    fx.failReadback(0);
+    fx.fall.delete("/api.php/v1/tasks/31");
+    const row = fx.hub.findDeadlineChangeByRequestId(changeRequest.requestId)!;
+    const inventory = await scanTaskInventory(fx.scope);
+    const background = { ...fx.scope, backgroundRead: true as const };
+    const round = (
+      scopes: Parameters<typeof fx.service.discoverNativeDeadlineChanges>[1],
+    ) =>
+      fx.service.discoverNativeDeadlineChanges(
+        [{ scope: background, inventory }],
+        scopes,
+      );
+    fx.hub.updateDeadlineChange(row.requestId, {
+      writeState: "confirmed",
+      notifyState: "pending",
+    });
+    await round([]);
+    expect(fx.hub.findDeadlineChangeByRequestId(row.requestId)).toMatchObject({
+      notifyState: "accepted",
+      commentState: "skipped",
+    });
+    if (superseded) {
+      fx.hub.recordDeadlineChange({
+        ...recordInput(row),
+        requestId: "req-r4-newer-adjustment",
+        changedAt: row.changedAt + 1,
+        writeState: "confirmed",
+        notifyState: "accepted",
+        commentState: "confirmed",
+      });
+    }
+    await round([
+      { ...fx.scope, account: "bob" },
+      { ...fx.scope, isAccountAllowed: () => false },
+    ]);
+    expect(fx.comments).toHaveLength(0);
+    expect(
+      fx.hub.findDeadlineChangeByRequestId(row.requestId)?.commentState,
+    ).toBe("skipped");
+    await round([fx.scope]);
+    await round([fx.scope]);
+    expect(fx.hub.findDeadlineChangeByRequestId(row.requestId)).toMatchObject({
+      notifyState: "accepted",
+      commentState: superseded ? "failed" : "confirmed",
+      commentReasonCode: superseded ? "superseded_deadline_change" : null,
+    });
+    expect(fx.comments).toHaveLength(superseded ? 0 : 1);
+    expect(fx.send).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([false, true])(
+  "R4-P1-3 resumes an unknown parent with unfinished routing (superseded: %s)",
+  async (superseded) => {
+    const fx = fixture();
+    fx.failReadback(500);
+    await fx.service.change(fx.scope, changeRequest);
+    fx.failReadback(0);
+    fx.fall.delete("/api.php/v1/tasks/31");
+    const row = fx.hub.findDeadlineChangeByRequestId(changeRequest.requestId)!;
+    fx.hub.updateDeadlineChange(row.requestId, {
+      writeState: "confirmed",
+      notifyState: "unknown",
+    });
+    const base = {
+      requestId: row.requestId,
+      instanceId: row.instanceId,
+      taskId: row.taskId,
+    };
+    fx.hub.saveDeadlineChangeNotification({
+      ...base,
+      recipientKey: "__unrouted__",
+      managerAccount: null,
+      matchedRuleIds: [],
+      state: "unrouted",
+      reasonCode: "routing_unfinished",
+    });
+    for (const [recipientKey, state] of [
+      ["previously-accepted", "accepted"],
+      ["previously-unknown", "unknown"],
+      ["bob", "simulated"],
+      ["previously-remediated", "remediated"],
+    ] as const) {
+      fx.hub.saveDeadlineChangeNotification({
+        ...base,
+        recipientKey,
+        managerAccount: recipientKey,
+        matchedRuleIds: [],
+        state,
+      });
+    }
+    const outbox = openNotificationStore({
+      dataDir: fx.dataDir,
+      clock: () => taskNow,
+    });
+    try {
+      for (const [account, state] of [
+        ["outbox-accepted", "accepted"],
+        ["outbox-unknown", "unknown"],
+        ["outbox-simulated", "simulated"],
+      ] as const) {
+        const { row: delivery } = outbox.enqueue({
+          dedupeKey: `send:deadline-change:${row.requestId}:${row.taskId}:${account}`,
+          instanceId: row.instanceId,
+          recipientAccount: account,
+          wecomUserId: account,
+          scenario: "task_deadline_changed",
+          objectType: "task",
+          objectId: row.taskId,
+          eventVersion: row.requestId,
+          maxAttempts: 3,
+          nextAttemptAt: taskNow,
+          payload: {
+            mode: "send",
+            quietHoursPolicy: "immediate",
+            message: { type: "markdown", content: "Fixture" },
+          },
+        });
+        expect(outbox.claimForDelivery(delivery.id, taskNow).status).toBe(
+          "claimed",
+        );
+        outbox.settleClaim(delivery.id, taskNow, state);
+      }
+      if (superseded) {
+        fx.hub.recordDeadlineChange({
+          ...recordInput(row),
+          requestId: "req-r4-newer-adjustment",
+          changedAt: row.changedAt + 1,
+          writeState: "confirmed",
+          notifyState: "accepted",
+          commentState: "confirmed",
+        });
+      }
+      const accounts = [
+        "manager",
+        "bob",
+        "outbox-accepted",
+        "outbox-unknown",
+        "outbox-simulated",
+      ];
+      const routing = fx.createService("send", {
+        managerScopes: accounts.map((managerAccount) => ({
+          id: managerAccount,
+          instanceId: row.instanceId,
+          managerAccount,
+          enabled: true,
+          scope: { type: "employees", accounts: ["alice"] },
+        })),
+        authorizedManagers: accounts.map((managerAccount) => ({
+          instanceId: row.instanceId,
+          managerAccount,
+          products: [29],
+        })),
+      });
+      const inventory = await scanTaskInventory(fx.scope);
+      const round = () =>
+        routing.discoverNativeDeadlineChanges([
+          { scope: { ...fx.scope, backgroundRead: true }, inventory },
+        ]);
+      await round();
+      await round();
+      const notices = fx.hub.listDeadlineChangeNotifications(row.requestId);
+      const expected = [
+        ["bob", "simulated"],
+        ["previously-accepted", "accepted"],
+        ["previously-unknown", "unknown"],
+        ["previously-remediated", "remediated"],
+      ];
+      if (!superseded)
+        expected.push(
+          ["manager", "accepted"],
+          ["outbox-accepted", "accepted"],
+          ["outbox-unknown", "unknown"],
+          ["outbox-simulated", "simulated"],
+        );
+      expect(
+        notices.map(({ recipientKey, state }) => [recipientKey, state]).sort(),
+      ).toEqual(expected.sort());
+      expect(fx.send).toHaveBeenCalledTimes(superseded ? 0 : 1);
+      expect(fx.comments).toHaveLength(0);
+    } finally {
+      outbox.close();
+    }
   },
 );
 
@@ -2326,7 +2587,8 @@ it("P2-1 历史确认改期被后续改期覆盖后再改回原日期时，仍�
   expect(replayed).toMatchObject({
     requestId: changeRequest.requestId,
     writeState: "confirmed",
-    commentState: "skipped",
+    commentState: "failed",
+    commentReasonCode: "superseded_deadline_change",
   });
   expect(fx.comments).toHaveLength(1);
 });

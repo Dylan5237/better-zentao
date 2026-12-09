@@ -140,14 +140,18 @@ export interface NotificationHub {
     actor: string,
     input: DeadlineReviewInput,
   ): DeadlineChange;
-  claimDeadlineComment(requestId: string): boolean;
+  claimDeadlineComment: ReturnType<
+    typeof openNotificationStore
+  >["claimDeadlineComment"];
   listDeadlineChangesForOperator(
     instanceId: string,
     operatorAccount: string,
     limit?: number,
     writeState?: "unknown",
   ): DeadlineChange[];
-  listPendingWorkbenchDeadlineChanges(instanceId: string): DeadlineChange[];
+  listPendingWorkbenchDeadlineChanges: ReturnType<
+    typeof openNotificationStore
+  >["listPendingWorkbenchDeadlineChanges"];
   listDeadlineChangeNotifications(requestId: string): DeadlineNotification[];
   listDeadlineNotificationsForRemediation(
     instanceId: string,

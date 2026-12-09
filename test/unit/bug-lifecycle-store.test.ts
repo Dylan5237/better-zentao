@@ -27,6 +27,7 @@ it("按实例产品作用域保存、覆盖并持久化 Bug 生命周期", () =>
   store.upsert({
     scopeKey,
     bugId: 7001,
+    openedAt: 1764723600000,
     productId: 42,
     feedbackBy: "张三",
     status: "active",
@@ -42,6 +43,7 @@ it("按实例产品作用域保存、覆盖并持久化 Bug 生命周期", () =>
     bugId: 7001,
     productId: 42,
     feedbackBy: "张三",
+    openedAt: null,
     status: "resolved",
     resolution: "fixed",
     resolvedBuildId: 3001,
@@ -80,6 +82,7 @@ it("按实例产品作用域保存、覆盖并持久化 Bug 生命周期", () =>
     dataDir,
     clock: () => 2000,
   });
+  expect(reopened.get(scopeKey, 7001)?.openedAt).toBe(1764723600000);
   expect(reopened.get(scopeKey, 7002)).toMatchObject({
     resolvedBuildId: "trunk",
     terminalClosed: true,
