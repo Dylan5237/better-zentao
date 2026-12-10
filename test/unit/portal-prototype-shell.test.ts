@@ -12,10 +12,18 @@ it("按原型保留个人待办、五个业务入口与独立的评审入口，�
     actions: ["get_my_work", "query_stories", "create_story"],
   });
   expect(nav.map((entry: { id: string }) => entry.id)).toEqual([
-    "home",
     "workbench",
     "intake",
   ]);
+  expect(
+    guide
+      .sectionsFor(
+        { id: "FB", actions: ["get_my_work", "query_stories", "create_story"] },
+        false,
+        true,
+      )
+      .map((entry: { id: string }) => entry.id),
+  ).toEqual(["home", "workbench", "intake"]);
   expect(
     nav.find((entry: { id: string }) => entry.id === "intake").recommended,
   ).toBe(true);

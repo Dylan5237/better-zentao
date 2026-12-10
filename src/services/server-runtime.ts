@@ -2140,6 +2140,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       account: session.account,
       displayName: session.displayName,
       csrfToken: session.csrfToken,
+      serverMode: true,
       readOnly: config.readOnly,
       ...(config.notify.enabled ? { notificationPreview: true } : {}),
       ...(admins.includes(session.account) ? { notificationAdmin: true } : {}),

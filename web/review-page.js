@@ -26,13 +26,17 @@ const voteOptions = [
   ["暂不采纳", "✕ 暂不采纳", "reject", "danger"],
 ];
 
-export function sectionsFor(role, serverReadOnly = false) {
+export function sectionsFor(role, serverReadOnly = false, serverMode = false) {
   const external = role.id === "FB";
+  const base = serverMode ? sections : sections.filter(([id]) => id !== "home");
   const visible = external
-    ? sections.filter(
-        ([id]) => id === "home" || id === "workbench" || id === "intake",
+    ? base.filter(
+        ([id]) =>
+          id === "workbench" ||
+          id === "intake" ||
+          (serverMode && id === "home"),
       )
-    : sections;
+    : base;
   return visible.map(([id, label, editors]) => {
     const readOnly =
       id === "home"

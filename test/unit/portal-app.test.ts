@@ -113,7 +113,9 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     ).toEqual(["get_my_work", "query_stories", "scan_workflow_risks"]);
     const request = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(json({ account: "demo", roles: [fb, qa] }));
+      .mockResolvedValueOnce(
+        json({ account: "demo", roles: [fb, qa], serverMode: true }),
+      );
     const portal = createPortalSession(request);
     await portal.restore();
     expect(portal.role).toEqual(qa);
@@ -215,7 +217,7 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     await portal.restore();
     const oldPage = portal.scope();
     const reading = oldPage.call("get_my_work", { markSeen: false });
-    expect(portal.selectRole("FB")).toBe(true);
+    expect(portal.selectRole("QA")).toBe(true);
     respond(json({ ok: true, data: [] }));
     await expect(reading).rejects.toMatchObject({ name: "StalePortalRequest" });
     await expect(oldPage.call("confirm_operation", {})).rejects.toMatchObject({

@@ -593,7 +593,9 @@ export function createPortalSession(send = fetch) {
         : undefined;
     role =
       retained ??
-      identity.roles.find(({ id }) => id !== "FB") ??
+      (identity.serverMode === true
+        ? identity.roles.find(({ id }) => id !== "FB")
+        : undefined) ??
       identity.roles[0];
   }
 
@@ -649,7 +651,11 @@ export function createPortalSession(send = fetch) {
         JSON.stringify(retained.actions) === JSON.stringify(role.actions);
       identity = next;
       role =
-        retained ?? next?.roles.find(({ id }) => id !== "FB") ?? next?.roles[0];
+        retained ??
+        (next?.serverMode === true
+          ? next.roles.find(({ id }) => id !== "FB")
+          : undefined) ??
+        next?.roles[0];
       if (preserveForm) return "roles";
       ++version;
       return "workspace";
@@ -735,7 +741,10 @@ export function createPortalSession(send = fetch) {
           if (latest.roles.some(({ id }) => id === roleAtOpen.id)) return false;
           ++version;
           identity = latest;
-          role = latest.roles.find(({ id }) => id !== "FB") ?? latest.roles[0];
+          role =
+            (latest.serverMode === true
+              ? latest.roles.find(({ id }) => id !== "FB")
+              : undefined) ?? latest.roles[0];
           return true;
         },
         async call(tool, input, readMode, month) {
@@ -1227,7 +1236,11 @@ function mountPortal(
     byId,
     session,
     sectionsFor: (role) =>
-      sectionsFor(role, Boolean(session.identity?.readOnly)),
+      sectionsFor(
+        role,
+        Boolean(session.identity?.readOnly),
+        session.identity?.serverMode === true,
+      ),
     openSection,
     openStory,
     openTool,
@@ -1355,11 +1368,13 @@ function mountPortal(
       const restored =
         saved?.id &&
         (notificationSectionIds.has(saved.id) ||
-          sectionsFor(role, Boolean(identity.readOnly)).some(
-            (s) => s.id === saved.id && s.enabled,
-          ))
+          sectionsFor(
+            role,
+            Boolean(identity.readOnly),
+            identity.serverMode === true,
+          ).some((s) => s.id === saved.id && s.enabled))
           ? saved
-          : { id: "home" };
+          : { id: session.identity?.serverMode ? "home" : "workbench" };
       if (requestedAdminSection) openSection(requestedAdminSection);
       else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
@@ -1997,10 +2012,12 @@ function mountPortal(
     return {
       role,
       roles: session.identity.roles,
-      navigation: aggregatedNavigation(
-        session.identity.roles,
-        Boolean(session.identity?.readOnly),
-      ),
+      navigation: session.identity.serverMode
+        ? aggregatedNavigation(
+            session.identity.roles,
+            Boolean(session.identity?.readOnly),
+          )
+        : navigationFor(role, Boolean(session.identity?.readOnly)),
       openRoleTool: (roleId, tool, initial) => {
         if (!session.selectRole(roleId)) return;
         showSession();
@@ -2099,9 +2116,11 @@ function mountPortal(
     if (
       !adminPage &&
       (!session.role ||
-        !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
-          (section) => section.id === id,
-        )?.enabled)
+        !sectionsFor(
+          session.role,
+          Boolean(session.identity?.readOnly),
+          session.identity?.serverMode === true,
+        ).find((section) => section.id === id)?.enabled)
     )
       return;
     discardPage();
