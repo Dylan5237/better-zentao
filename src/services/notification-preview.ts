@@ -32,6 +32,7 @@ import {
   scanResponsibleTasks,
   taskDeadlineTimeState,
   type TaskDeadlineScope,
+  type TaskScan,
 } from "./task-deadline-notify.ts";
 
 interface PreviewOptions {
@@ -43,10 +44,12 @@ interface PreviewOptions {
   readonly adjustEnabled: boolean;
   readonly workbenchUrl?: string;
   readonly managerScopes?: readonly ManagerScopeRule[];
+  readonly onScan?: (scan: TaskScan) => void;
 }
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
   const scan = await scanResponsibleTasks(scope);
+  options.onScan?.(scan);
   const personalPolicy = summarizeTaskPreview(scope, scan.tasks);
   const summary = {
     total: scan.tasks.length,

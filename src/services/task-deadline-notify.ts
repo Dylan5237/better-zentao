@@ -205,6 +205,7 @@ export async function scanResponsibleTasks(
       tasks: scope.inventory.tasks.filter(
         (task) =>
           !scope.inventory?.blockedExecutionIds?.includes(task.execution) &&
+          scope.includesProduct?.(task.product) !== false &&
           isResponsibleForTask(task, scope.account, scope.includeParentTasks),
       ),
     };
