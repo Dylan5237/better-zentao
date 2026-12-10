@@ -138,6 +138,37 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     ]);
   });
 
+  it("同一 Token 的上游读取串行发送，不并发进入禅道", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const gates: Array<() => void> = [];
+    const send = vi.fn<typeof fetch>(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => gates.push(resolve));
+      inFlight -= 1;
+      return Response.json({ id: 101 });
+    });
+    const http = tokenClient(send);
+    const reads = [101, 102, 103].map((id) =>
+      http.read({ ...story, params: { id } }, storyDto),
+    );
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(maxInFlight).toBe(1);
+    gates.shift()?.();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(maxInFlight).toBe(1);
+    gates.shift()?.();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    gates.shift()?.();
+    await expect(Promise.all(reads)).resolves.toEqual([
+      { id: 101 },
+      { id: 101 },
+      { id: 101 },
+    ]);
+    expect(maxInFlight).toBe(1);
+  });
+
   it("读取 401 但 /user 复核仍有效时按单对象拒绝，不撤销 Token", async () => {
     const onAuthFailed = vi.fn();
     const send = vi

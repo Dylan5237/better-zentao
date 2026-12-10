@@ -60,7 +60,10 @@ import type {
   NotificationMessage,
   RevalidateDelivery,
 } from "./notification-hub.ts";
-import { resolveTaskDetailProduct } from "./task-product.ts";
+import {
+  createProjectProductMemo,
+  resolveTaskDetailProduct,
+} from "./task-product.ts";
 
 export const taskRiskScenarios = [
   "task_due_soon",
@@ -237,6 +240,7 @@ export async function scanTaskInventory(
   const gaps: Gap[] = [];
   const tasks: TaskDetail[] = [];
   const blockedExecutions = new Set<number>();
+  const projectProducts = createProjectProductMemo(scope.client, boundary);
   const activeExecutions = new Map(
     executions.items
       .filter(
@@ -321,6 +325,7 @@ export async function scanTaskInventory(
           { ...detail, project },
           boundary,
           task.product,
+          projectProducts,
         );
         if (scope.includesProduct?.(resolved.product) === false) continue;
         if (parent && taskResponsibleAccounts(resolved, true).length === 0) {
@@ -912,6 +917,7 @@ export function revalidatePolicyTaskNotification(
         }
       }
       let executions: Awaited<ReturnType<typeof listExecutions>> | undefined;
+      const projectProducts = createProjectProductMemo(scope.client, read);
       for (const item of expected) {
         const raw = await getTaskDetail(scope.client, item.id, read);
         if (
@@ -943,6 +949,8 @@ export function revalidatePolicyTaskNotification(
           scope.client,
           { ...raw, project },
           read,
+          undefined,
+          projectProducts,
         );
         if (
           scope.authorizeRecipientTask &&

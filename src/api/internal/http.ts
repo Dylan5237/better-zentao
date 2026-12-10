@@ -496,7 +496,33 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     }
   }
 
-  async function send(
+  const tokenTails = new Map<string, Promise<void>>();
+
+  /**
+   * M2 性能治理：同一 Token 的上游请求串行发送。
+   * 禅道 22.6 的 ztSessionHandler 读不加锁、写为原地覆盖，同一 Token 的并发
+   * 请求可能读到空会话并回写，导致 401。串行化只包住实际 fetch，不包 401
+   * 复核与重试流程，避免复核探针被自己阻塞。密码模式（本地 CLI）保持原行为。
+   */
+  async function withTokenSlot<T>(
+    token: string | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!tokenOnly || token === undefined) return run();
+    const previous = tokenTails.get(token);
+    const gate = Promise.withResolvers<void>();
+    const tail = (previous ?? Promise.resolve()).then(() => gate.promise);
+    tokenTails.set(token, tail);
+    if (previous) await previous.catch(() => {});
+    try {
+      return await run();
+    } finally {
+      gate.resolve();
+      if (tokenTails.get(token) === tail) tokenTails.delete(token);
+    }
+  }
+
+  async function sendDirect(
     request: PreparedRequest,
     token?: string,
     roundSignal?: AbortSignal,
@@ -553,6 +579,14 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function send(
+    request: PreparedRequest,
+    token?: string,
+    roundSignal?: AbortSignal,
+  ): Promise<Attempt> {
+    return withTokenSlot(token, () => sendDirect(request, token, roundSignal));
   }
 
   const loginRequest: PreparedRequest | undefined = credentials?.success
@@ -679,13 +713,18 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       const started = clock();
       let status = 0;
       try {
-        const response = await fetcher(input, {
-          method: request.method,
-          redirect: "error",
-          headers: { "Content-Type": "application/json", Token: session.token },
-          body: init.body,
-          signal: init.signal,
-        });
+        const response = await withTokenSlot(session.token, () =>
+          fetcher(input, {
+            method: request.method,
+            redirect: "error",
+            headers: {
+              "Content-Type": "application/json",
+              Token: session.token,
+            },
+            body: init.body,
+            signal: init.signal,
+          }),
+        );
         status = response.status;
         if (status === 401) auth.invalidate(session);
         // 发送层的中止信号覆盖响应正文。保留服务器的状态码供探查判定。

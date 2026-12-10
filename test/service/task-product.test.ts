@@ -1,7 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { taskDetailDtoFor } from "../../src/core/dto/task.ts";
-import { resolveTaskDetailProduct } from "../../src/services/task-product.ts";
+import {
+  createProjectProductMemo,
+  resolveTaskDetailProduct,
+} from "../../src/services/task-product.ts";
 import { deadlineTask, taskNow } from "../helpers/task-deadline-fixture.ts";
 
 const listPath = "/api.php/v1/executions/7/tasks";
@@ -88,6 +91,30 @@ it("从精确关联的需求补齐产品，并保留详情 DTO 标记", async ()
     Object.getOwnPropertySymbols(detail),
   );
   expect(requests).toEqual([listPath, storyPath]);
+});
+
+it("同一轮内同一项目的产品核对只请求一次", async () => {
+  const { client, detail, requests } = fixture({
+    storyDeleted: true,
+    products: [29],
+  });
+  const projectProducts = createProjectProductMemo(client);
+  const first = await resolveTaskDetailProduct(
+    client,
+    detail,
+    undefined,
+    undefined,
+    projectProducts,
+  );
+  const second = await resolveTaskDetailProduct(
+    client,
+    { ...detail, id: detail.id + 1 },
+    undefined,
+    undefined,
+    projectProducts,
+  );
+  expect([first.product, second.product]).toEqual([29, 29]);
+  expect(requests.filter((path) => path === projectPath)).toHaveLength(1);
 });
 
 it.each([

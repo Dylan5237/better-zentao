@@ -11,11 +11,38 @@ function assertReadScope(boundary?: TaskReadBoundary): void {
     throw new BztError("AUTH_FAILED", "当前会话已结束，无法核对任务产品。");
 }
 
+export type ProjectProductsLookup = (projectId: number) => Promise<number[]>;
+
+/**
+ * M2 性能治理：同一轮内按项目复用产品核对结果。
+ * 项目级 403/404 也会被缓存，避免每个任务重复发起同一个无效请求；
+ * 缓存生命周期与调用方的一轮扫描一致，不跨轮保留权限结论。
+ */
+export function createProjectProductMemo(
+  client: ZentaoReadClient,
+  boundary?: TaskReadBoundary,
+): ProjectProductsLookup {
+  const cache = new Map<number, Promise<number[]>>();
+  return (projectId) => {
+    let pending = cache.get(projectId);
+    if (!pending) {
+      pending = getTaskProjectProducts(client, projectId, {
+        ...boundary,
+        includeClosed: true,
+      });
+      pending.catch(() => {});
+      cache.set(projectId, pending);
+    }
+    return pending;
+  };
+}
+
 export async function resolveTaskDetailProduct(
   client: ZentaoReadClient,
   detail: TaskDetail,
   boundary?: TaskReadBoundary,
   knownProduct?: TaskDetail["product"],
+  projectProducts?: ProjectProductsLookup,
 ): Promise<TaskDetail> {
   if (typeof detail.product === "number") return detail;
   if (typeof knownProduct === "number")
@@ -53,10 +80,12 @@ export async function resolveTaskDetailProduct(
         return taskDetailWithProduct(detail, story.product);
     }
     if (typeof detail.project === "number" && detail.project > 0) {
-      const products = await getTaskProjectProducts(client, detail.project, {
-        ...boundary,
-        includeClosed: true,
-      });
+      const products = projectProducts
+        ? await projectProducts(detail.project)
+        : await getTaskProjectProducts(client, detail.project, {
+            ...boundary,
+            includeClosed: true,
+          });
       assertReadScope(boundary);
       if (products.length === 1 && typeof products[0] === "number")
         return taskDetailWithProduct(detail, products[0]);
