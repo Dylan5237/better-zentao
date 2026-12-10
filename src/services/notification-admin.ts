@@ -28,6 +28,7 @@ import {
 } from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
+import { buildPeopleDirectory } from "./people-directory.ts";
 import {
   deadlineChangeRequestId,
   deadlineReviewInput,
@@ -390,6 +391,7 @@ export function createNotificationAdmin(options: {
           recentCollectorEvents: context.recentCollectorEvents,
           gaps: context.recentGaps,
           grants: grants.list(instanceId),
+          people: buildPeopleDirectory(scope.team, grants.list(instanceId)),
           managerScopes: settings.listManagerScopes(instanceId),
           pilotScope: settings.getPilotScope(instanceId),
           policy,

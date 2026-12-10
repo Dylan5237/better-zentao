@@ -480,6 +480,93 @@ function wecomOnlyDrawer(ctx, candidates, existing) {
   });
 }
 
+const personScenarios = [
+  ["task", "任务提醒与汇总"],
+  ["bug", "Bug 受理"],
+  ["bugMinimalDisclosure", "Bug 最小披露"],
+  ["manager", "主管改期通知"],
+  ["deadlineAdjust", "任务改期权限"],
+];
+
+function peopleProfilePanel(state, catalog) {
+  const profile = table(["人员", "身份", "角色与功能", "通知授权", "数据范围"]);
+  const rows = state.people ?? [];
+  if (!rows.length) profile.body.append(emptyRow("暂无人员档案。", 5));
+  else
+    profile.body.append(
+      ...rows.map((person) => {
+        const identity =
+          person.kind === "wecom_only"
+            ? "企微 " + (person.wecomUserId ?? "—")
+            : [
+                person.zentaoAccount,
+                person.wecomUserId ? "企微 " + person.wecomUserId : "",
+              ]
+                .filter(Boolean)
+                .join(" / ");
+        const roles = person.roles.length
+          ? person.roles.map(({ label }) => label).join("、")
+          : "无禅道角色";
+        const notification = person.notification;
+        const status = notification
+          ? badge(...(grants[notification.mappingStatus] ?? grants.pending))
+          : badge("未配置", "muted");
+        const enabled = notification
+          ? personScenarios
+              .filter(([key]) => notification.scenarios[key])
+              .map(([, label]) => label)
+          : [];
+        const products = notification
+          ? notification.products === "*"
+            ? productNameOf("*", catalog)
+            : notification.products
+                .map((id) => productNameOf(id, catalog))
+                .join("、") || "未授权产品"
+          : "—";
+        return el(
+          "tr",
+          null,
+          el(
+            "td",
+            null,
+            person.displayName,
+            person.aliases.length
+              ? el("div", { class: "na-muted" }, person.aliases.join("、"))
+              : null,
+          ),
+          el("td", null, identity),
+          el("td", null, roles),
+          el(
+            "td",
+            null,
+            status,
+            el(
+              "div",
+              { class: "na-muted" },
+              enabled.join("、") || "未授权任何场景",
+            ),
+          ),
+          el("td", null, products),
+        );
+      }),
+    );
+  return el(
+    "section",
+    { class: "panel-card na-card" },
+    el(
+      "div",
+      { class: "na-head" },
+      el("h2", null, "统一人员档案"),
+      el(
+        "p",
+        { class: "na-muted" },
+        "合并团队角色、身份与通知授权；权限判断仍以各业务入口的实时校验为准。",
+      ),
+    ),
+    profile.element,
+  );
+}
+
 export async function renderPeoplePage(container, ctx) {
   const { scope, state, catalog, refresh, request, toast } = ctx;
   const teams = new Map(
@@ -1148,6 +1235,7 @@ export async function renderPeoplePage(container, ctx) {
       "section",
       { class: "na-page" },
       el("header", { class: "na-head" }, el("h1", null, "人员与授权"), options),
+      peopleProfilePanel(state, catalog),
       !onlineSyncAvailable &&
         (state.capabilities?.wecomDirectorySyncAvailable === false ||
           catalog.capabilities?.wecomDirectorySyncAvailable === false)
