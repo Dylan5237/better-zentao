@@ -20,6 +20,7 @@ import type { HttpLogIds } from "../../core/logger.ts";
 import { authFailed, createZentaoAuth } from "./auth.ts";
 import { normalizeZentaoBaseUrl } from "./base-url.ts";
 import { assertNoBusinessError } from "./business-error.ts";
+import { getCachedRead, setCachedRead } from "../../core/read-cache.ts";
 
 const tokenPath = "/api.php/v1/tokens";
 const viewerPath = "/api.php/v1/user";
@@ -790,6 +791,24 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         ? wait(auth.getSession())
         : auth.getSession());
       capture?.observeSession(session.token);
+      const readCacheKey =
+        tokenOnly && prepared.method === "GET"
+          ? session.token + "\n" + prepared.url
+          : undefined;
+      if (readCacheKey) {
+        const cached = getCachedRead(readCacheKey);
+        if (cached) {
+          ensureReadable();
+          const body = decodeJson(
+            cached.text,
+            schema,
+            request.schemaFields,
+            false,
+            request.pathTemplate === "/api.php/v1/executions/{id}/tasks",
+          );
+          return capture ? { status: cached.status, body } : body;
+        }
+      }
       const runRead = () => {
         ensureReadable();
         return send(prepared, session.token, signal);
@@ -829,6 +848,11 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       const result = await (signal ? wait(shared) : shared);
       if (signal || isAuthorized) ensureReadable();
       if (result.kind === "success") {
+        if (readCacheKey)
+          setCachedRead(readCacheKey, {
+            status: result.status,
+            text: result.text,
+          });
         const body = decodeJson(
           result.text,
           schema,

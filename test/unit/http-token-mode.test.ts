@@ -9,6 +9,7 @@ import {
   createPartitionedReadPool,
   type PartitionedReadPool,
 } from "../../src/core/http-policy.ts";
+import { withReadCache } from "../../src/core/read-cache.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
 const baseUrl = "https://instance-a.example.test/zentao";
@@ -181,6 +182,44 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
       { id: 101 },
       { id: 101 },
     ]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("单次调用内重复 GET 复用成功响应", async () => {
+    const send = vi
+      .fn<typeof fetch>()
+      .mockImplementation(() => Promise.resolve(Response.json({ id: 101 })));
+    const http = tokenClient(send);
+    await withReadCache(async () => {
+      await http.read(story, storyDto);
+      await http.read(story, storyDto);
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    await http.read(story, storyDto);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("读取缓存不绕过撤销检查", async () => {
+    let revoked = false;
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(Response.json({ id: 101 }));
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      isRevoked: () => revoked,
+    });
+    const request = { ...story, isAuthorized: () => !revoked };
+    await withReadCache(async () => {
+      await http.read(request, storyDto);
+      revoked = true;
+      await expect(http.read(request, storyDto)).rejects.toMatchObject({
+        code: "AUTH_FAILED",
+      });
+    });
     expect(send).toHaveBeenCalledTimes(1);
   });
 

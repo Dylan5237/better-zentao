@@ -104,6 +104,7 @@ import {
   runPortalAction,
   type PortalRole,
 } from "./portal.ts";
+import { withReadCache } from "../core/read-cache.ts";
 import { createServerWorkbench, projectToolError } from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
 
@@ -2740,12 +2741,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           team.config.timezone,
         ).slice(0, 7);
         const aclStamp = session.userContext.snapshots.aclVersion();
-        const value = await action(
-          request.role,
-          request.tool,
-          request.input,
-          request.readMode ?? "default",
-          request.month ?? currentMonth,
+        const value = await withReadCache(() =>
+          action(
+            request.role,
+            request.tool,
+            request.input,
+            request.readMode ?? "default",
+            request.month ?? currentMonth,
+          ),
         );
         if (session.revoked) {
           session.userContext.snapshots.invalidate();
