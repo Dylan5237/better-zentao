@@ -274,7 +274,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   };
   const readPool = createPartitionedReadPool({
     perInstanceLimit: config.http.perInstanceConcurrency,
-    perUserLimit: config.http.perUserConcurrency,
+    // 同一 Token 的实际发送在 HTTP 层始终串行；读取池只限制单账号同时在途的 Token 数。
+    perUserLimit: Math.max(
+      config.http.perUserConcurrency,
+      config.http.tokensPerSession,
+    ),
     authReserve: config.http.authReserve,
   });
   const collectorReadPool = createPartitionedReadPool({
@@ -2261,16 +2265,36 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           );
 
         const instanceHash = instanceHashOf(instance.baseUrl);
-        const { token } = await exchangeZentaoSessionToken({
-          baseUrl: instance.baseUrl,
-          account,
-          password: input.password,
-          clock,
-          env: baseEnv,
-          logSink,
-          readPool,
-          instanceHash,
-        });
+        const exchange = () =>
+          exchangeZentaoSessionToken({
+            baseUrl: instance.baseUrl,
+            account,
+            password: input.password,
+            clock,
+            env: baseEnv,
+            logSink,
+            readPool,
+            instanceHash,
+          });
+        const { token } = await exchange();
+        // ADR-27（提议）：登录时额外换取读取池 Token；任何一次失败只缩小池，不影响登录。
+        const poolSize = config.http.tokensPerSession;
+        const extraTokens =
+          poolSize > 1
+            ? await Promise.allSettled(
+                Array.from({ length: poolSize - 1 }, () => exchange()),
+              )
+            : [];
+        const tokens = [
+          ...new Set(
+            [
+              token,
+              ...extraTokens.flatMap((result) =>
+                result.status === "fulfilled" ? [result.value.token] : [],
+              ),
+            ].filter((value) => typeof value === "string" && value),
+          ),
+        ];
 
         const team = await loadInstanceTeamConfig(input.instanceId);
         const bound: { session?: ServerSession } = {};
@@ -2278,6 +2302,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           baseUrl: instance.baseUrl,
           account,
           token,
+          tokens,
           clock,
           timezone: team.config.timezone,
           env: baseEnv,
@@ -2451,10 +2476,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         for (const [key, entry] of previewScans)
           if (now - entry.at > 30_000) previewScans.delete(key);
         const cached = previewScans.get(cacheKey);
-        const previewScope =
-          cached && cached.version === version && now - cached.at <= 30_000
-            ? { ...scope, inventory: cached.inventory }
-            : scope;
+        // 个人预览只关心本人任务：用“指派给我”的清单代替逐执行扫描；
+        // 复用 30 秒内的清单时逐条回读本人任务，转派或完成后不再保留。
+        const previewScope = cached
+          ? cached.version === version && now - cached.at <= 30_000
+            ? {
+                ...scope,
+                inventory: cached.inventory,
+                revalidateInventory: true,
+              }
+            : { ...scope, inventorySource: "assigned" as const }
+          : { ...scope, inventorySource: "assigned" as const };
         const { personalPolicy, ...preview } = await buildNotificationPreview(
           previewScope,
           {

@@ -239,6 +239,28 @@ async function setup({
           ? Response.json({ ...bug, product: moveBug ? 30 : bug.product })
           : new Response(null, { status: 404 });
       }
+      if (path === "/api.php/v2/my/work") {
+        // 禅道“我的任务/需求 · 指派给我”：按请求账号返回未关闭、未取消的任务。
+        // 执行被替换的场景仍走逐执行扫描，这里返回无权限以触发回退。
+        if (replaceExecution) return new Response(null, { status: 403 });
+        if (url.searchParams.get("mode") === "story")
+          return Response.json({
+            stories: [],
+            pager: { recTotal: 0 },
+            todoCount: {},
+          });
+        const mine = [...fake.tasks.values()].filter(
+          ({ assignedTo, status }) =>
+            assignedTo === account &&
+            status !== "closed" &&
+            status !== "cancel",
+        );
+        return Response.json({
+          tasks: mine,
+          pager: { recTotal: mine.length },
+          todoCount: {},
+        });
+      }
       if (replaceExecution && path === "/api.php/v1/executions/7/tasks")
         return Response.json({
           tasks: [deadlineTask(32, 8)],

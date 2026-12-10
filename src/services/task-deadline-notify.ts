@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { listExecutions } from "../api/execution.ts";
+import { listMyWork } from "../api/my.ts";
 import {
   listExecutionTasks,
   getTaskDetail,
@@ -96,6 +97,10 @@ export interface TaskDeadlineScope {
   readonly notificationPolicy?: TaskNotifyPolicyConfig;
   readonly membership?: TaskScopeMembership;
   readonly inventory?: TaskScan;
+  /** 个人预览用“指派给我”的任务清单代替逐执行扫描；接口不可用时自动回退。 */
+  readonly inventorySource?: "assigned";
+  /** 复用缓存的清单时逐条回读本人任务，任务转派、完成或删除后不再保留。 */
+  readonly revalidateInventory?: boolean;
   readonly includeParentTasks?: boolean;
   readonly includesProduct?: (product: TaskDetail["product"]) => boolean;
   readonly authorizeEmptyDigest?: (signal: AbortSignal) => Promise<boolean>;
@@ -195,20 +200,222 @@ function gapReasonCode(error: unknown): TaskRiskGap["reasonCode"] {
   return "read_unavailable";
 }
 
+function executionInactive(status: string): boolean {
+  return (
+    status === "done" ||
+    status === "closed" ||
+    status === "cancel" ||
+    status === "suspended"
+  );
+}
+
+/** 有界并发：一次只排少量详情读取，避免长队列占满读取池。 */
+async function mapWithWorkers<T, R>(
+  items: readonly T[],
+  limit: number,
+  read: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const queue = items.slice();
+  const outputs: R[] = [];
+  const worker = async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift())
+      outputs.push(await read(item));
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, queue.length) }, () => worker()),
+  );
+  return outputs;
+}
+
+async function readAssignedTask(
+  scope: TaskDeadlineScope,
+  task: { readonly id: number; readonly product?: Task["product"] },
+  project: number,
+  boundary: TaskReadBoundary & { signal: AbortSignal; maxPages: number },
+  projectProducts: ReturnType<typeof createProjectProductMemo>,
+  gaps: Gap[],
+): Promise<TaskDetail | undefined> {
+  if (boundary.signal.aborted || !scope.isAuthorized())
+    throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
+  const raw = await getTaskDetail(scope.client, task.id, boundary);
+  const detail =
+    raw.isParent || raw.children.length > 0 ? { ...raw, isParent: true } : raw;
+  if (detail.id !== task.id)
+    throw new BztError(
+      "ZENTAO_SCHEMA_MISMATCH",
+      "任务详情与个人任务清单不一致。",
+      {
+        reasonCode: "execution_mismatch",
+      },
+    );
+  const resolved = await resolveTaskDetailProduct(
+    scope.client,
+    { ...detail, project },
+    boundary,
+    task.product,
+    projectProducts,
+  );
+  if (scope.includesProduct?.(resolved.product) === false) return undefined;
+  const parent = resolved.isParent || resolved.children.length > 0;
+  if (parent && taskResponsibleAccounts(resolved, true).length === 0) {
+    gaps.push(
+      describeGap({
+        source: "任务 #" + task.id,
+        reasonCode: "parent_task_unassigned",
+      }),
+    );
+    return undefined;
+  }
+  return isResponsibleForTask(resolved, scope.account, scope.includeParentTasks)
+    ? resolved
+    : undefined;
+}
+
+/**
+ * M2 首载优化：按账号读取禅道“我的任务 · 指派给我”，代替逐个执行拉任务列表。
+ * 上游条件（禅道 22.6 `module/task/tao.php::fetchUserTasksByType`）：任务、执行、项目未删除；
+ * 限定本人可见的执行；执行未暂停；指派给本人，或多人任务中本人未完成的部分；不含已关闭、已取消。
+ * 本函数在其之上保留与全量扫描相同的过滤：执行状态、已完成、父任务、产品范围与责任人。
+ * 接口无权限或不存在时返回 undefined，由调用方回退到逐执行扫描。
+ */
+export async function scanAssignedTasks(
+  scope: TaskDeadlineScope,
+  boundary = readBoundary(scope),
+): Promise<TaskScan | undefined> {
+  let executions: Awaited<ReturnType<typeof listExecutions>>;
+  try {
+    executions = await listExecutions(scope.client, boundary);
+    if (executions.truncated)
+      return {
+        tasks: [],
+        gaps: [
+          describeGap({
+            source: "执行",
+            reasonCode: "execution_list_truncated",
+          }),
+        ],
+        completeness: "partial",
+      };
+  } catch (error) {
+    return {
+      tasks: [],
+      gaps: [describeGap({ source: "执行", reasonCode: gapReasonCode(error) })],
+      completeness: "partial",
+    };
+  }
+  let page: Awaited<ReturnType<typeof listMyWork>>;
+  try {
+    page = await listMyWork(scope.client, {
+      mode: "task",
+      browseType: "assignedTo",
+    });
+  } catch (error) {
+    if (
+      error instanceof BztError &&
+      (error.code === "PERMISSION_DENIED" ||
+        error.code === "NOT_FOUND" ||
+        error.code === "ZENTAO_SCHEMA_MISMATCH")
+    )
+      return undefined;
+    return {
+      tasks: [],
+      gaps: [
+        describeGap({ source: "我的任务", reasonCode: gapReasonCode(error) }),
+      ],
+      completeness: "partial",
+    };
+  }
+  if (boundary.signal.aborted || !scope.isAuthorized())
+    throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
+  const active = new Map(
+    executions.items
+      .filter(({ status }) => !executionInactive(status))
+      .map(({ id, project }) => [id, project]),
+  );
+  const isTaskItem = (
+    item: Awaited<ReturnType<typeof listMyWork>>["items"][number],
+  ): item is Task => "execution" in item && "isParent" in item;
+  const eligible = page.items.filter(
+    (item): item is Task =>
+      isTaskItem(item) &&
+      !item.deleted &&
+      item.status !== "" &&
+      !isTaskFinished(item.status) &&
+      (scope.includeParentTasks || !item.isParent) &&
+      (typeof item.product !== "number" ||
+        scope.includesProduct?.(item.product) !== false) &&
+      active.has(item.execution),
+  );
+  const gaps: Gap[] = [];
+  const projectProducts = createProjectProductMemo(scope.client, boundary);
+  const tasks = (
+    await mapWithWorkers(eligible, 8, (task) =>
+      readAssignedTask(
+        scope,
+        task,
+        active.get(task.execution) ?? 0,
+        boundary,
+        projectProducts,
+        gaps,
+      ),
+    )
+  ).filter((task): task is TaskDetail => task !== undefined);
+  tasks.sort((first, second) => first.id - second.id);
+  if (page.truncated)
+    gaps.push(
+      describeGap({ source: "我的任务", reasonCode: "task_list_truncated" }),
+    );
+  return { tasks, gaps, completeness: gaps.length ? "partial" : "complete" };
+}
+
 export async function scanResponsibleTasks(
   scope: TaskDeadlineScope,
   boundary = readBoundary(scope),
 ): Promise<TaskScan> {
-  if (scope.inventory)
-    return {
-      ...scope.inventory,
-      tasks: scope.inventory.tasks.filter(
-        (task) =>
-          !scope.inventory?.blockedExecutionIds?.includes(task.execution) &&
-          scope.includesProduct?.(task.product) !== false &&
-          isResponsibleForTask(task, scope.account, scope.includeParentTasks),
-      ),
-    };
+  if (scope.inventory) {
+    let tasks = scope.inventory.tasks.filter(
+      (task) =>
+        !scope.inventory?.blockedExecutionIds?.includes(task.execution) &&
+        scope.includesProduct?.(task.product) !== false &&
+        isResponsibleForTask(task, scope.account, scope.includeParentTasks),
+    );
+    if (scope.revalidateInventory && tasks.length) {
+      // 复用缓存清单时逐条回读：任务转派、完成或删除后不再保留。
+      const projectProducts = createProjectProductMemo(scope.client, boundary);
+      const knownProject = (task: TaskDetail) =>
+        scope.inventory?.tasks.find(
+          ({ execution }) => execution === task.execution,
+        )?.project;
+      const kept = await mapWithWorkers(tasks, 8, async (task) => {
+        if (boundary.signal.aborted || !scope.isAuthorized())
+          throw new BztError("ZENTAO_TIMEOUT", "扫描轮次已结束。");
+        try {
+          return await readAssignedTask(
+            scope,
+            task,
+            task.project ?? knownProject(task) ?? 0,
+            boundary,
+            projectProducts,
+            [],
+          );
+        } catch (error) {
+          // 已不可见或已删除的任务不再保留；其余错误照常上抛。
+          if (
+            error instanceof BztError &&
+            (error.code === "PERMISSION_DENIED" || error.code === "NOT_FOUND")
+          )
+            return undefined;
+          throw error;
+        }
+      });
+      tasks = kept.filter((task): task is TaskDetail => task !== undefined);
+    }
+    return { ...scope.inventory, tasks };
+  }
+  if (scope.inventorySource === "assigned") {
+    const assigned = await scanAssignedTasks(scope, boundary);
+    if (assigned) return assigned;
+  }
   return scanTaskInventory(scope, scope.account, boundary);
 }
 

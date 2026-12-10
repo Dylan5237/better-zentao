@@ -198,11 +198,11 @@ export interface ReadRequest extends HttpLogIds {
   readonly schemaFields?: readonly string[];
 }
 
-interface ReadCapture {
+export interface ReadCapture {
   readonly observeSession: (token: string) => void;
 }
 
-interface ReadResponse<T> {
+export interface ReadResponse<T> {
   readonly status: number;
   readonly body: T;
 }

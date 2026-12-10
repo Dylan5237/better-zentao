@@ -198,6 +198,7 @@ export const serverConfigSchema = z
         perInstanceConcurrency: positiveInt.default(16),
         perUserConcurrency: positiveInt.default(4),
         authReserve: positiveInt.default(2),
+        tokensPerSession: positiveInt.max(4).default(1),
       })
       .prefault({}),
     notify: serverNotifySchema.prefault({}),

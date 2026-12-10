@@ -82,6 +82,7 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
       upstreamPath.startsWith("/api.php/v1/tasks/") ||
       upstreamPath.startsWith("/api.php/v1/executions/") ||
       upstreamPath === "/api.php/v2/executions" ||
+      upstreamPath === "/api.php/v2/my/work" ||
       upstreamPath === "/api.php/v2/users" ||
       upstreamPath.startsWith("/api.php/v1/products/42/")
     ) {
@@ -94,6 +95,17 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
       calls.push(upstreamPath);
     }
     switch (upstreamPath) {
+      case "/api.php/v2/my/work":
+        // 禅道“我的任务 · 指派给我”：只返回本人的未完成任务。
+        return Promise.resolve(
+          Response.json({
+            tasks: [...fake.tasks.values()].filter(
+              ({ assignedTo }) => assignedTo === "alice",
+            ),
+            pager: { recTotal: 2 },
+            todoCount: {},
+          }),
+        );
       case "/api.php/v2/users":
         return Promise.resolve(
           Response.json({
@@ -229,11 +241,17 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
       .slice(beforeSecondPreview)
       .filter(
         (upstreamPath) =>
-          upstreamPath.startsWith("/api.php/v1/tasks/") ||
           upstreamPath.startsWith("/api.php/v1/executions/") ||
-          upstreamPath === "/api.php/v2/executions",
+          upstreamPath === "/api.php/v2/executions" ||
+          upstreamPath === "/api.php/v2/my/work",
       ),
   ).toEqual([]);
+  // 复用清单时只逐条回读本人任务（转派或完成后不再保留）。
+  expect(
+    calls
+      .slice(beforeSecondPreview)
+      .filter((upstreamPath) => upstreamPath.startsWith("/api.php/v1/tasks/")),
+  ).toEqual(["/api.php/v1/tasks/31", "/api.php/v1/tasks/32"]);
   fixture.advance(31_000);
   const beforeThirdPreview = calls.length;
   expect(

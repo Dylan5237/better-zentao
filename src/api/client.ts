@@ -19,6 +19,8 @@ type ZentaoReadCredentials =
 export type ZentaoReadConfig = ZentaoReadCredentials & {
   readonly baseUrl: string;
   readonly account: string;
+  /** 读取池的额外登录 Token（ADR-27 提议）；省略时与单 Token 行为完全一致。 */
+  readonly tokens?: readonly string[];
   readonly clock: Clock;
   readonly timezone?: string;
   readonly env?: Readonly<{

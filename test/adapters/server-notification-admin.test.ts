@@ -999,6 +999,7 @@ it("reuses collector evidence for admin catalog and keeps serialized collector c
         perInstanceConcurrency: 8,
         perUserConcurrency: 1,
         authReserve: 2,
+        tokensPerSession: 1,
       },
       notify: serverConfigSchema.shape.notify.parse({
         enabled: true,

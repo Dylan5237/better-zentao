@@ -124,6 +124,7 @@ function setup({
   currentExecution = execution,
   queryClock = clock,
   contributeStatus = 200,
+  myWorkStatus = 200,
   bugs = [
     {
       id: 81,
@@ -154,6 +155,7 @@ function setup({
   currentExecution?: typeof execution;
   queryClock?: typeof clock;
   contributeStatus?: number;
+  myWorkStatus?: number;
   bugs?: unknown[];
 } = {}) {
   const allUsers = [...users, ...extraUsers];
@@ -174,6 +176,34 @@ function setup({
       return Response.json({}, { status: 403 });
     if (path === "/api.php/v2/my/contribute" && contributeStatus !== 200)
       return Response.json({}, { status: contributeStatus });
+    // 禅道“我的任务 · 指派给我”：只返回本人的任务。
+    if (
+      path === "/api.php/v2/my/work" &&
+      url.searchParams.get("mode") === "task"
+    )
+      return myWorkStatus === 200
+        ? Response.json({
+            tasks: tasks.filter(({ assignedTo }) => assignedTo === account),
+            pager: {
+              recTotal: tasks.filter(({ assignedTo }) => assignedTo === account)
+                .length,
+            },
+            todoCount: {},
+          })
+        : Response.json({}, { status: myWorkStatus });
+    // 禅道“我的需求 · 指派给我”：只返回本人的需求。
+    if (
+      path === "/api.php/v2/my/work" &&
+      url.searchParams.get("mode") === "story" &&
+      url.searchParams.get("browseType") === "assignedTo"
+    ) {
+      const mine = stories.filter(({ assignedTo }) => assignedTo === account);
+      return Response.json({
+        stories: mine,
+        pager: { recTotal: mine.length },
+        todoCount: {},
+      });
+    }
     const rows: Record<string, unknown> = {
       "/api.php/v1/user": {
         profile: allUsers.find((person) => person.account === account),
@@ -573,7 +603,11 @@ it("AC-32/33 使用 WP-17 的来源键查询反馈者、双向配对和派生关
 });
 
 it("AC-21/26 部分读取时保留新增游标，执行恢复后仍能看见新增任务", async () => {
-  const partial = await setup({ failedExecution: true }).service.getMyWork({
+  // my.work 无权限时回退到逐执行扫描；扫描不完整同样保留游标。
+  const partial = await setup({
+    failedExecution: true,
+    myWorkStatus: 403,
+  }).service.getMyWork({
     groups: ["new"],
   });
   expect(partial.completeness).toBe("partial");
@@ -654,6 +688,34 @@ it("B3 只读取未关闭的候选详情，命中统一缓存键，缓存失效�
     for (const key of ["stories:29", "story:31", "story:32"])
       store.cache.delete(key);
   }
+});
+
+it("M2 只请求任务分组时读“指派给我”清单，不扫描全部执行与需求，结果与扫描一致", async () => {
+  const input = { groups: ["action", "new"] as const, markSeen: false };
+  const fast = setup();
+  const fastResult = await fast.service.getMyWork(input);
+  const scanned = setup({ myWorkStatus: 403 });
+  const scanResult = await scanned.service.getMyWork(input);
+  // 快路径不引入新的不完整：扫描完整时快路径同样完整。
+  if (scanResult.completeness === "complete")
+    expect(fastResult.completeness).toBe("complete");
+  expect(fastResult.data.action).toEqual(scanResult.data.action);
+  expect(fastResult.data.new).toEqual(scanResult.data.new);
+  const heavy = (list: string[]) =>
+    list.filter(
+      (path) =>
+        /^\/api\.php\/v1\/executions\/\d+\/tasks$/u.test(path) ||
+        /^\/api\.php\/v1\/products\/\d+\/stories$/u.test(path),
+    );
+  // 快路径不扫描全部执行与需求；仅为候选需求读取证据。
+  expect(
+    paths(fast.fetch).filter((path) =>
+      /^\/api\.php\/v1\/products\/\d+\/stories$/u.test(path),
+    ),
+  ).toEqual([]);
+  expect(heavy(paths(fast.fetch)).length).toBeLessThan(
+    heavy(paths(scanned.fetch)).length,
+  );
 });
 
 it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", async () => {
@@ -761,7 +823,8 @@ it("B4 贡献列表读取失败时保留游标，过期于新增窗口的列表�
     });
     const result = await service.getMyWork({ groups: ["new"] });
     expect(result.data.new.map(({ id }) => id)).toEqual([31]);
-    expect(paths(fetch)).toContain("/api.php/v1/products/29/stories");
+    // 新指派来自“指派给我”的需求清单，每次都实时读取。
+    expect(paths(fetch)).toContain("/api.php/v2/my/work");
     expect(localStore.seenCursor.get("my_work")?.lastSeenAt).toBe(now);
   } finally {
     localStore.close();

@@ -51,6 +51,7 @@ import {
   storyDtoFor,
   type Story,
   type StoryDetail,
+  type StorySummary,
 } from "../core/dto/story.ts";
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
@@ -738,6 +739,42 @@ class TrackingRead {
         return pending;
       }),
     );
+  }
+
+  /**
+   * M2 首载优化：本人任务改读禅道“我的任务 · 指派给我”，不逐个执行拉任务列表。
+   * 上游条件见 docs/06 §6：未删除；本人可见的执行；执行或项目未暂停；指派给本人，
+   * 或多人任务中本人未完成的部分；不含已关闭、已取消。这里再按执行状态收窄，
+   * 与逐执行扫描保持一致；产品归属、父任务、责任人等校验沿用原有流程。
+   */
+  async assignedTasks() {
+    const [executions, page] = await Promise.all([
+      this.allExecutions(),
+      // 错误直接上抛：无权限或接口不存在时由调用方回到逐执行扫描。
+      listMyWork(this.options.client, {
+        mode: "task",
+        browseType: "assignedTo",
+      }),
+    ]);
+    if (page.truncated) this.gap("myWork:assignedTo", "分页未读完整。");
+    const inactive = new Set(["done", "closed", "cancel", "suspended"]);
+    const active = new Set(
+      executions
+        .filter(({ status }) => !inactive.has(status))
+        .map(({ id }) => id),
+    );
+    const mine: Awaited<ReturnType<typeof listExecutionTasks>>["items"] = [];
+    for (const task of page.items) {
+      if (!("isParent" in task && "mode" in task)) continue;
+      if (
+        task.execution != null &&
+        active.has(task.execution) &&
+        !this.tasks.has(task.id)
+      )
+        this.tasks.set(task.id, task);
+      mine.push(task);
+    }
+    return { items: mine, truncated: page.truncated };
   }
 
   private taskDetail(id: number) {
@@ -1914,25 +1951,47 @@ export class TrackingService {
       assignedAt > sinceMs &&
       assignedAt <= state.now;
 
-    const [pages, allStories, review, contributions] = await Promise.all([
-      needsTasks ? state.allTasks(range) : [],
-      // 游标不能越过来源列表的观察时间。
-      state.stories(undefined, "story", selected.has("new") && markSeen),
-      selected.has("action")
-        ? state.page("myWork:reviewBy", () =>
-            listMyWork(client, { mode: "story", browseType: "reviewBy" }),
-          )
-        : undefined,
-      selected.has("raised")
-        ? state.page("my_contribute", () =>
-            listMyContributions(client, {
-              mode: "story",
-              browseType: "openedBy",
-            }),
-          )
-        : undefined,
-      state.directory(),
-    ]);
+    // M2 首载优化：只请求任务相关分组时，任务读“指派给我”的清单、
+    // 待接收读“指派给我”的需求，不扫描全部执行与需求。
+    const tasksOnly =
+      selected.size > 0 &&
+      [...selected].every((group) => group === "action" || group === "new");
+    let assigned:
+      Awaited<ReturnType<TrackingRead["assignedTasks"]>> | undefined;
+    if (tasksOnly)
+      assigned = await state.assignedTasks().catch((error: unknown) => {
+        // 禅道未授予 my.work、版本不提供该接口或读取失败时，回到逐执行扫描。
+        if (error instanceof BztError) return undefined;
+        throw error;
+      });
+    const fast = assigned !== undefined;
+    const [pages, allStories, review, contributions, assignedStories] =
+      await Promise.all([
+        fast ? [assigned] : needsTasks ? state.allTasks(range) : [],
+        // 游标不能越过来源列表的观察时间。
+        fast
+          ? []
+          : state.stories(undefined, "story", selected.has("new") && markSeen),
+        selected.has("action")
+          ? state.page("myWork:reviewBy", () =>
+              listMyWork(client, { mode: "story", browseType: "reviewBy" }),
+            )
+          : undefined,
+        selected.has("raised")
+          ? state.page("my_contribute", () =>
+              listMyContributions(client, {
+                mode: "story",
+                browseType: "openedBy",
+              }),
+            )
+          : undefined,
+        fast
+          ? state.page("myWork:assignedTo:story", () =>
+              listMyWork(client, { mode: "story", browseType: "assignedTo" }),
+            )
+          : undefined,
+        state.directory(),
+      ]);
     const storyIds = (page: typeof review) =>
       new Set(
         page?.items
@@ -1956,7 +2015,7 @@ export class TrackingService {
     );
     // docs/07 §3.2 新增用分配列表判定。此后补取的详情、角色或 Bug 均是辅助证据。
     const newInputsComplete = !state.gaps.some(({ source }) =>
-      /^(?:me$|products$|executions$|stories:|tasks:|task:|my_contribute$|seenCursor:)/u.test(
+      /^(?:me$|products$|executions$|stories:|tasks:|task:|my_contribute$|myWork:|seenCursor:)/u.test(
         source,
       ),
     );
@@ -1993,9 +2052,8 @@ export class TrackingService {
           )
         ).filter((story) => story !== undefined)
       : allStories;
-    const storyIdsInMonth = month
-      ? new Set(stories.map(({ id }) => id))
-      : undefined;
+    const storyIdsInMonth =
+      month && !fast ? new Set(stories.map(({ id }) => id)) : undefined;
     const [maintainedIds, feedbackIds] = await Promise.all([
       selected.has("maintained")
         ? state.maintainedCandidates(stories, me.account)
@@ -2004,10 +2062,26 @@ export class TrackingService {
         ? state.feedbackStoryIds(me.account, me.realname)
         : new Set<number>(),
     ]);
+    // 首屏快路径：指派给本人的需求进入新增与待接收判定，行数据统一取详情。
+    const assignedStoryRows = (assignedStories?.items ?? []).filter(
+      (item): item is StorySummary =>
+        "title" in item &&
+        "type" in item &&
+        item.type === "story" &&
+        !item.deleted,
+    );
     const freshStories = indexById(
       stories.filter(
         (story) => story.assignedTo === me.account && isNew(story.assignedDate),
       ),
+    );
+    const freshAssignedIds = new Set(
+      assignedStoryRows
+        .filter(
+          (story) =>
+            story.assignedTo === me.account && isNew(story.assignedDate),
+        )
+        .map(({ id }) => id),
     );
     const candidates = new Set<number>();
     for (const story of stories) {
@@ -2032,11 +2106,13 @@ export class TrackingService {
       if (raised || open || freshStories.has(story.id))
         candidates.add(story.id);
     }
+    for (const id of freshAssignedIds) candidates.add(id);
     if (selected.has("can_start"))
       for (const id of ownStoryIds) candidates.add(id);
     if (selected.has("action"))
       for (const id of reviewIds)
         if (!storyIdsInMonth || storyIdsInMonth.has(id)) candidates.add(id);
+    for (const story of assignedStoryRows) candidates.add(story.id);
     for (const id of contributionIds)
       if (!storyIdsInMonth || storyIdsInMonth.has(id)) candidates.add(id);
     const uninspectedMaintained = selected.has("maintained")
@@ -2082,6 +2158,12 @@ export class TrackingService {
         }
         continue;
       }
+      if (
+        fast &&
+        month &&
+        !activeStoryMonth(story, month, this.options.config.timezone)
+      )
+        continue;
       const people = await state.roles(story);
       const { roles } = people;
       const assigned = roles.currentHandler === me.account;
@@ -2111,15 +2193,18 @@ export class TrackingService {
         action ||
         canStart ||
         fresh ||
+        freshAssignedIds.has(id) ||
         (waiting && selected.has("waiting_ready"))
       ))
         continue;
       const evidence = await storyEvidence(state, story, people);
       const { item } = evidence;
-      if (fresh)
+      if (fresh || freshAssignedIds.has(id))
         data.new.push({
           ...item,
-          currentOwner: state.person(fresh.assignedTo),
+          currentOwner: state.person(
+            fresh ? fresh.assignedTo : story.assignedTo,
+          ),
         });
       if (waiting && selected.has("waiting_ready"))
         data.waiting_ready.push({ ...item, waitingFor: item.maintainer });

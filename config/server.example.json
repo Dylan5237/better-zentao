@@ -19,6 +19,7 @@
   "http": {
     "perInstanceConcurrency": 16,
     "perUserConcurrency": 4,
+    "tokensPerSession": 1,
     "authReserve": 2
   },
   "notify": {
