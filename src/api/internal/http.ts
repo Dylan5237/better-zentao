@@ -21,6 +21,7 @@ import { authFailed, createZentaoAuth } from "./auth.ts";
 import { normalizeZentaoBaseUrl } from "./base-url.ts";
 import { assertNoBusinessError } from "./business-error.ts";
 import { getCachedRead, setCachedRead } from "../../core/read-cache.ts";
+import { withSharedTokenSlot } from "../../core/token-queue.ts";
 
 const tokenPath = "/api.php/v1/tokens";
 const viewerPath = "/api.php/v1/user";
@@ -226,6 +227,13 @@ type FailedAttempt =
   | { kind: "http-error"; status: number };
 type Attempt =
   { kind: "success"; text: string; status: number } | FailedAttempt;
+
+interface SharedRead {
+  readonly promise: Promise<Attempt>;
+  readonly controller: AbortController;
+  waiters: number;
+  settled: boolean;
+}
 
 const unknownWrite = Object.freeze({
   status: "unknown",
@@ -497,31 +505,21 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     }
   }
 
-  const tokenTails = new Map<string, Promise<void>>();
-  const inflightReads = new Map<string, Promise<Attempt>>();
+  const inflightReads = new Map<string, SharedRead>();
 
   /**
    * M2 性能治理：同一 Token 的上游请求串行发送。
    * 禅道 22.6 的 ztSessionHandler 读不加锁、写为原地覆盖，同一 Token 的并发
    * 请求可能读到空会话并回写，导致 401。串行化只包住实际 fetch，不包 401
-   * 复核与重试流程，避免复核探针被自己阻塞。密码模式（本地 CLI）保持原行为。
+   * 复核与重试流程，避免复核探针被自己阻塞。密码模式（本地 CLI）保持原行为；
+   * 队列在进程内按实例 + Token 共享，覆盖同一 Token 的多个客户端。
    */
   async function withTokenSlot<T>(
     token: string | undefined,
     run: () => Promise<T>,
   ): Promise<T> {
     if (!tokenOnly || token === undefined) return run();
-    const previous = tokenTails.get(token);
-    const gate = Promise.withResolvers<void>();
-    const tail = (previous ?? Promise.resolve()).then(() => gate.promise);
-    tokenTails.set(token, tail);
-    if (previous) await previous.catch(() => {});
-    try {
-      return await run();
-    } finally {
-      gate.resolve();
-      if (tokenTails.get(token) === tail) tokenTails.delete(token);
-    }
+    return withSharedTokenSlot(baseUrl + "\n" + token, run);
   }
 
   async function sendDirect(
@@ -587,8 +585,12 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     request: PreparedRequest,
     token?: string,
     roundSignal?: AbortSignal,
+    guard?: () => void,
   ): Promise<Attempt> {
-    return withTokenSlot(token, () => sendDirect(request, token, roundSignal));
+    return withTokenSlot(token, () => {
+      guard?.();
+      return sendDirect(request, token, roundSignal);
+    });
   }
 
   const loginRequest: PreparedRequest | undefined = credentials?.success
@@ -715,8 +717,9 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       const started = clock();
       let status = 0;
       try {
-        const response = await withTokenSlot(session.token, () =>
-          fetcher(input, {
+        const response = await withTokenSlot(session.token, () => {
+          if (isRevoked?.()) throw authFailed();
+          return fetcher(input, {
             method: request.method,
             redirect: "error",
             headers: {
@@ -725,8 +728,8 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
             },
             body: init.body,
             signal: init.signal,
-          }),
-        );
+          });
+        });
         status = response.status;
         if (status === 401) auth.invalidate(session);
         // 发送层的中止信号覆盖响应正文。保留服务器的状态码供探查判定。
@@ -766,13 +769,16 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       deadlineSignal && request.signal
         ? AbortSignal.any([deadlineSignal, request.signal])
         : (deadlineSignal ?? request.signal);
+    const ensureAuthorized = () => {
+      if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
+    };
     const ensureReadable = () => {
       if (
         deadlineSignal?.aborted ||
         (roundDeadline !== undefined && clock() >= roundDeadline)
       )
         throw new BztError("ZENTAO_TIMEOUT", "禅道读取轮次已达到截止时间。");
-      if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
+      ensureAuthorized();
       signal?.throwIfAborted();
     };
     const wait = async <R>(result: Promise<R>) => {
@@ -791,12 +797,15 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         ? wait(auth.getSession())
         : auth.getSession());
       capture?.observeSession(session.token);
-      const readCacheKey =
+      // M2 性能治理：同一 Token 的重复 GET 合并为一次上游读取。
+      // 共享发送使用独立的取消控制器：单个调用方取消只释放自己的等待；
+      // 最后一个等待方取消时才中止实际发送，避免取消耦合与无谓请求。
+      const dedupeKey =
         tokenOnly && prepared.method === "GET"
           ? session.token + "\n" + prepared.url
           : undefined;
-      if (readCacheKey) {
-        const cached = getCachedRead(readCacheKey);
+      if (dedupeKey) {
+        const cached = getCachedRead(dedupeKey);
         if (cached) {
           ensureReadable();
           const body = decodeJson(
@@ -809,47 +818,89 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           return capture ? { status: cached.status, body } : body;
         }
       }
-      const runRead = () => {
-        ensureReadable();
-        return send(prepared, session.token, signal);
-      };
-      // M2 性能治理：同一 Token 的重复 GET 合并为一次上游读取。
-      // 只合并相同 URL 的读；每个调用方在 await 后仍按自己的会话状态复核。
-      const dedupeKey =
-        tokenOnly && prepared.method === "GET"
-          ? session.token + "\n" + prepared.url
-          : undefined;
-      let shared = dedupeKey ? inflightReads.get(dedupeKey) : undefined;
-      if (!shared) {
-        const created =
-          readPool && instanceHash
-            ? readPool.withReadSlot(
-                {
-                  instanceHash,
-                  account,
-                  signal,
-                },
-                runRead,
-              )
-            : withReadSlot(runRead, signal);
-        shared = created;
-        if (dedupeKey) {
+      let result: Attempt;
+      if (dedupeKey) {
+        let entry = inflightReads.get(dedupeKey);
+        if (!entry) {
+          const controller = new AbortController();
+          const sharedSignal = deadlineSignal
+            ? AbortSignal.any([deadlineSignal, controller.signal])
+            : controller.signal;
+          const runRead = () => {
+            ensureAuthorized();
+            return send(
+              prepared,
+              session.token,
+              sharedSignal,
+              ensureAuthorized,
+            );
+          };
+          const promise =
+            readPool && instanceHash
+              ? readPool.withReadSlot(
+                  {
+                    instanceHash,
+                    account,
+                    signal: sharedSignal,
+                  },
+                  runRead,
+                )
+              : withReadSlot(runRead, sharedSignal);
+          const created: SharedRead = {
+            promise,
+            controller,
+            waiters: 0,
+            settled: false,
+          };
+          entry = created;
           inflightReads.set(dedupeKey, created);
-          void created
+          void promise
             .finally(() => {
+              created.settled = true;
               if (inflightReads.get(dedupeKey) === created)
                 inflightReads.delete(dedupeKey);
             })
             .catch(() => {});
         }
+        const sharedEntry = entry;
+        sharedEntry.waiters += 1;
+        let released = false;
+        function release() {
+          if (released) return;
+          released = true;
+          sharedEntry.waiters -= 1;
+          signal?.removeEventListener("abort", onAbort);
+          if (sharedEntry.waiters === 0 && !sharedEntry.settled)
+            sharedEntry.controller.abort(signal?.reason);
+        }
+        function onAbort() {
+          release();
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          result = await (signal
+            ? wait(sharedEntry.promise)
+            : sharedEntry.promise);
+        } finally {
+          release();
+        }
+      } else {
+        const runRead = () => {
+          ensureReadable();
+          return send(prepared, session.token, signal, ensureReadable);
+        };
+        result =
+          readPool && instanceHash
+            ? await readPool.withReadSlot(
+                { instanceHash, account, signal },
+                runRead,
+              )
+            : await withReadSlot(runRead, signal);
       }
-      if (!shared)
-        throw new BztError("ZENTAO_UNAVAILABLE", "读取请求未能建立。");
-      const result = await (signal ? wait(shared) : shared);
       if (signal || isAuthorized) ensureReadable();
       if (result.kind === "success") {
-        if (readCacheKey)
-          setCachedRead(readCacheKey, {
+        if (dedupeKey)
+          setCachedRead(dedupeKey, {
             status: result.status,
             text: result.text,
           });
@@ -936,7 +987,17 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         auth.invalidate(session);
         throw preSendAuthFailure(authFailed());
       }
-      const result = await send(prepared, session.token);
+      const guard = () => {
+        if (
+          isRevoked?.() ||
+          request.isAuthorized?.() === false ||
+          request.signal?.aborted
+        ) {
+          auth.invalidate(session);
+          throw preSendAuthFailure(authFailed());
+        }
+      };
+      const result = await send(prepared, session.token, undefined, guard);
       if (result.kind === "success") {
         try {
           return {

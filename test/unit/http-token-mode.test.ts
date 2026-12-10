@@ -199,6 +199,71 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it("写入在 Token 队列中等待期间撤权，不再发出上游写请求", async () => {
+    let revoked = false;
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(() => gate.promise);
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      isRevoked: () => revoked,
+    });
+    const read = http
+      .read({ ...story, isAuthorized: () => !revoked }, storyDto)
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const write = http
+      .write(writeStory, storyDto)
+      .catch((error: unknown) => error);
+    revoked = true;
+    gate.resolve(Response.json({ id: 101 }));
+    const [readResult, writeResult] = await Promise.all([read, write]);
+    expect(readResult).toMatchObject({ code: "AUTH_FAILED" });
+    expect(writeResult).toMatchObject({ code: "AUTH_FAILED" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("不同客户端使用同一 Token 时也串行发送", async () => {
+    const gate = Promise.withResolvers<Response>();
+    const sendA = vi.fn<typeof fetch>(() => gate.promise);
+    const sendB = vi
+      .fn<typeof fetch>()
+      .mockImplementation(() => Promise.resolve(Response.json({ id: 101 })));
+    const httpA = tokenClient(sendA);
+    const httpB = tokenClient(sendB);
+    const first = httpA.read(story, storyDto);
+    await vi.waitFor(() => expect(sendA).toHaveBeenCalledTimes(1));
+    const second = httpB.read({ ...story, params: { id: 102 } }, storyDto);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sendB).not.toHaveBeenCalled();
+    gate.resolve(Response.json({ id: 101 }));
+    await expect(first).resolves.toEqual({ id: 101 });
+    await expect(second).resolves.toEqual({ id: 101 });
+    expect(sendA).toHaveBeenCalledTimes(1);
+    expect(sendB).toHaveBeenCalledTimes(1);
+  });
+
+  it("GET 合并的共享发送不因单个调用方取消而中断", async () => {
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(() => gate.promise);
+    const http = tokenClient(send);
+    const controller = new AbortController();
+    const first = http
+      .read({ ...story, signal: controller.signal }, storyDto)
+      .catch((error: unknown) => error);
+    const second = http.read(story, storyDto);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    controller.abort();
+    gate.resolve(Response.json({ id: 101 }));
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toMatchObject({ name: "AbortError" });
+    expect(secondResult).toEqual({ id: 101 });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("读取缓存不绕过撤销检查", async () => {
     let revoked = false;
     const send = vi
