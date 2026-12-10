@@ -497,6 +497,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
   }
 
   const tokenTails = new Map<string, Promise<void>>();
+  const inflightReads = new Map<string, Promise<Attempt>>();
 
   /**
    * M2 性能治理：同一 Token 的上游请求串行发送。
@@ -793,18 +794,39 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         ensureReadable();
         return send(prepared, session.token, signal);
       };
-      const queued =
-        readPool && instanceHash
-          ? readPool.withReadSlot(
-              {
-                instanceHash,
-                account,
-                signal,
-              },
-              runRead,
-            )
-          : withReadSlot(runRead, signal);
-      const result = await (signal ? wait(queued) : queued);
+      // M2 性能治理：同一 Token 的重复 GET 合并为一次上游读取。
+      // 只合并相同 URL 的读；每个调用方在 await 后仍按自己的会话状态复核。
+      const dedupeKey =
+        tokenOnly && prepared.method === "GET"
+          ? session.token + "\n" + prepared.url
+          : undefined;
+      let shared = dedupeKey ? inflightReads.get(dedupeKey) : undefined;
+      if (!shared) {
+        const created =
+          readPool && instanceHash
+            ? readPool.withReadSlot(
+                {
+                  instanceHash,
+                  account,
+                  signal,
+                },
+                runRead,
+              )
+            : withReadSlot(runRead, signal);
+        shared = created;
+        if (dedupeKey) {
+          inflightReads.set(dedupeKey, created);
+          void created
+            .finally(() => {
+              if (inflightReads.get(dedupeKey) === created)
+                inflightReads.delete(dedupeKey);
+            })
+            .catch(() => {});
+        }
+      }
+      if (!shared)
+        throw new BztError("ZENTAO_UNAVAILABLE", "读取请求未能建立。");
+      const result = await (signal ? wait(shared) : shared);
       if (signal || isAuthorized) ensureReadable();
       if (result.kind === "success") {
         const body = decodeJson(

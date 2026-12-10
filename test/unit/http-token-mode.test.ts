@@ -169,6 +169,44 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(maxInFlight).toBe(1);
   });
 
+  it("相同 Token 的重复 GET 合并为一次上游请求", async () => {
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(() => gate.promise);
+    const http = tokenClient(send);
+    const first = http.read(story, storyDto);
+    const second = http.read(story, storyDto);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    gate.resolve(Response.json({ id: 101 }));
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { id: 101 },
+      { id: 101 },
+    ]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("合并的重复读取在撤销后不交付迟到响应", async () => {
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(() => gate.promise);
+    let revoked = false;
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      isRevoked: () => revoked,
+    });
+    const request = { ...story, isAuthorized: () => !revoked };
+    const first = http.read(request, storyDto);
+    const second = http.read(request, storyDto);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    revoked = true;
+    gate.resolve(Response.json({ id: 101 }));
+    await expect(first).rejects.toMatchObject({ code: "AUTH_FAILED" });
+    await expect(second).rejects.toMatchObject({ code: "AUTH_FAILED" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("读取 401 但 /user 复核仍有效时按单对象拒绝，不撤销 Token", async () => {
     const onAuthFailed = vi.fn();
     const send = vi
