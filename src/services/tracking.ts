@@ -449,7 +449,17 @@ class TrackingRead {
     } = this.options;
     // docs/05 §8 查询最多缓存一分钟，可通过任务缓存配置缩短或关闭。
     const ttl = Math.min(60_000, config.cache.taskMinutes * 60_000);
-    if (this.options.fresh || !cache || ttl === 0) return load();
+    if (this.options.fresh || !cache || ttl === 0) {
+      // O-11：关闭任务缓存时清掉旧值，避免之后恢复 TTL 时命中关闭期间的历史值。
+      if (cache && ttl === 0) {
+        try {
+          cache.delete?.(key);
+        } catch {
+          // 缓存不可用时直接请求禅道。
+        }
+      }
+      return load();
+    }
     try {
       const raw = cache.get(key);
       if (raw) {

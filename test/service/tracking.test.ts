@@ -686,6 +686,24 @@ it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", 
   }
 });
 
+it("O-11 关闭任务缓存时清理旧键，避免恢复 TTL 后命中历史值", async () => {
+  const noCacheConfig = teamConfigSchema.parse({
+    ...config,
+    cache: { ...config.cache, taskMinutes: 0 },
+  });
+  const { service } = setup({ useCache: true, teamConfig: noCacheConfig });
+  store.cache.set("story:31", "stale", 60_000);
+  store.cache.set("stories:29", "stale", 60_000);
+  try {
+    await service.getMyWork({});
+    expect(store.cache.get("story:31")).toBeUndefined();
+    expect(store.cache.get("stories:29")).toBeUndefined();
+  } finally {
+    store.cache.delete("story:31");
+    store.cache.delete("stories:29");
+  }
+});
+
 it("B4 辅助需求 404 仍推进游标，显式 since 按北京时间和 ISO 时间查询", async () => {
   const { service } = setup({ detailStatus: { 32: 404 } });
   const first = await service.getMyWork({});

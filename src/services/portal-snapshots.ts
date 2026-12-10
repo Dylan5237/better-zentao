@@ -99,6 +99,7 @@ export function createPortalSnapshots(
   let probe: Promise<z.infer<typeof probeRow>> | undefined;
   let generation = 0;
   let aclGeneration = 0;
+  let cacheDisabled = false;
 
   function assertCurrentAcl(stamp: number) {
     if (aclGeneration !== stamp) {
@@ -116,6 +117,7 @@ export function createPortalSnapshots(
   }
 
   function save(key: string, value: unknown) {
+    if (cacheDisabled) return;
     try {
       const json = JSON.stringify(value);
       if (Buffer.byteLength(json) <= 2 * 1024 * 1024)
@@ -129,7 +131,8 @@ export function createPortalSnapshots(
     try {
       cache.delete?.(key);
     } catch {
-      // 淘汰失败不覆盖主错误。
+      // O-11：淘汰失败时禁用报表缓存，后续读取直接走实时数据。
+      cacheDisabled = true;
     }
   }
   try {
@@ -146,7 +149,7 @@ export function createPortalSnapshots(
     fetchReport: () => Promise<unknown>,
     configRevision = "",
   ) {
-    if (disableReportCache || bypassTools?.has(tool)) {
+    if (disableReportCache || cacheDisabled || bypassTools?.has(tool)) {
       if (mode === "cached") return { ok: false };
       const aclStamp = aclGeneration;
       let result: unknown;
@@ -299,6 +302,8 @@ export function createPortalSnapshots(
       } catch (error) {
         const errcode =
           error instanceof BztError ? error.details?.errcode : undefined;
+        // O-11：无法清理时禁用报表缓存，避免旧键继续命中。
+        cacheDisabled = true;
         // SQLite 扩展错误码的低字节是主码，BUSY (5) 与 LOCKED (6) 是临时锁争用。
         if (typeof errcode !== "number" || ![5, 6].includes(errcode & 0xff))
           throw error;
