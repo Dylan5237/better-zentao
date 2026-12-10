@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error The packaged portal is a native browser module.
 import { renderWorkbench } from "../../web/workbench-page.js";
+// @ts-expect-error The packaged portal is a native browser module.
+import { renderPersonalHome } from "../../web/personal-home.js";
 
 class ElementStub {
   readonly children: ElementStub[] = [];
@@ -197,6 +199,89 @@ function shows(root: ElementStub, ...labels: string[]) {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("M2 集中模式个人待办", () => {
+  it("聚合全部有效职责，补齐新需求、父任务风险与改期入口", async () => {
+    const root = new ElementStub("div");
+    const ctx = {
+      displayName: "演示用户",
+      navigation: [
+        {
+          tool: "get_my_work",
+          label: "查看我的工作",
+          roleId: "FB",
+          roleLabel: "业务反馈者",
+          shared: true,
+        },
+        {
+          tool: "get_my_work",
+          label: "查看我的工作",
+          roleId: "RD",
+          roleLabel: "研发人员",
+          shared: true,
+        },
+        {
+          tool: "get_plan_progress",
+          label: "计划与发布",
+          roleId: "PM",
+          roleLabel: "产品管理",
+          shared: false,
+        },
+      ],
+      call: vi.fn(async () =>
+        data({
+          new: [
+            { ...task, id: 12, name: "新分配任务" },
+            { ...story, id: 53, title: "新提出需求" },
+          ],
+          action: {
+            overdue: [],
+            dueToday: [task],
+            dueSoon: [],
+            unscheduled: [],
+            toReceive: [],
+            toReview: [{ ...story, id: 54, title: "待评审需求" }],
+          },
+          waiting_ready: [],
+          maintained: [],
+          raised: [{ ...story, id: 55, title: "我提出的需求" }],
+          can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+          parentRisks: [
+            { object: { id: 61, title: "父任务风险" }, reason: "子任务逾期" },
+          ],
+        }),
+      ),
+      openRoleTool: vi.fn(),
+      openStory: vi.fn(),
+      openDeadlineAdjust: vi.fn(),
+    };
+    await renderPersonalHome(root, ctx);
+    shows(
+      root,
+      "个人待办",
+      "查看我的工作（业务反馈者）",
+      "查看我的工作（研发人员）",
+      "计划与发布",
+      "新分配任务",
+      "新提出需求",
+      "待评审需求",
+      "我提出的需求",
+      "父任务风险",
+      "子任务逾期",
+      "调整截止日期",
+    );
+    find(root, "button", "查看我的工作（研发人员）").click();
+    expect(ctx.openRoleTool).toHaveBeenCalledWith("RD", "get_my_work");
+    const row = root.descendants(
+      (node) => node.tag === "li" && node.textContent.includes("新分配任务"),
+    )[0];
+    const adjust = row?.descendants(
+      (node) => node.tag === "button" && node.textContent === "调整截止日期",
+    )[0];
+    adjust?.click();
+    expect(ctx.openDeadlineAdjust).toHaveBeenCalledWith(12);
+  });
 });
 
 describe("WEB-03 原型角色工作台", () => {
