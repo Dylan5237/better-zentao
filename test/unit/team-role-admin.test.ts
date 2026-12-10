@@ -1,7 +1,14 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { BztError } from "../../src/core/errors.ts";
 import {
   readTeamRoleAdmin,
   saveTeamRoleAdmin,
@@ -57,6 +64,30 @@ it("读取并保存角色与别名，保留其他团队配置", async () => {
   expect(document.roles.RD).toEqual(["bob", "alice"]);
   expect(document.roles.FB).toBeUndefined();
   expect(document.products["29"].name).toBe("离线产品");
+});
+
+it("最终提交前复核失败时不覆盖团队配置，也不留下临时文件", async () => {
+  const path = fixture({ roles: { FB: ["alice"] } });
+  const view = await readTeamRoleAdmin(path, "alice");
+  let checks = 0;
+  await expect(
+    saveTeamRoleAdmin(
+      path,
+      { account: "alice", roles: ["RD"], aliases: [], revision: view.revision },
+      {},
+      {
+        authorize: () => {
+          checks += 1;
+          throw new BztError("PERMISSION_DENIED", "已撤权");
+        },
+      },
+    ),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(checks).toBe(1);
+  expect((await readTeamRoleAdmin(path, "alice")).roles).toEqual(["FB"]);
+  expect(
+    readdirSync(dirname(path)).filter((name) => name.includes(".tmp")),
+  ).toEqual([]);
 });
 
 it("过期修订号拒绝保存，不覆盖其他管理员更新", async () => {

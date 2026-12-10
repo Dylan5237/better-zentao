@@ -135,6 +135,7 @@ export async function saveTeamRoleAdmin(
   path: string,
   input: unknown,
   env: ConfigEnv,
+  guards: { readonly authorize?: () => void } = {},
 ): Promise<TeamRoleAdminView> {
   const parsed = saveInput.safeParse(input);
   if (!parsed.success) throw invalid("角色或别名字段不合法。");
@@ -221,6 +222,8 @@ export async function saveTeamRoleAdmin(
       });
       const latest = await readFile(path, "utf8");
       if (revisionOf(latest) !== revision) throw stale();
+      // 最终提交前复核：等待锁与写临时文件期间操作人可能已被撤权或会话失效。
+      guards.authorize?.();
       await rename(pending, path);
     } finally {
       await rm(pending, { force: true });

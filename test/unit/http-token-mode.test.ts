@@ -64,6 +64,10 @@ function unauthorized() {
   return new Response(null, { status: 401 });
 }
 
+function row() {
+  return Response.json({ id: 102 }, { status: 201 });
+}
+
 describe("SRV-SEC-02 一次性登录换取禅道 Token", () => {
   it("只发送一次登录 POST，仅返回 Token", async () => {
     const send = vi
@@ -199,10 +203,14 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
-  it("写入在 Token 队列中等待期间撤权，不再发出上游写请求", async () => {
+  it("写入通过初始校验并在 Token 队列等待期间撤权，不再发出上游写请求", async () => {
     let revoked = false;
     const gate = Promise.withResolvers<Response>();
-    const send = vi.fn<typeof fetch>(() => gate.promise);
+    const send = vi.fn<typeof fetch>((input) =>
+      String(input).includes("/stories/")
+        ? gate.promise
+        : Promise.resolve(row()),
+    );
     const http = createZentaoHttp({
       baseUrl,
       account,
@@ -211,19 +219,51 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
       fetch: send,
       isRevoked: () => revoked,
     });
+    // 占住该 Token 的队列：一个尚未返回的读取。
     const read = http
       .read({ ...story, isAuthorized: () => !revoked }, storyDto)
       .catch((error: unknown) => error);
     await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    const write = http
-      .write(writeStory, storyDto)
-      .catch((error: unknown) => error);
+
+    // beforeSend 在初始撤销/授权校验与会话读取之后才调用：
+    // 它被调用即证明写入已通过初始校验。
+    const initialChecksPassed = Promise.withResolvers<void>();
+    const beforeSend = vi.fn(async () => {
+      initialChecksPassed.resolve();
+    });
+    const writing = http.write({ ...writeStory, beforeSend }, storyDto);
+    const write = writing.catch((error: unknown) => error);
+    await initialChecksPassed.promise;
+    expect(beforeSend).toHaveBeenCalledTimes(1);
+
+    // 证明写入处于等待阶段：尚未发出写请求，且写入 promise 未落定。
+    const writeFetches = () =>
+      send.mock.calls.filter(([, init]) => init?.method === "POST").length;
+    let writeSettled = false;
+    void writing.then(
+      () => {
+        writeSettled = true;
+      },
+      () => {
+        writeSettled = true;
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(writeFetches()).toBe(0);
+    expect(writeSettled).toBe(false);
+
+    // 等待期间撤权，随后释放队列。
     revoked = true;
     gate.resolve(Response.json({ id: 101 }));
     const [readResult, writeResult] = await Promise.all([read, write]);
     expect(readResult).toMatchObject({ code: "AUTH_FAILED" });
-    expect(writeResult).toMatchObject({ code: "AUTH_FAILED" });
+    expect(writeResult).toMatchObject({
+      code: "AUTH_FAILED",
+      details: { phase: "pre_send" },
+    });
     expect(send).toHaveBeenCalledTimes(1);
+    expect(writeFetches()).toBe(0);
   });
 
   it("不同客户端使用同一 Token 时也串行发送", async () => {
@@ -262,6 +302,68 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(firstResult).toMatchObject({ name: "AbortError" });
     expect(secondResult).toEqual({ id: 101 });
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("共享读取的迟到响应不越过撤销与轮次截止", async () => {
+    let revoked = false;
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>().mockImplementation(() => gate.promise);
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      isRevoked: () => revoked,
+    });
+    // 没有调用方取消信号、也没有 isAuthorized：仅靠会话撤销状态。
+    const reading = http.read(story, storyDto).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    revoked = true;
+    gate.resolve(Response.json({ id: 101 }));
+    await expect(reading).resolves.toMatchObject({ code: "AUTH_FAILED" });
+
+    let now = 1_000;
+    const late = Promise.withResolvers<Response>();
+    const slow = vi.fn<typeof fetch>().mockImplementation(() => late.promise);
+    const bounded = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock: () => now,
+      fetch: slow,
+    });
+    const deadline = bounded
+      .read({ ...story, roundDeadline: 1_100 }, storyDto)
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(slow).toHaveBeenCalledTimes(1));
+    now = 1_101;
+    late.resolve(Response.json({ id: 101 }));
+    await expect(deadline).resolves.toMatchObject({
+      code: "ZENTAO_TIMEOUT",
+    });
+  });
+
+  it("最后一个等待方取消后，新调用方重新发起读取而不加入已中止的请求", async () => {
+    const firstGate = Promise.withResolvers<Response>();
+    const secondGate = Promise.withResolvers<Response>();
+    const send = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(() => firstGate.promise)
+      .mockImplementationOnce(() => secondGate.promise);
+    const http = tokenClient(send);
+    const controller = new AbortController();
+    const cancelled = http
+      .read({ ...story, signal: controller.signal }, storyDto)
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await expect(cancelled).resolves.toBeTruthy();
+    const fresh = http.read(story, storyDto);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    firstGate.resolve(Response.json({ id: 999 }));
+    secondGate.resolve(Response.json({ id: 101 }));
+    await expect(fresh).resolves.toEqual({ id: 101 });
   });
 
   it("读取缓存不绕过撤销检查", async () => {

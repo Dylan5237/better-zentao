@@ -444,6 +444,10 @@ export function createNotificationAdmin(options: {
           context.teamConfigPath,
           input,
           scope.env ?? {},
+          {
+            // 最终提交（rename 覆盖团队配置）前的授权复核。
+            authorize: assertPeopleAdmin,
+          },
         );
         try {
           writeServerEvent(

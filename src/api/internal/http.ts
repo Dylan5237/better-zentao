@@ -826,13 +826,25 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           const sharedSignal = deadlineSignal
             ? AbortSignal.any([deadlineSignal, controller.signal])
             : controller.signal;
-          const runRead = () => {
+          // 共享发送只受轮次截止时间与授权状态约束，不绑定单个调用方的取消信号。
+          const ensureSharedDispatch = () => {
+            if (
+              deadlineSignal?.aborted ||
+              (roundDeadline !== undefined && clock() >= roundDeadline)
+            )
+              throw new BztError(
+                "ZENTAO_TIMEOUT",
+                "禅道读取轮次已达到截止时间。",
+              );
             ensureAuthorized();
+          };
+          const runRead = () => {
+            ensureSharedDispatch();
             return send(
               prepared,
               session.token,
               sharedSignal,
-              ensureAuthorized,
+              ensureSharedDispatch,
             );
           };
           const promise =
@@ -863,6 +875,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
             .catch(() => {});
         }
         const sharedEntry = entry;
+        const sharedKey = dedupeKey;
         sharedEntry.waiters += 1;
         let released = false;
         function release() {
@@ -870,8 +883,12 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           released = true;
           sharedEntry.waiters -= 1;
           signal?.removeEventListener("abort", onAbort);
-          if (sharedEntry.waiters === 0 && !sharedEntry.settled)
+          if (sharedEntry.waiters === 0 && !sharedEntry.settled) {
+            // 最后一个等待方离开：立即摘下共享条目再中止，晚到的调用方重新发起读取。
+            if (inflightReads.get(sharedKey) === sharedEntry)
+              inflightReads.delete(sharedKey);
             sharedEntry.controller.abort(signal?.reason);
+          }
         }
         function onAbort() {
           release();
@@ -897,7 +914,8 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
               )
             : await withReadSlot(runRead, signal);
       }
-      if (signal || isAuthorized) ensureReadable();
+      // 迟到响应：等待期间会话撤销、授权失效、调用方取消或轮次超时，都不交付。
+      ensureReadable();
       if (result.kind === "success") {
         if (dedupeKey)
           setCachedRead(dedupeKey, {
