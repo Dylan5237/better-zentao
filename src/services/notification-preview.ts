@@ -48,8 +48,10 @@ interface PreviewOptions {
 }
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
+  // 缓存命中时 scope.inventory 已存在；只有真实扫描才刷新缓存时间。
+  const cachedScan = scope.inventory !== undefined;
   const scan = await scanResponsibleTasks(scope);
-  options.onScan?.(scan);
+  if (!cachedScan) options.onScan?.(scan);
   const personalPolicy = summarizeTaskPreview(scope, scan.tasks);
   const summary = {
     total: scan.tasks.length,

@@ -193,6 +193,17 @@ const serverEventSchema = z.discriminatedUnion("event", [
     scenario: notificationScenarioSchema.optional(),
     objectId: z.int().positive().optional(),
   }),
+  z.strictObject({
+    event: z.literal("people_roles_save"),
+    instanceId: logInstanceId,
+    actorAccount: logAccount,
+    targetAccount: logAccount,
+    beforeRoles: z.array(logRole).max(20),
+    afterRoles: z.array(logRole).max(20),
+    beforeAliases: z.array(logText(64)).max(20),
+    afterAliases: z.array(logText(64)).max(20),
+    outcome: z.literal("saved"),
+  }),
 ]);
 
 export type ServerEvent = z.infer<typeof serverEventSchema>;
@@ -226,6 +237,8 @@ function serverEventSeverity(event: ServerEvent): number {
       return logLevels.warn;
     case "notification_rejected":
       return logLevels.error;
+    case "people_roles_save":
+      return logLevels.info;
   }
 }
 

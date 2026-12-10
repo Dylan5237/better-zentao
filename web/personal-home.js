@@ -48,6 +48,13 @@ function panel(root, title, items, ctx, empty) {
       );
     else add(row, "span", titleOf(item));
     if (item?.deadline) add(row, "span", item.deadline, "page-sub");
+    if (!storyOf(item) && typeof item.id === "number" && ctx.openDeadlineAdjust)
+      button(
+        row,
+        "调整截止日期",
+        () => ctx.openDeadlineAdjust(item.id),
+        "btn-ghost btn-sm",
+      );
   }
   if (items.length > 6)
     add(
@@ -76,7 +83,7 @@ export async function renderPersonalHome(container, ctx) {
   for (const item of ctx.navigation) {
     button(
       nav,
-      item.label,
+      item.shared ? item.label + "（" + item.roleLabel + "）" : item.label,
       () => ctx.openRoleTool(item.roleId, item.tool),
       "btn-sm",
     );
@@ -111,7 +118,11 @@ export async function renderPersonalHome(container, ctx) {
     ...(action.toReview ?? []),
     ...(data.waiting_ready ?? []),
   ]);
-  const stories = unique([...(data.maintained ?? []), ...(data.raised ?? [])]);
+  const stories = unique([
+    ...(data.new ?? []).filter(storyOf),
+    ...(data.maintained ?? []),
+    ...(data.raised ?? []),
+  ]);
   const testing = unique([
     ...(data.can_start?.tests ?? []),
     ...(data.can_start?.upcomingTests ?? []),
@@ -121,6 +132,21 @@ export async function renderPersonalHome(container, ctx) {
   panel(root, "待接收与评审", toHandle, ctx, "当前没有待接收或待评审的事项。");
   panel(root, "我的需求", stories, ctx, "当前没有维护或提出的需求。");
   if (testing.length) panel(root, "测试与验收", testing, ctx, "");
+  const parentRisks = data.parentRisks ?? [];
+  if (parentRisks.length) {
+    const risks = add(root, "section", undefined, "panel-card");
+    add(risks, "h2", "父任务风险", "page-title");
+    const list = add(risks, "ul");
+    for (const risk of parentRisks.slice(0, 6)) {
+      const row = add(list, "li");
+      add(
+        row,
+        "span",
+        risk.object?.title ?? "#" + String(risk.object?.id ?? "?"),
+      );
+      if (risk.reason) add(row, "span", risk.reason, "page-sub");
+    }
+  }
   if (result?.completeness === "partial")
     add(
       root,

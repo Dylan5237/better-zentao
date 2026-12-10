@@ -101,6 +101,7 @@ import {
 import {
   dispatchPortalTool,
   portalRoles,
+  portalWriteTools,
   runPortalAction,
   type PortalRole,
 } from "./portal.ts";
@@ -295,6 +296,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   const setting = config.notify.taskDeadlineNotify;
   const taskPolicy = config.taskNotifyPolicy;
   const admins = config.notify.adminAccounts ?? [];
+  const peopleAdmins = config.peopleAdminAccounts;
   const deadlineAdmins = [...new Set([...config.adminAccounts, ...admins])];
   const collectorConfig = config.notify.collectorAuth;
   const configuredManagerScopes =
@@ -647,6 +649,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           authorization &&
           createNotificationAdmin({
             admins,
+            peopleAdmins,
             settings: stores.settings,
             grants: stores.grants,
             authorization,
@@ -2038,6 +2041,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             })(),
             wecomChannelConfigured: channel.configured(),
             teamConfigPath: config.instances[instanceId]?.teamConfigPath,
+            logSink,
             readWecomDirectory: channel.configured()
               ? () => channel.readVisibleDirectory(scope.signal)
               : undefined,
@@ -2147,6 +2151,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       displayName: session.displayName,
       csrfToken: session.csrfToken,
       serverMode: true,
+      ...(peopleAdmins.includes(session.account) ? { peopleAdmin: true } : {}),
       readOnly: config.readOnly,
       ...(config.notify.enabled ? { notificationPreview: true } : {}),
       ...(admins.includes(session.account) ? { notificationAdmin: true } : {}),
@@ -2428,14 +2433,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       const session = getActiveSession(sessionId, false);
       if (!config.notify.enabled)
         throw new BztError("PERMISSION_DENIED", "管理员尚未启用通知预览。");
+      const cacheKey = session.instanceId + "\n" + session.account;
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
         const scope = deadlineScope(session, team.config);
         if (!scope.isAuthorized())
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
-        const cacheKey = session.instanceId + "\n" + session.account;
-        const version = String(team.version);
+        const admin = admins.includes(session.account);
+        const initialGrant = stores?.grants.get(
+          session.instanceId,
+          session.account,
+        );
+        const version =
+          String(team.version) + "\n" + String(initialGrant?.updatedAt ?? "");
         const now = clock();
         for (const [key, entry] of previewScans)
           if (now - entry.at > 30_000) previewScans.delete(key);
@@ -2444,11 +2455,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           cached && cached.version === version && now - cached.at <= 30_000
             ? { ...scope, inventory: cached.inventory }
             : scope;
-        const admin = admins.includes(session.account);
-        const initialGrant = stores?.grants.get(
-          session.instanceId,
-          session.account,
-        );
         const { personalPolicy, ...preview } = await buildNotificationPreview(
           previewScope,
           {
@@ -2540,6 +2546,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               }
             : {}),
         };
+      } catch (error) {
+        if (
+          error instanceof BztError &&
+          (error.code === "AUTH_FAILED" || error.code === "PERMISSION_DENIED")
+        )
+          previewScans.delete(cacheKey);
+        throw error;
       } finally {
         session.busy -= 1;
         if (session.busy === 0 && session.revoked)
@@ -2741,15 +2754,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           team.config.timezone,
         ).slice(0, 7);
         const aclStamp = session.userContext.snapshots.aclVersion();
-        const value = await withReadCache(() =>
+        // 写操作（含确认写入）不做请求级读取缓存：beforeSend 复核与写后回读必须实时。
+        const runAction = () =>
           action(
             request.role,
             request.tool,
             request.input,
             request.readMode ?? "default",
             request.month ?? currentMonth,
-          ),
-        );
+          );
+        const value = portalWriteTools.has(request.tool)
+          ? await runAction()
+          : await withReadCache(runAction);
         if (session.revoked) {
           session.userContext.snapshots.invalidate();
           throw new BztError("AUTH_FAILED", "本次会话已结束。");

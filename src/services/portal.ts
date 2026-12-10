@@ -120,6 +120,19 @@ const roleIds = Object.keys(rolePages).filter(isRole);
 const roleChoices = roleIds.map((id) => ({ id, label: rolePages[id].label }));
 export const portalRoleChoices = Object.freeze(roleChoices);
 
+/** 写入类入口不做请求级读取缓存：发送前复核与写后回读必须实时。 */
+export const portalWriteTools: ReadonlySet<string> = new Set([
+  "create_story",
+  "import_stories",
+  "handoff_story",
+  "decompose_stories",
+  "assign_story",
+  "reschedule_story",
+  "close_stories",
+  "set_story_meta",
+  "confirm_operation",
+]);
+
 export function portalRoles(
   table: TeamConfig["roles"],
   account: string,

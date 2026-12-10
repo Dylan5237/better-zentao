@@ -299,14 +299,20 @@ export function navigationFor(role, readOnly = false) {
 }
 
 export function aggregatedNavigation(roles, readOnly = false) {
-  const byTool = new Map();
-  for (const role of roles) {
-    for (const item of navigationFor(role, readOnly)) {
-      if (!byTool.has(item.tool))
-        byTool.set(item.tool, { ...item, roleId: role.id });
-    }
-  }
-  return [...byTool.values()];
+  const items = roles.flatMap((role) =>
+    navigationFor(role, readOnly).map((item) => ({
+      ...item,
+      roleId: role.id,
+      roleLabel: role.label,
+    })),
+  );
+  const counts = new Map();
+  for (const item of items)
+    counts.set(item.tool, (counts.get(item.tool) ?? 0) + 1);
+  return items.map((item) => ({
+    ...item,
+    shared: (counts.get(item.tool) ?? 0) > 1,
+  }));
 }
 
 export function initialAction(role) {

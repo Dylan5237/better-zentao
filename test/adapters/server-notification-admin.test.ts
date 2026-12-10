@@ -122,6 +122,7 @@ it("管理员在统一人员档案中维护角色与别名，过期修订号拒�
   const server = await fixture.start({
     notify: enabled,
     adminAccounts: ["alice"],
+    peopleAdminAccounts: ["alice"],
   });
   await writeFile(
     fixture.teamPath("instanceA"),
@@ -176,6 +177,77 @@ it("管理员在统一人员档案中维护角色与别名，过期修订号拒�
     adminGet(admin),
   );
   expect(stale.body).toMatchObject({ code: "PLAN_STALE" });
+});
+
+it("通知管理员不等于人员管理员，人员维护需要独立授权", async () => {
+  const server = await fixture.start({
+    notify: enabled,
+    adminAccounts: ["alice"],
+    peopleAdminAccounts: [],
+  });
+  const admin = browser(server);
+  await login(admin);
+  const state = await admin.send(prefix + "state", undefined, adminGet(admin));
+  expect(state.body).toMatchObject({ canManagePeople: false });
+  expect(
+    (
+      await admin.send(
+        prefix + "people/roles",
+        { account: "alice" },
+        adminGet(admin),
+      )
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await admin.send(
+        prefix + "people/roles/save",
+        { account: "alice", roles: [], aliases: [], revision: "x" },
+        adminGet(admin),
+      )
+    ).status,
+  ).toBe(403);
+});
+
+it("人员管理员移除职责后，目标账号下一次会话不再拥有该职责", async () => {
+  const server = await fixture.start({
+    notify: enabled,
+    adminAccounts: ["alice"],
+    peopleAdminAccounts: ["alice"],
+  });
+  await writeFile(
+    fixture.teamPath("instanceA"),
+    JSON.stringify(
+      { roles: { FB: ["alice"], RD: ["bob"] }, aliases: {} },
+      null,
+      2,
+    ) + "\n",
+  );
+  const admin = browser(server);
+  await login(admin);
+  const bob = browser(server);
+  await login(bob, "instanceA", "bob");
+  const rolesOf = (body: unknown) =>
+    z
+      .object({ roles: z.array(z.object({ id: z.string() })) })
+      .parse(body)
+      .roles.map(({ id }) => id);
+  const before = await bob.send("/api/session");
+  expect(rolesOf(before.body)).toContain("RD");
+  const view = await admin.send(
+    prefix + "people/roles",
+    { account: "bob" },
+    adminGet(admin),
+  );
+  const revision = z.object({ revision: z.string() }).parse(view.body).revision;
+  const saved = await admin.send(
+    prefix + "people/roles/save",
+    { account: "bob", roles: [], aliases: [], revision },
+    adminGet(admin),
+  );
+  expect(saved.status).toBe(200);
+  const after = await bob.send("/api/session");
+  expect(rolesOf(after.body)).not.toContain("RD");
 });
 
 it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可保存并跨重启", async () => {

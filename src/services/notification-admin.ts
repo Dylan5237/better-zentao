@@ -30,6 +30,7 @@ import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { buildPeopleDirectory } from "./people-directory.ts";
 import { readTeamRoleAdmin, saveTeamRoleAdmin } from "./team-role-admin.ts";
+import { writeServerEvent } from "../core/logger.ts";
 import {
   deadlineChangeRequestId,
   deadlineReviewInput,
@@ -196,6 +197,7 @@ interface AdminContext {
   ) => ReporterNotifications;
   readonly wecomChannelConfigured: boolean;
   readonly teamConfigPath?: string;
+  readonly logSink?: (line: string) => void;
   readonly readWecomDirectory?: () => Promise<WecomDirectorySyncResult>;
   readonly workbenchUrl?: string;
   readonly readDirectory: () => Promise<readonly RecipientDirectoryEntry[]>;
@@ -216,6 +218,7 @@ interface AdminContext {
 
 export function createNotificationAdmin(options: {
   readonly admins: readonly string[];
+  readonly peopleAdmins: readonly string[];
   readonly settings: NotificationAdminConfigStore;
   readonly grants: RecipientGrantStore;
   readonly authorization: ReturnType<typeof createRecipientAuthorization>;
@@ -232,6 +235,15 @@ export function createNotificationAdmin(options: {
     const assertAdmin = () => {
       if (!options.admins.includes(account))
         throw new BztError("PERMISSION_DENIED", "当前账号无权管理通知。");
+      if (!scope.isAuthorized() || scope.signal?.aborted)
+        throw new BztError("AUTH_FAILED", "禅道登录会话已失效，请重新登录。");
+    };
+    const assertPeopleAdmin = () => {
+      if (!options.peopleAdmins.includes(account))
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "当前账号无权维护人员角色与别名。",
+        );
       if (!scope.isAuthorized() || scope.signal?.aborted)
         throw new BztError("AUTH_FAILED", "禅道登录会话已失效，请重新登录。");
     };
@@ -401,11 +413,12 @@ export function createNotificationAdmin(options: {
         const input = parse(z.strictObject({ account: text }), body);
         if (!context.teamConfigPath)
           throw new BztError("CONFIG_MISSING", "当前实例未配置团队配置文件。");
+        assertPeopleAdmin();
         const view = await readTeamRoleAdmin(
           context.teamConfigPath,
           input.account,
         );
-        assertAdmin();
+        assertPeopleAdmin();
         return view;
       }
       case "people/roles/save": {
@@ -420,12 +433,37 @@ export function createNotificationAdmin(options: {
         );
         if (!context.teamConfigPath)
           throw new BztError("CONFIG_MISSING", "当前实例未配置团队配置文件。");
+        assertPeopleAdmin();
+        const before = await readTeamRoleAdmin(
+          context.teamConfigPath,
+          input.account,
+        );
+        // 实际提交前再次复核：等待读取期间可能已被撤权或会话失效。
+        assertPeopleAdmin();
         const view = await saveTeamRoleAdmin(
           context.teamConfigPath,
           input,
           scope.env ?? {},
         );
-        assertAdmin();
+        try {
+          writeServerEvent(
+            {
+              event: "people_roles_save",
+              instanceId,
+              actorAccount: account,
+              targetAccount: input.account,
+              beforeRoles: before.roles,
+              afterRoles: view.roles,
+              beforeAliases: before.aliases,
+              afterAliases: view.aliases,
+              outcome: "saved",
+            },
+            context.logSink,
+            scope.env,
+          );
+        } catch {
+          // 审计失败不改变已保存结果。
+        }
         return view;
       }
       case "state": {
@@ -439,6 +477,7 @@ export function createNotificationAdmin(options: {
         return {
           instanceId,
           capabilities: available,
+          canManagePeople: options.peopleAdmins.includes(account),
           collector: context.collector?.status() ?? {
             state: "unconfigured",
             scope: { products: [], projects: [] },

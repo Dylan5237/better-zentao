@@ -95,6 +95,25 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
   it("多职责按全部有效授权去重导航，并默认使用非反馈职责", async () => {
     expect(
       aggregatedNavigation([fb, qa]).map(
+        ({
+          tool,
+          roleId,
+          shared,
+        }: {
+          tool: string;
+          roleId: string;
+          shared: boolean;
+        }) => ({ tool, roleId, shared }),
+      ),
+    ).toEqual([
+      { tool: "get_my_work", roleId: "FB", shared: true },
+      { tool: "query_stories", roleId: "FB", shared: false },
+      { tool: "create_story", roleId: "FB", shared: false },
+      { tool: "get_my_work", roleId: "QA", shared: true },
+      { tool: "scan_workflow_risks", roleId: "QA", shared: false },
+    ]);
+    expect(
+      aggregatedNavigation([fb, qa], true).map(
         ({ tool, roleId }: { tool: string; roleId: string }) => ({
           tool,
           roleId,
@@ -103,14 +122,9 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     ).toEqual([
       { tool: "get_my_work", roleId: "FB" },
       { tool: "query_stories", roleId: "FB" },
-      { tool: "create_story", roleId: "FB" },
+      { tool: "get_my_work", roleId: "QA" },
       { tool: "scan_workflow_risks", roleId: "QA" },
     ]);
-    expect(
-      aggregatedNavigation([fb, qa], true).map(
-        ({ tool }: { tool: string }) => tool,
-      ),
-    ).toEqual(["get_my_work", "query_stories", "scan_workflow_risks"]);
     const request = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(

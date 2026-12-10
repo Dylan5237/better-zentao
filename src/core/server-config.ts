@@ -203,6 +203,7 @@ export const serverConfigSchema = z
     notify: serverNotifySchema.prefault({}),
     taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
     adminAccounts: z.array(text).default([]),
+    peopleAdminAccounts: z.array(text).default([]),
     managerScopes: z.array(managerScopeRuleSchema).default([]),
     taskNotifyPolicy: legacyTaskNotifyPolicySchema,
     instances: z

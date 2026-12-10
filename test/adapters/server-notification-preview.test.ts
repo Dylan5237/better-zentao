@@ -234,6 +234,21 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
           upstreamPath === "/api.php/v2/executions",
       ),
   ).toEqual([]);
+  fixture.advance(31_000);
+  const beforeThirdPreview = calls.length;
+  expect(
+    (await client.send(path, undefined, { "X-Bzt-Csrf": undefined })).status,
+  ).toBe(200);
+  expect(
+    calls
+      .slice(beforeThirdPreview)
+      .some(
+        (upstreamPath) =>
+          upstreamPath.startsWith("/api.php/v1/tasks/") ||
+          upstreamPath.startsWith("/api.php/v1/executions/") ||
+          upstreamPath === "/api.php/v2/executions",
+      ),
+  ).toBe(true);
   expect((await client.send("/api/tasks/deadline-candidates")).status).toBe(
     403,
   );

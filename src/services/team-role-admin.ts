@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
+  access,
   lstat,
   mkdir,
   readFile,
@@ -75,7 +77,7 @@ async function readDocument(path: string) {
   } catch (error) {
     if (ioError.safeParse(error).data?.code === "ENOENT")
       throw new BztError("CONFIG_MISSING", "当前实例未配置团队配置文件。");
-    if (ioError.safeParse(error).data?.code === "EACCES")
+    if (["EACCES", "EPERM"].includes(ioError.safeParse(error).data?.code ?? ""))
       throw new BztError("PERMISSION_DENIED", "服务进程无权读取团队配置文件。");
     throw new BztError("CONFIG_MISSING", "无法读取团队配置文件。");
   }
@@ -162,6 +164,11 @@ export async function saveTeamRoleAdmin(
   const filename = basename(path);
   const lockPath = join(directory, `.${filename}.bzt-roles.lock`);
   try {
+    await access(path, constants.W_OK);
+  } catch {
+    throw new BztError("PERMISSION_DENIED", "服务进程无权写入团队配置文件。");
+  }
+  try {
     await mkdir(directory, { recursive: true });
     using lock = new DatabaseSync(lockPath, { timeout: 0 });
     lock.exec("BEGIN IMMEDIATE");
@@ -226,7 +233,7 @@ export async function saveTeamRoleAdmin(
       ioError.safeParse(error).data?.code === "EEXIST"
     )
       throw stale();
-    if (ioError.safeParse(error).data?.code === "EACCES")
+    if (["EACCES", "EPERM"].includes(ioError.safeParse(error).data?.code ?? ""))
       throw new BztError("PERMISSION_DENIED", "服务进程无权写入团队配置文件。");
     throw invalid("无法保存团队角色配置。");
   }

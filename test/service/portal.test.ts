@@ -4,6 +4,7 @@ import { BztError } from "../../src/core/errors.ts";
 import {
   loginPortal,
   portalRoles,
+  portalWriteTools,
   runPortalAction,
 } from "../../src/services/portal.ts";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -14,6 +15,13 @@ import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 import { z } from "zod";
 
 describe("CR-002 WEB-01 至 WEB-04", () => {
+  it("写入入口与查询入口明确区分，写入不使用请求级读取缓存", () => {
+    expect(portalWriteTools.has("confirm_operation")).toBe(true);
+    expect(portalWriteTools.has("assign_story")).toBe(true);
+    expect(portalWriteTools.has("get_my_work")).toBe(false);
+    expect(portalWriteTools.has("get_operation")).toBe(false);
+  });
+
   it("CR-007 月份加入快照筛选，同时保持风险巡检只读本人的职责范围", async () => {
     const execute = vi.fn(async () => {
       throw new Error("scope verified");

@@ -487,6 +487,16 @@ const personScenarios = [
   ["manager", "主管改期通知"],
   ["deadlineAdjust", "任务改期权限"],
 ];
+const roleScope = {
+  FB: "本人反馈",
+  PM: "本人月度计划/发布",
+  PJ: "团队迭代与承诺",
+  DM: "设计评审范围",
+  DS: "本人维护的设计需求",
+  RM: "研发团队范围",
+  RD: "本人任务与研发需求",
+  QA: "测试与验收范围",
+};
 
 async function openRoleEditor(ctx, person) {
   const view = await ctx.request("people/roles", {
@@ -578,9 +588,16 @@ async function openRoleEditor(ctx, person) {
 }
 
 function peopleProfilePanel(state, catalog, ctx) {
-  const profile = table(["人员", "身份", "角色与功能", "通知授权", "数据范围"]);
+  const profile = table([
+    "人员",
+    "身份",
+    "业务角色（功能）",
+    "业务数据范围（按职责）",
+    "通知接收授权",
+    "通知产品范围",
+  ]);
   const rows = state.people ?? [];
-  if (!rows.length) profile.body.append(emptyRow("暂无人员档案。", 5));
+  if (!rows.length) profile.body.append(emptyRow("暂无人员档案。", 6));
   else
     profile.body.append(
       ...rows.map((person) => {
@@ -596,6 +613,13 @@ function peopleProfilePanel(state, catalog, ctx) {
         const roles = person.roles.length
           ? person.roles.map(({ label }) => label).join("、")
           : "无禅道角色";
+        const businessScope = person.roles.length
+          ? [
+              ...new Set(
+                person.roles.map(({ id }) => roleScope[id]).filter(Boolean),
+              ),
+            ].join("、")
+          : "无";
         const notification = person.notification;
         const status = notification
           ? badge(...(grants[notification.mappingStatus] ?? grants.pending))
@@ -628,7 +652,7 @@ function peopleProfilePanel(state, catalog, ctx) {
             "td",
             null,
             roles,
-            person.kind === "zentao"
+            person.kind === "zentao" && state.canManagePeople === true
               ? button(
                   "维护",
                   () => {
@@ -643,6 +667,7 @@ function peopleProfilePanel(state, catalog, ctx) {
                 )
               : null,
           ),
+          el("td", null, businessScope),
           el(
             "td",
             null,
@@ -667,8 +692,15 @@ function peopleProfilePanel(state, catalog, ctx) {
       el(
         "p",
         { class: "na-muted" },
-        "合并团队角色、身份与通知授权；权限判断仍以各业务入口的实时校验为准。",
+        "业务角色来自团队配置，通知接收授权来自接收授权表；两者独立，通知授权不改变禅道业务权限，业务角色也不自动授予通知接收。",
       ),
+      state.canManagePeople === true
+        ? null
+        : el(
+            "p",
+            { class: "na-muted" },
+            "当前账号不是人员管理员，角色与别名只读；通知授权仍按通知管理员权限维护。",
+          ),
     ),
     profile.element,
   );
