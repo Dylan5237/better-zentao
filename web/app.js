@@ -712,12 +712,12 @@ export function createPortalSession(send = fetch) {
       role = next;
       return true;
     },
-    scope(signal) {
+    scope(signal, roleOverride) {
       const versionAtOpen = version;
       const accountAtOpen = identity?.account;
       const instanceAtOpen = identity?.instanceId ?? "";
       const csrfAtOpen = identity?.csrfToken;
-      const roleAtOpen = role;
+      const roleAtOpen = roleOverride ?? role;
       const current = () =>
         Boolean(roleAtOpen && version === versionAtOpen && !signal?.aborted);
       function check() {
@@ -741,10 +741,11 @@ export function createPortalSession(send = fetch) {
           if (latest.roles.some(({ id }) => id === roleAtOpen.id)) return false;
           ++version;
           identity = latest;
-          role =
-            (latest.serverMode === true
-              ? latest.roles.find(({ id }) => id !== "FB")
-              : undefined) ?? latest.roles[0];
+          if (roleOverride === undefined)
+            role =
+              (latest.serverMode === true
+                ? latest.roles.find(({ id }) => id !== "FB")
+                : undefined) ?? latest.roles[0];
           return true;
         },
         async call(tool, input, readMode, month) {
@@ -1955,9 +1956,9 @@ function mountPortal(
     activeStory = { id, tab };
   }
 
-  function viewContext(signal, pageView = false) {
-    const scope = session.scope(signal);
-    const role = session.role;
+  function viewContext(signal, pageView = false, roleOverride) {
+    const scope = session.scope(signal, roleOverride);
+    const role = roleOverride ?? session.role;
     const month = selectedMonth ?? currentMonth();
     function recoverSession(error) {
       if (!scope.current()) return;
@@ -2019,9 +2020,9 @@ function mountPortal(
           )
         : navigationFor(role, Boolean(session.identity?.readOnly)),
       openRoleTool: (roleId, tool, initial) => {
-        if (!session.selectRole(roleId)) return;
-        showSession();
-        openTool(tool, initial);
+        const target = session.identity.roles.find(({ id }) => id === roleId);
+        if (!target) return;
+        openTool(tool, initial, { role: target });
       },
       month,
       readOnly: Boolean(session.identity?.readOnly),
@@ -2178,7 +2179,8 @@ function mountPortal(
   }
 
   function openTool(tool, initial = {}, options = {}) {
-    if (!session.role?.actions.includes(tool)) return;
+    const targetRole = options.role ?? session.role;
+    if (!targetRole?.actions.includes(tool)) return;
     if (session.identity?.readOnly && Object.hasOwn(writes, tool)) {
       shell.toast?.(
         "当前为集中只读模式，请在本地 Agent 或禅道执行写入操作。",
@@ -2191,22 +2193,32 @@ function mountPortal(
     const fromStory = activeStory;
     if (fromStory) pendingReturnStory = fromStory;
     closeOverlay({ preserveReturn: true });
-    openOverlay(action.label, false, (body, ctx) => {
-      if (Object.hasOwn(writes, tool))
-        return ctx.renderWrite(body, tool, initial, {
-          ...options,
-          inModal: true,
-          onClose: () => closeOverlay(),
-          onReceipt: (receipt) => {
-            options.onReceipt?.(receipt);
-            if (receipt?.status === "confirmed") {
-              needsSectionRefresh = true;
-              shell.toast?.("操作已完成", "success");
-            }
-          },
-        });
-      renderQuery(body, ctx, tool, initial);
-    });
+    const overlayOptions = options.role
+      ? {
+          createContext: (signal) => viewContext(signal, false, options.role),
+        }
+      : {};
+    openOverlay(
+      action.label,
+      false,
+      (body, ctx) => {
+        if (Object.hasOwn(writes, tool))
+          return ctx.renderWrite(body, tool, initial, {
+            ...options,
+            inModal: true,
+            onClose: () => closeOverlay(),
+            onReceipt: (receipt) => {
+              options.onReceipt?.(receipt);
+              if (receipt?.status === "confirmed") {
+                needsSectionRefresh = true;
+                shell.toast?.("操作已完成", "success");
+              }
+            },
+          });
+        renderQuery(body, ctx, tool, initial);
+      },
+      overlayOptions,
+    );
   }
 
   function renderQuery(body, ctx, tool, initial) {

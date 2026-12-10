@@ -122,6 +122,36 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     expect(portal.identity?.roles).toEqual([fb, qa]);
   });
 
+  it("按动作使用授权角色调用，不改变当前页面职责", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ account: "demo", roles: [fb, qa] }))
+      .mockResolvedValueOnce(json({ ok: true, data: {} }));
+    const portal = createPortalSession(request);
+    await portal.restore();
+    const page = portal.scope();
+    const qaRole = portal.identity?.roles.find(
+      ({ id }: { id: string }) => id === "QA",
+    );
+    const override = portal.scope(undefined, qaRole);
+    await expect(
+      override.call("scan_workflow_risks", {}),
+    ).resolves.toMatchObject({ ok: true });
+    expect(JSON.parse(String(request.mock.calls[1]?.[1]?.body))).toEqual({
+      role: "QA",
+      tool: "scan_workflow_risks",
+      input: {},
+    });
+    expect(page.current()).toBe(true);
+    expect(portal.role).toEqual(fb);
+    await expect(page.call("scan_workflow_risks", {})).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    await expect(override.call("create_story", {})).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+  });
+
   it("按现有查询契约转换筛选值，分开需求和来源编号", () => {
     expect(
       buildReadInput("get_story_progress", "RD", {
