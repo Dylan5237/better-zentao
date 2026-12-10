@@ -118,6 +118,7 @@ interface RolePage {
 
 const roleIds = Object.keys(rolePages).filter(isRole);
 const roleChoices = roleIds.map((id) => ({ id, label: rolePages[id].label }));
+export const portalRoleChoices = Object.freeze(roleChoices);
 
 export function portalRoles(
   table: TeamConfig["roles"],

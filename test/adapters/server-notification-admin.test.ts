@@ -3,9 +3,10 @@ import { openNotificationStore } from "../../src/core/store/notification-store.t
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
 import { resolveBugFeedbackReporters } from "../../src/domain/bug-feedback.ts";
 import { externalFeedbackPrincipals } from "../../src/services/recipient-authorization.ts";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { z } from "zod";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
 import { notificationAdminActions } from "../../src/services/notification-admin.ts";
 import {
@@ -115,6 +116,66 @@ it("每条管理员路由要求会话、同源 JSON、CSRF 和当前实例管理
       /innerHTML|outerHTML|insertAdjacentHTML/u,
     );
   }
+});
+
+it("管理员在统一人员档案中维护角色与别名，过期修订号拒绝覆盖", async () => {
+  const server = await fixture.start({
+    notify: enabled,
+    adminAccounts: ["alice"],
+  });
+  await writeFile(
+    fixture.teamPath("instanceA"),
+    JSON.stringify({ roles: { FB: ["alice"] }, aliases: {} }, null, 2) + "\n",
+  );
+  const admin = browser(server);
+  await login(admin);
+  const view = await admin.send(
+    prefix + "people/roles",
+    { account: "alice" },
+    adminGet(admin),
+  );
+  expect(view.status).toBe(200);
+  expect(view.body).toMatchObject({
+    account: "alice",
+    roles: ["FB"],
+    aliases: [],
+    revision: expect.any(String),
+    choices: expect.any(Array),
+  });
+  const revision = z.object({ revision: z.string() }).parse(view.body).revision;
+  const saved = await admin.send(
+    prefix + "people/roles/save",
+    {
+      account: "alice",
+      roles: ["RD"],
+      aliases: ["小艾"],
+      revision,
+    },
+    adminGet(admin),
+  );
+  expect(saved.status).toBe(200);
+  expect(saved.body).toMatchObject({
+    account: "alice",
+    roles: ["RD"],
+    aliases: ["小艾"],
+  });
+  const team = JSON.parse(
+    await readFile(fixture.teamPath("instanceA"), "utf8"),
+  );
+  expect(team.roles.RD).toContain("alice");
+  expect(team.roles.FB).toBeUndefined();
+  expect(team.aliases.小艾).toBe("alice");
+  const stale = await admin.send(
+    prefix + "people/roles/save",
+    {
+      account: "alice",
+      roles: ["QA"],
+      aliases: [],
+      revision,
+    },
+    adminGet(admin),
+  );
+  expect(stale.body).toMatchObject({ code: "PLAN_STALE" });
 });
 
 it("五维范围实时合并，跨范围时点冲突拒绝启用，修正后可保存并跨重启", async () => {

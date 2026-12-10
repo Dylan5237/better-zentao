@@ -488,7 +488,96 @@ const personScenarios = [
   ["deadlineAdjust", "任务改期权限"],
 ];
 
-function peopleProfilePanel(state, catalog) {
+async function openRoleEditor(ctx, person) {
+  const view = await ctx.request("people/roles", {
+    account: person.zentaoAccount,
+  });
+  const roleInputs = view.choices.map(({ id, label }) => {
+    const locked = (view.locked ?? []).includes(id);
+    const input = el("input", {
+      type: "checkbox",
+      checked: view.roles.includes(id),
+      disabled: locked,
+    });
+    input.value = id;
+    return {
+      id,
+      input,
+      element: el(
+        "label",
+        { class: "na-actions" },
+        input,
+        label + (locked ? "（测试主管保留）" : ""),
+      ),
+    };
+  });
+  const aliases = el(
+    "textarea",
+    { class: "bzt-input", rows: 4 },
+    (view.aliases ?? []).join("\n"),
+  );
+  const result = el("div", { class: "na-muted" });
+  let submitted = false;
+  openDrawer({
+    title: "维护角色与别名",
+    buildContent: () =>
+      el(
+        "div",
+        { class: "na-form" },
+        el(
+          "p",
+          { class: "na-muted" },
+          "只更新该成员在团队配置中的角色与反馈别名；通知授权仍在下方单独维护。",
+        ),
+        ...roleInputs.map(({ element }) => element),
+        el("h3", null, "反馈别名"),
+        el(
+          "p",
+          { class: "na-muted" },
+          "每行一个别名，用于 Bug 反馈者匹配；别名不能与其他成员重复。",
+        ),
+        aliases,
+        result,
+      ),
+    buildFooter: (_, drawer) => {
+      const save = button(
+        "保存",
+        async () => {
+          if (submitted) return;
+          await drawer.run(async () => {
+            const roles = roleInputs
+              .filter(({ input }) => input.checked)
+              .map(({ id }) => id);
+            const aliasList = aliases.value
+              .split(/\n/u)
+              .map((value) => value.trim())
+              .filter(Boolean);
+            await ctx.request("people/roles/save", {
+              account: person.zentaoAccount,
+              roles,
+              aliases: aliasList,
+              revision: view.revision,
+            });
+            submitted = true;
+            ctx.toast?.("角色与别名已保存", "success");
+            await ctx.refresh();
+            drawer.close();
+          });
+          if (submitted) save.disabled = true;
+        },
+        { class: "btn-primary" },
+      );
+      return el(
+        "div",
+        { class: "na-actions" },
+        button("取消", drawer.close),
+        save,
+      );
+    },
+  });
+}
+
+function peopleProfilePanel(state, catalog, ctx) {
   const profile = table(["人员", "身份", "角色与功能", "通知授权", "数据范围"]);
   const rows = state.people ?? [];
   if (!rows.length) profile.body.append(emptyRow("暂无人员档案。", 5));
@@ -535,7 +624,25 @@ function peopleProfilePanel(state, catalog) {
               : null,
           ),
           el("td", null, identity),
-          el("td", null, roles),
+          el(
+            "td",
+            null,
+            roles,
+            person.kind === "zentao"
+              ? button(
+                  "维护",
+                  () => {
+                    void openRoleEditor(ctx, person).catch((error) => {
+                      ctx.toast?.(
+                        error?.message || "无法读取角色配置。",
+                        "warning",
+                      );
+                    });
+                  },
+                  { class: "btn-secondary btn-sm" },
+                )
+              : null,
+          ),
           el(
             "td",
             null,
@@ -1235,7 +1342,7 @@ export async function renderPeoplePage(container, ctx) {
       "section",
       { class: "na-page" },
       el("header", { class: "na-head" }, el("h1", null, "人员与授权"), options),
-      peopleProfilePanel(state, catalog),
+      peopleProfilePanel(state, catalog, ctx),
       !onlineSyncAvailable &&
         (state.capabilities?.wecomDirectorySyncAvailable === false ||
           catalog.capabilities?.wecomDirectorySyncAvailable === false)

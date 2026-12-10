@@ -470,6 +470,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     bug_lifecycle: new Map<string, { source: string; reasonCode: string }[]>(),
   };
   const evidenceByInstance = new Map<string, NotificationEvidence>();
+  const previewScans = new Map<
+    string,
+    { at: number; version: string; inventory: TaskScan }
+  >();
   type DepartmentDirectory = Awaited<
     ReturnType<typeof loadNotificationDirectory>
   >;
@@ -2032,6 +2036,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               };
             })(),
             wecomChannelConfigured: channel.configured(),
+            teamConfigPath: config.instances[instanceId]?.teamConfigPath,
             readWecomDirectory: channel.configured()
               ? () => channel.readVisibleDirectory(scope.signal)
               : undefined,
@@ -2428,13 +2433,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const scope = deadlineScope(session, team.config);
         if (!scope.isAuthorized())
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        const cacheKey = session.instanceId + "\n" + session.account;
+        const version = String(team.version);
+        const now = clock();
+        for (const [key, entry] of previewScans)
+          if (now - entry.at > 30_000) previewScans.delete(key);
+        const cached = previewScans.get(cacheKey);
+        const previewScope =
+          cached && cached.version === version && now - cached.at <= 30_000
+            ? { ...scope, inventory: cached.inventory }
+            : scope;
         const admin = admins.includes(session.account);
         const initialGrant = stores?.grants.get(
           session.instanceId,
           session.account,
         );
         const { personalPolicy, ...preview } = await buildNotificationPreview(
-          scope,
+          previewScope,
           {
             admin,
             grant: initialGrant,
@@ -2446,6 +2461,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             adjustEnabled: deadlineAllowed(session.instanceId, session.account),
             workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
             managerScopes: managerRules(session.instanceId),
+            onScan: (scan) =>
+              previewScans.set(cacheKey, {
+                at: clock(),
+                version,
+                inventory: scan,
+              }),
           },
         );
         if (!scope.isAuthorized())
