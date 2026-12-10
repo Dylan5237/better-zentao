@@ -5,6 +5,7 @@ import {
 } from "./meridian-shell.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
+import { renderPersonalHome } from "./personal-home.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
 const sectionsFor = (role, readOnly = false) =>
@@ -297,6 +298,17 @@ export function navigationFor(role, readOnly = false) {
   });
 }
 
+export function aggregatedNavigation(roles, readOnly = false) {
+  const byTool = new Map();
+  for (const role of roles) {
+    for (const item of navigationFor(role, readOnly)) {
+      if (!byTool.has(item.tool))
+        byTool.set(item.tool, { ...item, roleId: role.id });
+    }
+  }
+  return [...byTool.values()];
+}
+
 export function initialAction(role) {
   const items = navigationFor(role);
   const preferred = roleHome[role.id]?.view
@@ -574,10 +586,14 @@ export function createPortalSession(send = fetch) {
 
   function setIdentity(next, preferred) {
     identity = next;
+    const retained =
+      identity.account === preferred?.account &&
+      (identity.instanceId ?? "") === (preferred?.instanceId ?? "")
+        ? identity.roles.find(({ id }) => id === preferred.role)
+        : undefined;
     role =
-      (identity.account === preferred?.account &&
-        (identity.instanceId ?? "") === (preferred?.instanceId ?? "") &&
-        identity.roles.find(({ id }) => id === preferred.role)) ||
+      retained ??
+      identity.roles.find(({ id }) => id !== "FB") ??
       identity.roles[0];
   }
 
@@ -632,7 +648,8 @@ export function createPortalSession(send = fetch) {
         retained &&
         JSON.stringify(retained.actions) === JSON.stringify(role.actions);
       identity = next;
-      role = retained ?? next?.roles[0];
+      role =
+        retained ?? next?.roles.find(({ id }) => id !== "FB") ?? next?.roles[0];
       if (preserveForm) return "roles";
       ++version;
       return "workspace";
@@ -718,7 +735,7 @@ export function createPortalSession(send = fetch) {
           if (latest.roles.some(({ id }) => id === roleAtOpen.id)) return false;
           ++version;
           identity = latest;
-          role = latest.roles[0];
+          role = latest.roles.find(({ id }) => id !== "FB") ?? latest.roles[0];
           return true;
         },
         async call(tool, input, readMode, month) {
@@ -1342,7 +1359,7 @@ function mountPortal(
             (s) => s.id === saved.id && s.enabled,
           ))
           ? saved
-          : { id: "workbench" };
+          : { id: "home" };
       if (requestedAdminSection) openSection(requestedAdminSection);
       else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
@@ -1979,6 +1996,16 @@ function mountPortal(
     };
     return {
       role,
+      roles: session.identity.roles,
+      navigation: aggregatedNavigation(
+        session.identity.roles,
+        Boolean(session.identity?.readOnly),
+      ),
+      openRoleTool: (roleId, tool, initial) => {
+        if (!session.selectRole(roleId)) return;
+        showSession();
+        openTool(tool, initial);
+      },
       month,
       readOnly: Boolean(session.identity?.readOnly),
       account: session.identity.account,
@@ -2112,6 +2139,7 @@ function mountPortal(
       );
     }
     const renderer = {
+      home: renderPersonalHome,
       workbench: (content, ctx) => renderWorkbench(content, ctx, readMode),
       intake: renderIntake,
       stories: renderStories,

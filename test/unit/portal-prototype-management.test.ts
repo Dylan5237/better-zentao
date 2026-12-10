@@ -554,10 +554,10 @@ describe("WEB-03 / WEB-04 原型管理页面", () => {
 });
 
 describe("v11 评审与说明抽屉", () => {
-  it("业务反馈者只显示两个入口，其余职责按职责标记只读", () => {
+  it("业务反馈者显示个人待办与两个业务入口，其余职责按职责标记只读", () => {
     expect(
       sectionsFor({ id: "FB", actions: ["create_story"] }).map(({ id }) => id),
-    ).toEqual(["workbench", "intake"]);
+    ).toEqual(["home", "workbench", "intake"]);
     const dm = sectionsFor({
       id: "DM",
       actions: ["query_stories", "create_story"],

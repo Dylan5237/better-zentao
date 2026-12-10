@@ -11,6 +11,7 @@ import {
 import { beginSkeleton } from "./skeleton.js";
 
 const sections = [
+  ["home", "个人待办"],
   ["workbench", "工作台"],
   ["intake", "提需求"],
   ["stories", "需求流转", ["DM", "DS"]],
@@ -27,10 +28,16 @@ const voteOptions = [
 
 export function sectionsFor(role, serverReadOnly = false) {
   const external = role.id === "FB";
-  return (external ? sections.slice(0, 2) : sections).map(
-    ([id, label, editors]) => {
-      const readOnly =
-        serverReadOnly && id !== "workbench"
+  const visible = external
+    ? sections.filter(
+        ([id]) => id === "home" || id === "workbench" || id === "intake",
+      )
+    : sections;
+  return visible.map(([id, label, editors]) => {
+    const readOnly =
+      id === "home"
+        ? false
+        : serverReadOnly && id !== "workbench"
           ? true
           : id === "stories"
             ? !editors.includes(role.id) &&
@@ -39,16 +46,15 @@ export function sectionsFor(role, serverReadOnly = false) {
             : editors
               ? !editors.includes(role.id)
               : id === "intake" && !role.actions.includes("create_story");
-      return {
-        id,
-        label: external && id === "intake" ? "极简提诉求" : label,
-        enabled: true,
-        readOnly,
-        access: readOnly ? "readonly" : "edit",
-        recommended: roleGuide[role.id]?.recommendedViews.includes(id),
-      };
-    },
-  );
+    return {
+      id,
+      label: external && id === "intake" ? "极简提诉求" : label,
+      enabled: true,
+      readOnly,
+      access: readOnly ? "readonly" : "edit",
+      recommended: roleGuide[role.id]?.recommendedViews.includes(id),
+    };
+  });
 }
 
 function add(parent, tag, content, className) {

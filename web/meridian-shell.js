@@ -15,6 +15,7 @@ const modes = [
   ["meridian", "工作台视图"],
 ];
 const navIcons = {
+  home: "LayoutDashboard",
   workbench: "LayoutDashboard",
   intake: "CirclePlus",
   stories: "GitPullRequestDraft",

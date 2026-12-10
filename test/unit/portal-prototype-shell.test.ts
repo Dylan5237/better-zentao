@@ -6,12 +6,13 @@ import * as guide from "../../web/review-page.js";
 // @ts-expect-error Native browser module.
 import * as shared from "../../web/notification-admin-shared.js";
 
-it("按原型保留五个业务入口与独立的评审入口，操作受当前职责与集中只读限制", () => {
+it("按原型保留个人待办、五个业务入口与独立的评审入口，操作受当前职责与集中只读限制", () => {
   const nav = guide.sectionsFor({
     id: "FB",
     actions: ["get_my_work", "query_stories", "create_story"],
   });
   expect(nav.map((entry: { id: string }) => entry.id)).toEqual([
+    "home",
     "workbench",
     "intake",
   ]);

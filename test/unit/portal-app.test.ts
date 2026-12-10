@@ -4,6 +4,7 @@ import * as app from "../../web/app.js";
 
 const {
   aboutModeText,
+  aggregatedNavigation,
   buildReadInput,
   clearDeadlineLocation,
   createPortalSession,
@@ -89,6 +90,34 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
         true,
       ).map((item: { tool: string }) => item.tool),
     ).toEqual(["get_my_work", "query_stories"]);
+  });
+
+  it("多职责按全部有效授权去重导航，并默认使用非反馈职责", async () => {
+    expect(
+      aggregatedNavigation([fb, qa]).map(
+        ({ tool, roleId }: { tool: string; roleId: string }) => ({
+          tool,
+          roleId,
+        }),
+      ),
+    ).toEqual([
+      { tool: "get_my_work", roleId: "FB" },
+      { tool: "query_stories", roleId: "FB" },
+      { tool: "create_story", roleId: "FB" },
+      { tool: "scan_workflow_risks", roleId: "QA" },
+    ]);
+    expect(
+      aggregatedNavigation([fb, qa], true).map(
+        ({ tool }: { tool: string }) => tool,
+      ),
+    ).toEqual(["get_my_work", "query_stories", "scan_workflow_risks"]);
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ account: "demo", roles: [fb, qa] }));
+    const portal = createPortalSession(request);
+    await portal.restore();
+    expect(portal.role).toEqual(qa);
+    expect(portal.identity?.roles).toEqual([fb, qa]);
   });
 
   it("按现有查询契约转换筛选值，分开需求和来源编号", () => {
@@ -186,7 +215,7 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     await portal.restore();
     const oldPage = portal.scope();
     const reading = oldPage.call("get_my_work", { markSeen: false });
-    expect(portal.selectRole("QA")).toBe(true);
+    expect(portal.selectRole("FB")).toBe(true);
     respond(json({ ok: true, data: [] }));
     await expect(reading).rejects.toMatchObject({ name: "StalePortalRequest" });
     await expect(oldPage.call("confirm_operation", {})).rejects.toMatchObject({
@@ -257,6 +286,7 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
       .mockResolvedValueOnce(json({ account, roles: [qa] }));
     const portal = createPortalSession(request);
     await portal.restore();
+    portal.selectRole("FB");
     const scope = portal.scope();
     await expect(scope.call("get_my_work", {})).rejects.toMatchObject({
       status: 403,
@@ -283,6 +313,7 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
       .mockResolvedValueOnce(json({ ok: false, code: "AUTH_FAILED" }, 401));
     const portal = createPortalSession(request);
     await portal.restore();
+    portal.selectRole("FB");
     const form = portal.scope();
     await expect(portal.sync()).resolves.toBe("unchanged");
     await expect(portal.sync()).resolves.toBe("roles");
