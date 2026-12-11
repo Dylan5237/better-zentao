@@ -105,6 +105,7 @@ function fakeZentao() {
   let nextPause:
     | {
         path: string;
+        skip: number;
         started: () => void;
         release: Promise<void>;
       }
@@ -121,6 +122,10 @@ function fakeZentao() {
   ): Promise<Response> {
     const pause = nextPause;
     if (pause?.path === path) {
+      if (pause.skip > 0) {
+        pause.skip--;
+        return result;
+      }
       nextPause = undefined;
       pause.started();
       await pause.release;
@@ -128,10 +133,15 @@ function fakeZentao() {
     return result;
   }
 
-  function pauseNext(path: string) {
+  function pauseNext(path: string, skip = 0) {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    nextPause = { path, started: started.resolve, release: release.promise };
+    nextPause = {
+      path,
+      skip,
+      started: started.resolve,
+      release: release.promise,
+    };
     return { started: started.promise, release: release.resolve };
   }
 
@@ -330,6 +340,7 @@ function fakeZentao() {
       else faults.set(key, status);
     },
     pauseNextDetail: () => pauseNext(storyPath),
+    pauseSecondStoryDetail: (skip: number) => pauseNext(secondStoryPath, skip),
     pauseNextAssignment: () => pauseNext(assignmentPath),
   };
 }

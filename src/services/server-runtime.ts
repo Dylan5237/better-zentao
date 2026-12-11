@@ -2969,16 +2969,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           const result = allTools.confirm_operation.output.parse(
             await withZentaoWriteAuthorization(
               () => {
-                // 此处已经占用 Token 槽位。产品回读与文件检查由派发前的校验完成。
+                // 受限指派在实际 Token 槽位同步复核团队文件，其余写入沿用内存版本检查。
                 if (
                   closed ||
                   session.revoked ||
                   sessionExpiryReason(session, clock())
                 )
                   throw new BztError("AUTH_FAILED", "本次会话已结束。");
-                team.assertRevision();
+                if (scopedStories) team.assertUnchanged();
+                else team.assertRevision();
               },
               () => wb.confirmOperation(parsed.data),
+              scopedStories,
             ),
           );
           session.previews.delete(parsed.data.opId);

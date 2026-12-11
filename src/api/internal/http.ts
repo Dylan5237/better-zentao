@@ -4,6 +4,7 @@ import { untilAbort } from "../../core/abort.ts";
 import type { Clock } from "../../core/clock.ts";
 import { resolveZentaoTimeout } from "../../core/config.ts";
 import { currentUserDto } from "../../core/dto/org.ts";
+import { storyAssignmentTargetDto } from "../../core/dto/story.ts";
 import { BztError } from "../../core/errors.ts";
 import {
   readRetryDelaysMs,
@@ -26,6 +27,7 @@ import { withSharedTokenSlot } from "../../core/token-queue.ts";
 
 const tokenPath = "/api.php/v1/tokens";
 const viewerPath = "/api.php/v1/user";
+const storyDetailPath = "/api.php/v1/stories/{id}";
 const writeMethod = z.enum(["POST", "PUT", "PATCH", "DELETE"]);
 const objectId = z.int().positive();
 const nonBlankCredential = z.string().refine((value) => value.trim() !== "");
@@ -246,6 +248,12 @@ type WriteReceipt<T> = { status: "accepted"; data: T } | typeof unknownWrite;
 /** CR-008 §4.4：发送前（getSession 阶段）认证失败，写入未派发。 */
 function preSendAuthFailure(cause: BztError): BztError {
   return new BztError("AUTH_FAILED", cause.message, { phase: "pre_send" });
+}
+
+function preSendScopeDenied(
+  message = "无法确认需求仍属于本次授权产品。",
+): BztError {
+  return new BztError("PERMISSION_DENIED", message, { phase: "pre_send" });
 }
 
 /** CR-008 §4.4：派发后收到 401，写入可能已进入禅道业务处理。 */
@@ -979,7 +987,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     request: WriteRequest,
     schema: z.ZodType<T>,
   ): Promise<WriteReceipt<T>> {
-    const assertCurrentAuthorization = currentZentaoWriteAuthorization();
+    const authorization = currentZentaoWriteAuthorization();
     if (!writeMethod.safeParse(request.method).success) {
       throw new BztError("INVALID_INPUT", "禅道写入方法不合法。");
     }
@@ -1017,14 +1025,61 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           throw preSendAuthFailure(authFailed());
         }
         try {
-          assertCurrentAuthorization?.();
+          authorization?.assertCurrent();
         } catch (error) {
           if (error instanceof BztError && error.code === "AUTH_FAILED")
             throw preSendAuthFailure(error);
+          if (
+            authorization?.storyTargets &&
+            error instanceof BztError &&
+            error.code === "PERMISSION_DENIED"
+          )
+            throw preSendScopeDenied(error.message);
           throw error;
         }
       };
-      const result = await send(prepared, session.token, undefined, guard);
+      const storyTargets = authorization?.storyTargets;
+      const result = storyTargets
+        ? await withTokenSlot(session.token, async () => {
+            guard();
+            const id = request.params?.id;
+            const product = id === undefined ? undefined : storyTargets.get(id);
+            if (
+              !tokenOnly ||
+              request.method !== "POST" ||
+              request.pathTemplate !== `${storyDetailPath}/assign` ||
+              id === undefined ||
+              product === undefined
+            )
+              throw preSendScopeDenied();
+            // 同一个真实 Token 槽位内连续回读与发送，避免经 read() 再次排队。
+            let target: z.output<typeof storyAssignmentTargetDto> | undefined;
+            try {
+              const proof = await sendDirect(
+                prepareRequest(baseUrl, "GET", {
+                  pathTemplate: storyDetailPath,
+                  params: { id },
+                  objectId: id,
+                  opId: prepared.opId,
+                }),
+                session.token,
+                request.signal,
+              );
+              if (proof.kind === "success")
+                target = decodeJson(proof.text, storyAssignmentTargetDto);
+            } catch {
+              // 没有可信的回读，下面拒绝派发。
+            }
+            guard();
+            if (
+              target?.id !== id ||
+              target.product !== product ||
+              target.deleted
+            )
+              throw preSendScopeDenied();
+            return sendDirect(prepared, session.token);
+          })
+        : await send(prepared, session.token, undefined, guard);
       if (result.kind === "success") {
         try {
           return {

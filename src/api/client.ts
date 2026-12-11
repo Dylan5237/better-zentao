@@ -16,8 +16,9 @@ export type ZentaoReadClient = Readonly<{ [readClientBrand]: true }>;
 export function withZentaoWriteAuthorization<T>(
   assertCurrent: () => void,
   run: () => Promise<T>,
+  storyTargets?: ReadonlyMap<number, number>,
 ): Promise<T> {
-  return runWithWriteAuthorization(assertCurrent, run);
+  return runWithWriteAuthorization(assertCurrent, run, storyTargets);
 }
 
 type ZentaoReadCredentials =

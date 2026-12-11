@@ -77,12 +77,11 @@ export function writeHttpLog(
   if (severity >= minimum) sink(JSON.stringify(event.data) + "\n");
 }
 
-const logText = (max: number) =>
-  z
-    .string()
-    .min(1)
-    .max(max)
-    .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value));
+const safeLogText = z
+  .string()
+  .min(1)
+  .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value));
+const logText = (max: number) => safeLogText.max(max);
 
 const logInstanceId = logText(64);
 const logAccount = logText(256);
@@ -201,7 +200,7 @@ const serverEventSchema = z.discriminatedUnion("event", [
     targetAccount: logAccount,
     beforeRoles: z.array(logRole).max(20),
     afterRoles: z.array(logRole).max(20),
-    beforeAliases: z.array(teamRoleAliasSchema).max(20),
+    beforeAliases: z.array(safeLogText).max(20),
     afterAliases: z.array(teamRoleAliasSchema).max(20),
     beforeProductScopes: z
       .array(

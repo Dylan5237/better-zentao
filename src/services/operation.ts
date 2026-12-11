@@ -853,10 +853,17 @@ export class OperationExecutor {
       result = writeReceipt.parse(await gateway.write(request));
     } catch (error) {
       if (rejectWrite(error)) {
+        const scopeDenied =
+          error instanceof BztError &&
+          error.code === "PERMISSION_DENIED" &&
+          error.details?.phase === "pre_send";
         this.store.operationSteps.update(opId, seq, {
           state: "failed",
-          error: "禅道明确拒绝执行此步骤。",
+          ...(scopeDenied
+            ? { readbackJson: null, error: "派发前的授权核对拒绝此步骤。" }
+            : { error: "禅道明确拒绝执行此步骤。" }),
         });
+        if (scopeDenied) throw error;
         return false;
       }
       this.invalidate(step);

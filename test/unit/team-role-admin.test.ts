@@ -311,3 +311,30 @@ it("保存并审计包含多码元字符的 64 字别名", async () => {
     },
   ]);
 });
+
+it("删除超出当前长度限制的旧别名时保留审计前值", async () => {
+  const previous = "𠀀".repeat(65);
+  const path = fixture({
+    roles: { FB: ["alice"] },
+    aliases: { [previous]: "alice" },
+  });
+  const { revision } = await readTeamRoleAdmin(path, "alice");
+  const logs: string[] = [];
+  await expect(
+    editPersonRoles({
+      action: "roles/save",
+      body: { account: "alice", roles: ["FB"], aliases: [], revision },
+      path,
+      instanceId: "fixture",
+      actor: "bob",
+      env: {},
+      authorize: () => {},
+      verifyActiveAccount: async () => {},
+      onCommitted: () => {},
+      logSink: (line) => logs.push(line),
+    }),
+  ).resolves.toMatchObject({ aliases: [] });
+  expect(logs.map((line) => JSON.parse(line))).toMatchObject([
+    { event: "people_roles_save", beforeAliases: [previous], afterAliases: [] },
+  ]);
+});

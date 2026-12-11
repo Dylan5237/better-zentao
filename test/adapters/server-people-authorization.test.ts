@@ -1,10 +1,11 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
 import { openRecipientGrantStore } from "../../src/core/store/recipient-grant-store.ts";
+import * as tokenQueue from "../../src/core/token-queue.ts";
 import {
   assignment,
   browser,
@@ -252,6 +253,88 @@ it.each(["撤权", "第二个需求改属产品"] as const)(
     expect(steps).toMatchObject([
       { state: "done", readback_json: expect.any(String) },
       { state: "pending", readback_json: null },
+    ]);
+    expect(steps[0]?.readback_json).toContain('"assignedTo":"bob"');
+  },
+);
+
+it.each(["产品改属", "团队文件撤权"] as const)(
+  "首步回读完成且第二步进入实际 Token 队列后%s，阻止剩余派发",
+  async (change) => {
+    const server = await fixture.start(options);
+    const alice = browser(server);
+    const admin = browser(server);
+    await Promise.all([login(alice), login(admin, "instanceA", "bob")]);
+    await saveRoles(admin, ["RM"], [{ role: "RM", productIds: [29, 30] }]);
+    const prepared = await alice.call({
+      ...assignment,
+      input: { ...assignment.input, storyIds: [101, 102] },
+    });
+    const opId = z.object({ opId: z.string() }).parse(prepared.body).opId;
+    fixture.advance(3001);
+    // 第二条需求先后经过确认、目标锁预检、逐步授权，第四次回读来自写网关。
+    const lastRead = fixture.upstream().pauseSecondStoryDetail(3);
+    const slots = vi.spyOn(tokenQueue, "withSharedTokenSlot");
+    const acquired = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold: Promise<void> | undefined;
+    const pending = alice.call(confirmation(opId));
+    try {
+      await Promise.race([
+        lastRead.started,
+        pending.then(() => {
+          throw new Error("未到达第二步写网关");
+        }),
+      ]);
+      expect(fixture.upstream().writes()).toHaveLength(1);
+      const key = slots.mock.calls.at(-1)?.[0];
+      if (!key) throw new Error("未找到隔离请求的发送槽位");
+      hold = tokenQueue.withSharedTokenSlot(key, async () => {
+        acquired.resolve();
+        await release.promise;
+      });
+      const callsInSlot = () =>
+        slots.mock.calls.filter(([slot]) => slot === key).length;
+      const before = callsInSlot();
+      lastRead.release();
+      await acquired.promise;
+      await vi.waitFor(() => expect(callsInSlot()).toBe(before + 1));
+      expect(fixture.upstream().writes()).toHaveLength(1);
+      if (change === "产品改属")
+        fixture.upstream().instances.instanceA.secondStory.product = 30;
+      else
+        await writeFile(
+          fixture.teamPath("instanceA"),
+          JSON.stringify({
+            roles: { RM: ["alice", "bob"] },
+            roleProductScopes: [
+              { account: "alice", role: "RM", productIds: [30] },
+            ],
+          }),
+        );
+    } finally {
+      lastRead.release();
+      release.resolve();
+      await hold;
+      slots.mockRestore();
+    }
+    expect(await pending).toMatchObject({
+      status: 403,
+      body: { code: "PERMISSION_DENIED" },
+    });
+    expect(fixture.upstream().writes()).toHaveLength(1);
+    using db = await aliceStore();
+    expect(
+      db.prepare("SELECT status FROM operations WHERE op_id = ?").get(opId),
+    ).toMatchObject({ status: "partial" });
+    const steps = db
+      .prepare(
+        "SELECT state, readback_json FROM operation_steps WHERE op_id = ? ORDER BY seq",
+      )
+      .all(opId);
+    expect(steps).toMatchObject([
+      { state: "done", readback_json: expect.any(String) },
+      { state: "failed", readback_json: null },
     ]);
     expect(steps[0]?.readback_json).toContain('"assignedTo":"bob"');
   },
