@@ -107,6 +107,11 @@ function titleOf(item) {
   );
 }
 
+function emptyLabel(source, subject) {
+  const scope = source.completeness === "partial" ? "已读取范围内" : "当前";
+  return scope + "暂无" + subject + "。";
+}
+
 function uniqueByEntity(items = []) {
   const seen = new Set();
   return items.filter((item) => {
@@ -233,7 +238,26 @@ function collectTasks(data) {
     ...(action.unscheduled ?? []),
     ...newTasks,
   ]).filter((item) => !item.isParent);
-  return raw.sort(compareTasks);
+  const storyTitles = new Map();
+  for (const story of [
+    ...action.toReceive,
+    ...action.toReview,
+    ...data.waiting_ready,
+    ...data.maintained,
+    ...data.raised,
+    ...data.new.filter(storyOf),
+  ]) {
+    if (typeof story?.id === "number" && story.title)
+      storyTitles.set(story.id, story.title);
+  }
+  return raw
+    .map((task) => {
+      const title = storyTitles.get(task.story?.id);
+      return title && !task.story.title
+        ? { ...task, story: { ...task.story, title } }
+        : task;
+    })
+    .sort(compareTasks);
 }
 
 function groupNavigation(items = []) {
@@ -621,7 +645,7 @@ export async function renderPersonalHome(container, ctx) {
     const combinedSource = {
       data: !pending1 && !error1 ? data : undefined,
       completeness:
-        stage1.status === "partial" || stage2.status === "partial"
+        stage1.status === "partial" || stage2.status !== "ready"
           ? "partial"
           : "complete",
     };
@@ -672,7 +696,7 @@ export async function renderPersonalHome(container, ctx) {
     addMetricCard(
       "已逾期",
       count(s1Source, overdueCount),
-      overdueCount > 0 ? "优先处理逾期任务" : "暂无逾期任务",
+      overdueCount > 0 ? "优先处理逾期任务" : emptyLabel(s1Source, "逾期任务"),
       {
         pending: pending1,
         tone:
@@ -800,7 +824,7 @@ export async function renderPersonalHome(container, ctx) {
     ]) {
       const control = button(
         filterRow,
-        label + " (" + filterCounts[key] + ")",
+        label + " (" + count(s1Source, filterCounts[key]) + ")",
         () => {
           activeFilter = key;
           tasksExpanded = false;
@@ -827,9 +851,10 @@ export async function renderPersonalHome(container, ctx) {
       add(
         box,
         "p",
-        activeFilter === "all"
-          ? "当前没有需要处理的任务。"
-          : "当前筛选下暂无任务。",
+        emptyLabel(
+          s1Source,
+          activeFilter === "all" ? "待处理任务" : "匹配任务",
+        ),
         "empty-inline",
       );
       if (activeFilter !== "all") {
@@ -953,7 +978,7 @@ export async function renderPersonalHome(container, ctx) {
     const source = {
       data,
       completeness:
-        stage1.status === "partial" || stage2.status === "partial"
+        stage1.status === "partial" || stage2.status !== "ready"
           ? "partial"
           : "complete",
     };
@@ -967,8 +992,8 @@ export async function renderPersonalHome(container, ctx) {
         toHandleCard,
         "p",
         stage2.status === "loading"
-          ? "暂无待接收或待评审事项，正在检查未就绪需求…"
-          : "当前没有待接收或待评审的事项。",
+          ? "正在检查未就绪需求…"
+          : emptyLabel(source, "待接收或待评审事项"),
         "empty-inline",
       );
     } else {
@@ -1067,7 +1092,7 @@ export async function renderPersonalHome(container, ctx) {
     );
 
     if (!risks.length) {
-      add(risksCard, "p", "当前没有父任务风险。", "empty-inline");
+      add(risksCard, "p", emptyLabel(s1Source, "父任务风险"), "empty-inline");
       return;
     }
     const ul = add(risksCard, "ul", undefined, "item-list");
@@ -1165,7 +1190,12 @@ export async function renderPersonalHome(container, ctx) {
     badge(titleRow, count(s2Source, rows.length, " 条"), "primary");
 
     if (!rows.length) {
-      add(storiesCard, "p", "当前没有维护或提出的需求。", "empty-inline");
+      add(
+        storiesCard,
+        "p",
+        emptyLabel(s2Source, "维护或提出的需求"),
+        "empty-inline",
+      );
       return;
     }
 
@@ -1271,7 +1301,7 @@ export async function renderPersonalHome(container, ctx) {
       add(
         testingCard,
         "p",
-        "当前没有可开测、即将开测或待验收交付的事项。",
+        emptyLabel(s2Source, "可开测、即将开测或待验收交付的事项"),
         "empty-inline",
       );
       return;

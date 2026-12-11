@@ -399,7 +399,7 @@ describe("M2 集中模式个人待办", () => {
             new: [],
             action: {
               overdue: [],
-              dueToday: [task],
+              dueToday: [{ ...task, story: { id: story.id, title: "" } }],
               dueSoon: [],
               unscheduled: [],
               toReceive: [],
@@ -445,6 +445,15 @@ describe("M2 集中模式个人待办", () => {
     await pending;
     expect(root.children[0]?.attributes.get("data-home-complete")).toBe("true");
     shows(root, "<b>权限筛选</b>");
+    const taskRow = root.descendants((node) =>
+      node.className.includes("ph-task-row"),
+    )[0];
+    expect(taskRow?.textContent).toContain("#37 <b>权限筛选</b>");
+    find(root, "button", "按所属需求").click();
+    expect(
+      root.descendants((node) => node.className === "ph-story-group-head")[0]
+        ?.textContent,
+    ).toContain("<b>权限筛选</b>");
     expect(root.textContent).not.toContain("正在读取需求…");
   });
 
@@ -457,22 +466,25 @@ describe("M2 集中模式个人待办", () => {
       call: vi.fn(async (_tool, input: { groups: string[] }) => {
         if (input.groups.includes("maintained")) {
           if (failSecond) throw new Error("需求读取超时");
-          return data({
-            new: [],
-            action: {
-              overdue: [],
-              dueToday: [],
-              dueSoon: [],
-              unscheduled: [],
-              toReceive: [],
-              toReview: [],
+          return data(
+            {
+              new: [],
+              action: {
+                overdue: [],
+                dueToday: [],
+                dueSoon: [],
+                unscheduled: [],
+                toReceive: [],
+                toReview: [],
+              },
+              waiting_ready: [],
+              maintained: [story],
+              raised: [],
+              can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+              parentRisks: [],
             },
-            waiting_ready: [],
-            maintained: [story],
-            raised: [],
-            can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
-            parentRisks: [],
-          });
+            { completeness: "partial", gaps: [{ source: "testing" }] },
+          );
         }
         return data(
           {
@@ -509,6 +521,7 @@ describe("M2 集中模式个人待办", () => {
       "部分迭代接口限流，未完整读取",
       "需求读取超时",
       "重试需求",
+      "已读取范围内暂无父任务风险。",
     );
     expect(root.textContent).toContain("≥1");
 
@@ -516,7 +529,12 @@ describe("M2 集中模式个人待办", () => {
     find(root, "button", "重试需求").click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(ctx.call).toHaveBeenCalledTimes(3);
-    shows(root, "<b>权限筛选</b>");
+    shows(
+      root,
+      "<b>权限筛选</b>",
+      "已读取范围内暂无待接收或待评审事项。",
+      "已读取范围内暂无可开测、即将开测或待验收交付的事项。",
+    );
   });
 });
 

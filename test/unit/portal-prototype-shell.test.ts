@@ -7,6 +7,21 @@ import * as guide from "../../web/review-page.js";
 import * as shared from "../../web/notification-admin-shared.js";
 // @ts-expect-error Native browser module.
 import { createMeridianShell } from "../../web/meridian-shell.js";
+// @ts-expect-error Native browser module.
+import { sectionsFor } from "../../web/app.js";
+
+it("真实工作台在集中模式开放个人待办，本地模式保留原工作台", () => {
+  const role = { id: "RD", actions: ["get_my_work"] };
+  expect(sectionsFor(role, true, true)).toContainEqual(
+    expect.objectContaining({ id: "home", enabled: true }),
+  );
+  expect(sectionsFor(role, false, false)).toContainEqual(
+    expect.objectContaining({ id: "workbench", enabled: true }),
+  );
+  expect(sectionsFor(role, false, false)).not.toContainEqual(
+    expect.objectContaining({ id: "home" }),
+  );
+});
 
 it("按原型保留个人待办、五个业务入口与独立的评审入口，操作受当前职责与集中只读限制", () => {
   const nav = guide.sectionsFor({
@@ -397,7 +412,8 @@ it("M2 集中模式多职责导航去重并保留独立动作授权与干净外�
   const shell = createMeridianShell({
     byId: (id: string) => ids.get(id),
     session: { identity, role: rdRole },
-    sectionsFor: (role: typeof rdRole) => guide.sectionsFor(role, true, true),
+    sectionsFor: (role: typeof rdRole) =>
+      sectionsFor(role, identity.readOnly, identity.serverMode),
     openSection: vi.fn(),
     openStory: vi.fn(),
     openTool: vi.fn(),
@@ -442,6 +458,7 @@ it("M2 集中模式多职责导航去重并保留独立动作授权与干净外�
 
   // 侧栏全局只读不逐项贴“只读”标签，且个人待办与职责工作区分组清晰
   const roleNav = ids.get("role-nav")!;
+  expect(roleNav.textContent).toContain("个人待办");
   expect(roleNav.textContent).toContain("职责工作区 · 研发人员");
   expect(roleNav.textContent).not.toContain("只读");
 
