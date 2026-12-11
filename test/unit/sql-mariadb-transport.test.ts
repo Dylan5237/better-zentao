@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createConnection } = vi.hoisted(() => ({
-  createConnection: vi.fn(),
+const { createPool, getConnection, endPool } = vi.hoisted(() => ({
+  createPool: vi.fn(),
+  getConnection: vi.fn(),
+  endPool: vi.fn(async () => {}),
 }));
 
 vi.mock("mariadb", () => ({
-  default: { createConnection },
+  default: { createPool },
 }));
 
 const { createMariaDbSqlTransport } =
@@ -23,12 +25,16 @@ const config = {
 function fakeConnection(result: unknown = []) {
   return {
     query: vi.fn(async () => result),
-    end: vi.fn(async () => {}),
+    release: vi.fn(async () => {}),
+    destroy: vi.fn(),
   };
 }
 
 beforeEach(() => {
-  createConnection.mockReset();
+  createPool.mockReset();
+  getConnection.mockReset();
+  endPool.mockClear();
+  createPool.mockReturnValue({ getConnection, end: endPool });
 });
 
 describe("CR-017 MariaDB 传输", () => {
@@ -47,15 +53,15 @@ describe("CR-017 MariaDB 传输", () => {
     ).toThrowError(expect.objectContaining({ code: "INVALID_INPUT" }));
   });
 
-  it("连接超时取调用方预算与配置上限的较小值", async () => {
+  it("单连接池在租用结束后释放连接，复用相同数据库配置", async () => {
     const connection = fakeConnection();
-    createConnection.mockResolvedValue(connection);
+    getConnection.mockResolvedValue(connection);
     const transport = createMariaDbSqlTransport({
       ...config,
       connectTimeoutMs: 500,
     });
-    await transport.connect(1500);
-    expect(createConnection).toHaveBeenCalledWith(
+    const session = await transport.connect(1500);
+    expect(createPool).toHaveBeenCalledWith(
       expect.objectContaining({
         host: config.host,
         port: config.port,
@@ -63,10 +69,15 @@ describe("CR-017 MariaDB 传输", () => {
         password: config.password,
         database: config.database,
         connectTimeout: 500,
+        connectionLimit: 1,
         multipleStatements: false,
         dateStrings: true,
       }),
     );
+    await session.close();
+    expect(connection.release).toHaveBeenCalledOnce();
+    await transport.close();
+    expect(endPool).toHaveBeenCalledOnce();
     await expect(transport.connect(0)).rejects.toMatchObject({
       code: "INVALID_INPUT",
     });
@@ -74,7 +85,7 @@ describe("CR-017 MariaDB 传输", () => {
 
   it("SET 不走语句超时前缀，SELECT 使用服务端超时", async () => {
     const connection = fakeConnection([]);
-    createConnection.mockResolvedValue(connection);
+    getConnection.mockResolvedValue(connection);
     const transport = createMariaDbSqlTransport(config);
     const session = await transport.connect(1000);
 
@@ -118,18 +129,60 @@ describe("CR-017 MariaDB 传输", () => {
 
   it("非数组结果按结构错误抛出，关闭连接", async () => {
     const connection = fakeConnection({ affectedRows: 0 });
-    createConnection.mockResolvedValue(connection);
+    getConnection.mockResolvedValue(connection);
     const transport = createMariaDbSqlTransport(config);
     const session = await transport.connect(1000);
     await expect(session.query("SELECT 1", [], 1000)).rejects.toBeTruthy();
     await session.close();
-    expect(connection.end).toHaveBeenCalledTimes(1);
+    expect(connection.release).toHaveBeenCalledTimes(1);
   });
 
   it("驱动错误原样上抛，由 provider 分类", async () => {
     const failure = { errno: 2002, code: "ER_CON_COUNT_ERROR" };
-    createConnection.mockRejectedValue(failure);
+    getConnection.mockRejectedValue(failure);
     const transport = createMariaDbSqlTransport(config);
     await expect(transport.connect(1000)).rejects.toBe(failure);
+  });
+
+  it("取消等待时拒绝本请求，迟到的连接归还连接池", async () => {
+    const connection = fakeConnection();
+    let complete: (
+      connection: ReturnType<typeof fakeConnection>,
+    ) => void = () => {};
+    getConnection.mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    const transport = createMariaDbSqlTransport(config);
+    const abort = new AbortController();
+    const pending = transport.connect(1000, abort.signal);
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    complete(connection);
+    await vi.waitFor(() => expect(connection.release).toHaveBeenCalledOnce());
+  });
+
+  it("取消在途读取时销毁物理连接，后续结果丢弃", async () => {
+    const connection = fakeConnection();
+    let complete: (rows: unknown) => void = () => {};
+    connection.query.mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    getConnection.mockResolvedValue(connection);
+    const abort = new AbortController();
+    const session = await createMariaDbSqlTransport(config).connect(
+      1000,
+      abort.signal,
+    );
+    const pending = session.query("SELECT 1", [], 1000);
+    abort.abort();
+    complete([{ value: 1 }]);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    await session.close();
+    expect(connection.release).not.toHaveBeenCalled();
   });
 });

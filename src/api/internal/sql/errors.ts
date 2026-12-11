@@ -76,11 +76,18 @@ export function mapSqlError(error: unknown): SqlReadGap {
 /** 复核阶段：原生/集中授权的 401、403 保持终止性；其余视为可恢复。 */
 export class SqlVerifyError extends Error {
   public readonly code:
-    "sql_timeout" | "sql_transport_unavailable" | "sql_incomplete";
+    | "sql_timeout"
+    | "sql_cancelled"
+    | "sql_transport_unavailable"
+    | "sql_incomplete";
   public readonly retryable = true;
 
   constructor(
-    code: "sql_timeout" | "sql_transport_unavailable" | "sql_incomplete",
+    code:
+      | "sql_timeout"
+      | "sql_cancelled"
+      | "sql_transport_unavailable"
+      | "sql_incomplete",
     message: string,
   ) {
     super(message);

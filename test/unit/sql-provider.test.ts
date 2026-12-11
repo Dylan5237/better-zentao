@@ -178,7 +178,10 @@ function makeBinding(options?: {
     account: options?.account ?? account,
     role: "RD",
     operation: "get_my_work",
-    scope: options?.scope ?? { kind: "native" },
+    scope: options?.scope ?? {
+      kind: "self",
+      account: options?.account ?? account,
+    },
     version: authorizationVersion,
     assertCurrent: options?.assertCurrent ?? vi.fn(),
   };
@@ -245,6 +248,7 @@ function makeScope(options?: {
   readonly binding?: SqlAuthorizationBinding;
   readonly deadline?: number;
   readonly observedAt?: number;
+  readonly signal?: AbortSignal;
   readonly revalidate?: () => Promise<void>;
 }) {
   const proofs = (
@@ -261,6 +265,7 @@ function makeScope(options?: {
     proofs,
     deadline: options?.deadline ?? now + 3000,
     clock,
+    signal: options?.signal,
     revalidate: options?.revalidate ?? (async () => {}),
   });
 }
@@ -271,6 +276,18 @@ function readerFor(script: Script) {
     ...fake,
     reader: createSqlBatchReader({ transport: fake.transport }),
   };
+}
+
+function makePlanScope(options?: Parameters<typeof makeScope>[0]) {
+  return makeScope({
+    ...options,
+    binding: {
+      ...(options?.binding ?? makeBinding()),
+      role: "PM",
+      operation: "get_plan_progress",
+      scope: { kind: "native" },
+    },
+  });
 }
 
 function expectOk<T>(outcome: SqlReadOutcome<T>) {
@@ -418,7 +435,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       rowsRead: [10, 13],
     });
     const outcome = expectOk(
-      await reader.planStories(makeScope(), {
+      await reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -469,7 +486,7 @@ describe("CR-017 SQL 计划关联候选", () => {
 
   it("可把计划读取限定在已确认的原生 story IDs", async () => {
     const { reader, sessions } = readerFor({ rows: [planRow(101)] });
-    const scope = makeScope({
+    const scope = makePlanScope({
       proofs: [
         productProof(),
         planProof(),
@@ -499,7 +516,7 @@ describe("CR-017 SQL 计划关联候选", () => {
     const unproven = readerFor({ rows: [planRow(101)] });
     expectGap(
       await unproven.reader.planStories(
-        makeScope({
+        makePlanScope({
           proofs: [productProof(), planProof(), executionProof()],
         }),
         { productId: 10, planId: 17101, storyIds: [101] },
@@ -512,7 +529,7 @@ describe("CR-017 SQL 计划关联候选", () => {
     const mismatched = readerFor({ rows: [planRow(101)] });
     expectGap(
       await mismatched.reader.planStories(
-        makeScope({
+        makePlanScope({
           proofs: [
             productProof(),
             planProof(),
@@ -532,7 +549,7 @@ describe("CR-017 SQL 计划关联候选", () => {
     });
     expectGap(
       await leaked.reader.planStories(
-        makeScope({
+        makePlanScope({
           proofs: [
             productProof(),
             planProof(),
@@ -547,10 +564,24 @@ describe("CR-017 SQL 计划关联候选", () => {
     );
   });
 
+  it("原生已确认的需求从 SQL 结果消失时，保留缺口", async () => {
+    const { reader } = readerFor({ rows: [] });
+    const result = await reader.planStories(
+      makePlanScope({
+        proofs: [
+          planProof(),
+          confirmedStoriesProof([{ id: 101, productId: 10 }]),
+        ],
+      }),
+      { productId: 10, planId: 17101, storyIds: [101] },
+    );
+    expectGap(result, "sql_incomplete", "reconciliation_failed");
+  });
+
   it("缺少或过期的计划证明时不连库", async () => {
     const missing = readerFor({ rows: [planRow(101)] });
     const missingOutcome = await missing.reader.planStories(
-      makeScope({ proofs: [productProof()] }),
+      makePlanScope({ proofs: [productProof()] }),
       { productId: 10, planId: 17101 },
     );
     expectGap(missingOutcome, "sql_unavailable", "missing_proof");
@@ -558,7 +589,7 @@ describe("CR-017 SQL 计划关联候选", () => {
 
     const stale = readerFor({ rows: [planRow(101)] });
     const staleOutcome = await stale.reader.planStories(
-      makeScope({ observedAt: now - 61_000 }),
+      makePlanScope({ observedAt: now - 61_000 }),
       { productId: 10, planId: 17101 },
     );
     expectGap(staleOutcome, "sql_unavailable", "stale_proof");
@@ -568,7 +599,7 @@ describe("CR-017 SQL 计划关联候选", () => {
   it("计划外产品与越权账号被拒绝", async () => {
     const { reader, connect } = readerFor({ rows: [planRow(101)] });
     await expect(
-      reader.planStories(makeScope(), { productId: 11, planId: 17101 }),
+      reader.planStories(makePlanScope(), { productId: 11, planId: 17101 }),
     ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
     await expect(
       reader.assignedStories(makeScope(), { account: "acct_other" }),
@@ -581,7 +612,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       rows: Array.from({ length: 101 }, (_, index) => planRow(1000 + index)),
     });
     expectGap(
-      await overPage.reader.planStories(makeScope(), {
+      await overPage.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -594,7 +625,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       warnings: [{ Level: "Warning", Code: 1931, Message: "row limit" }],
     });
     expectGap(
-      await rowsExamined.reader.planStories(makeScope(), {
+      await rowsExamined.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -607,7 +638,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       rowsRead: [10, 2100],
     });
     expectGap(
-      await budget.reader.planStories(makeScope(), {
+      await budget.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -620,7 +651,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       warnings: [{ Level: "Warning", Code: 1287, Message: "deprecated" }],
     });
     expectGap(
-      await unknownWarning.reader.planStories(makeScope(), {
+      await unknownWarning.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -635,7 +666,7 @@ describe("CR-017 SQL 计划关联候选", () => {
       rowsRead: [20, 10],
     });
     expectGap(
-      await reader.planStories(makeScope(), {
+      await reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -837,7 +868,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       ),
     });
     expectGap(
-      await missingColumn.reader.planStories(makeScope(), {
+      await missingColumn.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -855,7 +886,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       ),
     });
     expectGap(
-      await missingIndex.reader.planStories(makeScope(), {
+      await missingIndex.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -872,7 +903,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       },
     });
     expectGap(
-      await oldVersion.reader.planStories(makeScope(), {
+      await oldVersion.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -887,7 +918,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       },
     });
     expectGap(
-      await notMariaDb.reader.planStories(makeScope(), {
+      await notMariaDb.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -899,7 +930,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       columns: [{ tableName: "zt_story" }],
     });
     expectGap(
-      await badSchema.reader.planStories(makeScope(), {
+      await badSchema.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -918,7 +949,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       ],
     });
     expectGap(
-      await timeout.reader.planStories(makeScope(), {
+      await timeout.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -936,7 +967,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       ],
     });
     expectGap(
-      await lockWait.reader.planStories(makeScope(), {
+      await lockWait.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -953,7 +984,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       ],
     });
     expectGap(
-      await unknown.reader.planStories(makeScope(), {
+      await unknown.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -967,7 +998,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       connectError: { errno: 2002 },
     });
     expectGap(
-      await connectFailure.reader.planStories(makeScope(), {
+      await connectFailure.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -977,7 +1008,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
 
     const expired = readerFor({ rows: [planRow(101)] });
     expectGap(
-      await expired.reader.planStories(makeScope({ deadline: now - 1 }), {
+      await expired.reader.planStories(makePlanScope({ deadline: now - 1 }), {
         productId: 10,
         planId: 17101,
       }),
@@ -991,7 +1022,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       rows: [planRow(101)],
       gate: gate.promise,
     });
-    const first = busy.reader.planStories(makeScope(), {
+    const first = busy.reader.planStories(makePlanScope(), {
       productId: 10,
       planId: 17101,
     });
@@ -999,7 +1030,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       expect(busy.connect).toHaveBeenCalledTimes(1);
     });
     expectGap(
-      await busy.reader.planStories(makeScope(), {
+      await busy.reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
@@ -1023,7 +1054,7 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
     const { reader } = readerFor({ rows: [planRow(101)] });
     const outcome = expectOk(
       await reader.planStories(
-        makeScope({ binding: makeBinding({ assertCurrent }) }),
+        makePlanScope({ binding: makeBinding({ assertCurrent }) }),
         { productId: 10, planId: 17101 },
       ),
     );
@@ -1031,12 +1062,14 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       code: "AUTH_FAILED",
     });
 
-    const revalidate = vi.fn(async () => {
-      throw new BztError("PERMISSION_DENIED", "原生拒绝");
-    });
+    const revalidate = vi
+      .fn<() => Promise<void>>(async () => {
+        throw new BztError("PERMISSION_DENIED", "原生拒绝");
+      })
+      .mockResolvedValueOnce(undefined);
     const second = readerFor({ rows: [planRow(101)] });
     const denied = expectOk(
-      await second.reader.planStories(makeScope({ revalidate }), {
+      await second.reader.planStories(makePlanScope({ revalidate }), {
         productId: 10,
         planId: 17101,
       }),
@@ -1045,23 +1078,94 @@ describe("CR-017 SQL 预算、守卫与复核", () => {
       code: "PERMISSION_DENIED",
     });
 
-    const unavailable = vi.fn(async () => {
-      throw new BztError("ZENTAO_TIMEOUT", "原生超时");
-    });
+    const unavailable = vi
+      .fn<() => Promise<void>>(async () => {
+        throw new BztError("ZENTAO_TIMEOUT", "原生超时");
+      })
+      .mockResolvedValueOnce(undefined);
     const third = readerFor({ rows: [planRow(101)] });
     const recoverable = expectOk(
-      await third.reader.planStories(makeScope({ revalidate: unavailable }), {
+      await third.reader.planStories(
+        makePlanScope({ revalidate: unavailable }),
+        {
+          productId: 10,
+          planId: 17101,
+        },
+      ),
+    );
+    await expect(recoverable.verify()).rejects.toBeInstanceOf(SqlVerifyError);
+  });
+
+  it("批读不能将本人待办授权转给 PM 计划视图，也不能用计划授权查本人", async () => {
+    const { reader, sessions } = readerFor({ rows: [planRow(101)] });
+    await expect(
+      reader.planStories(makeScope(), { productId: 10, planId: 17101 }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(
+      reader.assignedStories(makePlanScope(), { account }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(sessions).toHaveLength(0);
+  });
+
+  it("派发前原生权限已撤销时，只检查连接与结构，不读取业务行", async () => {
+    const { reader, sessions } = readerFor({ rows: [planRow(101)] });
+    const scope = makePlanScope({
+      revalidate: async () => {
+        throw new BztError("PERMISSION_DENIED", "授权已变更。");
+      },
+    });
+    await expect(
+      reader.planStories(scope, { productId: 10, planId: 17101 }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(
+      sessions[0]?.published.some(({ statement }) =>
+        statement.includes("SELECT SQL_NO_CACHE"),
+      ),
+    ).toBe(false);
+  });
+
+  it("请求取消后丢弃正在返回的 SQL 候选并释放读取槽位", async () => {
+    const gate = Promise.withResolvers<void>();
+    const cancel = new AbortController();
+    const { reader, sessions } = readerFor({
+      rows: [planRow(101)],
+      gate: gate.promise,
+    });
+    const running = reader.planStories(
+      makePlanScope({ signal: cancel.signal }),
+      {
+        productId: 10,
+        planId: 17101,
+      },
+    );
+    await vi.waitFor(() =>
+      expect(
+        sessions[0]?.published.some(({ statement }) =>
+          statement.includes("SELECT SQL_NO_CACHE"),
+        ),
+      ).toBe(true),
+    );
+    cancel.abort();
+    gate.resolve();
+    expectGap(await running, "sql_cancelled", "cancelled");
+    expect(sessions[0]?.closed).toBe(true);
+    expectOk(
+      await reader.planStories(makePlanScope(), {
         productId: 10,
         planId: 17101,
       }),
     );
-    await expect(recoverable.verify()).rejects.toBeInstanceOf(SqlVerifyError);
   });
 
   it("复核截止时间到期后不再交付", async () => {
     let current = now;
     const scope = createSqlReadScope({
-      binding: makeBinding(),
+      binding: {
+        ...makeBinding(),
+        role: "PM",
+        operation: "get_plan_progress",
+        scope: { kind: "native" },
+      },
       products: [10],
       proofs: [productProof(), planProof(), executionProof()],
       deadline: now + 1000,

@@ -299,10 +299,20 @@ class ManagementRead {
       this.gaps.push({ source, reason });
   }
 
-  async read<T>(source: string, load: () => T | Promise<T>) {
+  async read<T>(
+    source: string,
+    load: () => T | Promise<T>,
+    rejectDenial = false,
+  ) {
     try {
       return await load();
     } catch (error) {
+      if (
+        rejectDenial &&
+        error instanceof BztError &&
+        (error.code === "AUTH_FAILED" || error.code === "PERMISSION_DENIED")
+      )
+        throw error;
       this.gap(
         source,
         error instanceof BztError ? readGapReason(source, error) : "读取失败。",
@@ -314,8 +324,9 @@ class ManagementRead {
   async page<T>(
     source: string,
     load: () => Promise<{ items: T[]; truncated: boolean }>,
+    rejectDenial = false,
   ) {
-    const page = await this.read(source, load);
+    const page = await this.read(source, load, rejectDenial);
     if (page?.truncated) {
       this.truncated = true;
       this.gap(source, "分页未读完整。");
@@ -439,8 +450,10 @@ class ManagementRead {
       }
     }
     if (forPlanProgress) {
-      const page = await this.page(`plan:${plan.id}`, () =>
-        listPlanStories(this.options.client, plan),
+      const page = await this.page(
+        `plan:${plan.id}`,
+        () => listPlanStories(this.options.client, plan),
+        true,
       );
       return page && !page.truncated ? page.items.filter(isFeature) : [];
     }

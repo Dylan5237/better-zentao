@@ -85,6 +85,17 @@ it("CR-017 混合路线把 SQL 约束到证明集合，回执前拒绝已变化�
   const readSql = vi.fn(async () => [
     { branch: 0, story: storyDtoFor("Asia/Shanghai").parse(row) },
   ]);
+  expect(() =>
+    connectorPlanBatches(
+      client,
+      { ...auth, role: "QA" },
+      {
+        productId: plan.productId,
+        roundDeadline: 1_000,
+        readSql,
+      },
+    ),
+  ).toThrow(BztError);
   const batches = connectorPlanBatches(client, auth, {
     productId: plan.productId,
     roundDeadline: 1_000,

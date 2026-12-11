@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { untilAbort } from "../../../core/abort.ts";
 import { BztError } from "../../../core/errors.ts";
 import { mapSqlError, rethrowOrVerifyError, SqlVerifyError } from "./errors.ts";
 import { ReadFailure, failRead, gap } from "./failure.ts";
@@ -82,6 +83,11 @@ function requirePositive(value: number, label: string): number {
 }
 
 function bindAccount(scope: SqlReadScope, account: string): string {
+  if (
+    scope.binding.operation !== "get_my_work" ||
+    scope.binding.scope.kind !== "self"
+  )
+    throw denied();
   if (typeof account !== "string" || account.trim() === "")
     throw invalid("SQL 读取账号不能为空。");
   if (account !== scope.binding.account) throw denied();
@@ -230,7 +236,10 @@ function parsePlanRows(
       failRead("sql_incomplete", "row_scope_mismatch");
     checkBranch(scope, item.branch);
   }
-  return dedupeById(items);
+  const distinct = dedupeById(items);
+  if (storyIds !== undefined && distinct.length !== storyIds.size)
+    failRead("sql_incomplete", "reconciliation_failed");
+  return distinct;
 }
 
 function parseAssignedStoryRows(
@@ -314,12 +323,16 @@ export function createSqlBatchReader(options: {
     if (inFlight) return { ok: false, gap: gap("sql_busy", "concurrent_read") };
     inFlight = true;
     let session: SqlSession | undefined;
+    let deadlineSignal: AbortSignal | undefined;
     try {
-      if (scope.clock() >= scope.deadline)
-        failRead("sql_timeout", "deadline_exceeded");
       scope.binding.assertCurrent();
-      if (scope.clock() >= scope.deadline)
-        failRead("sql_timeout", "deadline_exceeded");
+      scope.signal?.throwIfAborted();
+      const remaining = scope.deadline - scope.clock();
+      if (remaining <= 0) failRead("sql_timeout", "deadline_exceeded");
+      deadlineSignal = AbortSignal.timeout(Math.ceil(remaining));
+      const signal = scope.signal
+        ? AbortSignal.any([scope.signal, deadlineSignal])
+        : deadlineSignal;
 
       const connectBudget = Math.max(
         1,
@@ -328,35 +341,41 @@ export function createSqlBatchReader(options: {
           scope.deadline - scope.clock(),
         ),
       );
+      const leased = await options.transport.connect(connectBudget, signal);
+      session = leased;
+      const query = (statement: string, params?: readonly SqlValue[]) =>
+        untilAbort(queryWithBudget(leased, scope, statement, params), signal);
+
+      const { serverVersion } = await untilAbort(
+        guardSqlSession({
+          session,
+          clock: scope.clock,
+          deadline: scope.deadline,
+          indexRequirements: prepared.indexRequirements,
+        }),
+        signal,
+      );
       try {
-        session = await options.transport.connect(connectBudget);
+        await untilAbort(scope.revalidate(signal), signal);
       } catch (error) {
-        if (error instanceof BztError) throw error;
-        return { ok: false, gap: mapSqlError(error) };
+        signal.throwIfAborted();
+        if (
+          error instanceof BztError &&
+          (error.code === "AUTH_FAILED" || error.code === "PERMISSION_DENIED")
+        )
+          throw error;
+        failRead("sql_transport_unavailable", "reconciliation_failed");
       }
-
-      const { serverVersion } = await guardSqlSession({
-        session,
-        clock: scope.clock,
-        deadline: scope.deadline,
-        indexRequirements: prepared.indexRequirements,
-      });
       scope.binding.assertCurrent();
+      signal.throwIfAborted();
 
-      const before = parseRowsRead(
-        await queryWithBudget(session, scope, sqlGuardStatements.rowsRead),
-      );
+      const before = parseRowsRead(await query(sqlGuardStatements.rowsRead));
       const started = scope.clock();
-      const rows = await queryWithBudget(
-        session,
-        scope,
-        prepared.statement,
-        prepared.params,
-      );
+      const rows = await query(prepared.statement, prepared.params);
       const durationMs = Math.max(0, scope.clock() - started);
 
       const warningCodes = parseWarningCodes(
-        await queryWithBudget(session, scope, sqlGuardStatements.warnings),
+        await query(sqlGuardStatements.warnings),
       );
       if (warningCodes.length > 0) {
         if (warningCodes.includes(1931))
@@ -364,9 +383,7 @@ export function createSqlBatchReader(options: {
         return gapOutcome("sql_incomplete", "unexpected_warning");
       }
 
-      const after = parseRowsRead(
-        await queryWithBudget(session, scope, sqlGuardStatements.rowsRead),
-      );
+      const after = parseRowsRead(await query(sqlGuardStatements.rowsRead));
       const rowsRead = after - before;
       if (!Number.isSafeInteger(rowsRead) || rowsRead < 0)
         return gapOutcome("sql_incomplete", "reconciliation_failed");
@@ -377,6 +394,7 @@ export function createSqlBatchReader(options: {
 
       const items = prepared.parse(rows);
       scope.binding.assertCurrent();
+      signal.throwIfAborted();
       if (scope.clock() >= scope.deadline)
         failRead("sql_timeout", "deadline_exceeded");
 
@@ -386,24 +404,26 @@ export function createSqlBatchReader(options: {
         durationMs,
         serverVersion,
       };
-      const verify = async (): Promise<void> => {
-        if (scope.clock() >= scope.deadline)
+      const checkVerifyDeadline = () => {
+        if (scope.signal?.aborted)
+          throw new SqlVerifyError("sql_cancelled", "SQL 读取已取消。");
+        if (signal.aborted || scope.clock() >= scope.deadline)
           throw new SqlVerifyError(
             "sql_timeout",
             "SQL 读取已超过复核截止时间。",
           );
+      };
+      const verify = async (): Promise<void> => {
+        checkVerifyDeadline();
         scope.binding.assertCurrent();
         try {
-          await scope.revalidate();
+          await untilAbort(scope.revalidate(signal), signal);
         } catch (error) {
+          checkVerifyDeadline();
           rethrowOrVerifyError(error);
         }
         scope.binding.assertCurrent();
-        if (scope.clock() >= scope.deadline)
-          throw new SqlVerifyError(
-            "sql_timeout",
-            "SQL 读取已超过复核截止时间。",
-          );
+        checkVerifyDeadline();
       };
 
       return {
@@ -413,6 +433,13 @@ export function createSqlBatchReader(options: {
         verify,
       };
     } catch (error) {
+      if (scope.signal?.aborted)
+        return { ok: false, gap: gap("sql_cancelled", "cancelled") };
+      if (
+        deadlineSignal?.aborted ||
+        (error instanceof Error && error.name === "TimeoutError")
+      )
+        return { ok: false, gap: gap("sql_timeout", "deadline_exceeded") };
       if (error instanceof BztError) throw error;
       if (error instanceof ReadFailure) return { ok: false, gap: error.gap };
       return { ok: false, gap: mapSqlError(error) };
@@ -430,6 +457,12 @@ export function createSqlBatchReader(options: {
 
   return {
     async planStories(scope, input) {
+      if (
+        scope.binding.operation !== "get_plan_progress" ||
+        (scope.binding.role !== "PM" && scope.binding.role !== "PJ") ||
+        scope.binding.scope.kind !== "native"
+      )
+        throw denied();
       const productId = requirePositive(input.productId, "产品编号");
       const planId = requirePositive(input.planId, "计划编号");
       const storyIds = normalizeStoryIds(input.storyIds);

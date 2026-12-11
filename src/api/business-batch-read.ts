@@ -7,6 +7,13 @@ interface AuthorizedBatch<T> {
   verify(): Promise<void>;
 }
 
+export interface NativePlanReadScope {
+  readonly account: string;
+  readonly signal?: AbortSignal;
+  readonly roundDeadline?: number;
+  assertCurrent(): void;
+}
+
 /**
  * Request-local server dependency for CR-017. A result certifies the full native
  * read segment, including an empty result. For incomplete or unavailable segments

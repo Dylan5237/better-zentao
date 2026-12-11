@@ -26,7 +26,7 @@ export interface SqlSession {
 }
 
 export interface SqlTransport {
-  connect(timeoutMs: number): Promise<SqlSession>;
+  connect(timeoutMs: number, signal?: AbortSignal): Promise<SqlSession>;
 }
 
 /**
@@ -133,8 +133,9 @@ export interface SqlReadScope {
   readonly proofs: readonly SqlNativeProof[];
   readonly deadline: number;
   readonly clock: Clock;
+  readonly signal?: AbortSignal;
   /** 交付必需的受信任复核：读取完成后再次核对原生会话与对象权限。 */
-  readonly revalidate: () => Promise<void>;
+  readonly revalidate: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface SqlPlanStoryCandidate {
@@ -210,6 +211,7 @@ export type SqlGapCode =
   | "sql_unavailable"
   | "sql_busy"
   | "sql_timeout"
+  | "sql_cancelled"
   | "sql_rows_examined"
   | "sql_page_limit"
   | "sql_schema_mismatch"
@@ -222,6 +224,7 @@ export type SqlGapReason =
   | "scope_empty"
   | "scope_too_large"
   | "deadline_exceeded"
+  | "cancelled"
   | "statement_timeout"
   | "lock_wait_timeout"
   | "rows_examined"

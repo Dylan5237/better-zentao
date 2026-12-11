@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
-import { getPlanDetail, listProductPlans } from "../../src/api/plan.ts";
+import {
+  getPlanDetail,
+  readNativePlanProof,
+  listPlanStories,
+  listProductPlans,
+} from "../../src/api/plan.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 import { mockReadFixture, readFixture } from "./read-fixture.ts";
 
@@ -78,6 +83,44 @@ it("Q11 计划详情把数字键需求投影为数组，保留模块 ID 字典",
   expect(result.modulePairs["546"]).toEqual(expect.any(String));
   expect(result.childrenPlans).toEqual([]);
   assertNoSensitiveData(result);
+});
+
+it("CR-017 原生计划查看以 HTTP 200 返回拒绝时，关系读取终止授权", async () => {
+  const { client } = mockReadFixture("plan-detail", {
+    transform: () => ({ status: "fail", message: "当前账号无法读取此计划。" }),
+  });
+  await expect(
+    listPlanStories(client, { id: 707, product: 42 }),
+  ).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+});
+
+it("CR-017 直读证明使用原生计划的具体需求与分支，缺证时保留原生读取", async () => {
+  const identity = { productId: 42, planId: 707 };
+  const scope = { account: "acct_fixture", assertCurrent() {} };
+  for (const branch of [0, undefined]) {
+    const { client } = mockReadFixture("plan-detail", {
+      transform: (value) => {
+        const page = z
+          .looseObject({ planStories: z.record(z.string(), z.looseObject({})) })
+          .parse(value);
+        return {
+          ...page,
+          planStories: Object.values(page.planStories).map((row) => ({
+            ...row,
+            branch,
+          })),
+        };
+      },
+    });
+    const result = await readNativePlanProof(client, identity, scope);
+    if (branch === undefined) expect(result).toBeUndefined();
+    else
+      expect(result).toMatchObject([
+        { branch, story: { id: 3563, product: 42 } },
+      ]);
+  }
 });
 
 it("Q11 计划详情将 PHP 空模块数组投影为空字典", async () => {

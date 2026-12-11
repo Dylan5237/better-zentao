@@ -1,18 +1,21 @@
 import { z } from "zod";
-import { zCollection } from "../core/dto/common.ts";
+import { zCollection, zCount } from "../core/dto/common.ts";
 import {
   planDetailDtoFor,
   productPlanDto,
   walkProductPlans,
 } from "../core/dto/plan.ts";
 import type { PlanDetail, ProductPlan } from "../core/dto/plan.ts";
-import { storyDtoFor } from "../core/dto/story.ts";
+import { storyDtoFor, type Story } from "../core/dto/story.ts";
+import { BztError } from "../core/errors.ts";
+import type { NativePlanReadScope } from "./business-batch-read.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
 import { getReadClient } from "./internal/read-client.ts";
 import { pageSchema } from "./internal/read-page.ts";
 
 const planPage = pageSchema("plans", productPlanDto);
+const unavailablePlan = z.object({ status: z.literal("fail") });
 
 export async function listProductPlans(
   client: ZentaoReadClient,
@@ -65,15 +68,64 @@ export async function getPlanDetail(
 
 export async function listPlanStories(
   client: ZentaoReadClient,
-  plan: Pick<ProductPlan, "id" | "product">,
+  plan: { readonly id: number; readonly product: number },
+): Promise<{ items: Story[]; truncated: boolean }> {
+  const page = await readPlanStoryRows(client, plan);
+  return {
+    items: page.items.map(({ story }) => story),
+    truncated: page.truncated,
+  };
+}
+
+export async function readNativePlanProof(
+  client: ZentaoReadClient,
+  selection: { readonly productId: number; readonly planId: number },
+  scope: NativePlanReadScope,
+): Promise<{ story: Story; branch: number }[] | undefined> {
+  const source = getReadClient(client);
+  if (source.collector || source.account !== scope.account)
+    throw new BztError("PERMISSION_DENIED", "原生证明需要当前员工的会话。");
+  const page = await readPlanStoryRows(
+    client,
+    { id: selection.planId, product: selection.productId },
+    scope,
+  );
+  if (
+    page.truncated ||
+    new Set(page.items.map(({ story }) => story.id)).size !== page.items.length
+  )
+    return undefined;
+  const verified: { story: Story; branch: number }[] = [];
+  for (const row of page.items) {
+    if (row.branch === undefined) return undefined;
+    verified.push({ story: row.story, branch: row.branch });
+  }
+  return verified;
+}
+
+async function readPlanStoryRows(
+  client: ZentaoReadClient,
+  plan: { readonly id: number; readonly product: number },
+  scope?: NativePlanReadScope,
 ) {
   const { http, timezone } = getReadClient(client);
   const pageSize = 100;
   const seen = new Set<number>();
-  const schema = z
+  const storyDto = storyDtoFor(timezone);
+  const planStory = z
+    .looseObject({ branch: z.unknown().optional() })
+    .transform((row, context) => {
+      const result = storyDto.safeParse(row);
+      if (!result.success) {
+        context.addIssue({ code: "custom", message: "计划需求字段不合法。" });
+        return z.NEVER;
+      }
+      return { story: result.data, branch: zCount.safeParse(row.branch).data };
+    });
+  const planPageDto = z
     .object({
       plan: productPlanDto,
-      planStories: zCollection(storyDtoFor(timezone)),
+      planStories: zCollection(planStory),
     })
     .transform((detail, context) => {
       const items = detail.planStories;
@@ -83,7 +135,7 @@ export async function listPlanStories(
         detail.plan.deleted ||
         items.length > pageSize ||
         items.some(
-          ({ id, product }) => seen.has(id) || product !== plan.product,
+          ({ story }) => seen.has(story.id) || story.product !== plan.product,
         )
       ) {
         context.addIssue({
@@ -92,9 +144,15 @@ export async function listPlanStories(
         });
         return z.NEVER;
       }
-      for (const { id } of items) seen.add(id);
+      for (const { story } of items) seen.add(story.id);
       return { items };
     });
+  const schema = z.preprocess((payload) => {
+    // 22.6 can reject private products in a successful HTTP response.
+    if (unavailablePlan.safeParse(payload).success)
+      throw new BztError("PERMISSION_DENIED", "禅道未确认当前计划可读。");
+    return payload;
+  }, planPageDto);
   // 22.6 的 JSON 详情省略 storyPager。满页时继续读取，包括恰好 100 条的情况。
   return paginate(
     http,
@@ -102,6 +160,15 @@ export async function listPlanStories(
       pathTemplate: "/api.php/v2/productplan/view",
       query: { planID: plan.id },
       objectId: plan.id,
+      ...(scope && {
+        freshAuthorization: true,
+        signal: scope.signal,
+        roundDeadline: scope.roundDeadline,
+        isAuthorized: () => {
+          scope.assertCurrent();
+          return true;
+        },
+      }),
       schemaFields: ["plan", "planStories"],
     },
     { mode: "v2", pageSize, maxPages: 20, schema },

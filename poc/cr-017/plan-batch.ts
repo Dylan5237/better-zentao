@@ -1,4 +1,7 @@
-import type { BusinessBatchReads } from "../../src/api/business-batch-read.ts";
+import type {
+  BusinessBatchReads,
+  NativePlanReadScope,
+} from "../../src/api/business-batch-read.ts";
 import type { ZentaoReadClient } from "../../src/api/client.ts";
 import { readConnectorPlan } from "../../src/api/cr017-connector.ts";
 import { BztError } from "../../src/core/errors.ts";
@@ -37,6 +40,11 @@ export function connectorPlanBatches(
     readonly productId: number;
     readonly roundDeadline: number;
     readonly signal?: AbortSignal;
+    readonly readProof?: (
+      client: ZentaoReadClient,
+      selection: { productId: number; planId: number },
+      scope: NativePlanReadScope,
+    ) => Promise<ConnectorRows | undefined>;
     readonly readSql?: (
       proof: VerifiedPlanObjects,
     ) => Promise<ConnectorRows | undefined>;
@@ -44,11 +52,12 @@ export function connectorPlanBatches(
 ): BusinessBatchReads {
   if (
     authorization.operation !== "get_plan_progress" ||
+    (authorization.role !== "PM" && authorization.role !== "PJ") ||
     authorization.scope.kind !== "native"
   )
     throw new BztError("PERMISSION_DENIED", "当前职责未获准读取计划进度。");
   const read = async (selection: { productId: number; planId: number }) =>
-    readConnectorPlan(client, selection, {
+    (options.readProof ?? readConnectorPlan)(client, selection, {
       account: authorization.account,
       signal: options.signal,
       roundDeadline: options.roundDeadline,
@@ -56,8 +65,9 @@ export function connectorPlanBatches(
     });
   return {
     async planStories(selection) {
+      authorization.assertCurrent();
       if (selection.productId !== options.productId) return undefined;
-      let rows: ConnectorRows;
+      let rows: ConnectorRows | undefined;
       try {
         rows = await read(selection);
       } catch (error) {
@@ -71,6 +81,7 @@ export function connectorPlanBatches(
           return undefined;
         throw error;
       }
+      if (!rows) return undefined;
       const membership = relations(rows);
       if (options.readSql) {
         const sql = await options.readSql({
@@ -91,7 +102,8 @@ export function connectorPlanBatches(
       return {
         items: rows.map(({ story }) => story),
         async verify() {
-          if (membership !== relations(await read(selection)))
+          const current = await read(selection);
+          if (!current || membership !== relations(current))
             throw new BztError(
               "PERMISSION_DENIED",
               "计划关联已变更，请重新读取。",

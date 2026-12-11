@@ -9,13 +9,20 @@ MariaDB 10.6.20 的驱动、预算、只读和缺口语义。合成库只包含
 
 ```bash
 corepack pnpm build
-# 本机隔离 MariaDB 10.6.20，端口只绑定 127.0.0.1
-export BZT_CR017_SQL_HOST=127.0.0.1
-export BZT_CR017_SQL_PORT=43317
 export BZT_CR017_SQL_DATABASE=zentao_cr017b
 export BZT_CR017_SQL_USER=bzt_read
-export BZT_CR017_SQL_PASSWORD=<合成本地只读账号密码>
-export BZT_CR017_SQL_ROOT_PASSWORD=<合成本地 root 密码>
+export MARIADB_DATABASE="$BZT_CR017_SQL_DATABASE"
+export MARIADB_USER="$BZT_CR017_SQL_USER"
+export MARIADB_PASSWORD="$BZT_CR017_SQL_PASSWORD"
+export MARIADB_ROOT_PASSWORD="$BZT_CR017_SQL_ROOT_PASSWORD"
+docker run -d --name bzt-cr017-b-mariadb -p 127.0.0.1::3306 \
+  -e MARIADB_DATABASE -e MARIADB_USER -e MARIADB_PASSWORD -e MARIADB_ROOT_PASSWORD \
+  mariadb:10.6.20
+```
+
+先在当前进程环境中准备 `BZT_CR017_SQL_PASSWORD` 与 `BZT_CR017_SQL_ROOT_PASSWORD` 两个合成密码。等待 MariaDB 启动后执行以下命令。脚本从容器读取回环端口，并核验镜像、库名与应用账号。
+
+```bash
 node poc/cr-017/sql/setup.mjs
 node poc/cr-017/sql/run.mjs
 ```
@@ -40,15 +47,16 @@ node poc/cr-017/sql/run.mjs
 
 ## 边界与限制
 
-- 计划读取可使用 `storyIds` 绑定已经原生确认的对象集合；正式接入必须同时提供
-  `confirmed_story_ids` 证明，且每个 ID 的产品归属与计划产品一致。
+- 真实对照使用 `storyIds` 限定已获原生确认的对象集合，并用
+  `confirmed_story_ids` 绑定 ID 与产品。返回行越界或缺少已确认 ID 时整段保留缺口。
+  省略 `storyIds` 的全计划范围仅用合成夹具验证。
 - `assigned_stories` 只覆盖 `assignedTo` + `type=story` + `vision` 含 `rnd`
   的研发需求；不含用户需求、评审、子需求展开。
 - `assigned_tasks` 只覆盖 `assignedTo` 直派且能通过未删除 story 绑定产品的任务；
   不含仅通过 `zt_taskteam` 参与的多人步骤，也不含无 story 任务。
   以上窄段不得当作 `get_my_work` 的完整任务段。
-- POC 的证明对象由脚本合成，不代表原生授权；真实接入的证明必须来自原生
-  详情/完整列表读取，并在读取后通过 `revalidate` 再核对原生会话与对象权限。
+- 本脚本使用合成证明验证数据库机制。真实对照从员工 Token 的原生计划读取取得证明，
+  并在执行 SQL 前和交付前复核同一范围。 [同库与完整服务对照](../../../docs/research/database-read/isolation-results.md)
 - 未覆盖：真实私有对象、真实产品 ACL、`zt_projectstory` /
   `zt_projectproduct` 关系、父级分支证据、真实分页 API 对照。证据不足时保持
   SQL 不可用，由同一员工的受保护 API 补读。

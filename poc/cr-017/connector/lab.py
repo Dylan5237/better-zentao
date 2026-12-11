@@ -513,6 +513,11 @@ def parity(url):
     expected = rows(native_work(url, "story", token=employee)[1], "stories")
     assert keys(actual) == {int(item["id"]) for item in expected if int(item["product"]) == PRODUCT}
     assert keys(actual) == {STORY, REDUNDANT_PLAN_ONLY}
+    expected_by_id = {int(item["id"]): item for item in expected}
+    for row in actual:
+        orig = expected_by_id[row["id"]]
+        assert all(int(orig[key]) == row[key] for key in ("product", "branch"))
+        assert all(orig[key] == row[key] for key in ("type", "status"))
     tasks = connector_rows(assigned(url, token=employee),
                            "directAssignedStoryLinkedTasks", TASK_FIELDS)
     native_tasks = rows(native_work(url, "task", token=employee)[1], "tasks")
@@ -520,6 +525,11 @@ def parity(url):
     assert keys(tasks) == {TASK, PRIVATE_TASK}
     assert keys(tasks).isdisjoint({CROSS_PRODUCT_TASK, UNLINKED_TASK})
     assert all(row["product"] == PRODUCT and row["story"] == STORY for row in tasks)
+    native_by_id = {int(item["id"]): item for item in native_tasks}
+    for row in tasks:
+        orig = native_by_id[row["id"]]
+        assert all(int(orig[key]) == row[key] for key in ("project", "execution", "story"))
+        assert all(orig[key] == row[key] for key in ("type", "status", "deadline"))
     private_tasks = connector_rows(assigned(url, product=PRIVATE_PRODUCT, token=employee),
                                   "directAssignedStoryLinkedTasks", TASK_FIELDS)
     assert keys(private_tasks) == {CROSS_PRODUCT_TASK}

@@ -6,26 +6,11 @@ import {
   createSqlReadScope,
   sqlReadBudget,
 } from "../../../dist/api/internal/sql/index.js";
-
-const required = (name) => {
-  const value = process.env[name];
-  if (!value) throw new Error(`缺少环境变量 ${name}`);
-  return value;
-};
-const number = (name, fallback) => {
-  const value = process.env[name];
-  if (value === undefined) return fallback;
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed)) throw new Error(`${name} 不合法`);
-  return parsed;
-};
+import { required, sqlLabConfig } from "./lab-config.mjs";
 
 const config = {
-  host: process.env.BZT_CR017_SQL_HOST ?? "127.0.0.1",
-  port: number("BZT_CR017_SQL_PORT", 3306),
-  user: required("BZT_CR017_SQL_USER"),
+  ...sqlLabConfig(),
   password: required("BZT_CR017_SQL_PASSWORD"),
-  database: required("BZT_CR017_SQL_DATABASE"),
 };
 
 const transport = createMariaDbSqlTransport(config);
@@ -43,14 +28,15 @@ const baseProof = {
   observedAt,
 };
 
-function scope(products, proofs) {
+function scope(products, proofs, operation = "get_my_work") {
+  const planProgress = operation === "get_plan_progress";
   return createSqlReadScope({
     binding: {
       instanceId,
       account,
-      role: "RD",
-      operation: "get_my_work",
-      scope: { kind: "native" },
+      role: planProgress ? "PM" : "RD",
+      operation,
+      scope: planProgress ? { kind: "native" } : { kind: "self", account },
       version: authorizationVersion,
       assertCurrent: () => {},
     },
@@ -139,121 +125,126 @@ const allProofs = [
   confirmedStoriesProof,
 ];
 
-await report(
-  "plan_stories_all",
-  await reader.planStories(scope([17001], allProofs), {
-    productId: 17001,
-    planId: 17101,
-  }),
-);
+try {
+  await report(
+    "plan_stories_all",
+    await reader.planStories(scope([17001], allProofs, "get_plan_progress"), {
+      productId: 17001,
+      planId: 17101,
+    }),
+  );
 
-await report(
-  "plan_stories_confirmed_ids",
-  await reader.planStories(scope([17001], allProofs), {
-    productId: 17001,
-    planId: 17101,
-    storyIds: [101, 103],
-  }),
-);
+  await report(
+    "plan_stories_confirmed_ids",
+    await reader.planStories(scope([17001], allProofs, "get_plan_progress"), {
+      productId: 17001,
+      planId: 17101,
+      storyIds: [101, 103],
+    }),
+  );
 
-await report(
-  "assigned_stories_product_17001",
-  await reader.assignedStories(scope([17001], allProofs), { account }),
-);
+  await report(
+    "assigned_stories_product_17001",
+    await reader.assignedStories(scope([17001], allProofs), { account }),
+  );
 
-await report(
-  "assigned_tasks",
-  await reader.assignedTasks(scope([17001], allProofs), { account }),
-);
+  await report(
+    "assigned_tasks",
+    await reader.assignedTasks(scope([17001], allProofs), { account }),
+  );
 
-await report(
-  "assigned_stories_empty_product",
-  await reader.assignedStories(scope([17005], [productsProof]), {
-    account,
-  }),
-);
+  await report(
+    "assigned_stories_empty_product",
+    await reader.assignedStories(scope([17005], [productsProof]), {
+      account,
+    }),
+  );
 
-await report(
-  "assigned_stories_101_page_limit",
-  await reader.assignedStories(scope([17003], [productsProof]), {
-    account,
-  }),
-);
+  await report(
+    "assigned_stories_101_page_limit",
+    await reader.assignedStories(scope([17003], [productsProof]), {
+      account,
+    }),
+  );
 
-await report(
-  "assigned_stories_rows_examined",
-  await reader.assignedStories(scope([17004], [productsProof]), {
-    account,
-  }),
-);
+  await report(
+    "assigned_stories_rows_examined",
+    await reader.assignedStories(scope([17004], [productsProof]), {
+      account,
+    }),
+  );
 
-// 驱动级超时：同一连接上由 MariaDB 中止 SLEEP，随后连接仍可读。
-{
-  const session = await transport.connect(1000);
-  try {
-    const started = Date.now();
-    let timeoutError = null;
+  // 驱动级超时：同一连接上由 MariaDB 中止 SLEEP，随后连接仍可读。
+  {
+    const session = await transport.connect(1000);
     try {
-      await session.query("SELECT SLEEP(2) AS slept", [], 300);
-    } catch (error) {
-      timeoutError = {
-        errno: error?.errno ?? null,
-        code: error?.code ?? null,
-        elapsedMs: Date.now() - started,
-      };
-    }
-    const alive = await session.query("SELECT 1 AS alive", [], 500);
-    console.log(
-      JSON.stringify({
-        case: "statement_timeout_stops_db_work",
-        ok:
-          timeoutError?.errno === 1969 &&
-          Array.isArray(alive) &&
-          alive.length === 1,
-        timeoutError,
-        sessionStillReadable: alive.length === 1,
-        budget: {
-          maxStatementTimeMs: sqlReadBudget.maxStatementTimeMs,
-          maxRowsExamined: sqlReadBudget.maxRowsExamined,
-          maxReturnedRows: sqlReadBudget.maxReturnedRows,
-        },
-      }),
-    );
-  } finally {
-    await session.close();
-  }
-}
-
-// 会话只读：使用 root 连接，避免把“账号无写权限”误当成会话只读。
-if (process.env.BZT_CR017_SQL_ROOT_PASSWORD) {
-  const rootTransport = createMariaDbSqlTransport({
-    ...config,
-    user: process.env.BZT_CR017_SQL_ROOT_USER ?? "root",
-    password: process.env.BZT_CR017_SQL_ROOT_PASSWORD,
-  });
-  const session = await rootTransport.connect(1000);
-  try {
-    await session.query("SET SESSION TRANSACTION READ ONLY", [], 500);
-    let writeError = null;
-    try {
-      await session.query(
-        "INSERT INTO zt_product (id, deleted) VALUES (99001, '0')",
-        [],
-        500,
+      const started = Date.now();
+      let timeoutError = null;
+      try {
+        await session.query("SELECT SLEEP(2) AS slept", [], 300);
+      } catch (error) {
+        timeoutError = {
+          errno: error?.errno ?? null,
+          code: error?.code ?? null,
+          elapsedMs: Date.now() - started,
+        };
+      }
+      const alive = await session.query("SELECT 1 AS alive", [], 500);
+      console.log(
+        JSON.stringify({
+          case: "statement_timeout_stops_db_work",
+          ok:
+            timeoutError?.errno === 1969 &&
+            Array.isArray(alive) &&
+            alive.length === 1,
+          timeoutError,
+          sessionStillReadable: alive.length === 1,
+          budget: {
+            maxStatementTimeMs: sqlReadBudget.maxStatementTimeMs,
+            maxRowsExamined: sqlReadBudget.maxRowsExamined,
+            maxReturnedRows: sqlReadBudget.maxReturnedRows,
+          },
+        }),
       );
-    } catch (error) {
-      writeError = { errno: error?.errno ?? null, code: error?.code ?? null };
+    } finally {
+      await session.close();
     }
-    console.log(
-      JSON.stringify({
-        case: "session_read_only_blocks_write",
-        ok: writeError !== null,
-        writeError,
-      }),
-    );
-  } finally {
-    await session.close();
   }
-}
 
-if (failures > 0) process.exitCode = 1;
+  // 会话只读：使用 root 连接，避免把“账号无写权限”误当成会话只读。
+  if (process.env.BZT_CR017_SQL_ROOT_PASSWORD) {
+    const rootTransport = createMariaDbSqlTransport({
+      ...config,
+      user: process.env.BZT_CR017_SQL_ROOT_USER ?? "root",
+      password: process.env.BZT_CR017_SQL_ROOT_PASSWORD,
+    });
+    const session = await rootTransport.connect(1000);
+    try {
+      await session.query("SET SESSION TRANSACTION READ ONLY", [], 500);
+      let writeError = null;
+      try {
+        await session.query(
+          "INSERT INTO zt_product (id, deleted) VALUES (99001, '0')",
+          [],
+          500,
+        );
+      } catch (error) {
+        writeError = { errno: error?.errno ?? null, code: error?.code ?? null };
+      }
+      console.log(
+        JSON.stringify({
+          case: "session_read_only_blocks_write",
+          ok: writeError !== null,
+          writeError,
+        }),
+      );
+    } finally {
+      await session.close();
+      await rootTransport.close();
+    }
+  }
+
+  if (failures > 0) process.exitCode = 1;
+} finally {
+  await transport.close();
+}

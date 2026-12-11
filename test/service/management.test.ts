@@ -335,12 +335,12 @@ it.each([100, 101])(
   },
 );
 
-it("CR-017 原生回退后续页拒绝时，不用第一页生成计划统计", async () => {
+it("CR-017 原生回退后续页读取失败时，不用第一页生成计划统计", async () => {
   const planned = Array.from({ length: 101 }, (_, index) => ({
     ...story,
     id: 1000 + index,
   }));
-  const { service } = setup({ planned, laterPlanPageStatus: 403 });
+  const { service } = setup({ planned, laterPlanPageStatus: 409 });
   const output = await service.getPlanProgress({
     view: "plan",
     product: "29",
@@ -353,6 +353,22 @@ it("CR-017 原生回退后续页拒绝时，不用第一页生成计划统计", 
     storyDeliveryRate: { rate: null },
     taskCompletionRate: { rate: null },
   });
+});
+
+it("CR-017 原生分页在后续页明确撤权时，不返回已读计划和需求编号", async () => {
+  const planned = Array.from({ length: 101 }, (_, index) => ({
+    ...story,
+    id: 1000 + index,
+  }));
+  const { service, requests } = setup({ planned, laterPlanPageStatus: 403 });
+  await expect(
+    service.getPlanProgress({ view: "plan", product: "29", plan: "22" }),
+  ).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  expect(
+    requests.mock.calls.some(([url]) => String(url).includes("/stories/")),
+  ).toBe(false);
 });
 
 it("CR-017 原生计划关联读取兼容仅有根节点的模块菜单", async () => {

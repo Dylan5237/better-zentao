@@ -2,25 +2,9 @@
 // 凭据全部来自环境变量；脚本不打印密码。
 import { readFileSync } from "node:fs";
 import mariadb from "mariadb";
+import { required, sqlLabConfig } from "./lab-config.mjs";
 
-const required = (name) => {
-  const value = process.env[name];
-  if (!value) throw new Error(`缺少环境变量 ${name}`);
-  return value;
-};
-const identifier = (name, value) => {
-  if (!/^[A-Za-z0-9_]+$/u.test(value))
-    throw new Error(`${name} 只允许字母、数字和下划线`);
-  return value;
-};
-
-const host = process.env.BZT_CR017_SQL_HOST ?? "127.0.0.1";
-const port = Number(process.env.BZT_CR017_SQL_PORT ?? "3306");
-const database = identifier(
-  "BZT_CR017_SQL_DATABASE",
-  required("BZT_CR017_SQL_DATABASE"),
-);
-const user = identifier("BZT_CR017_SQL_USER", required("BZT_CR017_SQL_USER"));
+const { host, port, database, user } = sqlLabConfig();
 const rootUser = process.env.BZT_CR017_SQL_ROOT_USER ?? "root";
 const rootPassword = required("BZT_CR017_SQL_ROOT_PASSWORD");
 

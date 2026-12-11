@@ -2,6 +2,7 @@ import { z } from "zod";
 import { zCount } from "../core/dto/common.ts";
 import { storyDtoFor } from "../core/dto/story.ts";
 import { BztError } from "../core/errors.ts";
+import type { NativePlanReadScope } from "./business-batch-read.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { getReadClient } from "./internal/read-client.ts";
 
@@ -9,12 +10,7 @@ import { getReadClient } from "./internal/read-client.ts";
 export async function readConnectorPlan(
   client: ZentaoReadClient,
   selection: { readonly productId: number; readonly planId: number },
-  scope: {
-    readonly account: string;
-    readonly signal?: AbortSignal;
-    readonly roundDeadline?: number;
-    assertCurrent(): void;
-  },
+  scope: NativePlanReadScope,
 ) {
   const source = getReadClient(client);
   if (source.collector || source.account !== scope.account)

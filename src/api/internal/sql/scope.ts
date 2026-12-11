@@ -154,7 +154,8 @@ export function createSqlReadScope(input: {
   readonly proofs: readonly SqlNativeProof[];
   readonly deadline: number;
   readonly clock: Clock;
-  readonly revalidate: () => Promise<void>;
+  readonly signal?: AbortSignal;
+  readonly revalidate: (signal?: AbortSignal) => Promise<void>;
 }): SqlReadScope {
   const { binding, scope } = parseBinding(input.binding);
   if (typeof input.clock !== "function")
@@ -250,6 +251,7 @@ export function createSqlReadScope(input: {
     proofs: Object.freeze(proofs),
     deadline: input.deadline,
     clock: input.clock,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
     revalidate: input.revalidate,
   });
 }
