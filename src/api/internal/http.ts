@@ -234,7 +234,7 @@ type Attempt =
 interface SharedRead {
   readonly promise: Promise<Attempt>;
   readonly controller: AbortController;
-  waiters: number;
+  readonly waiters: Set<() => void>;
   settled: boolean;
 }
 
@@ -632,6 +632,8 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     // 预注入静态 Token；401 时由 invalidate 清除，不再重登。
     auth.seedSession(options.token);
   }
+  let tokenRevoked = false;
+  const isReadSessionRevoked = () => tokenRevoked || isRevoked?.() === true;
 
   const viewerRequest = prepareRequest(baseUrl, "GET", {
     pathTemplate: viewerPath,
@@ -655,9 +657,11 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       // 不能再用旧 Token 发出复核请求。
       let dispatched = false;
       const runProbe = () => {
-        if (isRevoked?.()) throw authFailed();
-        dispatched = true;
-        return send(viewerRequest, session.token);
+        if (isReadSessionRevoked()) throw authFailed();
+        return send(viewerRequest, session.token, undefined, () => {
+          if (isReadSessionRevoked()) throw authFailed();
+          dispatched = true;
+        });
       };
       let probe: Attempt | undefined;
       try {
@@ -698,7 +702,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         }
       }
       // 该复核由会话共享，单个读取取消后仍要处理已确认的会话失效。
-      if (result.outcome === "invalid" && !isRevoked?.()) {
+      if (result.outcome === "invalid" && !isReadSessionRevoked()) {
         auth.invalidate(session);
         onAuthFailed?.();
       }
@@ -778,16 +782,14 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       deadlineSignal && request.signal
         ? AbortSignal.any([deadlineSignal, request.signal])
         : (deadlineSignal ?? request.signal);
-    const ensureAuthorized = () => {
-      if (isRevoked?.() || isAuthorized?.() === false) throw authFailed();
-    };
     const ensureReadable = () => {
       if (
         deadlineSignal?.aborted ||
         (roundDeadline !== undefined && clock() >= roundDeadline)
       )
         throw new BztError("ZENTAO_TIMEOUT", "禅道读取轮次已达到截止时间。");
-      ensureAuthorized();
+      if (isReadSessionRevoked() || isAuthorized?.() === false)
+        throw authFailed();
       signal?.throwIfAborted();
     };
     const wait = async <R>(result: Promise<R>) => {
@@ -832,21 +834,24 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         let entry = inflightReads.get(dedupeKey);
         if (!entry) {
           const controller = new AbortController();
+          const waiters = new Set([ensureReadable]);
           // 共享发送不绑定任何单一等待方的轮次截止或取消信号：各等待方在
           // 自己的等待上执行截止检查，最后一个等待方离开时才中止发送。
           const sharedSignal = controller.signal;
           const ensureSharedDispatch = () => {
-            ensureAuthorized();
+            sharedSignal.throwIfAborted();
+            for (const ensureWaiterReadable of waiters) {
+              try {
+                ensureWaiterReadable();
+                return;
+              } catch {
+                // 该等待方已失效，继续查找仍能授权本次发送的调用方。
+              }
+            }
+            throw authFailed();
           };
-          const runRead = () => {
-            ensureSharedDispatch();
-            return send(
-              prepared,
-              session.token,
-              sharedSignal,
-              ensureSharedDispatch,
-            );
-          };
+          const runRead = () =>
+            send(prepared, session.token, sharedSignal, ensureSharedDispatch);
           const promise =
             readPool && instanceHash
               ? readPool.withReadSlot(
@@ -861,7 +866,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           const created: SharedRead = {
             promise,
             controller,
-            waiters: 0,
+            waiters,
             settled: false,
           };
           entry = created;
@@ -876,14 +881,11 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         }
         const sharedEntry = entry;
         const sharedKey = dedupeKey;
-        sharedEntry.waiters += 1;
-        let released = false;
+        sharedEntry.waiters.add(ensureReadable);
         function release() {
-          if (released) return;
-          released = true;
-          sharedEntry.waiters -= 1;
+          if (!sharedEntry.waiters.delete(ensureReadable)) return;
           signal?.removeEventListener("abort", onAbort);
-          if (sharedEntry.waiters === 0 && !sharedEntry.settled) {
+          if (sharedEntry.waiters.size === 0 && !sharedEntry.settled) {
             // 最后一个等待方离开：立即摘下共享条目再中止，晚到的调用方重新发起读取。
             if (inflightReads.get(sharedKey) === sharedEntry)
               inflightReads.delete(sharedKey);
@@ -898,6 +900,10 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           result = await (signal
             ? wait(sharedEntry.promise)
             : sharedEntry.promise);
+        } catch (error) {
+          // 共享发送被拒绝时，各等待方仍报告自身的授权、取消或超时原因。
+          ensureReadable();
+          throw error;
         } finally {
           release();
         }
@@ -1109,6 +1115,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
   }
 
   function revoke(): void {
+    tokenRevoked = tokenOnly;
     auth.clearSession();
   }
 

@@ -304,6 +304,113 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["首位调用方撤权", "authorization", { code: "AUTH_FAILED" }, undefined],
+    ["首位调用方过期", "deadline", { code: "ZENTAO_TIMEOUT" }, undefined],
+    ["首位调用方取消", "cancellation", { name: "AbortError" }, undefined],
+    [
+      "首位调用方撤权且次位过期",
+      "authorization",
+      { code: "AUTH_FAILED" },
+      "deadline",
+    ],
+    [
+      "首位调用方过期且次位撤权",
+      "deadline",
+      { code: "ZENTAO_TIMEOUT" },
+      "authorization",
+    ],
+  ] as const)(
+    "共享 GET 等待 Token 槽位时%s",
+    async (_name, firstChange, firstError, secondChange) => {
+      const holder = Promise.withResolvers<Response>();
+      const slotTaken = Promise.withResolvers<void>();
+      const send = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(() => {
+          slotTaken.resolve();
+          return holder.promise;
+        })
+        .mockImplementation(async () => Response.json({ id: 101 }));
+      let now = clock();
+      let authorizationChanged = false;
+      const deadline = now + 60_000;
+      const controller = new AbortController();
+      const http = createZentaoHttp({
+        baseUrl,
+        account,
+        token,
+        clock: () => now,
+        fetch: send,
+        readPool: createPartitionedReadPool({
+          perInstanceLimit: 4,
+          perUserLimit: 4,
+          authReserve: 1,
+        }),
+        instanceHash: "a".repeat(64),
+      });
+      const active = http.read({ ...story, params: { id: 102 } }, storyDto);
+      await slotTaken.promise;
+      const firstReady = Promise.withResolvers<void>();
+      const first = http
+        .read(
+          {
+            ...story,
+            isAuthorized: () =>
+              !authorizationChanged || firstChange !== "authorization",
+            roundDeadline: firstChange === "deadline" ? deadline : undefined,
+            signal: controller.signal,
+          },
+          storyDto,
+          { observeSession: () => firstReady.resolve() },
+        )
+        .catch((error: unknown) => error);
+      await firstReady.promise;
+      const secondReady = Promise.withResolvers<void>();
+      const second = http
+        .read(
+          {
+            ...story,
+            isAuthorized: () =>
+              !authorizationChanged || secondChange !== "authorization",
+            roundDeadline: secondChange === "deadline" ? deadline : undefined,
+          },
+          storyDto,
+          {
+            observeSession: () => secondReady.resolve(),
+          },
+        )
+        .catch((error: unknown) => error);
+      await secondReady.promise;
+
+      try {
+        expect(send).toHaveBeenCalledTimes(1);
+        authorizationChanged = true;
+        if (firstChange === "deadline" || secondChange === "deadline")
+          now = deadline;
+        if (firstChange === "cancellation") controller.abort();
+      } finally {
+        holder.resolve(row());
+      }
+
+      const [, firstResult, secondResult] = await Promise.all([
+        active,
+        first,
+        second,
+      ]);
+      expect(firstResult).toMatchObject(firstError);
+      if (secondChange) {
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(secondResult).toMatchObject({
+          code: secondChange === "deadline" ? "ZENTAO_TIMEOUT" : "AUTH_FAILED",
+        });
+      } else {
+        expect(secondResult).toEqual({ status: 200, body: { id: 101 } });
+        expect(send).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
+
   it("共享读取的迟到响应不越过撤销与轮次截止", async () => {
     let revoked = false;
     const gate = Promise.withResolvers<Response>();
@@ -769,6 +876,92 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(viewerCalls).toBe(0);
     expect(onAuthFailed).not.toHaveBeenCalled();
   });
+
+  it.each(["会话撤销", "客户端撤销"] as const)(
+    "401 复核取得认证名额后等待 Token 槽位，%s后不派发 /user",
+    async (mode) => {
+      const readStarted = Promise.withResolvers<void>();
+      const readResponse = Promise.withResolvers<Response>();
+      const holderStarted = Promise.withResolvers<void>();
+      const holderResponse = Promise.withResolvers<Response>();
+      const authQueued = Promise.withResolvers<void>();
+      const send = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(() => {
+          readStarted.resolve();
+          return readResponse.promise;
+        })
+        .mockImplementationOnce(() => {
+          holderStarted.resolve();
+          return holderResponse.promise;
+        })
+        .mockImplementation(async () => Response.json({ profile }));
+      let revoked = false;
+      const onAuthFailed = vi.fn();
+      const logSink = vi.fn<(line: string) => void>();
+      const pool = createPartitionedReadPool({
+        perInstanceLimit: 4,
+        perUserLimit: 4,
+        authReserve: 1,
+      });
+      const withReadSlot = pool.withReadSlot;
+      const readPool: PartitionedReadPool = {
+        withReadSlot: (request, run) =>
+          withReadSlot(request, () => {
+            const result = run();
+            if (request.priority === "auth") authQueued.resolve();
+            return result;
+          }),
+      };
+      const http = createZentaoHttp({
+        baseUrl,
+        account,
+        token,
+        clock,
+        fetch: send,
+        readPool,
+        instanceHash: "a".repeat(64),
+        isRevoked: mode === "会话撤销" ? () => revoked : undefined,
+        onAuthFailed,
+        logSink,
+        sessionTraceId: "st_abcdefghijklmnopqrstuv",
+      });
+
+      const failed = http
+        .read(story, storyDto)
+        .catch((error: unknown) => error);
+      await readStarted.promise;
+      const holderReady = Promise.withResolvers<void>();
+      const holder = tokenClient(send).read(
+        { ...story, params: { id: 102 } },
+        storyDto,
+        {
+          observeSession: () => holderReady.resolve(),
+        },
+      );
+      await holderReady.promise;
+      readResponse.resolve(unauthorized());
+      await Promise.all([holderStarted.promise, authQueued.promise]);
+      try {
+        expect(send).toHaveBeenCalledTimes(2);
+        if (mode === "客户端撤销") http.revoke();
+        else revoked = true;
+      } finally {
+        holderResponse.resolve(row());
+      }
+
+      const [failedResult] = await Promise.all([failed, holder]);
+      expect(failedResult).toMatchObject({ code: "AUTH_FAILED" });
+      expect(send.mock.calls.map(([url]) => String(url))).toEqual([
+        `${baseUrl}/api.php/v1/stories/101`,
+        `${baseUrl}/api.php/v1/stories/102`,
+      ]);
+      expect(onAuthFailed).not.toHaveBeenCalled();
+      expect(logSink).toHaveBeenCalledWith(
+        expect.stringContaining('"probeDispatched":false'),
+      );
+    },
+  );
 
   it("身份复核请求自身 401 时不再次复核，直接撤销 Token", async () => {
     const send = vi
