@@ -13,6 +13,7 @@ import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_wo
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { buildIntakeSpec } from "../../src/domain/templates.ts";
+import { createPortalSnapshots } from "../../src/services/portal-snapshots.ts";
 import { TrackingService } from "../../src/services/tracking.ts";
 import { mockReadClient } from "../contract/read-fixture.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
@@ -855,6 +856,168 @@ it("O-11 需求读取权限拒绝后清理 story/stories 缓存，下一次重�
   expect(store.cache.get("story:31")).toBeUndefined();
   expect(store.cache.get("stories:29")).toBeUndefined();
 });
+
+it.each([
+  ["story:31", "/api.php/v1/stories/31"],
+  ["stories:29", "/api.php/v1/products/29/stories"],
+])("O-11 撤权后在途 %s 不覆盖恢复读取的缓存", async (key, path) => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "dev",
+    clock,
+  });
+  const previous = setup({ localStore, useCache: true });
+  const started = Promise.withResolvers<void>();
+  const resumed = Promise.withResolvers<void>();
+  const respond = previous.fetch.getMockImplementation()!;
+  previous.fetch.mockImplementation(async (input, init) => {
+    const response = await respond(input, init);
+    if (new URL(String(input)).pathname === `/zentao${path}`) {
+      started.resolve();
+      await resumed.promise;
+    }
+    return response;
+  });
+  const read = (service: TrackingService) =>
+    key === "story:31"
+      ? service.getStoryProgress({ storyId: 31 })
+      : service.queryStories({ product: "29" });
+  const pending = read(previous.service);
+  try {
+    await started.promise;
+    const revoked = setup({
+      localStore,
+      useCache: true,
+      detailStatus: { 32: 403 },
+    });
+    await expect(
+      revoked.service.getStoryProgress({ storyId: 32 }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    const recovered = setup({
+      localStore,
+      useCache: true,
+      stories: [{ ...story, title: "权限恢复后的现值" }],
+    });
+    expect((await read(recovered.service)).completeness).toBe("complete");
+    const current = localStore.cache.get(key);
+    expect(current).toContain("权限恢复后的现值");
+    resumed.resolve();
+    await pending;
+    expect(localStore.cache.get(key)).toBe(current);
+  } finally {
+    resumed.resolve();
+    await Promise.allSettled([pending]);
+    localStore.close();
+  }
+});
+
+it.each(["撤权清理", "关闭缓存后删除和标记"])(
+  "O-11 %s失败后同一 cache 对象后续读取始终实时",
+  async (failure) => {
+    const localStore = openLocalStore({
+      dbPath: ":memory:",
+      baseUrl,
+      account: "dev",
+      clock,
+    });
+    try {
+      await setup({ localStore, useCache: true }).service.getMyWork({});
+      const snapshots = createPortalSnapshots(
+        localStore.cache,
+        clock,
+        async () => [],
+      );
+      await snapshots.read(
+        "DM",
+        "get_story_progress",
+        {},
+        "default",
+        async () => ({
+          ok: true,
+          completeness: "complete",
+          data: "历史报表",
+        }),
+      );
+      const stale = localStore.cache.get("story:31");
+      expect(stale).toBeDefined();
+      if (failure === "撤权清理") {
+        localStore.cache.delete("story:32");
+        const trim = vi
+          .spyOn(localStore.cache, "trimPrefix")
+          .mockImplementationOnce(() => {
+            throw new Error("cache locked");
+          });
+        const revoked = setup({
+          localStore,
+          useCache: true,
+          detailStatus: { 32: 403 },
+        });
+        await expect(
+          revoked.service.getStoryProgress({ storyId: 32 }),
+        ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+        expect(trim).toHaveBeenCalledWith("story:", 0);
+        trim.mockRestore();
+      } else {
+        const remove = vi
+          .spyOn(localStore.cache, "delete")
+          .mockImplementationOnce(() => {
+            throw new Error("cache locked");
+          });
+        const mark = vi
+          .spyOn(localStore.cache, "set")
+          .mockImplementationOnce(() => {
+            throw new Error("cache locked");
+          });
+        const teamConfig = teamConfigSchema.parse({
+          ...config,
+          cache: { ...config.cache, taskMinutes: 0 },
+        });
+        await setup({
+          localStore,
+          useCache: true,
+          teamConfig,
+        }).service.getStoryProgress({ storyId: 31 });
+        expect(mark).toHaveBeenCalledWith("story:31", "null", 1);
+        remove.mockRestore();
+        mark.mockRestore();
+      }
+      expect(localStore.cache.get("story:31")).toBe(stale);
+      const get = vi.spyOn(localStore.cache, "get");
+      const set = vi.spyOn(localStore.cache, "set");
+      const denied = setup({
+        localStore,
+        useCache: true,
+        detailStatus: { 31: 403 },
+      });
+      await expect(
+        denied.service.getStoryProgress({ storyId: 31 }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+      const recovered = setup({
+        localStore,
+        useCache: true,
+        stories: [{ ...story, title: "实时需求" }],
+      });
+      expect(
+        (await recovered.service.getStoryProgress({ storyId: 31 })).data,
+      ).toMatchObject({ story: { title: "实时需求" } });
+      const report = { ok: true, completeness: "complete", data: "实时需求" };
+      await expect(
+        snapshots.read(
+          "DM",
+          "get_story_progress",
+          {},
+          "default",
+          async () => report,
+        ),
+      ).resolves.toBe(report);
+      expect(get).not.toHaveBeenCalled();
+      expect(set).not.toHaveBeenCalled();
+    } finally {
+      localStore.close();
+    }
+  },
+);
 
 it("O-11 关闭任务缓存时删除失败写入失效标记，恢复 TTL 后不命中旧值", async () => {
   const noCacheConfig = teamConfigSchema.parse({

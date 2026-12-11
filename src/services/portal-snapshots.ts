@@ -3,11 +3,16 @@ import { z } from "zod";
 import { BztError } from "../core/errors.ts";
 import type { CacheRepository } from "../core/store/repositories.ts";
 import { authRecheckGapCode } from "./read-gap.ts";
+import {
+  storyCachePrefixes,
+  storyCacheState,
+  type StoryCacheState,
+} from "./story-cache.ts";
 
 const ttlMs = 7 * 24 * 60 * 60 * 1000;
 const checkIntervalMs = 5 * 60 * 1000;
 const prefix = "portal-report-v1:";
-const aclCachePrefixes = [prefix, "story:", "stories:", "resolve_context:"];
+const aclCachePrefixes = [prefix, ...storyCachePrefixes, "resolve_context:"];
 const report = z.looseObject({
   ok: z.literal(true),
   completeness: z.enum(["complete", "partial"]),
@@ -95,6 +100,7 @@ export function createPortalSnapshots(
   const bypassTools = options.bypassTools;
   const disableReportCache = options.disableReportCache === true;
   const failClosedOnPartial = options.failClosedOnPartial === true;
+  const stories = storyCacheState(cache);
   const inFlight = new Map<string, Promise<unknown>>();
   let probe: Promise<z.infer<typeof probeRow>> | undefined;
   let generation = 0;
@@ -141,6 +147,14 @@ export function createPortalSnapshots(
     // 快照不是登录的前置条件。
   }
 
+  function invalidateAfterDenial() {
+    try {
+      invalidate();
+    } catch {
+      // 清理失败已触发实时读取，保留原来的上游拒绝。
+    }
+  }
+
   async function read(
     role: string,
     tool: string,
@@ -149,7 +163,12 @@ export function createPortalSnapshots(
     fetchReport: () => Promise<unknown>,
     configRevision = "",
   ) {
-    if (disableReportCache || cacheDisabled || bypassTools?.has(tool)) {
+    if (
+      disableReportCache ||
+      cacheDisabled ||
+      stories.disabled ||
+      bypassTools?.has(tool)
+    ) {
       if (mode === "cached") return { ok: false };
       const aclStamp = aclGeneration;
       let result: unknown;
@@ -182,10 +201,10 @@ export function createPortalSnapshots(
               if (code) throw new BztError(code, reason);
             }
           }
-          clearCache([prefix]);
+          if (!stories.disabled) clearCache([prefix]);
         }
       } catch (error) {
-        if (isAccessDenial(error)) invalidate();
+        if (isAccessDenial(error)) invalidateAfterDenial();
         throw error;
       }
       assertCurrentAcl(aclStamp);
@@ -205,6 +224,7 @@ export function createPortalSnapshots(
     const update = (async () => {
       try {
         const result = await fetchReport();
+        if (stories.disabled) return result;
         const parsed = report.safeParse(result);
         if (!parsed.success) {
           return old ? response(old, true, true) : result;
@@ -231,14 +251,14 @@ export function createPortalSnapshots(
         return response(entry, false);
       } catch (error) {
         if (isAccessDenial(error)) {
-          invalidate();
+          invalidateAfterDenial();
           throw error;
         }
         if (error instanceof BztError && error.code === "INVALID_INPUT") {
           evict(key);
           throw error;
         }
-        if (old) return response(old, true, true);
+        if (old && !stories.disabled) return response(old, true, true);
         throw error;
       }
     })().then((result) => {
@@ -293,7 +313,10 @@ export function createPortalSnapshots(
     };
   }
 
-  function clearCache(prefixes: readonly string[]) {
+  function clearCache(
+    prefixes: readonly string[],
+    affectedStories?: StoryCacheState,
+  ) {
     generation++;
     inFlight.clear();
     for (const keyPrefix of prefixes) {
@@ -304,6 +327,8 @@ export function createPortalSnapshots(
           error instanceof BztError ? error.details?.errcode : undefined;
         // O-11：无法清理时禁用报表缓存，避免旧键继续命中。
         cacheDisabled = true;
+        // 权限清理可能在触及需求前就中断，跟踪查询也须切换为实时读取。
+        if (affectedStories) affectedStories.disabled = true;
         // SQLite 扩展错误码的低字节是主码，BUSY (5) 与 LOCKED (6) 是临时锁争用。
         if (typeof errcode !== "number" || ![5, 6].includes(errcode & 0xff))
           throw error;
@@ -313,7 +338,8 @@ export function createPortalSnapshots(
 
   function invalidate() {
     aclGeneration++;
-    clearCache(aclCachePrefixes);
+    stories.generation++;
+    clearCache(aclCachePrefixes, stories);
   }
 
   function aclVersion() {

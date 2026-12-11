@@ -93,6 +93,7 @@ import {
   type RuleInput,
 } from "../rules/index.ts";
 import { DirectoryService } from "./directory.ts";
+import { storyCachePrefixes, storyCacheState } from "./story-cache.ts";
 import {
   cachedWaiverEntries,
   foldRuleWaivers,
@@ -362,7 +363,6 @@ class TrackingRead {
   private readonly names = new Map<number, string>();
   private users?: Promise<void>;
   private executionList?: Promise<Execution[]>;
-  private cacheBroken = false;
 
   constructor(
     readonly options: TrackingOptions,
@@ -423,23 +423,28 @@ class TrackingRead {
       if (!(error instanceof BztError) || error.code === "AMBIGUOUS_ENTITY")
         throw error;
       // O-11：授权拒绝后对象缓存可能仍含拒绝前的数据，先清理再记缺口。
-      if (error.code === "AUTH_FAILED" || error.code === "PERMISSION_DENIED")
-        this.invalidateStoryCache();
+      this.invalidateStoryCache(error);
       if (!missingIsEmpty || error.code !== "NOT_FOUND")
         this.gap(source, readGapReason(source, error));
       return undefined;
     }
   }
 
-  private invalidateStoryCache() {
+  private invalidateStoryCache(error: unknown) {
     const cache = this.options.store.cache;
-    if (!cache) return;
-    for (const prefix of ["story:", "stories:"]) {
+    if (
+      !cache ||
+      !(error instanceof BztError) ||
+      (error.code !== "AUTH_FAILED" && error.code !== "PERMISSION_DENIED")
+    )
+      return;
+    const state = storyCacheState(cache);
+    state.generation++;
+    for (const prefix of storyCachePrefixes) {
       try {
         cache.trimPrefix(prefix, 0);
       } catch {
-        // 清理失败时本实例改为实时读取，避免继续命中旧值。
-        this.cacheBroken = true;
+        state.disabled = true;
       }
     }
   }
@@ -467,18 +472,21 @@ class TrackingRead {
     } = this.options;
     // docs/05 §8 查询最多缓存一分钟，可通过任务缓存配置缩短或关闭。
     const ttl = Math.min(60_000, config.cache.taskMinutes * 60_000);
-    if (this.options.fresh || !cache || this.cacheBroken || ttl === 0) {
+    if (!cache) return load();
+    const state = storyCacheState(cache);
+    if (this.options.fresh || state.disabled || ttl === 0) {
       // O-11：关闭任务缓存时清掉旧值，避免之后恢复 TTL 时命中关闭期间的历史值。
-      if (cache && ttl === 0 && !this.cacheBroken) {
+      if (ttl === 0 && !state.disabled) {
+        state.generation++;
         try {
           if (typeof cache.delete === "function") cache.delete(key);
           else cache.set(key, "null", 1);
         } catch {
-          // 删除失败时写入无法解码的失效标记；仍失败则本实例不再读缓存。
+          // 删除和写入失效标记均失败后，后续查询也绕过该缓存对象。
           try {
             cache.set(key, "null", 1);
           } catch {
-            this.cacheBroken = true;
+            state.disabled = true;
           }
         }
       }
@@ -500,8 +508,14 @@ class TrackingRead {
     } catch {
       // 缓存损坏或不可用时直接请求禅道。
     }
+    const generation = state.generation;
     const value = await load();
-    if (cacheable(value)) {
+    // 权限清理或关闭缓存前已经发出的读取不能回填旧快照。
+    if (
+      state.generation === generation &&
+      !state.disabled &&
+      cacheable(value)
+    ) {
       try {
         cache.set(
           key,
@@ -659,12 +673,21 @@ class TrackingRead {
   detail(id: number) {
     const pending =
       this.storyDetails.get(id) ??
-      this.read(`story:${id}`, () => this.requiredDetail(id));
+      this.read(`story:${id}`, () => this.loadStoryDetail(id));
     this.storyDetails.set(id, pending);
     return pending;
   }
 
   async requiredDetail(id: number) {
+    try {
+      return await this.loadStoryDetail(id);
+    } catch (error) {
+      this.invalidateStoryCache(error);
+      throw error;
+    }
+  }
+
+  private async loadStoryDetail(id: number) {
     const { client, config } = this.options;
     const story = await this.cached(
       `story:${id}`,

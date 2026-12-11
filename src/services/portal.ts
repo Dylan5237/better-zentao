@@ -399,7 +399,7 @@ export async function loginPortal(
     try {
       snapshots.invalidate();
     } catch {
-      // 清理失败时快照实现已禁用报表缓存，登录流程继续。
+      // 清理失败时已禁用当前会话的报表和需求缓存，普通查询继续实时取数。
     }
     let linkProjector:
       Promise<ReturnType<typeof portalLinkProjector>> | undefined;
