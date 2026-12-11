@@ -2976,6 +2976,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           operation: request.tool,
           selection,
         });
+        const verifyReport = (value: unknown) => {
+          authorization.assertCurrent();
+          if (
+            request.tool === "query_stories" &&
+            authorization.scope.kind === "products" &&
+            reportExists(value)
+          )
+            assertPortalQueryProducts(value, authorization.scope.productIds);
+          return value;
+        };
         const sessionPreviews = new Map<string, PortalRole>();
         for (const [opId, grant] of session.previews) {
           sessionPreviews.set(opId, grant.role);
@@ -2995,7 +3005,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
                 tool,
                 input,
                 mode,
-                fetchReport,
+                async () => verifyReport(await fetchReport()),
                 team.version,
               ),
             invalidate: () => session.userContext.snapshots.invalidate(),
@@ -3022,13 +3032,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.userContext.snapshots.invalidate();
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
         }
-        authorization.assertCurrent();
-        if (
-          request.tool === "query_stories" &&
-          authorization.scope.kind === "products" &&
-          reportExists(value)
-        )
-          assertPortalQueryProducts(value, authorization.scope.productIds);
+        verifyReport(value);
         const prepared = previewIdSchema.safeParse(value);
         if (prepared.success) {
           session.userContext.store.cache.setPermanent(

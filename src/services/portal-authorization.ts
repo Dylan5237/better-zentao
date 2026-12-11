@@ -88,12 +88,14 @@ export function assertPortalQueryProducts(
   value: unknown,
   selected: readonly number[],
 ): void {
-  const report = allTools.query_stories.output.parse(value);
-  const product = report.scope.filters.product;
+  // 缓存包装会附加快照元数据，实际报表仍须符合查询契约。
+  const report = allTools.query_stories.output.strip().safeParse(value);
+  const product = report.data?.scope.filters.product;
   if (
+    !report.success ||
     typeof product !== "number" ||
     !selected.includes(product) ||
-    report.data.items.some((item) => !selected.includes(item.product.id))
+    report.data.data.items.some((item) => !selected.includes(item.product.id))
   )
     throw new BztError(
       "PERMISSION_DENIED",

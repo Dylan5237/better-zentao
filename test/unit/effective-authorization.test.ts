@@ -4,6 +4,7 @@ import {
   effectiveRoleGrants,
   resolveEffectiveAuthorization,
 } from "../../src/services/effective-authorization.ts";
+import { assertPortalQueryProducts } from "../../src/services/portal-authorization.ts";
 
 const subject = { instanceId: "test", account: "alice" };
 const roles = { FB: ["alice"], RM: ["alice"], QA_LEAD: ["bob"] };
@@ -85,4 +86,43 @@ it("限定产品后仍保留反馈者的本人约束", () => {
   expect(() => call(false)).toThrow(
     expect.objectContaining({ code: "PERMISSION_DENIED" }),
   );
+});
+
+it("缓存包装字段不影响复核，其他产品不能随当前选择交付", () => {
+  const item = {
+    id: 101,
+    title: "隔离需求",
+    url: "https://fixture.invalid/story/101",
+    untrusted: true,
+    product: { id: 29, name: "隔离产品", untrusted: true },
+    category: "feature",
+    status: "draft",
+    progress: { value: "草稿", level: "recorded" },
+    riskCodes: [],
+  };
+  const report = {
+    ok: true,
+    scope: { asOf: "2026-12-11T03:00:00Z", filters: { product: 29 } },
+    data: { items: [item], countsByProgress: { 草稿: 1 } },
+    completeness: "complete",
+    gaps: [],
+    inferences: [],
+    snapshot: { fromCache: true },
+  };
+  expect(() => assertPortalQueryProducts(report, [29])).not.toThrow();
+  expect(() =>
+    assertPortalQueryProducts(
+      {
+        ...report,
+        data: {
+          ...report.data,
+          items: [
+            item,
+            { ...item, id: 102, product: { ...item.product, id: 30 } },
+          ],
+        },
+      },
+      [29],
+    ),
+  ).toThrow(expect.objectContaining({ code: "PERMISSION_DENIED" }));
 });
