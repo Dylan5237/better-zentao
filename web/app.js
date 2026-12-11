@@ -8,8 +8,11 @@ import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
 import { renderPersonalHome } from "./personal-home.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
-const sectionsFor = (role, readOnly = false) =>
-  prototypeSections(role, readOnly).filter(({ id }) => id !== "review-board");
+export function sectionsFor(role, readOnly = false, serverMode = false) {
+  return prototypeSections(role, readOnly, serverMode).filter(
+    ({ id }) => id !== "review-board",
+  );
+}
 const notificationSectionIds = new Set(
   notificationAdminSections.map(({ id }) => id),
 );
@@ -1260,6 +1263,14 @@ function mountPortal(
       if (session.selectRole(id)) showSession();
     },
     toolsFor: (role, readOnly) => navigationFor(role, readOnly),
+    allToolsFor: (identity) =>
+      identity?.serverMode
+        ? aggregatedNavigation(identity.roles ?? [], Boolean(identity.readOnly))
+        : undefined,
+    openRoleTool: (roleId, tool, initial) => {
+      const target = session.identity?.roles.find(({ id }) => id === roleId);
+      if (target) openTool(tool, initial, { role: target });
+    },
     contextFor: viewContext,
   });
 
