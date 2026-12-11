@@ -362,6 +362,7 @@ class TrackingRead {
   private readonly names = new Map<number, string>();
   private users?: Promise<void>;
   private executionList?: Promise<Execution[]>;
+  private cacheBroken = false;
 
   constructor(
     readonly options: TrackingOptions,
@@ -421,9 +422,25 @@ class TrackingRead {
     } catch (error) {
       if (!(error instanceof BztError) || error.code === "AMBIGUOUS_ENTITY")
         throw error;
+      // O-11：授权拒绝后对象缓存可能仍含拒绝前的数据，先清理再记缺口。
+      if (error.code === "AUTH_FAILED" || error.code === "PERMISSION_DENIED")
+        this.invalidateStoryCache();
       if (!missingIsEmpty || error.code !== "NOT_FOUND")
         this.gap(source, readGapReason(source, error));
       return undefined;
+    }
+  }
+
+  private invalidateStoryCache() {
+    const cache = this.options.store.cache;
+    if (!cache) return;
+    for (const prefix of ["story:", "stories:"]) {
+      try {
+        cache.trimPrefix(prefix, 0);
+      } catch {
+        // 清理失败时本实例改为实时读取，避免继续命中旧值。
+        this.cacheBroken = true;
+      }
     }
   }
 
@@ -450,13 +467,19 @@ class TrackingRead {
     } = this.options;
     // docs/05 §8 查询最多缓存一分钟，可通过任务缓存配置缩短或关闭。
     const ttl = Math.min(60_000, config.cache.taskMinutes * 60_000);
-    if (this.options.fresh || !cache || ttl === 0) {
+    if (this.options.fresh || !cache || this.cacheBroken || ttl === 0) {
       // O-11：关闭任务缓存时清掉旧值，避免之后恢复 TTL 时命中关闭期间的历史值。
-      if (cache && ttl === 0) {
+      if (cache && ttl === 0 && !this.cacheBroken) {
         try {
-          cache.delete?.(key);
+          if (typeof cache.delete === "function") cache.delete(key);
+          else cache.set(key, "null", 1);
         } catch {
-          // 缓存不可用时直接请求禅道。
+          // 删除失败时写入无法解码的失效标记；仍失败则本实例不再读缓存。
+          try {
+            cache.set(key, "null", 1);
+          } catch {
+            this.cacheBroken = true;
+          }
         }
       }
       return load();
@@ -747,7 +770,7 @@ class TrackingRead {
    * 或多人任务中本人未完成的部分；不含已关闭、已取消。这里再按执行状态收窄，
    * 与逐执行扫描保持一致；产品归属、父任务、责任人等校验沿用原有流程。
    */
-  async assignedTasks() {
+  async assignedTasks(probe = false) {
     const [executions, page] = await Promise.all([
       this.allExecutions(),
       // 错误直接上抛：无权限或接口不存在时由调用方回到逐执行扫描。
@@ -756,7 +779,8 @@ class TrackingRead {
         browseType: "assignedTo",
       }),
     ]);
-    if (page.truncated) this.gap("myWork:assignedTo", "分页未读完整。");
+    if (page.truncated && !probe)
+      this.gap("myWork:assignedTo", "分页未读完整。");
     const inactive = new Set(["done", "closed", "cancel", "suspended"]);
     const active = new Set(
       executions
@@ -764,17 +788,16 @@ class TrackingRead {
         .map(({ id }) => id),
     );
     const mine: Awaited<ReturnType<typeof listExecutionTasks>>["items"] = [];
+    let usable = 0;
     for (const task of page.items) {
       if (!("isParent" in task && "mode" in task)) continue;
-      if (
-        task.execution != null &&
-        active.has(task.execution) &&
-        !this.tasks.has(task.id)
-      )
-        this.tasks.set(task.id, task);
+      if (task.execution != null && active.has(task.execution)) {
+        usable += 1;
+        if (!probe && !this.tasks.has(task.id)) this.tasks.set(task.id, task);
+      }
       mine.push(task);
     }
-    return { items: mine, truncated: page.truncated };
+    return { items: mine, truncated: page.truncated, usable };
   }
 
   private taskDetail(id: number) {
@@ -1951,25 +1974,32 @@ export class TrackingService {
       assignedAt > sinceMs &&
       assignedAt <= state.now;
 
-    // M2 首载优化：只请求任务相关分组时，任务读“指派给我”的清单、
-    // 待接收读“指派给我”的需求，不扫描全部执行与需求。
+    // M2 首载优化：需要任务时读“指派给我”的清单，不再逐执行扫描；
+    // 只请求任务相关分组时，待接收读“指派给我”的需求，不扫描全部需求。
     const tasksOnly =
       selected.size > 0 &&
       [...selected].every((group) => group === "action" || group === "new");
     let assigned:
       Awaited<ReturnType<TrackingRead["assignedTasks"]>> | undefined;
-    if (tasksOnly)
-      assigned = await state.assignedTasks().catch((error: unknown) => {
+    const probeAssigned = () =>
+      state.assignedTasks(!tasksOnly).catch((error: unknown) => {
         // 禅道未授予 my.work、版本不提供该接口或读取失败时，回到逐执行扫描。
         if (error instanceof BztError) return undefined;
         throw error;
       });
-    const fast = assigned !== undefined;
+    if (needsTasks) {
+      const found = await probeAssigned();
+      // 有可用任务且包含需求证据分组时保持逐执行扫描，避免探测结果先写入
+      // 任务表而改变后续证据；没有可用任务时任务分组与可开始判定必然为空。
+      if (tasksOnly || found?.usable === 0) assigned = found;
+    }
+    const fastTasks = assigned !== undefined;
+    const fastStories = fastTasks && tasksOnly;
     const [pages, allStories, review, contributions, assignedStories] =
       await Promise.all([
-        fast ? [assigned] : needsTasks ? state.allTasks(range) : [],
+        fastTasks ? [assigned] : needsTasks ? state.allTasks(range) : [],
         // 游标不能越过来源列表的观察时间。
-        fast
+        fastStories
           ? []
           : state.stories(undefined, "story", selected.has("new") && markSeen),
         selected.has("action")
@@ -1985,7 +2015,7 @@ export class TrackingService {
               }),
             )
           : undefined,
-        fast
+        fastStories
           ? state.page("myWork:assignedTo:story", () =>
               listMyWork(client, { mode: "story", browseType: "assignedTo" }),
             )
@@ -2053,7 +2083,7 @@ export class TrackingService {
         ).filter((story) => story !== undefined)
       : allStories;
     const storyIdsInMonth =
-      month && !fast ? new Set(stories.map(({ id }) => id)) : undefined;
+      month && !fastStories ? new Set(stories.map(({ id }) => id)) : undefined;
     const [maintainedIds, feedbackIds] = await Promise.all([
       selected.has("maintained")
         ? state.maintainedCandidates(stories, me.account)
@@ -2159,7 +2189,7 @@ export class TrackingService {
         continue;
       }
       if (
-        fast &&
+        fastStories &&
         month &&
         !activeStoryMonth(story, month, this.options.config.timezone)
       )
@@ -2394,8 +2424,25 @@ export class TrackingService {
           status.includes(row.status) ||
           (status.includes("unclosed") && row.status !== "closed")),
     );
+    // M2 读取治理：提出人与反馈者可只凭列表字段和本地来源判定。先排除不可能
+    // 命中的候选，只对命中者读取详情；正文标签维护/接收仍按详情判定。
+    const narrowed =
+      account && role === "raised" && !keyword && !feedbackBy
+        ? await (async () => {
+            const kept: typeof candidates = [];
+            for (const row of candidates) {
+              const people = await state.roles(row);
+              if (
+                people.roles.proposer === account ||
+                feedbackMatches(row, people, account, who ?? account)
+              )
+                kept.push(row);
+            }
+            return kept;
+          })()
+        : candidates;
     const matched = await mapWithConcurrency(
-      candidates,
+      narrowed,
       4,
       async (row): Promise<StoryItem | undefined> => {
         let story: StoryRow;

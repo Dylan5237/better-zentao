@@ -125,6 +125,7 @@ function setup({
   queryClock = clock,
   contributeStatus = 200,
   myWorkStatus = 200,
+  extraExecutions = [],
   bugs = [
     {
       id: 81,
@@ -156,6 +157,7 @@ function setup({
   queryClock?: typeof clock;
   contributeStatus?: number;
   myWorkStatus?: number;
+  extraExecutions?: (typeof execution)[];
   bugs?: unknown[];
 } = {}) {
   const allUsers = [...users, ...extraUsers];
@@ -239,10 +241,19 @@ function setup({
       },
       "/api.php/v1/executions": {
         executions: failedExecution
-          ? [currentExecution, { ...currentExecution, id: 9 }]
-          : [currentExecution],
+          ? [
+              currentExecution,
+              ...extraExecutions,
+              { ...currentExecution, id: 9 },
+            ]
+          : [currentExecution, ...extraExecutions],
       },
-      "/api.php/v1/executions/7/tasks": { tasks },
+      ...Object.fromEntries(
+        [currentExecution, ...extraExecutions].map(({ id }) => [
+          `/api.php/v1/executions/${id}/tasks`,
+          { tasks: tasks.filter(({ execution }) => execution === id) },
+        ]),
+      ),
     };
     return Response.json(rows[path] ?? {}, { status: rows[path] ? 200 : 404 });
   });
@@ -718,6 +729,74 @@ it("M2 只请求任务分组时读“指派给我”清单，不扫描全部执�
   );
 });
 
+it("M2 本人没有指派任务时，需求与测试分组不再逐执行扫描，结果与扫描一致", async () => {
+  const input = {
+    groups: [
+      "maintained",
+      "raised",
+      "waiting_ready",
+      "can_start",
+      "new",
+      "action",
+    ] as const,
+    markSeen: false,
+  };
+  const exec8 = { ...execution, id: 8 };
+  const exec3 = { ...execution, id: 3 };
+  const mine = { ...task, assignedTo: "other" };
+  const linked = { ...mine, id: 12, execution: 8 };
+  const unrelated = { ...mine, id: 13, execution: 3, story: 99 };
+  const stories = [{ ...story, executions: [execution, exec8] }, draft, closed];
+  const tasks = [mine, linked, unrelated];
+  const fast = setup({
+    stories,
+    tasks,
+    extraExecutions: [exec8, exec3],
+  });
+  const fastResult = getMyWorkOutputSchema.parse(
+    await fast.service.getMyWork(input),
+  );
+  const scanned = setup({
+    stories,
+    tasks,
+    extraExecutions: [exec8, exec3],
+    myWorkStatus: 403,
+  });
+  const scanResult = getMyWorkOutputSchema.parse(
+    await scanned.service.getMyWork(input),
+  );
+  expect(fastResult.data).toEqual(scanResult.data);
+  // 需求列表仍需读取；只有候选需求关联的执行会补读任务。
+  expect(paths(fast.fetch)).toContain("/api.php/v1/products/29/stories");
+  expect(paths(fast.fetch)).toContain("/api.php/v1/executions/8/tasks");
+  expect(paths(fast.fetch)).not.toContain("/api.php/v1/executions/3/tasks");
+  expect(paths(scanned.fetch)).toContain("/api.php/v1/executions/3/tasks");
+});
+
+it("M2 需求与测试分组在本人有任务时仍逐执行扫描，探测不改变证据", async () => {
+  const input = {
+    groups: [
+      "maintained",
+      "raised",
+      "waiting_ready",
+      "can_start",
+      "new",
+      "action",
+    ] as const,
+    markSeen: false,
+  };
+  const fast = setup();
+  const fastResult = getMyWorkOutputSchema.parse(
+    await fast.service.getMyWork(input),
+  );
+  const scanned = setup({ myWorkStatus: 403 });
+  const scanResult = getMyWorkOutputSchema.parse(
+    await scanned.service.getMyWork(input),
+  );
+  expect(fastResult.data).toEqual(scanResult.data);
+  expect(paths(fast.fetch)).toContain("/api.php/v1/executions/7/tasks");
+});
+
 it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", async () => {
   const localStore = openLocalStore({
     baseUrl,
@@ -746,6 +825,62 @@ it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", 
   } finally {
     localStore.close();
   }
+});
+
+it("O-11 需求读取权限拒绝后清理 story/stories 缓存，下一次重新取数", async () => {
+  const { service } = setup({ useCache: true });
+  await service.getMyWork({});
+  expect(store.cache.get("stories:29")).toBeDefined();
+  expect(store.cache.get("story:31")).toBeDefined();
+  store.cache.delete("story:31");
+  const denied = setup({ useCache: true, detailStatus: { 31: 403 } });
+  const result = await denied.service.getMyWork({});
+  expect(result.completeness).toBe("partial");
+  expect(store.cache.get("story:31")).toBeUndefined();
+  expect(store.cache.get("stories:29")).toBeUndefined();
+});
+
+it("O-11 关闭任务缓存时删除失败写入失效标记，恢复 TTL 后不命中旧值", async () => {
+  const noCacheConfig = teamConfigSchema.parse({
+    ...config,
+    cache: { ...config.cache, taskMinutes: 0 },
+  });
+  const cachedStory = JSON.stringify({
+    observedAt: clock(),
+    value: {
+      id: 31,
+      type: "story",
+      product: 29,
+      title: "历史值",
+      status: "active",
+    },
+  });
+  const cachedPage = JSON.stringify({
+    observedAt: clock(),
+    value: { items: [JSON.parse(cachedStory).value], truncated: false },
+  });
+  store.cache.set("story:31", cachedStory, 60_000);
+  store.cache.set("stories:29", cachedPage, 60_000);
+  const remove = vi.spyOn(store.cache, "delete").mockImplementation(() => {
+    throw new Error("cache locked");
+  });
+  try {
+    await setup({
+      useCache: true,
+      teamConfig: noCacheConfig,
+    }).service.getMyWork({});
+  } finally {
+    remove.mockRestore();
+  }
+  expect(store.cache.get("story:31")).not.toBe(cachedStory);
+  expect(store.cache.get("stories:29")).not.toBe(cachedPage);
+  const { service, fetch } = setup({ useCache: true });
+  fetch.mockClear();
+  await service.getMyWork({});
+  expect(paths(fetch)).toContain("/api.php/v1/products/29/stories");
+  expect(paths(fetch)).toContain("/api.php/v1/stories/31");
+  store.cache.delete("story:31");
+  store.cache.delete("stories:29");
 });
 
 it("O-11 关闭任务缓存时清理旧键，避免恢复 TTL 后命中历史值", async () => {
@@ -1103,6 +1238,80 @@ it("query_stories role=created 仅按 openedBy 精确过滤，不混入仅 feedb
     }),
   );
   expect(closedCreated.data.items.map((item) => item.id)).toEqual([603]);
+});
+
+it("M2 query_stories role=raised 先用列表提出人/反馈者收窄候选，再只读命中者的详情", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "dev",
+    clock,
+  });
+  try {
+    localStore.intake.insert({
+      intakeId: "intake-raised",
+      rawText: "反馈内容",
+      feedbackByText: "同事4",
+      feedbackByAccount: "design",
+      channel: null,
+      createdBy: "design",
+      createdAt: Date.UTC(2026, 10, 18, 4),
+      backfilled: false,
+      actualStartedAt: null,
+    });
+    localStore.sourceLinks.upsert({
+      origin: "local",
+      verifiedAt: null,
+      fromType: "intake",
+      fromId: "intake-raised",
+      toType: "story",
+      toId: "705",
+      relation: "source",
+    });
+    const rows = [
+      { ...story, id: 701, openedBy: "design", feedbackBy: "", executions: [] },
+      {
+        ...story,
+        id: 702,
+        openedBy: "other",
+        feedbackBy: "design",
+        executions: [],
+      },
+      { ...story, id: 703, openedBy: "other", feedbackBy: "", executions: [] },
+      {
+        ...story,
+        id: 704,
+        openedBy: "other",
+        feedbackBy: "qa",
+        executions: [],
+      },
+      { ...story, id: 705, openedBy: "other", feedbackBy: "", executions: [] },
+    ];
+    const { service, fetch } = setup({ stories: rows, localStore });
+    const result = queryStoriesOutputSchema.parse(
+      await service.queryStories({
+        product: "29",
+        role: "raised",
+        who: "design",
+        status: ["all"],
+        limit: 100,
+      }),
+    );
+    expect(result.data.items.map(({ id }) => id).sort()).toEqual([
+      701, 702, 705,
+    ]);
+    expect(
+      paths(fetch)
+        .filter((path) => path.startsWith("/api.php/v1/stories/"))
+        .sort(),
+    ).toEqual([
+      "/api.php/v1/stories/701",
+      "/api.php/v1/stories/702",
+      "/api.php/v1/stories/705",
+    ]);
+  } finally {
+    localStore.close();
+  }
 });
 
 it("N5/N6 较长文档保留可用内容，缺范围提示 R05，卡片不预计过去日期", async () => {
