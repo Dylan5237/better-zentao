@@ -1,0 +1,73 @@
+-- CR-017 路线 B 隔离 POC：合成 22.6 结构，仅含直读所需表、列与索引。
+-- 合成产品/计划/需求/任务编号，不对应任何真实账号或业务数据。
+-- 实际部署使用 MariaDB 10.6.x；本文件不包含凭据。
+
+DROP TABLE IF EXISTS zt_planstory;
+DROP TABLE IF EXISTS zt_task;
+DROP TABLE IF EXISTS zt_story;
+DROP TABLE IF EXISTS zt_productplan;
+DROP TABLE IF EXISTS zt_project;
+DROP TABLE IF EXISTS zt_product;
+
+CREATE TABLE zt_product (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  deleted ENUM('0', '1') NOT NULL DEFAULT '0',
+  PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE zt_productplan (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  product INT UNSIGNED NOT NULL,
+  branch INT UNSIGNED NOT NULL DEFAULT 0,
+  deleted ENUM('0', '1') NOT NULL DEFAULT '0',
+  PRIMARY KEY (id),
+  KEY product (product)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE zt_planstory (
+  plan INT UNSIGNED NOT NULL,
+  story INT UNSIGNED NOT NULL,
+  `order` INT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan, story)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE zt_story (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  product INT UNSIGNED NOT NULL,
+  branch INT UNSIGNED NOT NULL DEFAULT 0,
+  status VARCHAR(30) NOT NULL DEFAULT '',
+  type VARCHAR(30) NOT NULL DEFAULT 'story',
+  parent VARCHAR(255) NOT NULL DEFAULT '0',
+  isParent ENUM('0', '1') NOT NULL DEFAULT '0',
+  deleted ENUM('0', '1') NOT NULL DEFAULT '0',
+  assignedTo VARCHAR(100) NOT NULL DEFAULT '',
+  vision VARCHAR(100) NOT NULL DEFAULT 'rnd',
+  PRIMARY KEY (id),
+  KEY product (product)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE zt_project (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  project INT UNSIGNED NOT NULL DEFAULT 0,
+  deleted ENUM('0', '1') NOT NULL DEFAULT '0',
+  vision VARCHAR(100) NOT NULL DEFAULT 'rnd',
+  status VARCHAR(30) NOT NULL DEFAULT 'wait',
+  PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE zt_task (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  execution INT UNSIGNED NOT NULL,
+  story INT UNSIGNED NOT NULL DEFAULT 0,
+  status VARCHAR(30) NOT NULL DEFAULT 'wait',
+  type VARCHAR(30) NOT NULL DEFAULT 'devel',
+  parent INT UNSIGNED NOT NULL DEFAULT 0,
+  isParent ENUM('0', '1') NOT NULL DEFAULT '0',
+  mode VARCHAR(30) NOT NULL DEFAULT 'single',
+  deadline DATE NULL,
+  deleted ENUM('0', '1') NOT NULL DEFAULT '0',
+  vision VARCHAR(100) NOT NULL DEFAULT 'rnd',
+  assignedTo VARCHAR(100) NOT NULL DEFAULT '',
+  PRIMARY KEY (id),
+  KEY execution (execution)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
