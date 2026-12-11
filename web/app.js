@@ -1260,6 +1260,14 @@ function mountPortal(
       if (session.selectRole(id)) showSession();
     },
     toolsFor: (role, readOnly) => navigationFor(role, readOnly),
+    allToolsFor: (identity) =>
+      identity?.serverMode
+        ? aggregatedNavigation(identity.roles ?? [], Boolean(identity.readOnly))
+        : undefined,
+    openRoleTool: (roleId, tool, initial) => {
+      const target = session.identity?.roles.find(({ id }) => id === roleId);
+      if (target) openTool(tool, initial, { role: target });
+    },
     contextFor: viewContext,
   });
 

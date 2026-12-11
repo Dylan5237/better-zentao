@@ -202,28 +202,67 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
-  it("聚合全部有效职责，补齐新需求、父任务风险与改期入口", async () => {
+  it("聚合全部有效职责，按优先级排序、明确任务-需求关系并去重工作入口", async () => {
     const root = new ElementStub("div");
+    const overdueTask = {
+      ...task,
+      id: 10,
+      name: "修复紧急权限越权",
+      deadline: "2026-11-24",
+      timeState: "overdue",
+      overdueDays: 2,
+      stage: "dev",
+      stageLevel: "confirmed",
+      execution: { id: 3, name: "11月迭代" },
+      story: { id: 37, title: "<b>权限筛选</b>" },
+    };
+    const newTaskSameIdAsStory = {
+      ...task,
+      id: 53,
+      name: "新分配同号任务",
+      deadline: "2026-11-27",
+      timeState: "due_soon",
+      story: undefined,
+    };
     const ctx = {
       displayName: "演示用户",
       navigation: [
         {
           tool: "get_my_work",
-          label: "查看我的工作",
+          label: "我的工作",
+          kind: "read",
           roleId: "FB",
           roleLabel: "业务反馈者",
           shared: true,
         },
         {
           tool: "get_my_work",
-          label: "查看我的工作",
+          label: "我的工作",
+          kind: "read",
+          roleId: "RD",
+          roleLabel: "研发人员",
+          shared: true,
+        },
+        {
+          tool: "query_stories",
+          label: "需求查询",
+          kind: "read",
+          roleId: "FB",
+          roleLabel: "业务反馈者",
+          shared: true,
+        },
+        {
+          tool: "query_stories",
+          label: "需求查询",
+          kind: "read",
           roleId: "RD",
           roleLabel: "研发人员",
           shared: true,
         },
         {
           tool: "get_plan_progress",
-          label: "计划与发布",
+          label: "计划与交付",
+          kind: "read",
           roleId: "PM",
           roleLabel: "产品管理",
           shared: false,
@@ -232,11 +271,11 @@ describe("M2 集中模式个人待办", () => {
       call: vi.fn(async () =>
         data({
           new: [
-            { ...task, id: 12, name: "新分配任务" },
+            newTaskSameIdAsStory,
             { ...story, id: 53, title: "新提出需求" },
           ],
           action: {
-            overdue: [],
+            overdue: [overdueTask],
             dueToday: [task],
             dueSoon: [],
             unscheduled: [],
@@ -244,11 +283,25 @@ describe("M2 集中模式个人待办", () => {
             toReview: [{ ...story, id: 54, title: "待评审需求" }],
           },
           waiting_ready: [],
-          maintained: [],
+          maintained: [story],
           raised: [{ ...story, id: 55, title: "我提出的需求" }],
-          can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+          can_start: {
+            tests: [{ ...task, id: 77, name: "可开测任务" }],
+            upcomingTests: [],
+            acceptDeliver: [],
+          },
           parentRisks: [
-            { object: { id: 61, title: "父任务风险" }, reason: "子任务逾期" },
+            {
+              task: {
+                id: 61,
+                name: "后端父任务阻塞",
+                url: "https://zentao.example/task/61",
+                story: { id: 37, title: "<b>权限筛选</b>" },
+                isParent: true,
+              },
+              allChildrenFinished: false,
+              reason: "子任务逾期",
+            },
           ],
         }),
       ),
@@ -257,30 +310,213 @@ describe("M2 集中模式个人待办", () => {
       openDeadlineAdjust: vi.fn(),
     };
     await renderPersonalHome(root, ctx);
+    expect(root.children[0]?.attributes.get("data-home-ready")).toBe("true");
+    expect(root.children[0]?.attributes.get("data-home-complete")).toBe("true");
+
     shows(
       root,
       "个人待办",
-      "查看我的工作（业务反馈者）",
-      "查看我的工作（研发人员）",
-      "计划与发布",
-      "新分配任务",
+      "已逾期 2 天",
+      "修复紧急权限越权",
+      "新分配同号任务",
       "新提出需求",
       "待评审需求",
       "我提出的需求",
-      "父任务风险",
+      "后端父任务阻塞",
       "子任务逾期",
+      "可开测任务",
       "调整截止日期",
+      "所属需求",
+      "#37 <b>权限筛选</b>",
+      "未关联需求",
+      "关联我的 2 项任务",
     );
-    find(root, "button", "查看我的工作（研发人员）").click();
-    expect(ctx.openRoleTool).toHaveBeenCalledWith("RD", "get_my_work");
-    const row = root.descendants(
-      (node) => node.tag === "li" && node.textContent.includes("新分配任务"),
+
+    // 不应暴露技术标识符或重复能力标题
+    expect(root.textContent).not.toContain("get_my_work");
+    expect(root.textContent).not.toContain("query_stories");
+    expect(root.textContent).not.toContain("需求查询（业务反馈者）");
+    expect(root.textContent).not.toContain("需求查询（研发人员）");
+    expect(
+      root.descendants(
+        (node) => node.tag === "strong" && node.textContent === "需求查询",
+      ),
+    ).toHaveLength(1);
+
+    // 验证逾期排在今日到期与新分配任务之前
+    const rows = root.descendants((node) =>
+      node.className.includes("ph-task-row"),
+    );
+    expect(rows[0]?.textContent).toContain("修复紧急权限越权");
+    expect(rows[1]?.textContent).toContain("校验部门筛选");
+    expect(rows[2]?.textContent).toContain("新分配同号任务");
+
+    // 切换按所属需求分组
+    find(root, "button", "按所属需求").click();
+    shows(root, "未关联需求的任务", "查看需求");
+
+    // 点击关联需求打开详情
+    find(root, "button", "#37 <b>权限筛选</b>").click();
+    expect(ctx.openStory).toHaveBeenCalledWith(37);
+
+    // 多职责共享入口按钮按各自角色独立调用
+    const rdQueryBtn = root.descendants(
+      (node) =>
+        node.tag === "button" &&
+        node.attributes.get("aria-label") === "需求查询（研发人员）",
     )[0];
-    const adjust = row?.descendants(
+    rdQueryBtn?.click();
+    expect(ctx.openRoleTool).toHaveBeenCalledWith("RD", "query_stories");
+
+    find(root, "button", "计划与交付").click();
+    expect(ctx.openRoleTool).toHaveBeenCalledWith("PM", "get_plan_progress");
+
+    // 改期入口
+    const row53 = root.descendants(
+      (node) =>
+        node.tag === "li" && node.textContent.includes("新分配同号任务"),
+    )[0];
+    const adjust = row53?.descendants(
       (node) => node.tag === "button" && node.textContent === "调整截止日期",
     )[0];
     adjust?.click();
-    expect(ctx.openDeadlineAdjust).toHaveBeenCalledWith(12);
+    expect(ctx.openDeadlineAdjust).toHaveBeenCalledWith(53);
+  });
+
+  it("两屏渐进加载：首屏就绪即可交互，第二屏未完不闪 0", async () => {
+    const root = new ElementStub("div");
+    let resolveStage2!: (value: unknown) => void;
+    const stage2Promise = new Promise((resolve) => {
+      resolveStage2 = resolve;
+    });
+    const ctx = {
+      displayName: "渐进用户",
+      navigation: [],
+      call: vi.fn((_tool, input: { groups: string[] }) => {
+        if (input.groups.includes("maintained")) return stage2Promise;
+        return Promise.resolve(
+          data({
+            new: [],
+            action: {
+              overdue: [],
+              dueToday: [task],
+              dueSoon: [],
+              unscheduled: [],
+              toReceive: [],
+              toReview: [],
+            },
+            waiting_ready: [],
+            maintained: [],
+            raised: [],
+            can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+            parentRisks: [],
+          }),
+        );
+      }),
+    };
+
+    const pending = renderPersonalHome(root, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(root.children[0]?.attributes.get("data-home-ready")).toBe("true");
+    expect(
+      root.children[0]?.attributes.get("data-home-complete"),
+    ).toBeUndefined();
+    shows(root, "校验部门筛选", "正在读取需求…", "正在补充未就绪需求…");
+
+    resolveStage2(
+      data({
+        new: [],
+        action: {
+          overdue: [],
+          dueToday: [],
+          dueSoon: [],
+          unscheduled: [],
+          toReceive: [],
+          toReview: [],
+        },
+        waiting_ready: [],
+        maintained: [story],
+        raised: [],
+        can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+        parentRisks: [],
+      }),
+    );
+    await pending;
+    expect(root.children[0]?.attributes.get("data-home-complete")).toBe("true");
+    shows(root, "<b>权限筛选</b>");
+    expect(root.textContent).not.toContain("正在读取需求…");
+  });
+
+  it("部分数据展示缺口并支持阶段 2 独立重试而不丢失首屏任务", async () => {
+    const root = new ElementStub("div");
+    let failSecond = true;
+    const ctx = {
+      displayName: "部分数据用户",
+      navigation: [],
+      call: vi.fn(async (_tool, input: { groups: string[] }) => {
+        if (input.groups.includes("maintained")) {
+          if (failSecond) throw new Error("需求读取超时");
+          return data({
+            new: [],
+            action: {
+              overdue: [],
+              dueToday: [],
+              dueSoon: [],
+              unscheduled: [],
+              toReceive: [],
+              toReview: [],
+            },
+            waiting_ready: [],
+            maintained: [story],
+            raised: [],
+            can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+            parentRisks: [],
+          });
+        }
+        return data(
+          {
+            new: [],
+            action: {
+              overdue: [],
+              dueToday: [task],
+              dueSoon: [],
+              unscheduled: [],
+              toReceive: [],
+              toReview: [],
+            },
+            waiting_ready: [],
+            maintained: [],
+            raised: [],
+            can_start: { tests: [], upcomingTests: [], acceptDeliver: [] },
+            parentRisks: [],
+          },
+          {
+            completeness: "partial",
+            gaps: [
+              { source: "tasks:9", reason: "部分迭代接口限流，未完整读取" },
+            ],
+          },
+        );
+      }),
+    };
+
+    await renderPersonalHome(root, ctx);
+    shows(
+      root,
+      "校验部门筛选",
+      "部分数据未能完整读取",
+      "部分迭代接口限流，未完整读取",
+      "需求读取超时",
+      "重试需求",
+    );
+    expect(root.textContent).toContain("≥1");
+
+    failSecond = false;
+    find(root, "button", "重试需求").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ctx.call).toHaveBeenCalledTimes(3);
+    shows(root, "<b>权限筛选</b>");
   });
 });
 
