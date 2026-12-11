@@ -1,10 +1,13 @@
 import { expect, it, vi } from "vitest";
+import type { BusinessBatchReads } from "../../src/api/business-batch-read.ts";
 import { createZentaoReadClient } from "../../src/api/client.ts";
 import { getPlanProgressOutputSchema } from "../../src/contracts/tools/get_plan_progress.ts";
 import { createPartitionedReadPool } from "../../src/core/http-policy.ts";
 import { getMonthlyDevQueueOutputSchema } from "../../src/contracts/tools/get_monthly_dev_queue.ts";
 import { parseZentaoDateTime } from "../../src/core/calendar.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
+import { storyDtoFor } from "../../src/core/dto/story.ts";
+import { BztError } from "../../src/core/errors.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { DirectoryService } from "../../src/services/directory.ts";
 import { ManagementService } from "../../src/services/management.ts";
@@ -99,6 +102,9 @@ function setup({
   failure,
   store,
   useDirectory = false,
+  batchReads,
+  laterPlanPageStatus = 200,
+  planModulePairs = [],
 }: {
   teamConfig?: typeof config;
   stories?: (typeof story & {
@@ -114,6 +120,9 @@ function setup({
   failure?: "tasks" | "truncated";
   store?: ReturnType<typeof openLocalStore>;
   useDirectory?: boolean;
+  batchReads?: BusinessBatchReads;
+  laterPlanPageStatus?: number;
+  planModulePairs?: string[];
 } = {}) {
   const { client, fetch: requests } = mockReadClient((url) => {
     const path = url.pathname.replace("/zentao", "");
@@ -125,6 +134,16 @@ function setup({
     }
     if (failure === "tasks" && path.endsWith("/tasks"))
       return Response.json({}, { status: 403 });
+    if (path === "/api.php/v2/productplan/view") {
+      const page = Number(url.searchParams.get("pageID") ?? 1);
+      if (page > 1 && laterPlanPageStatus !== 200)
+        return Response.json({}, { status: laterPlanPageStatus });
+      return Response.json({
+        plan,
+        planStories: planned.slice((page - 1) * 100, page * 100),
+        modulePairs: planModulePairs,
+      });
+    }
     const rows: Record<string, unknown> = {
       "/api.php/v1/user": {
         profile: {
@@ -158,11 +177,6 @@ function setup({
       "/api.php/v1/executions": { executions },
       "/api.php/v1/products/29/plans": { plans: [plan] },
       "/api.php/v1/products/30/plans": { plans: [] },
-      "/api.php/v2/productplan/view": {
-        plan,
-        planStories: planned,
-        modulePairs: [],
-      },
       "/api.php/v1/products/29/stories": {
         stories: stories.filter(({ product }) => product === 29),
       },
@@ -191,6 +205,7 @@ function setup({
       config: teamConfig,
       clock,
       baseUrl,
+      batchReads,
       ...(store ? { store } : {}),
       ...(useDirectory
         ? {
@@ -244,6 +259,111 @@ it("AC-60/61 按负责人汇总，父任务和重复需求不进入分母，零�
       taskCompletionRate: { rate: null },
     });
   }
+});
+
+it("CR-017 AC-60/61 已证完整的计划关系走同一聚合，回执前复核授权", async () => {
+  const verify = vi.fn(async () => {});
+  const planStories = vi.fn(async () => ({
+    items: [storyDtoFor(config.timezone).parse(story)],
+    verify,
+  }));
+  const baseline = setup();
+  const candidate = setup({ planned: [], batchReads: { planStories } });
+  const input = { view: "plan", product: "29", plan: "22" };
+  expect(await candidate.service.getPlanProgress(input)).toEqual(
+    await baseline.service.getPlanProgress(input),
+  );
+  expect(planStories).toHaveBeenCalledWith({ productId: 29, planId: 22 });
+  expect(verify).toHaveBeenCalledOnce();
+  expect(
+    candidate.requests.mock.calls.some(([url]) =>
+      String(url).includes("/productplan/view"),
+    ),
+  ).toBe(false);
+  verify.mockRejectedValueOnce(
+    new BztError("PERMISSION_DENIED", "权限已变更。"),
+  );
+  await expect(candidate.service.getPlanProgress(input)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+});
+
+it("CR-017 计划段证明不足走原生；明确拒绝不重试该查询", async () => {
+  const planStories = vi.fn(async (): Promise<undefined> => undefined);
+  const candidate = setup({ batchReads: { planStories } });
+  const input = { view: "plan", product: "29", plan: "22" };
+  expect((await candidate.service.getPlanProgress(input)).data).toMatchObject({
+    total: 1,
+  });
+  expect(planStories).toHaveBeenCalledOnce();
+  candidate.requests.mockClear();
+  planStories.mockRejectedValueOnce(
+    new BztError("PERMISSION_DENIED", "计划不可见。"),
+  );
+  await expect(candidate.service.getPlanProgress(input)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  expect(
+    candidate.requests.mock.calls.some(([url]) =>
+      String(url).includes("/productplan/view"),
+    ),
+  ).toBe(false);
+});
+
+it.each([100, 101])(
+  "CR-017 原生回退读取 %i 条计划关联，满页后继续读取",
+  async (count) => {
+    const planned = Array.from({ length: count }, (_, index) => ({
+      ...story,
+      id: 1000 + index,
+      category: index >= 100 ? "feature" : "design",
+    }));
+    const { service, requests } = setup({ planned, stories: planned });
+    const output = await service.getPlanProgress({
+      view: "plan",
+      product: "29",
+      plan: "22",
+    });
+    expect(output.completeness).toBe("complete");
+    expect(output.data).toMatchObject({ total: count === 101 ? 1 : 0 });
+    const planRequests = requests.mock.calls
+      .map(([url]) => new URL(String(url)))
+      .filter(({ pathname }) => pathname.endsWith("/productplan/view"));
+    expect(
+      planRequests.map(({ searchParams }) => searchParams.get("pageID")),
+    ).toEqual(["1", "2"]);
+  },
+);
+
+it("CR-017 原生回退后续页拒绝时，不用第一页生成计划统计", async () => {
+  const planned = Array.from({ length: 101 }, (_, index) => ({
+    ...story,
+    id: 1000 + index,
+  }));
+  const { service } = setup({ planned, laterPlanPageStatus: 403 });
+  const output = await service.getPlanProgress({
+    view: "plan",
+    product: "29",
+    plan: "22",
+  });
+  expect(output.completeness).toBe("partial");
+  expect(output.gaps).toEqual([expect.objectContaining({ source: "plan:22" })]);
+  expect(output.data).toMatchObject({
+    total: 0,
+    storyDeliveryRate: { rate: null },
+    taskCompletionRate: { rate: null },
+  });
+});
+
+it("CR-017 原生计划关联读取兼容仅有根节点的模块菜单", async () => {
+  const { service } = setup({ planModulePairs: ["/"] });
+  const output = await service.getPlanProgress({
+    view: "plan",
+    product: "29",
+    plan: "22",
+  });
+  expect(output.completeness).toBe("complete");
+  expect(output.data).toMatchObject({ total: 1 });
 });
 
 it("M2 计划页需求与任务读取按批有界，不会一次打满上游读队列", async () => {

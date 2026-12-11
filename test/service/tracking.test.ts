@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import type { BusinessBatchReads } from "../../src/api/business-batch-read.ts";
 import {
   getMyWorkInputSchema,
   getMyWorkOutputSchema,
@@ -11,6 +12,9 @@ import {
 } from "../../src/contracts/tools/get_story_progress.ts";
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
+import { storySummaryDtoFor } from "../../src/core/dto/story.ts";
+import { taskDtoFor } from "../../src/core/dto/task.ts";
+import { BztError } from "../../src/core/errors.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { buildIntakeSpec } from "../../src/domain/templates.ts";
 import { createPortalSnapshots } from "../../src/services/portal-snapshots.ts";
@@ -129,6 +133,7 @@ function setup({
   myWorkStatus = 200,
   myWorkTaskTruncated = false,
   extraExecutions = [],
+  batchReads,
   bugs = [
     {
       id: 81,
@@ -163,6 +168,7 @@ function setup({
   myWorkTaskTruncated?: boolean;
   extraExecutions?: (typeof execution)[];
   bugs?: unknown[];
+  batchReads?: BusinessBatchReads;
 } = {}) {
   const allUsers = [...users, ...extraUsers];
   const { client, fetch } = mockReadClient((url) => {
@@ -267,6 +273,7 @@ function setup({
       clock: queryClock,
       config: teamConfig,
       baseUrl,
+      batchReads,
       store: {
         seenCursor: localStore.seenCursor,
         sourceLinks: localStore.sourceLinks,
@@ -284,6 +291,93 @@ function paths(fetch: ReturnType<typeof setup>["fetch"]) {
     new URL(String(input)).pathname.replace("/zentao", ""),
   );
 }
+
+it("CR-017 AC-20 已证完整的本人候选复用待办分组，保留原生评审读取", async () => {
+  const verifyTasks = vi.fn(async () => {});
+  const verifyStories = vi.fn(async () => {});
+  const assignedTasks = vi.fn(async () => ({
+    items: [taskDtoFor(config.timezone).parse(task)],
+    verify: verifyTasks,
+  }));
+  const assignedStories = vi.fn(async () => ({
+    items: [storySummaryDtoFor(config.timezone).parse(story)],
+    verify: verifyStories,
+  }));
+  const baseline = setup({ stories: [story] });
+  const candidate = setup({ batchReads: { assignedTasks, assignedStories } });
+  const input = { groups: ["action", "new"], markSeen: false };
+  expect(await candidate.service.getMyWork(input)).toEqual(
+    await baseline.service.getMyWork(input),
+  );
+  expect(assignedTasks).toHaveBeenCalledWith("dev");
+  expect(assignedStories).toHaveBeenCalledWith("dev");
+  expect(verifyTasks).toHaveBeenCalledOnce();
+  expect(verifyStories).toHaveBeenCalledOnce();
+  const reads = candidate.fetch.mock.calls.map(([url]) => String(url));
+  expect(reads.some((url) => url.includes("browseType=assignedTo"))).toBe(
+    false,
+  );
+  expect(reads.some((url) => url.includes("browseType=reviewBy"))).toBe(true);
+});
+
+it("CR-017 候选范围不完整时读原生待办；撤权时不返回统计或推进游标", async () => {
+  const assignedTasks = vi.fn(async (): Promise<undefined> => undefined);
+  const incomplete = setup({ batchReads: { assignedTasks } });
+  const input = { groups: ["new", "action"], markSeen: true };
+  const result = await incomplete.service.getMyWork({
+    ...input,
+    markSeen: false,
+  });
+  expect(assignedTasks).toHaveBeenCalledOnce();
+  expect(result.data.action.overdue.map(({ id }) => id)).toContain(task.id);
+  const verify = async () => {
+    throw new BztError("PERMISSION_DENIED", "权限已变更。");
+  };
+  const revoked = setup({
+    batchReads: { assignedTasks: async () => ({ items: [], verify }) },
+  });
+  await expect(revoked.service.getMyWork(input)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+  expect(store.seenCursor.get("my_work")?.lastSeenAt ?? 0).toBe(0);
+});
+
+it("CR-017 候选回执被拒绝后，没有在途需求详情回填角色或详情缓存", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "dev",
+    clock,
+  });
+  try {
+    const taggedStory = {
+      ...story,
+      spec: "<p>需求说明</p><p>[bzt:v1 maintainer=tag_dm;receiver=dev]</p>",
+    };
+    const { service } = setup({
+      stories: [taggedStory],
+      localStore,
+      useCache: true,
+      batchReads: {
+        assignedStories: async () => ({
+          items: [storySummaryDtoFor(config.timezone).parse(taggedStory)],
+          verify: async () => {
+            throw new BztError("PERMISSION_DENIED", "权限已变更。");
+          },
+        }),
+      },
+    });
+    await expect(
+      service.getMyWork({ groups: ["action"] }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    expect(() => localStore.storyRoles.get(story.id)).toThrow();
+    expect(localStore.cache.get(`story:${story.id}`)).toBeUndefined();
+  } finally {
+    localStore.close();
+  }
+});
 
 it("AC-20/21/22/25 按到期和就绪状态分组并推进已读游标", async () => {
   const { service } = setup({

@@ -195,6 +195,7 @@ export interface ReadRequest extends HttpLogIds {
   readonly signal?: AbortSignal;
   readonly isAuthorized?: () => boolean;
   readonly roundDeadline?: number;
+  readonly freshAuthorization?: true;
   readonly pathTemplate: string;
   readonly params?: Readonly<Record<string, number>>;
   readonly query?: Readonly<Record<string, string | number>>;
@@ -812,7 +813,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       // 共享发送使用独立的取消控制器：单个调用方取消只释放自己的等待；
       // 最后一个等待方取消时才中止实际发送，避免取消耦合与无谓请求。
       const dedupeKey =
-        tokenOnly && prepared.method === "GET"
+        tokenOnly && prepared.method === "GET" && !request.freshAuthorization
           ? session.token + "\n" + prepared.url
           : undefined;
       if (dedupeKey) {

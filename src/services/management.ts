@@ -1,10 +1,15 @@
 import { z } from "zod";
 import { listProductBugs } from "../api/bug.ts";
+import type { BusinessBatchReads } from "../api/business-batch-read.ts";
 import { getCapability } from "../api/capabilities.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { getCurrentUser } from "../api/org.ts";
-import { getPlanDetail, listProductPlans } from "../api/plan.ts";
+import {
+  getPlanDetail,
+  listPlanStories,
+  listProductPlans,
+} from "../api/plan.ts";
 import { listProducts } from "../api/product.ts";
 import { listReleases } from "../api/release.ts";
 import { getStoryDetail, listProductStories } from "../api/story.ts";
@@ -76,6 +81,7 @@ interface ManagementOptions {
   config: TeamConfig;
   clock: Clock;
   baseUrl: string;
+  batchReads?: BusinessBatchReads | undefined;
   store?: Partial<
     Pick<
       LocalStore,
@@ -244,6 +250,7 @@ class ManagementRead {
   >();
   private readonly productPlans = new Map<number, Promise<ProductPlan[]>>();
   private readonly planRows = new Map<number, Promise<Story[]>>();
+  readonly batchChecks: (() => Promise<void>)[] = [];
   private readonly productStories = new Map<number, Promise<Story[]>>();
   private readonly productBugs = new Map<
     number,
@@ -412,19 +419,40 @@ class ManagementRead {
     return ref ? this.select(selected, "L3 计划") : selected;
   }
 
-  planStories(plan: ProductPlan) {
+  planStories(plan: ProductPlan, forPlanProgress = false) {
     const prior = this.planRows.get(plan.id);
     if (prior) return prior;
-    const next = this.read(`plan:${plan.id}`, async () => {
+    const next = this.loadPlanStories(plan, forPlanProgress);
+    this.planRows.set(plan.id, next);
+    return next;
+  }
+
+  private async loadPlanStories(plan: ProductPlan, forPlanProgress: boolean) {
+    if (forPlanProgress && this.options.batchReads?.planStories) {
+      const batch = await this.options.batchReads.planStories({
+        productId: plan.product,
+        planId: plan.id,
+      });
+      if (batch?.items.every((row) => row.product === plan.product)) {
+        this.batchChecks.push(() => batch.verify());
+        return batch.items.filter(isFeature);
+      }
+    }
+    if (forPlanProgress) {
+      const page = await this.page(`plan:${plan.id}`, () =>
+        listPlanStories(this.options.client, plan),
+      );
+      return page && !page.truncated ? page.items.filter(isFeature) : [];
+    }
+    const rows = await this.read(`plan:${plan.id}`, async () => {
       const detail = await getPlanDetail(this.options.client, plan.id);
       if (detail.plan.product !== plan.product)
         throw new BztError("ZENTAO_SCHEMA_MISMATCH", "计划所属产品不一致。");
       return detail.planStories.filter(
         (row) => isFeature(row) && row.product === plan.product,
       );
-    }).then((rows) => rows ?? []);
-    this.planRows.set(plan.id, next);
-    return next;
+    });
+    return rows ?? [];
   }
 
   stories(productId: number) {
@@ -1005,6 +1033,8 @@ export class ManagementService {
       case "plan": {
         const groupBy = input.groupBy ?? "owner";
         const data = await this.plan(state, products, month, input, groupBy);
+        if (state.batchChecks.length)
+          await Promise.all(state.batchChecks.map((verify) => verify()));
         return state.finish(
           data,
           { ...filters, groupBy, planIds: data.planIds },
@@ -1049,7 +1079,9 @@ export class ManagementService {
     const rows = [
       ...indexById(
         (
-          await mapLimit(plans, readBatch, (plan) => state.planStories(plan))
+          await mapLimit(plans, readBatch, (plan) =>
+            state.planStories(plan, true),
+          )
         ).flat(),
       ).values(),
     ];

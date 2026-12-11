@@ -1,6 +1,6 @@
 # CR-017 禅道数据库直读与查询架构演进
 
-状态：专项调研和隔离 POC。架构方案待评审。
+状态：调研通过架构审核，进入隔离实施。以 [Issue #17 产品与架构决策](https://github.com/Dylan5237/better-zentao/issues/17#issuecomment-7511606544) 与 M2 候选 `95ad3b6c` 为基线。
 
 ## 意图
 
@@ -22,7 +22,7 @@
 
 ## 能力
 
-在 `src/api` 内提议增加有限的业务批读接口。现有 API provider 继续处理对照、未迁移读和原生权限证明。SQL provider 接收已经约束的范围，交付白名单数据和读取缺口。Web、通知、MCP、集中 Agent 继续复用各自的现有服务入口。见[迁移矩阵](../research/database-read/migration-matrix.md)。
+`src/api` 内的批读接口由可信服务端按请求注入，复用 `ManagementService.getPlanProgress` 与 `TrackingService.getMyWork`。内嵌扩展由员工 Token 建立原生权限上下文。外部 SQL 通过只读连接，在已确认的原生权限范围内读取。混合路线只在收到与实例、账号、职责、产品、对象及有效期绑定的原生证明时读取。批读只有覆盖整个替换段时才进入聚合，部分候选继续走原生补读。见[迁移矩阵](../research/database-read/migration-matrix.md)。
 
 ## 验收
 

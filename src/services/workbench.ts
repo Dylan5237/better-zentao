@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import type { BusinessBatchReads } from "../api/business-batch-read.ts";
 import { createZentaoReadClient } from "../api/client.ts";
 import { sampleMyActivity } from "../api/my.ts";
 import { getStoryDetail } from "../api/story.ts";
@@ -121,6 +122,7 @@ async function assemble(
 }
 
 export interface ServerWorkbenchOptions {
+  readonly batchReads?: BusinessBatchReads;
   readonly client: ZentaoReadClient;
   readonly viewer: Awaited<ReturnType<typeof getCurrentUser>> | undefined;
   readonly config: TeamConfig;
@@ -146,6 +148,7 @@ export function createServerWorkbench(options: ServerWorkbenchOptions) {
 }
 
 function assembleFromParts({
+  batchReads,
   client,
   viewer,
   config,
@@ -177,11 +180,23 @@ function assembleFromParts({
         store.cache.set(key, JSON.stringify(value), ttlMs),
     },
   });
-  const tracking = new TrackingService({ ...common, fresh: freshReads });
-  const freshTracking = new TrackingService({ ...common, fresh: true });
+  const tracking = new TrackingService({
+    ...common,
+    batchReads,
+    fresh: freshReads,
+  });
+  const freshTracking = new TrackingService({
+    ...common,
+    batchReads,
+    fresh: true,
+  });
   const risk = new RiskService(common);
   const schedule = new ScheduleService(common);
-  const management = new ManagementService({ ...common, directory });
+  const management = new ManagementService({
+    ...common,
+    batchReads,
+    directory,
+  });
   const notify = new NotifyService({ config, env, clock, store, logSink });
   const createExecutor = (activeConfig: TeamConfig, instanceVersion?: string) =>
     new OperationExecutor({

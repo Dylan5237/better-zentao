@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { listProductBugs } from "../api/bug.ts";
+import type { BusinessBatchReads } from "../api/business-batch-read.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { listMyContributions, listMyWork } from "../api/my.ts";
@@ -56,7 +57,7 @@ import {
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { readGapReason } from "./read-gap.ts";
-import type { LocalStore } from "../core/store/index.ts";
+import type { LocalStore, StoryRoleRecord } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { planOverlapDays } from "../domain/month.ts";
 
@@ -106,6 +107,7 @@ interface TrackingOptions {
   readonly config: TeamConfig;
   readonly clock: Clock;
   readonly baseUrl: string;
+  readonly batchReads?: BusinessBatchReads | undefined;
   readonly store: Pick<
     LocalStore,
     "seenCursor" | "sourceLinks" | "intake" | "storyRoles"
@@ -361,12 +363,15 @@ class TrackingRead {
     ReturnType<TrackingRead["loadPlans"]>
   >();
   private readonly names = new Map<number, string>();
+  private readonly batchChecks: (() => Promise<void>)[] = [];
+  private readonly pendingRoles: Map<number, StoryRoleRecord> | undefined;
   private users?: Promise<void>;
   private executionList?: Promise<Execution[]>;
 
   constructor(
     readonly options: TrackingOptions,
     horizon?: number,
+    batchRequest = false,
   ) {
     const { clock, config } = options;
     this.now = clock();
@@ -377,6 +382,19 @@ class TrackingRead {
       timezone: config.timezone,
       dueSoonWorkdays: horizon ?? config.timeState.dueSoonWorkdays,
     };
+    this.pendingRoles = batchRequest ? new Map() : undefined;
+  }
+
+  async finishBatchReads() {
+    if (this.batchChecks.length)
+      await Promise.all(this.batchChecks.map((verify) => verify()));
+    for (const role of this.pendingRoles?.values() ?? []) {
+      try {
+        this.options.store.storyRoles.upsert(role);
+      } catch {
+        // 角色缓存更新失败不影响只读查询。
+      }
+    }
   }
 
   finish<T>(
@@ -472,7 +490,8 @@ class TrackingRead {
     } = this.options;
     // docs/05 §8 查询最多缓存一分钟，可通过任务缓存配置缩短或关闭。
     const ttl = Math.min(60_000, config.cache.taskMinutes * 60_000);
-    if (!cache) return load();
+    // 批读触发的补查留在当前请求，直到通过最终授权复核。
+    if (!cache || this.pendingRoles) return load();
     const state = storyCacheState(cache);
     if (this.options.fresh || state.disabled || ttl === 0) {
       // O-11：关闭任务缓存时清掉旧值，避免之后恢复 TTL 时命中关闭期间的历史值。
@@ -725,12 +744,14 @@ class TrackingRead {
           existing?.maintainer !== maintainer ||
           existing?.receiver !== receiver
         ) {
-          this.options.store.storyRoles.upsert({
+          const role = {
             storyId: story.id,
             maintainer,
             receiver,
             updatedAt: this.now,
-          });
+          };
+          if (this.pendingRoles) this.pendingRoles.set(story.id, role);
+          else this.options.store.storyRoles.upsert(role);
         }
       } catch {
         // 角色缓存更新失败不影响只读查询。
@@ -787,21 +808,50 @@ class TrackingRead {
     );
   }
 
+  private async assignedTaskPage(account: string) {
+    const batch = await this.options.batchReads?.assignedTasks?.(account);
+    if (batch) {
+      this.batchChecks.push(() => batch.verify());
+      return { items: batch.items, truncated: false };
+    }
+    try {
+      return await listMyWork(this.options.client, {
+        mode: "task",
+        browseType: "assignedTo",
+      });
+    } catch (error) {
+      // 维持 M2 的原生回退行为。已知的批读授权拒绝由上面的调用直接抛出。
+      if (error instanceof BztError) return undefined;
+      throw error;
+    }
+  }
+
+  async assignedStories(account: string) {
+    const batch = await this.options.batchReads?.assignedStories?.(account);
+    if (batch?.items.every((row) => row.assignedTo === account)) {
+      this.batchChecks.push(() => batch.verify());
+      return { items: batch.items };
+    }
+    return this.page("myWork:assignedTo:story", () =>
+      listMyWork(this.options.client, {
+        mode: "story",
+        browseType: "assignedTo",
+      }),
+    );
+  }
+
   /**
    * M2 首载优化：本人任务改读禅道“我的任务 · 指派给我”，不逐个执行拉任务列表。
-   * 上游条件见 docs/06 §6：未删除；本人可见的执行；执行或项目未暂停；指派给本人，
+   * 上游条件见 docs/06 §3.1：未删除；本人可见的执行；执行或项目未暂停；指派给本人，
    * 或多人任务中本人未完成的部分；不含已关闭、已取消。这里再按执行状态收窄，
    * 与逐执行扫描保持一致；产品归属、父任务、责任人等校验沿用原有流程。
    */
-  async assignedTasks(probe = false) {
+  async assignedTasks(account: string, probe = false) {
     const [executions, page] = await Promise.all([
       this.allExecutions(),
-      // 错误直接上抛：无权限或接口不存在时由调用方回到逐执行扫描。
-      listMyWork(this.options.client, {
-        mode: "task",
-        browseType: "assignedTo",
-      }),
+      this.assignedTaskPage(account),
     ]);
+    if (!page) return undefined;
     if (page.truncated && !probe)
       this.gap("myWork:assignedTo", "分页未读完整。");
     const inactive = new Set(["done", "closed", "cancel", "suspended"]);
@@ -1036,7 +1086,8 @@ class TrackingRead {
     const [stored, links] = await Promise.all([
       this.read(
         `storyRoles:${story.id}`,
-        () => store.storyRoles.get(story.id),
+        () =>
+          this.pendingRoles?.get(story.id) ?? store.storyRoles.get(story.id),
         true,
       ),
       this.read(`sourceLinks:story:${story.id}`, () =>
@@ -1930,7 +1981,11 @@ export class TrackingService {
       since = "last_seen",
       markSeen = true,
     } = parseInput(getMyWorkInputSchema, raw);
-    const state = new TrackingRead(this.options, horizonDays);
+    const batchRequest = Boolean(
+      this.options.batchReads?.assignedTasks ||
+      this.options.batchReads?.assignedStories,
+    );
+    const state = new TrackingRead(this.options, horizonDays, batchRequest);
     const range = month ? monthDateRange(month) : undefined;
     const { client, store } = this.options;
     const selected = new Set(groups);
@@ -2004,14 +2059,8 @@ export class TrackingService {
       [...selected].every((group) => group === "action" || group === "new");
     let assigned:
       Awaited<ReturnType<TrackingRead["assignedTasks"]>> | undefined;
-    const probeAssigned = () =>
-      state.assignedTasks(!tasksOnly).catch((error: unknown) => {
-        // 禅道未授予 my.work、版本不提供该接口或读取失败时，回到逐执行扫描。
-        if (error instanceof BztError) return undefined;
-        throw error;
-      });
     if (needsTasks) {
-      const found = await probeAssigned();
+      const found = await state.assignedTasks(me.account, !tasksOnly);
       // 有可用任务且包含需求证据分组时保持逐执行扫描，避免探测结果先写入
       // 任务表而改变后续证据。只有清单完整时才能确认没有可用任务。
       if (tasksOnly || (found?.usable === 0 && !found.truncated))
@@ -2039,11 +2088,7 @@ export class TrackingService {
               }),
             )
           : undefined,
-        fastStories
-          ? state.page("myWork:assignedTo:story", () =>
-              listMyWork(client, { mode: "story", browseType: "assignedTo" }),
-            )
-          : undefined,
+        fastStories ? state.assignedStories(me.account) : undefined,
         state.directory(),
       ]);
     const storyIds = (page: typeof review) =>
@@ -2288,6 +2333,7 @@ export class TrackingService {
           me.account,
         );
     }
+    if (batchRequest) await state.finishBatchReads();
     if (markSeen && selected.has("new") && newInputsComplete) {
       await state.read("seenCursor:my_work", () => {
         const previous = store.seenCursor.get("my_work")?.lastSeenAt;
