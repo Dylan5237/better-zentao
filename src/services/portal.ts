@@ -395,6 +395,12 @@ export async function loginPortal(
       runtime.clock,
       sampleActivity,
     );
+    // O-11：登录前可能已撤权或降权，上一会话留下的报表与需求缓存不能直接复用。
+    try {
+      snapshots.invalidate();
+    } catch {
+      // 清理失败时快照实现已禁用报表缓存，登录流程继续。
+    }
     let linkProjector:
       Promise<ReturnType<typeof portalLinkProjector>> | undefined;
     async function linkSettings() {

@@ -344,6 +344,78 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     });
   });
 
+  it("共享读取按各等待方自己的轮次截止，先到方的截止不中止他人的读取", async () => {
+    let now = 1_700_000_000_000;
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>().mockImplementation(() => gate.promise);
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock: () => now,
+      fetch: send,
+    });
+    const short = http
+      .read({ ...story, roundDeadline: now + 150 }, storyDto)
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const long = http.read(story, storyDto).catch((error: unknown) => error);
+    now += 200;
+    await expect(short).resolves.toMatchObject({ code: "ZENTAO_TIMEOUT" });
+    let settled = false;
+    void long.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    gate.resolve(Response.json({ id: 101 }));
+    await expect(long).resolves.toEqual({ id: 101 });
+  });
+
+  it("共享读取的迟到响应不绕过各等待方自己的授权状态", async () => {
+    let revoked = false;
+    const gate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>().mockImplementation(() => gate.promise);
+    const http = tokenClient(send);
+    const denied = http
+      .read({ ...story, isAuthorized: () => !revoked }, storyDto)
+      .catch((error: unknown) => error);
+    const allowed = http.read(story, storyDto).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    revoked = true;
+    gate.resolve(Response.json({ id: 101 }));
+    const [deniedResult, allowedResult] = await Promise.all([denied, allowed]);
+    expect(deniedResult).toMatchObject({ code: "AUTH_FAILED" });
+    expect(allowedResult).toEqual({ id: 101 });
+  });
+
+  it("401 复核排队期间撤权，迟到复核结果不再放行读取", async () => {
+    let revoked = false;
+    const probeGate = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/api.php/v1/stories/101"))
+        return new Response(null, { status: 401 });
+      if (path.endsWith("/api.php/v1/user")) return probeGate.promise;
+      throw new Error("离线测试收到未定义的请求。");
+    });
+    const http = createZentaoHttp({
+      baseUrl,
+      account,
+      token,
+      clock,
+      fetch: send,
+      isRevoked: () => revoked,
+    });
+    const reading = http
+      .read({ ...story, isAuthorized: () => !revoked }, storyDto)
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    revoked = true;
+    probeGate.resolve(Response.json(profile));
+    await expect(reading).resolves.toMatchObject({ code: "AUTH_FAILED" });
+  });
+
   it("最后一个等待方取消后，新调用方重新发起读取而不加入已中止的请求", async () => {
     const firstGate = Promise.withResolvers<Response>();
     const secondGate = Promise.withResolvers<Response>();

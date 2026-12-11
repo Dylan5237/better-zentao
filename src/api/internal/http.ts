@@ -832,19 +832,10 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         let entry = inflightReads.get(dedupeKey);
         if (!entry) {
           const controller = new AbortController();
-          const sharedSignal = deadlineSignal
-            ? AbortSignal.any([deadlineSignal, controller.signal])
-            : controller.signal;
-          // 共享发送只受轮次截止时间与授权状态约束，不绑定单个调用方的取消信号。
+          // 共享发送不绑定任何单一等待方的轮次截止或取消信号：各等待方在
+          // 自己的等待上执行截止检查，最后一个等待方离开时才中止发送。
+          const sharedSignal = controller.signal;
           const ensureSharedDispatch = () => {
-            if (
-              deadlineSignal?.aborted ||
-              (roundDeadline !== undefined && clock() >= roundDeadline)
-            )
-              throw new BztError(
-                "ZENTAO_TIMEOUT",
-                "禅道读取轮次已达到截止时间。",
-              );
             ensureAuthorized();
           };
           const runRead = () => {
