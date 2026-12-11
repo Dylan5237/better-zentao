@@ -46,7 +46,7 @@ export async function editPersonRoles(options: {
     throw new BztError("INVALID_INPUT", "请核对角色、别名和产品范围。");
   const { revision, ...changes } = input.data;
   assertSafeNotificationData(changes, env);
-  const before = await readTeamRoleAdmin(path, changes.account);
+  const before = await readTeamRoleAdmin(path, changes.account, revision);
   authorize();
   const extendsExistingGrant =
     changes.roles.some(

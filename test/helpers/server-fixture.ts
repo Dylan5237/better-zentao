@@ -13,6 +13,8 @@ export const tokenPath = "/api.php/v1/tokens";
 export const storyPath = "/api.php/v1/stories/101";
 export const reportPath = "/api.php/v1/products/29/stories";
 export const assignmentPath = storyPath + "/assign";
+const secondStoryPath = "/api.php/v1/stories/102";
+const secondAssignmentPath = secondStoryPath + "/assign";
 export const report = { role: "RM", tool: "query_stories", input: {} };
 export const detail = {
   role: "RM",
@@ -73,7 +75,8 @@ function fakeInstance(id: InstanceId) {
     openedDate: "2026-11-25 09:00:00",
     spec: `<h3>本次实现范围</h3><p>${initialTitle}</p>`,
   };
-  return { baseUrl, initialTitle, people, story };
+  const secondStory = { ...story, id: 102 };
+  return { baseUrl, initialTitle, people, story, secondStory };
 }
 
 function fakeZentao() {
@@ -110,6 +113,26 @@ function fakeZentao() {
   function rejectRequest(path: string): never {
     unexpected.push(path);
     throw new Error("离线夹具收到未登记请求。");
+  }
+
+  async function pauseResponse(
+    path: string,
+    result: Response,
+  ): Promise<Response> {
+    const pause = nextPause;
+    if (pause?.path === path) {
+      nextPause = undefined;
+      pause.started();
+      await pause.release;
+    }
+    return result;
+  }
+
+  function pauseNext(path: string) {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    nextPause = { path, started: started.resolve, release: release.promise };
+    return { started: started.promise, release: release.resolve };
   }
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -189,7 +212,10 @@ function fakeZentao() {
         { status: fault },
       );
 
-    if (method === "POST" && path === assignmentPath) {
+    if (
+      method === "POST" &&
+      (path === assignmentPath || path === secondAssignmentPath)
+    ) {
       const body: unknown = JSON.parse(String(init?.body));
       if (
         typeof body !== "object" ||
@@ -203,8 +229,13 @@ function fakeZentao() {
           { result: "fail", message: "没有创建需求的权限" },
           { status: 200 },
         );
-      instance.story.assignedTo = body.assignedTo;
-      return Response.json({ id: 101 }, { status: 200 });
+      const target =
+        path === assignmentPath ? instance.story : instance.secondStory;
+      target.assignedTo = body.assignedTo;
+      return pauseResponse(
+        path,
+        Response.json({ id: target.id }, { status: 200 }),
+      );
     }
     if (method !== "GET") return rejectRequest(method + " " + path);
 
@@ -240,24 +271,17 @@ function fakeZentao() {
           { stories: [instance.story], total: 1 },
           { status: 201 },
         );
-        const pause = nextPause;
-        if (pause?.path === path) {
-          nextPause = undefined;
-          pause.started();
-          await pause.release;
-        }
-        return result;
+        return pauseResponse(path, result);
       }
-      case storyPath: {
-        const result = Response.json(instance.story);
-        const pause = nextPause;
-        if (pause?.path === path) {
-          nextPause = undefined;
-          pause.started();
-          await pause.release;
-        }
-        return result;
-      }
+      case storyPath:
+      case secondStoryPath:
+        return pauseResponse(
+          path,
+          Response.json(
+            path === storyPath ? instance.story : instance.secondStory,
+          ),
+        );
+      case "/api.php/v1/products/30/bugs":
       case "/api.php/v1/products/29/bugs":
         return Response.json({ bugs: [], total: 0 });
       case "/api.php/v2/my/contribute":
@@ -279,7 +303,10 @@ function fakeZentao() {
     requests,
     unexpected,
     tokens: () => [...sessions.keys()],
-    writes: () => requests.filter(({ path }) => path === assignmentPath),
+    writes: () =>
+      requests.filter(
+        ({ path }) => path === assignmentPath || path === secondAssignmentPath,
+      ),
     mismatchViewer: () => {
       wrongViewer = true;
     },
@@ -302,16 +329,8 @@ function fakeZentao() {
       if (status === undefined) faults.delete(key);
       else faults.set(key, status);
     },
-    pauseNextDetail() {
-      const started = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      nextPause = {
-        path: storyPath,
-        started: started.resolve,
-        release: release.promise,
-      };
-      return { started: started.promise, release: release.resolve };
-    },
+    pauseNextDetail: () => pauseNext(storyPath),
+    pauseNextAssignment: () => pauseNext(assignmentPath),
   };
 }
 

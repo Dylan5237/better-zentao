@@ -118,6 +118,8 @@ interface ExecutorOptions {
   writeCoordinator?: TargetWriteCoordinator | undefined;
   /** CR-008 Gate C：派发写请求前的最终会话/授权校验钩子。 */
   assertBeforeDispatch?: (() => void) | undefined;
+  assertAuthorizedPlan?: ((plan: OperationPlan) => void) | undefined;
+  assertAuthorizedStep?: ((step: OperationStep) => Promise<void>) | undefined;
 }
 
 const fingerprintSchema = targetSnapshot.omit({ spec: true }).extend({
@@ -345,6 +347,7 @@ export class OperationExecutor {
     const plan = parseInput(operationPlanSchema, payload);
     this.checkCapabilities(plan);
     const targets = await this.readTargets(plan);
+    this.options.assertAuthorizedPlan?.(plan);
     const level = determineLevel(
       plan,
       this.store.location.account,
@@ -623,6 +626,7 @@ export class OperationExecutor {
   private async execute(query: ConfirmOperation): Promise<OperationResult> {
     const { opId } = query;
     const { record, plan, targets } = this.load(opId);
+    this.options.assertAuthorizedPlan?.(plan);
     const rows = this.store.operationSteps.list(opId);
     if (rows[0]?.action === staleStepAction) {
       const fields = parseStored(
@@ -695,20 +699,31 @@ export class OperationExecutor {
         status: record.status,
         executedAt: record.executedAt ?? this.options.clock(),
       });
-      for (const row of eligible) {
-        this.options.assertBeforeDispatch?.();
-        const step = plan.steps[row.seq - 1];
-        if (!step) continue;
-        if (
-          step.fromStep !== undefined &&
-          this.store.operationSteps.get(opId, step.fromStep).state === "skipped"
-        ) {
-          this.store.operationSteps.update(opId, row.seq, { state: "skipped" });
-          continue;
+      try {
+        for (const row of eligible) {
+          this.options.assertBeforeDispatch?.();
+          const step = plan.steps[row.seq - 1];
+          if (!step) continue;
+          if (
+            step.fromStep !== undefined &&
+            this.store.operationSteps.get(opId, step.fromStep).state ===
+              "skipped"
+          ) {
+            this.store.operationSteps.update(opId, row.seq, {
+              state: "skipped",
+            });
+            continue;
+          }
+          const request = this.resolveRequest(opId, row.seq, step);
+          if (!request) continue;
+          if (this.options.assertAuthorizedStep)
+            await this.options.assertAuthorizedStep(step);
+          if (!(await this.runStep(request))) break;
         }
-        const request = this.resolveRequest(opId, row.seq, step);
-        if (!request) continue;
-        if (!(await this.runStep(request))) break;
+      } catch (error) {
+        // 撤权或目标变更只阻止后续派发，已经回读的步骤仍须反映在操作状态中。
+        this.finish(record, plan);
+        throw error;
       }
     };
     const coordinator = this.options.writeCoordinator;

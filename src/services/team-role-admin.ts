@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   assertNoConfigCredentials,
   roleProductScopeSchema,
+  teamRoleAliasSchema,
   teamConfigSchema,
   type ConfigEnv,
   type TeamConfig,
@@ -137,9 +138,13 @@ function viewOf(
 export async function readTeamRoleAdmin(
   path: string,
   account: string,
+  expectedRevision?: string,
 ): Promise<TeamRoleAdminView> {
   const { contents, config } = await readDocument(path);
-  return viewOf(config, account, revisionOf(contents));
+  const revision = revisionOf(contents);
+  if (expectedRevision !== undefined && revision !== expectedRevision)
+    throw stale();
+  return viewOf(config, account, revision);
 }
 
 export async function saveTeamRoleAdmin(
@@ -176,7 +181,7 @@ export async function saveTeamRoleAdmin(
         .filter(Boolean),
     ),
   ];
-  if (aliases.some((alias) => [...alias].length > 64))
+  if (aliases.some((alias) => !teamRoleAliasSchema.safeParse(alias).success))
     throw invalid("反馈别名须为 1 到 64 个字符。");
 
   const directory = dirname(path);

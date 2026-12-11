@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { BztError } from "../../src/core/errors.ts";
+import { editPersonRoles } from "../../src/services/people-admin.ts";
 import {
   readTeamRoleAdmin,
   saveTeamRoleAdmin,
@@ -201,5 +202,112 @@ it("产品范围随角色保存和撤销，旧客户端编辑不会清除已配�
   );
   expect((await readTeamRoleAdmin(path, "alice")).scopes).toEqual([
     { role: "FB", productIds: [30] },
+  ]);
+});
+
+it("扩大权限前核验修订号，并发修改后拒绝保存和旧值审计", async () => {
+  const path = fixture({ roles: { FB: ["alice"] } });
+  const before = await readTeamRoleAdmin(path, "alice");
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const logs: string[] = [];
+  let verifications = 0;
+  const edit = (revision: string) =>
+    editPersonRoles({
+      action: "roles/save",
+      body: { account: "alice", roles: ["RM"], aliases: [], revision },
+      path,
+      instanceId: "fixture",
+      actor: "bob",
+      env: {},
+      authorize: () => {},
+      verifyActiveAccount: async () => {
+        verifications += 1;
+        checking.resolve();
+        await release.promise;
+      },
+      onCommitted: () => {},
+      logSink: (line) => logs.push(line),
+    }).catch((error: unknown) => error);
+  const stale = edit("stale");
+  try {
+    await Promise.race([checking.promise, stale]);
+    expect(verifications).toBe(0);
+  } finally {
+    release.resolve();
+  }
+  expect(await stale).toMatchObject({ code: "PLAN_STALE" });
+
+  const secondChecking = Promise.withResolvers<void>();
+  const secondRelease = Promise.withResolvers<void>();
+  const pending = editPersonRoles({
+    action: "roles/save",
+    body: {
+      account: "alice",
+      roles: ["RM"],
+      aliases: [],
+      revision: before.revision,
+    },
+    path,
+    instanceId: "fixture",
+    actor: "bob",
+    env: {},
+    authorize: () => {},
+    verifyActiveAccount: async () => {
+      secondChecking.resolve();
+      await secondRelease.promise;
+    },
+    onCommitted: () => {},
+    logSink: (line) => logs.push(line),
+  }).catch((error: unknown) => error);
+  try {
+    await Promise.race([secondChecking.promise, pending]);
+    await saveTeamRoleAdmin(
+      path,
+      {
+        account: "alice",
+        roles: ["RD"],
+        aliases: [],
+        revision: before.revision,
+      },
+      {},
+    );
+  } finally {
+    secondRelease.resolve();
+  }
+  expect(await pending).toMatchObject({ code: "PLAN_STALE" });
+  expect((await readTeamRoleAdmin(path, "alice")).roles).toEqual(["RD"]);
+  expect(logs).toEqual([]);
+});
+
+it("保存并审计包含多码元字符的 64 字别名", async () => {
+  const alias = "𠀀".repeat(64);
+  const path = fixture({
+    roles: { FB: ["alice"] },
+    aliases: { [alias]: "alice" },
+  });
+  const { revision } = await readTeamRoleAdmin(path, "alice");
+  const nextAlias = "𠀁".repeat(64);
+  const logs: string[] = [];
+  await expect(
+    editPersonRoles({
+      action: "roles/save",
+      body: { account: "alice", roles: ["FB"], aliases: [nextAlias], revision },
+      path,
+      instanceId: "fixture",
+      actor: "bob",
+      env: {},
+      authorize: () => {},
+      verifyActiveAccount: async () => {},
+      onCommitted: () => {},
+      logSink: (line) => logs.push(line),
+    }),
+  ).resolves.toMatchObject({ aliases: [nextAlias] });
+  expect(logs.map((line) => JSON.parse(line))).toMatchObject([
+    {
+      event: "people_roles_save",
+      beforeAliases: [alias],
+      afterAliases: [nextAlias],
+    },
   ]);
 });

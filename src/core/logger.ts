@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   assertNoConfigCredentials,
   resolveLogLevel,
+  teamRoleAliasSchema,
   type ConfigEnv,
 } from "./config.ts";
 import { BztError, errorCodes } from "./errors.ts";
@@ -200,8 +201,8 @@ const serverEventSchema = z.discriminatedUnion("event", [
     targetAccount: logAccount,
     beforeRoles: z.array(logRole).max(20),
     afterRoles: z.array(logRole).max(20),
-    beforeAliases: z.array(logText(64)).max(20),
-    afterAliases: z.array(logText(64)).max(20),
+    beforeAliases: z.array(teamRoleAliasSchema).max(20),
+    afterAliases: z.array(teamRoleAliasSchema).max(20),
     beforeProductScopes: z
       .array(
         z.strictObject({

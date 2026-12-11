@@ -275,6 +275,11 @@ const notify = z
   })
   .prefault({});
 
+export const teamRoleAliasSchema = z.string().refine((value) => {
+  const length = [...value].length;
+  return length >= 1 && length <= 64 && !/[\u0000-\u001f\u007f]/u.test(value);
+});
+
 export const roleProductScopeSchema = z.strictObject({
   role: z.enum(["PM", "PJ", "DM", "RM", "FB", "DS", "RD", "QA"]),
   productIds: z

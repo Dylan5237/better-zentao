@@ -80,10 +80,13 @@ import {
   type EffectiveAuthorization,
 } from "./effective-authorization.ts";
 import {
+  assertCurrentStoryProduct,
   assertPortalQueryProducts,
+  assertScopedAssignmentPlan,
+  assertScopedAssignmentStep,
   productBoundPortalTools,
   selectPortalAuthorizationData,
-  selectStoryProducts,
+  type ScopedStoryTargets,
 } from "./portal-authorization.ts";
 import {
   createTaskDeadlineAdjustService,
@@ -194,7 +197,7 @@ interface PreviewGrant {
   readonly configVersion: string;
   readonly operation: string;
   readonly selection: AuthorizationSelection;
-  readonly storyIds?: readonly number[];
+  readonly storyTargets?: ScopedStoryTargets;
 }
 
 type SessionEndReason =
@@ -896,6 +899,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   async function loadInstanceTeamConfig(instanceId: string): Promise<{
     config: TeamConfig;
     version: string;
+    assertRevision: () => void;
     assertUnchanged: () => void;
   }> {
     const instance = config.instances[instanceId];
@@ -909,25 +913,26 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     });
     const digest = hashText(loaded.teamDocument?.contents ?? "");
     const revision = peopleRevisions.get(instanceId) ?? 0;
+    const staleAuthorization = () =>
+      new BztError("PERMISSION_DENIED", "人员授权已变更，请重新读取或预览。");
+    const assertRevision = () => {
+      if ((peopleRevisions.get(instanceId) ?? 0) !== revision)
+        throw staleAuthorization();
+    };
     const assertUnchanged = () => {
+      assertRevision();
       let current: string | undefined;
       try {
         current = hashText(readFileSync(instance.teamConfigPath, "utf8"));
       } catch {
         // 无法重读团队授权时拒绝使用进行中的授权。
       }
-      if (
-        current !== digest ||
-        (peopleRevisions.get(instanceId) ?? 0) !== revision
-      )
-        throw new BztError(
-          "PERMISSION_DENIED",
-          "人员授权已变更，请重新读取或预览。",
-        );
+      if (current !== digest) throw staleAuthorization();
     };
     return {
       config: loaded.config,
       version: `${revision}:${digest}`,
+      assertRevision,
       assertUnchanged,
     };
   }
@@ -2822,6 +2827,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         if (config.readOnly && writeTools.has(request.tool))
           throw new BztError("PERMISSION_DENIED", "当前服务处于只读模式。");
 
+        let scopedStories: ScopedStoryTargets | undefined;
+        const storyAccess = {
+          client: session.client,
+          boundary: sessionReadScope(session),
+        };
+        const assertBeforeDispatch = () => {
+          getActiveSession(sessionId, false);
+          team.assertUnchanged();
+        };
         const wb = createServerWorkbench({
           client: session.client,
           viewer: session.viewer,
@@ -2835,9 +2849,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           env: { ...baseEnv, ZENTAO_BASE_URL: session.baseUrl },
           logSink,
           writeCoordinator,
-          assertBeforeDispatch: () => {
-            getActiveSession(sessionId, false);
-            team.assertUnchanged();
+          assertBeforeDispatch,
+          assertAuthorizedPlan: (plan) => {
+            if (!scopedStories) return;
+            assertScopedAssignmentPlan(plan, scopedStories);
+            assertBeforeDispatch();
+          },
+          assertAuthorizedStep: async (step) => {
+            if (!scopedStories) return;
+            await assertScopedAssignmentStep(storyAccess, step, scopedStories);
+            assertBeforeDispatch();
           },
         });
 
@@ -2931,17 +2952,32 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             operation: grant.operation,
             selection: grant.selection,
           });
-          if (authorization.scope.kind === "products" && grant.storyIds) {
-            await selectStoryProducts(
-              { client: session.client, boundary: sessionReadScope(session) },
-              grant.storyIds,
-              authorization.scope.productIds,
-            );
+          scopedStories = grant.storyTargets;
+          if (
+            authorization.scope.kind === "products" &&
+            grant.operation === "assign_story"
+          ) {
+            if (!scopedStories)
+              throw new BztError(
+                "PERMISSION_DENIED",
+                "指派预览缺少已核验的需求范围。",
+              );
+            for (const [id, product] of scopedStories)
+              await assertCurrentStoryProduct(storyAccess, id, product);
             authorization.assertCurrent();
           }
           const result = allTools.confirm_operation.output.parse(
             await withZentaoWriteAuthorization(
-              authorization.assertCurrent,
+              () => {
+                // 此处已经占用 Token 槽位。产品回读与文件检查由派发前的校验完成。
+                if (
+                  closed ||
+                  session.revoked ||
+                  sessionExpiryReason(session, clock())
+                )
+                  throw new BztError("AUTH_FAILED", "本次会话已结束。");
+                team.assertRevision();
+              },
               () => wb.confirmOperation(parsed.data),
             ),
           );
@@ -2960,17 +2996,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           return projected;
         }
 
-        const selection = await selectPortalAuthorizationData(
+        const { selection, storyTargets } = await selectPortalAuthorizationData(
           team.config,
           {
             account: session.account,
-            client: session.client,
-            boundary: sessionReadScope(session),
+            ...storyAccess,
           },
           page.id,
           request.tool,
           request.input,
         );
+        scopedStories = storyTargets;
         const authorization = authorizationFor(session, team, {
           role: page.id,
           operation: request.tool,
@@ -3049,12 +3085,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             configVersion: team.version,
             operation: request.tool,
             selection,
-            ...(request.tool === "assign_story" && selection.kind === "products"
-              ? {
-                  storyIds: allTools.assign_story.input.parse(request.input)
-                    .storyIds,
-                }
-              : {}),
+            ...(storyTargets ? { storyTargets } : {}),
           });
         }
         const projected =

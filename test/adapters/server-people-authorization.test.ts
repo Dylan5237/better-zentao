@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { z } from "zod";
 import { serverConfigSchema } from "../../src/core/server-config.ts";
@@ -9,15 +10,28 @@ import {
   browser,
   confirmation,
   externalOrigin,
+  filesBelow,
   login,
   report,
   reportPath,
+  storyPath,
   useServerFixture,
 } from "../helpers/server-fixture.ts";
 
 const fixture = useServerFixture();
 const people = "/api/admin/people/";
 const options = { readOnly: false, peopleAdminAccounts: ["bob"] };
+
+async function aliceStore() {
+  for (const file of await filesBelow(fixture.root())) {
+    if (!file.endsWith("state.db")) continue;
+    const db = new DatabaseSync(file, { readOnly: true });
+    if (db.prepare("SELECT account FROM store_meta").get()?.account === "alice")
+      return db;
+    db.close();
+  }
+  throw new Error("未找到隔离账号状态库");
+}
 
 async function saveRoles(
   admin: ReturnType<typeof browser>,
@@ -144,6 +158,104 @@ it("CR-016 使用原生对象可见性并在申请预览前核对多对象范围
   expect((await alice.call(assignment)).status).toBe(403);
   expect(fixture.upstream().writes()).toHaveLength(0);
 });
+
+it("同一需求两次回读产品变化时拒绝预览，即使两产品均已授予", async () => {
+  const server = await fixture.start(options);
+  const alice = browser(server);
+  const admin = browser(server);
+  await Promise.all([login(alice), login(admin, "instanceA", "bob")]);
+  await saveRoles(admin, ["RM"], [{ role: "RM", productIds: [29, 30] }]);
+  const earlier = fixture.upstream().pauseNextDetail();
+  const pending = alice.call(assignment);
+  try {
+    await Promise.race([
+      earlier.started,
+      pending.then(() => {
+        throw new Error("未回读授权目标");
+      }),
+    ]);
+    fixture.upstream().instances.instanceA.story.product = 30;
+  } finally {
+    earlier.release();
+  }
+  expect(await pending).toMatchObject({
+    status: 403,
+    body: { code: "PERMISSION_DENIED" },
+  });
+  expect(
+    fixture.upstream().requests.filter(({ path }) => path === storyPath).length,
+  ).toBeGreaterThanOrEqual(2);
+  expect(fixture.upstream().writes()).toHaveLength(0);
+  using db = await aliceStore();
+  expect(
+    db.prepare("SELECT COUNT(*) AS count FROM operations").get()?.count,
+  ).toBe(0);
+});
+
+it("确认前需求改属另一个已授予产品时拒绝原预览", async () => {
+  const server = await fixture.start(options);
+  const alice = browser(server);
+  const admin = browser(server);
+  await Promise.all([login(alice), login(admin, "instanceA", "bob")]);
+  await saveRoles(admin, ["RM"], [{ role: "RM", productIds: [29, 30] }]);
+  const response = await alice.call(assignment);
+  const opId = z.object({ opId: z.string() }).parse(response.body).opId;
+  fixture.advance(3001);
+  fixture.upstream().instances.instanceA.story.product = 30;
+  expect(await alice.call(confirmation(opId))).toMatchObject({
+    status: 403,
+    body: { code: "PERMISSION_DENIED" },
+  });
+  expect(fixture.upstream().writes()).toHaveLength(0);
+});
+
+it.each(["撤权", "第二个需求改属产品"] as const)(
+  "首个指派派发后%s，持久化已完成步骤及回读并拦截第二个指派",
+  async (change) => {
+    const server = await fixture.start(options);
+    const alice = browser(server);
+    const admin = browser(server);
+    await Promise.all([login(alice), login(admin, "instanceA", "bob")]);
+    await saveRoles(admin, ["RM"], [{ role: "RM", productIds: [29, 30] }]);
+    const prepared = await alice.call({
+      ...assignment,
+      input: { ...assignment.input, storyIds: [101, 102] },
+    });
+    expect(prepared.status).toBe(200);
+    const opId = z.object({ opId: z.string() }).parse(prepared.body).opId;
+    fixture.advance(3001);
+    const writing = fixture.upstream().pauseNextAssignment();
+    const pending = alice.call(confirmation(opId));
+    try {
+      await Promise.race([
+        writing.started,
+        pending.then(() => {
+          throw new Error("未派发第一步");
+        }),
+      ]);
+      if (change === "撤权") await saveRoles(admin, []);
+      else fixture.upstream().instances.instanceA.secondStory.product = 30;
+    } finally {
+      writing.release();
+    }
+    expect((await pending).status).toBe(403);
+    expect(fixture.upstream().writes()).toHaveLength(1);
+    using db = await aliceStore();
+    expect(
+      db.prepare("SELECT status FROM operations WHERE op_id = ?").get(opId),
+    ).toMatchObject({ status: "partial" });
+    const steps = db
+      .prepare(
+        "SELECT state, readback_json FROM operation_steps WHERE op_id = ? ORDER BY seq",
+      )
+      .all(opId);
+    expect(steps).toMatchObject([
+      { state: "done", readback_json: expect.any(String) },
+      { state: "pending", readback_json: null },
+    ]);
+    expect(steps[0]?.readback_json).toContain('"assignedTo":"bob"');
+  },
+);
 
 it("CR-016 原接收授权、撤权审计和独立企微身份在统一档案里继续有效", async () => {
   const dataDir = join(fixture.root(), "data");
