@@ -12,6 +12,7 @@ import {
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
+import { buildIntakeSpec } from "../../src/domain/templates.ts";
 import { TrackingService } from "../../src/services/tracking.ts";
 import { mockReadClient } from "../contract/read-fixture.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
@@ -125,6 +126,7 @@ function setup({
   queryClock = clock,
   contributeStatus = 200,
   myWorkStatus = 200,
+  myWorkTaskTruncated = false,
   extraExecutions = [],
   bugs = [
     {
@@ -157,6 +159,7 @@ function setup({
   queryClock?: typeof clock;
   contributeStatus?: number;
   myWorkStatus?: number;
+  myWorkTaskTruncated?: boolean;
   extraExecutions?: (typeof execution)[];
   bugs?: unknown[];
 } = {}) {
@@ -182,17 +185,16 @@ function setup({
     if (
       path === "/api.php/v2/my/work" &&
       url.searchParams.get("mode") === "task"
-    )
+    ) {
+      const mine = tasks.filter(({ assignedTo }) => assignedTo === account);
       return myWorkStatus === 200
         ? Response.json({
-            tasks: tasks.filter(({ assignedTo }) => assignedTo === account),
-            pager: {
-              recTotal: tasks.filter(({ assignedTo }) => assignedTo === account)
-                .length,
-            },
+            tasks: myWorkTaskTruncated ? [] : mine,
+            pager: { recTotal: mine.length },
             todoCount: {},
           })
         : Response.json({}, { status: myWorkStatus });
+    }
     // 禅道“我的需求 · 指派给我”：只返回本人的需求。
     if (
       path === "/api.php/v2/my/work" &&
@@ -797,6 +799,20 @@ it("M2 需求与测试分组在本人有任务时仍逐执行扫描，探测不�
   expect(paths(fast.fetch)).toContain("/api.php/v1/executions/7/tasks");
 });
 
+it("M2 指派任务清单截断且首批为空时，用执行任务补齐混合分组", async () => {
+  const input = {
+    groups: ["action", "can_start"],
+    markSeen: false,
+  };
+  const partial = setup({ myWorkTaskTruncated: true });
+  const result = await partial.service.getMyWork(input);
+  const scanned = await setup({ myWorkStatus: 403 }).service.getMyWork(input);
+
+  expect(paths(partial.fetch)).toContain("/api.php/v1/executions/7/tasks");
+  expect(result.completeness).toBe("complete");
+  expect(result.data).toEqual(scanned.data);
+});
+
 it("O-11 freshTracking 实时读取需求列表和详情，不读写 cache_kv", async () => {
   const localStore = openLocalStore({
     baseUrl,
@@ -1240,7 +1256,7 @@ it("query_stories role=created 仅按 openedBy 精确过滤，不混入仅 feedb
   expect(closedCreated.data.items.map((item) => item.id)).toEqual([603]);
 });
 
-it("M2 query_stories role=raised 先用列表提出人/反馈者收窄候选，再只读命中者的详情", async () => {
+it("M2 query_stories role=raised 保留仅由详情收件标签匹配的反馈", async () => {
   const localStore = openLocalStore({
     dbPath: ":memory:",
     baseUrl,
@@ -1248,17 +1264,19 @@ it("M2 query_stories role=raised 先用列表提出人/反馈者收窄候选，�
     clock,
   });
   try {
-    localStore.intake.insert({
-      intakeId: "intake-raised",
-      rawText: "反馈内容",
-      feedbackByText: "同事4",
-      feedbackByAccount: "design",
-      channel: null,
-      createdBy: "design",
-      createdAt: Date.UTC(2026, 10, 18, 4),
-      backfilled: false,
-      actualStartedAt: null,
-    });
+    for (const intakeId of ["intake-raised", "intake-from-detail"]) {
+      localStore.intake.insert({
+        intakeId,
+        rawText: `反馈 ${intakeId}`,
+        feedbackByText: "同事4",
+        feedbackByAccount: "design",
+        channel: null,
+        createdBy: "design",
+        createdAt: Date.UTC(2026, 10, 18, 4),
+        backfilled: false,
+        actualStartedAt: null,
+      });
+    }
     localStore.sourceLinks.upsert({
       origin: "local",
       verifiedAt: null,
@@ -1277,7 +1295,18 @@ it("M2 query_stories role=raised 先用列表提出人/反馈者收窄候选，�
         feedbackBy: "design",
         executions: [],
       },
-      { ...story, id: 703, openedBy: "other", feedbackBy: "", executions: [] },
+      {
+        ...story,
+        id: 703,
+        openedBy: "other",
+        feedbackBy: "",
+        executions: [],
+        spec: buildIntakeSpec(
+          { scope: "范围" },
+          {},
+          { intake: "intake-from-detail" },
+        ),
+      },
       {
         ...story,
         id: 704,
@@ -1298,17 +1327,9 @@ it("M2 query_stories role=raised 先用列表提出人/反馈者收窄候选，�
       }),
     );
     expect(result.data.items.map(({ id }) => id).sort()).toEqual([
-      701, 702, 705,
+      701, 702, 703, 705,
     ]);
-    expect(
-      paths(fetch)
-        .filter((path) => path.startsWith("/api.php/v1/stories/"))
-        .sort(),
-    ).toEqual([
-      "/api.php/v1/stories/701",
-      "/api.php/v1/stories/702",
-      "/api.php/v1/stories/705",
-    ]);
+    expect(paths(fetch)).toContain("/api.php/v1/stories/703");
   } finally {
     localStore.close();
   }

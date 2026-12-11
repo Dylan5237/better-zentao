@@ -1990,8 +1990,9 @@ export class TrackingService {
     if (needsTasks) {
       const found = await probeAssigned();
       // 有可用任务且包含需求证据分组时保持逐执行扫描，避免探测结果先写入
-      // 任务表而改变后续证据；没有可用任务时任务分组与可开始判定必然为空。
-      if (tasksOnly || found?.usable === 0) assigned = found;
+      // 任务表而改变后续证据。只有清单完整时才能确认没有可用任务。
+      if (tasksOnly || (found?.usable === 0 && !found.truncated))
+        assigned = found;
     }
     const fastTasks = assigned !== undefined;
     const fastStories = fastTasks && tasksOnly;
@@ -2424,25 +2425,8 @@ export class TrackingService {
           status.includes(row.status) ||
           (status.includes("unclosed") && row.status !== "closed")),
     );
-    // M2 读取治理：提出人与反馈者可只凭列表字段和本地来源判定。先排除不可能
-    // 命中的候选，只对命中者读取详情；正文标签维护/接收仍按详情判定。
-    const narrowed =
-      account && role === "raised" && !keyword && !feedbackBy
-        ? await (async () => {
-            const kept: typeof candidates = [];
-            for (const row of candidates) {
-              const people = await state.roles(row);
-              if (
-                people.roles.proposer === account ||
-                feedbackMatches(row, people, account, who ?? account)
-              )
-                kept.push(row);
-            }
-            return kept;
-          })()
-        : candidates;
     const matched = await mapWithConcurrency(
-      narrowed,
+      candidates,
       4,
       async (row): Promise<StoryItem | undefined> => {
         let story: StoryRow;
