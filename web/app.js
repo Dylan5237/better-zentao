@@ -1,6 +1,7 @@
 import { icon } from "./meridian-icons.js";
 import {
   createMeridianShell,
+  managementSectionsFor,
   notificationAdminSections,
 } from "./meridian-shell.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
@@ -826,22 +827,39 @@ export function createPortalSession(send = fetch) {
         submit: (body) => request("/api/tasks/deadline-adjust", body),
       };
     },
-    notificationAdminScope(signal) {
+    notificationAdminScope(signal, { people = false } = {}) {
       const initial = identity;
+      const canManageNotifications = initial?.notificationAdmin === true;
+      const canManagePeople = initial?.peopleAdmin === true;
       const current = () =>
         identity === initial &&
-        initial?.notificationAdmin === true &&
+        (canManageNotifications || (people && canManagePeople)) &&
         !signal.aborted;
+      function request(path, body) {
+        if (!current()) throw new Error("管理会话已结束。");
+        return requestJson(send, path, {
+          body,
+          json: true,
+          csrfToken: initial.csrfToken,
+          signal,
+        });
+      }
       return {
         current,
+        canManageNotifications,
+        peopleDirectory:
+          people && initial?.serverMode === true
+            ? () => request("/api/admin/people/directory")
+            : undefined,
+        requestRoles(action, body) {
+          if (!people || !canManagePeople)
+            throw new Error("当前账号无权维护人员授权。");
+          return request("/api/admin/people/" + action, body);
+        },
         request(action, body) {
-          if (!current()) throw new Error("管理会话已结束。");
-          return requestJson(send, "/api/admin/notifications/" + action, {
-            body,
-            json: true,
-            csrfToken: initial.csrfToken,
-            signal,
-          });
+          if (!canManageNotifications)
+            throw new Error("当前账号无权维护通知授权。");
+          return request("/api/admin/notifications/" + action, body);
         },
       };
     },
@@ -1342,9 +1360,13 @@ function mountPortal(
     portal.hidden = !identity;
     if (notificationPreview)
       notificationPreview.hidden = !identity?.notificationPreview;
-    if (notificationAdmin)
+    const managementSections = managementSectionsFor(identity);
+    if (notificationAdmin) {
       notificationAdmin.hidden =
-        identity?.notificationAdmin !== true || Boolean(role);
+        managementSections.length === 0 || Boolean(role);
+      notificationAdmin.textContent =
+        identity?.notificationAdmin === true ? "通知配置管理" : "人员与授权";
+    }
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1377,15 +1399,17 @@ function mountPortal(
     passwordInput.value = "";
     showRoleOptions(identity, role);
     showPeriod();
-    sidebar.hidden = !role;
+    sidebar.hidden = !role && !managementSections.length;
     nav.hidden = !role;
     const requestedAdminSection = notificationSectionFromLocation();
+    const allowedAdminSection = (id) =>
+      managementSections.some((section) => section.id === id);
+    shell.drawSidebar(identity, role);
     if (role) {
-      shell.drawSidebar(identity, role);
       const saved = readSavedSection();
       const restored =
         saved?.id &&
-        (notificationSectionIds.has(saved.id) ||
+        (allowedAdminSection(saved.id) ||
           sectionsFor(
             role,
             Boolean(identity.readOnly),
@@ -1393,13 +1417,18 @@ function mountPortal(
           ).some((s) => s.id === saved.id && s.enabled))
           ? saved
           : { id: session.identity?.serverMode ? "home" : "workbench" };
-      if (requestedAdminSection) openSection(requestedAdminSection);
+      if (allowedAdminSection(requestedAdminSection))
+        openSection(requestedAdminSection);
       else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
       activityScope = session.scope();
       activityTimer = setInterval(() => void checkActivity(), 5 * 60_000);
-    } else if (requestedAdminSection && identity.notificationAdmin === true) {
-      openSection(requestedAdminSection);
+    } else if (managementSections.length) {
+      openSection(
+        allowedAdminSection(requestedAdminSection)
+          ? requestedAdminSection
+          : managementSections[0].id,
+      );
     } else if (identity.roleSetup) {
       showRoleSetup();
     } else {
@@ -2125,10 +2154,11 @@ function mountPortal(
   function openSection(id, initial = {}, { readMode } = {}) {
     if (
       notificationSectionIds.has(id) &&
-      session.identity?.notificationAdmin !== true
+      !managementSectionsFor(session.identity).some(
+        (section) => section.id === id,
+      )
     ) {
-      id = "workbench";
-      initial = {};
+      return;
     }
     const adminPage = notificationSectionIds.has(id);
     if (
@@ -2155,7 +2185,9 @@ function mountPortal(
     shell.setActiveSection(id);
     if (adminPage) {
       showDataStatus();
-      const adminScope = session.notificationAdminScope(page.signal);
+      const adminScope = session.notificationAdminScope(page.signal, {
+        people: id === "notify-people",
+      });
       return runView(
         async (content, scope) => {
           const { renderNotificationAdminPage } =
@@ -2388,7 +2420,7 @@ function mountPortal(
     if (session.identity && id) openSection(id);
   });
   notificationAdmin?.addEventListener("click", () =>
-    openSection("notify-overview"),
+    openSection(managementSectionsFor(session.identity)[0]?.id),
   );
   void restore("", true);
 }

@@ -35,6 +35,13 @@ export const notificationAdminSections = Object.freeze(
   ].map(([id, label, icon]) => Object.freeze({ id, label, icon })),
 );
 
+export function managementSectionsFor(identity) {
+  if (identity?.notificationAdmin === true) return notificationAdminSections;
+  return identity?.peopleAdmin === true
+    ? notificationAdminSections.filter(({ id }) => id === "notify-people")
+    : [];
+}
+
 function el(tag, cls, text) {
   const element = document.createElement(tag);
   if (cls) element.className = cls;
@@ -331,7 +338,9 @@ export function createMeridianShell({
   function navigateSection(id) {
     if (
       notificationAdminSections.some((section) => section.id === id) &&
-      !isNotificationAdmin()
+      !managementSectionsFor(session.identity).some(
+        (section) => section.id === id,
+      )
     )
       return;
     openSection(id);
@@ -345,7 +354,11 @@ export function createMeridianShell({
   }
   function setActiveSection(id) {
     for (const item of notifyNav?.querySelectorAll("[data-view]") ?? []) {
-      const active = item.dataset.view === id && isNotificationAdmin();
+      const active =
+        item.dataset.view === id &&
+        managementSectionsFor(session.identity).some(
+          ({ id: sectionId }) => sectionId === id,
+        );
       item.classList.toggle("is-active", active);
       if (active) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
@@ -378,8 +391,8 @@ export function createMeridianShell({
   }
   function drawNotifySidebar(identity = session.identity) {
     if (!notifySection || !notifyNav) return;
-    notifySection.hidden =
-      identity?.notificationAdmin !== true || !isNotificationAdmin();
+    const sections = managementSectionsFor(identity);
+    notifySection.hidden = sections.length === 0;
     notifyNav.replaceChildren();
     if (notifySection.hidden) {
       notifyBadges = {};
@@ -390,7 +403,7 @@ export function createMeridianShell({
       notifyAccount = account;
       notifyBadges = {};
     }
-    for (const section of notificationAdminSections) {
+    for (const section of sections) {
       const control = btn("bzt-nav-item", null, () =>
         navigateSection(section.id),
       );
@@ -412,6 +425,8 @@ export function createMeridianShell({
     drawNotifySidebar(identity);
     nav.replaceChildren();
     drawAccount(identity, role);
+    byId("nav-heading").hidden = !role;
+    if (!role) return;
     const multiRole = (identity?.roles?.length ?? 0) > 1;
     byId("nav-heading").textContent =
       role.id === "FB" && !multiRole
@@ -548,14 +563,12 @@ export function createMeridianShell({
           sym: navIcons[s.id],
           run: () => navigateSection(s.id),
         })),
-      ...(isNotificationAdmin()
-        ? notificationAdminSections.map((section) => ({
-            name: section.label,
-            group: "管理配置",
-            sym: section.icon,
-            run: () => navigateSection(section.id),
-          }))
-        : []),
+      ...managementSectionsFor(session.identity).map((section) => ({
+        name: section.label,
+        group: "管理配置",
+        sym: section.icon,
+        run: () => navigateSection(section.id),
+      })),
       ...(session.identity?.serverMode &&
       typeof allToolsFor === "function" &&
       typeof openRoleTool === "function"
@@ -864,7 +877,7 @@ export function createMeridianShell({
     setMode,
     toast,
     clear: () => {
-      if (!isNotificationAdmin() || !session.role) {
+      if (!managementSectionsFor(session.identity).length) {
         notifyAccount = undefined;
         notifyBadges = {};
         if (notifySection) notifySection.hidden = true;

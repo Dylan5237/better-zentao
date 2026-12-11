@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 // @ts-expect-error Native browser module.
 import { renderPeoplePage } from "../../web/notification-admin-people.js";
+// @ts-expect-error Native browser module.
+import { renderNotificationAdminPage } from "../../web/notification-admin.js";
+// @ts-expect-error Native browser module.
+import { managementSectionsFor } from "../../web/meridian-shell.js";
 
 class DomNodeStub {
   readonly children: DomNodeStub[] = [];
@@ -346,6 +350,142 @@ function baseState(overrides: Record<string, unknown> = {}) {
 }
 
 describe("M2 统一人员与授权页面", () => {
+  it("人员管理员和通知管理员各自获得服务端允许的管理入口", () => {
+    expect(
+      managementSectionsFor({ peopleAdmin: true }).map(
+        ({ id }: { id: string }) => id,
+      ),
+    ).toEqual(["notify-people"]);
+    expect(managementSectionsFor({ notificationAdmin: true })).toContainEqual(
+      expect.objectContaining({ id: "notify-overview" }),
+    );
+    expect(
+      managementSectionsFor({ peopleAdmin: true, notificationAdmin: true }),
+    ).toContainEqual(expect.objectContaining({ id: "notify-people" }));
+    expect(managementSectionsFor({})).toEqual([]);
+  });
+
+  it("集中人员管理员仅请求人员接口，按职责保存服务端范围并保留原生范围", async () => {
+    const { body } = installDomStub();
+    const container = new DomNodeStub("div");
+    const directory = vi.fn(async () => ({
+      canManagePeople: true,
+      canManageNotifications: false,
+      people: [
+        {
+          key: "zentao:alice",
+          kind: "zentao",
+          zentaoAccount: "alice",
+          displayName: "Alice",
+          roles: [
+            { id: "RD", label: "研发人员", products: [42] },
+            { id: "QA", label: "测试人员", products: "native" },
+          ],
+          aliases: [],
+          notification: null,
+        },
+      ],
+    }));
+    const roles = vi.fn(async () => ({
+      roles: ["RD", "QA"],
+      scopes: [{ role: "RD", productIds: [42] }],
+      choices: [
+        { id: "RD", label: "研发人员" },
+        { id: "QA", label: "测试人员" },
+      ],
+      revision: "real-revision",
+      aliases: [],
+    }));
+    const request = vi.fn();
+    await renderNotificationAdminPage(
+      container,
+      {
+        current: () => true,
+        canManageNotifications: false,
+        peopleDirectory: directory,
+        requestRoles: roles,
+        request,
+      },
+      "notify-people",
+    );
+    expect(request).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("非通知管理员 · 只读");
+    expect(container.textContent).not.toContain("导入通讯录并匹配");
+    expect(container.textContent).toContain("#42");
+    expect(container.textContent).toContain("禅道原生范围");
+    findButton(container, "维护职责").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const scope = body.descendants(
+      (node) => node.attributes.get("data-role-products") === "RD",
+    )[0];
+    expect(scope?.value).toBe("42");
+    scope?.edit("*");
+    findButton(body, "保存职责、别名与范围").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(roles).toHaveBeenCalledTimes(1);
+    expect(body.textContent).toContain("请输入正整数产品编号");
+
+    scope?.edit("43, 43、44");
+    findButton(body, "保存职责、别名与范围").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(roles).toHaveBeenLastCalledWith("roles/save", {
+      account: "alice",
+      roles: ["RD", "QA"],
+      aliases: [],
+      revision: "real-revision",
+      scopes: [{ role: "RD", productIds: [43, 44] }],
+    });
+    expect(directory).toHaveBeenCalledTimes(2);
+
+    findButton(container, "维护职责").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    body
+      .descendants(
+        (node) => node.attributes.get("data-role-products") === "RD",
+      )[0]
+      ?.edit("");
+    findButton(body, "保存职责、别名与范围").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(roles).toHaveBeenLastCalledWith(
+      "roles/save",
+      expect.objectContaining({ scopes: [] }),
+    );
+  });
+
+  it("旧 Server 的目录 404 回退到原有通知路由，授权错误则保持原结果", async () => {
+    installDomStub();
+    const container = new DomNodeStub("div");
+    const request = vi.fn(async (action: string) =>
+      action === "state" ? baseState() : catalogFixture,
+    );
+    const unavailable = Object.assign(new Error("页面不存在。"), {
+      status: 404,
+      code: "NOT_FOUND",
+    });
+    const peopleDirectory = vi
+      .fn()
+      .mockRejectedValueOnce(unavailable)
+      .mockRejectedValueOnce(
+        Object.assign(new Error("无法读取人员授权。"), {
+          status: 403,
+          code: "PERMISSION_DENIED",
+        }),
+      );
+    const scope = {
+      current: () => true,
+      canManageNotifications: true,
+      peopleDirectory,
+      request,
+    };
+    await renderNotificationAdminPage(container, scope, "notify-people");
+    expect(request.mock.calls).toEqual([["state"], ["catalog"]]);
+    expect(container.textContent).toContain("下一次会话生效");
+    request.mockClear();
+    await renderNotificationAdminPage(container, scope, "notify-people");
+    expect(request).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("无法读取人员授权。");
+  });
+
   it("清晰分离人员身份、职责、按职责业务数据范围与独立通知产品范围", async () => {
     const { body } = installDomStub();
     const container = new DomNodeStub("div");

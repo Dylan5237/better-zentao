@@ -196,7 +196,21 @@ function productScopeFields(catalog, existing) {
   };
 }
 
+function businessProductName(id, catalog) {
+  const name = productNameOf(id, catalog);
+  return name === "产品名称未读取" ? `产品 #${id}` : name;
+}
+
 function describeSingleScope(roleLabel, defaultDesc, productIds, catalog) {
+  if (productIds === "native") {
+    return {
+      roleLabel,
+      state: "default",
+      tone: "muted",
+      summary: "禅道原生范围",
+      note: "按职责和禅道本人权限生效",
+    };
+  }
   if (productIds === undefined || productIds === null) {
     return {
       roleLabel,
@@ -204,15 +218,6 @@ function describeSingleScope(roleLabel, defaultDesc, productIds, catalog) {
       tone: "muted",
       summary: defaultDesc || "按职责语义与禅道本人权限生效",
       note: "未单独限定产品（保持既有范围）",
-    };
-  }
-  if (productIds === "*") {
-    return {
-      roleLabel,
-      state: "all",
-      tone: "info",
-      summary: "全部纳管产品" + (defaultDesc ? " · " + defaultDesc : ""),
-      note: "已关联职责范围（全部产品）",
     };
   }
   if (Array.isArray(productIds)) {
@@ -225,7 +230,9 @@ function describeSingleScope(roleLabel, defaultDesc, productIds, catalog) {
         note: "该职责暂无可见业务产品",
       };
     }
-    const names = productIds.map((id) => productNameOf(id, catalog)).join("、");
+    const names = productIds
+      .map((id) => businessProductName(id, catalog))
+      .join("、");
     return {
       roleLabel,
       state: "scoped",
@@ -281,7 +288,7 @@ function describeRoleScopes(person, catalog) {
     describeSingleScope(
       role.label,
       roleScope[role.id],
-      explicit.has(role.id) ? explicit.get(role.id) : undefined,
+      role.products ?? explicit.get(role.id),
       catalog,
     ),
   );
@@ -635,13 +642,47 @@ async function openRoleEditor(ctx, person, initialView) {
   const readOnlyReason =
     ctx.state?.peopleConfig?.readOnlyReason ||
     "服务端当前对团队配置文件无写权限，暂仅支持查看。";
+  const canEditScopes = ctx.unifiedPeople && Array.isArray(view.scopes);
+  const effect = canEditScopes ? "保存后生效" : "下一次会话生效";
 
   const formHost = el("div", { class: "na-form" });
   const alertBox = el("div", { class: "na-form", hidden: true });
   const diffBox = el("div", { class: "na-diff-box" });
   let roleInputs = [];
+  let productFields = [];
   let aliasesField;
   let submitted = false;
+
+  function readProductFields() {
+    return productFields
+      .filter(({ roleInput }) => roleInput.checked)
+      .map(({ role, label, input }) => {
+        const value = input.value.trim();
+        const parts = value.split(/[\s,，、]+/u).filter(Boolean);
+        const ids = parts.map(Number);
+        const valid =
+          !value ||
+          (parts.length > 0 &&
+            parts.every(
+              (part, index) =>
+                /^\d+$/u.test(part) &&
+                Number.isSafeInteger(ids[index]) &&
+                ids[index] > 0,
+            ));
+        const productIds = [...new Set(ids)].sort(
+          (first, second) => first - second,
+        );
+        const previous =
+          view.scopes.find((entry) => entry.role === role)?.productIds ?? [];
+        return {
+          role,
+          label,
+          productIds,
+          valid,
+          changed: productIds.join(",") !== previous.join(","),
+        };
+      });
+  }
 
   function renderDiff() {
     const selected = roleInputs
@@ -656,11 +697,29 @@ async function openRoleEditor(ctx, person, initialView) {
       .filter(Boolean);
     const aliasChanged =
       JSON.stringify(nextAliases) !== JSON.stringify(view.aliases ?? []);
+    for (const { element, input, roleInput } of productFields) {
+      element.hidden = !roleInput.checked;
+      input.disabled = configReadOnly || !roleInput.checked;
+    }
+    const changedScopes = readProductFields().filter(
+      ({ valid, changed }) => !valid || changed,
+    );
 
-    if (!added.length && !removed.length && !aliasChanged) {
+    if (
+      !added.length &&
+      !removed.length &&
+      !aliasChanged &&
+      !changedScopes.length
+    ) {
       diffBox.replaceChildren(
         el("strong", null, "变更预览"),
-        el("p", { class: "na-muted" }, "当前未改动职责或反馈别名。"),
+        el(
+          "p",
+          { class: "na-muted" },
+          canEditScopes
+            ? "当前未改动职责、别名或产品范围。"
+            : "当前未改动职责或反馈别名。",
+        ),
       );
       return;
     }
@@ -681,7 +740,9 @@ async function openRoleEditor(ctx, person, initialView) {
           null,
           "拟移除职责：" +
             removed.map((id) => labelMap.get(id) ?? id).join("、") +
-            "（目标账号下一次会话生效）",
+            "（" +
+            effect +
+            "）",
         ),
       );
     }
@@ -695,6 +756,14 @@ async function openRoleEditor(ctx, person, initialView) {
             : "反馈别名将清空",
         ),
       );
+    }
+    for (const scope of changedScopes) {
+      const summary = scope.valid
+        ? scope.productIds
+            .map((id) => businessProductName(id, ctx.catalog))
+            .join("、") || "禅道原生范围"
+        : "请输入正整数产品编号";
+      items.push(el("p", null, scope.label + "产品范围：" + summary));
     }
     diffBox.replaceChildren(el("strong", null, "保存前核对变更"), ...items);
   }
@@ -749,6 +818,27 @@ async function openRoleEditor(ctx, person, initialView) {
       (view.aliases ?? []).join("\n"),
     );
 
+    productFields = canEditScopes
+      ? roleInputs.map(({ id, label, input: roleInput }) => {
+          const input = el("input", {
+            type: "text",
+            class: "bzt-input",
+            "data-role-products": id,
+            oninput: renderDiff,
+          });
+          input.value =
+            view.scopes
+              .find((entry) => entry.role === id)
+              ?.productIds?.join(", ") ?? "";
+          const element = el(
+            "label",
+            { class: "na-form" },
+            label + "的业务产品编号",
+            input,
+          );
+          return { role: id, label, roleInput, input, element };
+        })
+      : [];
     const existingScopes = Array.isArray(view.scopes)
       ? view.scopes
       : Array.isArray(person.scopes)
@@ -761,33 +851,41 @@ async function openRoleEditor(ctx, person, initialView) {
       el(
         "p",
         { class: "na-muted" },
-        existingScopes
-          ? "当前已按职责读取业务产品范围；本次保存保持既有范围配置，仅更新职责与别名。"
-          : "业务数据范围当前按所选职责语义与禅道本人 ACL 生效；不会受下方通知产品范围影响。",
+        canEditScopes
+          ? "按职责填写产品编号，用逗号或空格分隔。留空会恢复该职责的禅道原生范围。"
+          : existingScopes
+            ? "当前已按职责读取业务产品范围；本次保存保持既有范围配置，仅更新职责与别名。"
+            : "业务数据范围当前按所选职责语义与禅道本人 ACL 生效；不会受下方通知产品范围影响。",
       ),
-      existingScopes
+      canEditScopes
         ? el(
             "div",
-            { class: "na-scope-list" },
-            existingScopes.map((entry) => {
-              const roleLabel =
-                view.choices.find((choice) => choice.id === entry.role)
-                  ?.label ?? entry.role;
-              const info = describeSingleScope(
-                roleLabel,
-                roleScope[entry.role],
-                entry.productIds,
-                ctx.catalog,
-              );
-              return el(
-                "div",
-                { class: "na-scope-item" },
-                el("strong", null, info.roleLabel + "："),
-                el("span", null, info.summary),
-              );
-            }),
+            { class: "na-form" },
+            productFields.map(({ element }) => element),
           )
-        : null,
+        : existingScopes
+          ? el(
+              "div",
+              { class: "na-scope-list" },
+              existingScopes.map((entry) => {
+                const roleLabel =
+                  view.choices.find((choice) => choice.id === entry.role)
+                    ?.label ?? entry.role;
+                const info = describeSingleScope(
+                  roleLabel,
+                  roleScope[entry.role],
+                  entry.productIds,
+                  ctx.catalog,
+                );
+                return el(
+                  "div",
+                  { class: "na-scope-item" },
+                  el("strong", null, info.roleLabel + "："),
+                  el("span", null, info.summary),
+                );
+              }),
+            )
+          : null,
     );
 
     formHost.replaceChildren(
@@ -806,7 +904,7 @@ async function openRoleEditor(ctx, person, initialView) {
           el(
             "p",
             { class: "na-muted" },
-            "原子更新团队配置文件并记录审计日志；新增或移除职责将在目标账号下一次会话生效。",
+            "保存后更新团队配置并记录审计日志。职责与范围变更" + effect + "。",
           ),
         ),
         configReadOnly
@@ -841,12 +939,12 @@ async function openRoleEditor(ctx, person, initialView) {
   renderForm();
 
   openDrawer({
-    title: "维护业务职责与别名",
-    subtitle: "仅修改团队配置中的业务职责与反馈别名；通知授权请单独配置。",
+    title: canEditScopes ? "维护业务职责、别名与范围" : "维护业务职责与别名",
+    subtitle: "修改团队配置中的业务授权。通知授权在人员档案中单独维护。",
     buildContent: () => formHost,
     buildFooter: (_, drawer) => {
       const guardedSave = button(
-        "保存职责与别名",
+        canEditScopes ? "保存职责、别名与范围" : "保存职责与别名",
         async () => {
           if (submitted || configReadOnly) return;
           alertBox.hidden = true;
@@ -858,81 +956,110 @@ async function openRoleEditor(ctx, person, initialView) {
             .split(/\r?\n/u)
             .map((value) => value.trim())
             .filter(Boolean);
-          await drawer.run(async () => {
-            try {
-              await ctx.request("people/roles/save", {
-                account: person.zentaoAccount,
-                roles,
-                aliases: aliasList,
-                revision: view.revision,
-              });
-            } catch (error) {
-              const code = error?.code;
-              const msg = error?.message || "无法保存团队角色配置。";
-              if (code === "PLAN_STALE" || msg.includes("刷新")) {
-                alertBox.hidden = false;
-                alertBox.replaceChildren(
-                  el(
-                    "div",
-                    {
-                      class: "na-inline-alert",
-                      "data-tone": "warn",
-                      role: "alert",
-                    },
-                    el("strong", null, "团队配置版本已过期"),
-                    el(
-                      "p",
-                      null,
-                      "其他管理员已先一步更新了团队配置，本次未覆盖。",
-                    ),
-                    button("重新读取最新配置", async () => {
-                      const latest = await ctx.request("people/roles", {
-                        account: person.zentaoAccount,
-                      });
-                      view = latest;
-                      alertBox.hidden = true;
-                      alertBox.replaceChildren();
-                      renderForm();
-                    }),
-                  ),
+          await drawer.run(
+            async () => {
+              const nextScopes = readProductFields();
+              if (nextScopes.some(({ valid }) => !valid))
+                throw new Error(
+                  "请填写正整数产品编号，或留空使用禅道原生范围。",
                 );
-              } else if (code === "PERMISSION_DENIED") {
-                alertBox.hidden = false;
-                alertBox.replaceChildren(
-                  el(
-                    "div",
-                    {
-                      class: "na-inline-alert",
-                      "data-tone": "danger",
-                      role: "alert",
-                    },
-                    el("strong", null, "无权写入团队配置文件"),
+              const scopes = nextScopes
+                .filter(({ productIds }) => productIds.length)
+                .map(({ role, productIds }) => ({ role, productIds }));
+              try {
+                await ctx.request("people/roles/save", {
+                  account: person.zentaoAccount,
+                  roles,
+                  aliases: aliasList,
+                  revision: view.revision,
+                  ...(nextScopes.some(({ changed }) => changed)
+                    ? { scopes }
+                    : {}),
+                });
+              } catch (error) {
+                const code = error?.code;
+                const msg = error?.message || "无法保存团队角色配置。";
+                if (
+                  code === "PLAN_STALE" ||
+                  (!canEditScopes && msg.includes("刷新"))
+                ) {
+                  alertBox.hidden = false;
+                  alertBox.replaceChildren(
                     el(
-                      "p",
-                      null,
-                      msg +
-                        " 请确认当前账号仍是人员管理员且服务进程对团队配置文件具备写权限。",
+                      "div",
+                      {
+                        class: "na-inline-alert",
+                        "data-tone": "warn",
+                        role: "alert",
+                      },
+                      el("strong", null, "团队配置版本已过期"),
+                      el(
+                        "p",
+                        null,
+                        "其他管理员已先一步更新了团队配置，本次未覆盖。",
+                      ),
+                      button("重新读取最新配置", async () => {
+                        await drawer.run(async () => {
+                          view = await ctx.request("people/roles", {
+                            account: person.zentaoAccount,
+                          });
+                          alertBox.hidden = true;
+                          alertBox.replaceChildren();
+                          renderForm();
+                        });
+                      }),
                     ),
-                  ),
+                  );
+                } else if (code === "PERMISSION_DENIED") {
+                  alertBox.hidden = false;
+                  alertBox.replaceChildren(
+                    el(
+                      "div",
+                      {
+                        class: "na-inline-alert",
+                        "data-tone": "danger",
+                        role: "alert",
+                      },
+                      el("strong", null, "无权写入团队配置文件"),
+                      el(
+                        "p",
+                        null,
+                        msg +
+                          " 请确认当前账号仍是人员管理员且服务进程对团队配置文件具备写权限。",
+                      ),
+                    ),
+                  );
+                }
+                throw error;
+              }
+              submitted = true;
+              ctx.recordSave?.({
+                kind: "roles",
+                targetLabel:
+                  (person.displayName || person.zentaoAccount) +
+                  "（" +
+                  person.zentaoAccount +
+                  "）",
+                detail:
+                  "已写入团队配置并记录审计。职责与范围变更" + effect + "。",
+              });
+              ctx.toast?.(
+                canEditScopes
+                  ? "职责、别名与范围已保存"
+                  : "角色与别名已保存（下一次会话生效）",
+                "success",
+              );
+              try {
+                await ctx.refresh();
+              } catch {
+                ctx.toast?.(
+                  "变更已保存。档案回读失败，请重新打开人员页。",
+                  "warning",
                 );
               }
-              throw error;
-            }
-            submitted = true;
-            ctx.recordSave?.({
-              kind: "roles",
-              targetLabel:
-                (person.displayName || person.zentaoAccount) +
-                "（" +
-                person.zentaoAccount +
-                "）",
-              detail:
-                "已写入团队配置并记录审计；职责调整将在目标账号下一次会话生效。",
-            });
-            ctx.toast?.("角色与别名已保存（下一次会话生效）", "success");
-            await ctx.refresh();
-            drawer.close();
-          });
+            },
+            { closeOnSuccess: true },
+          );
           if (submitted) guardedSave.disabled = true;
         },
         { class: "btn-primary", disabled: configReadOnly },
@@ -1058,7 +1185,9 @@ function openPersonDetailDrawer(ctx, row, actions) {
               ? canManagePeople
                 ? configReadOnly
                   ? "团队配置当前为只读（服务进程无写权限），暂不可保存职责改动。"
-                  : "您是人员管理员，可维护此成员职责与别名；变更保存后记录审计，并在目标账号下一次会话生效。"
+                  : ctx.unifiedPeople
+                    ? "您可以维护此成员的职责、别名与产品范围。变更保存后生效并记录审计。"
+                    : "您可以维护此成员的职责与别名。变更记录审计，并在目标账号下一次会话生效。"
                 : "当前账号不是人员管理员，仅可只读查看职责与业务数据范围；通知授权仍按通知管理员权限维护。"
               : "纯企微反馈者通过通知授权接口独立维护，不写入团队角色配置。",
           ),
@@ -1306,6 +1435,9 @@ export async function renderPeoplePage(container, ctx) {
 
   // ---- Boundary & configuration state panel ----
   const canManagePeople = state.canManagePeople === true;
+  const canManageNotifications = ctx.unifiedPeople
+    ? state.canManageNotifications === true
+    : true;
   const configReadOnly = state.peopleConfig?.writable === false;
   const configWritable = state.peopleConfig?.writable === true;
   const onlineSyncAvailable =
@@ -1339,7 +1471,7 @@ export async function renderPeoplePage(container, ctx) {
           : configWritable
             ? badge("团队配置可写", "success")
             : badge("保存时校验配置写权限", "info"),
-        badge("下一次会话生效", "muted"),
+        badge(ctx.unifiedPeople ? "保存后生效" : "下一次会话生效", "muted"),
       ),
       el(
         "p",
@@ -1357,21 +1489,25 @@ export async function renderPeoplePage(container, ctx) {
         "div",
         { class: "na-head" },
         el("h2", null, "企微通知授权与产品范围（接收授权）"),
-        badge("通知管理员 · 可维护", "success"),
+        canManageNotifications
+          ? badge("通知管理员 · 可维护", "success")
+          : badge("非通知管理员 · 只读", "muted"),
       ),
-      el(
-        "div",
-        { class: "na-status-row" },
-        badge(
-          onlineSyncAvailable ? "企微在线同步可用" : "文件导入匹配模式",
-          onlineSyncAvailable ? "success" : "muted",
-        ),
-        badge(
-          managedAuthorization ? "支持纯企微反馈者" : "纯企微需托管采集",
-          managedAuthorization ? "info" : "muted",
-        ),
-        directoryGaps.length ? badge("人员目录存在缺口", "warn") : null,
-      ),
+      canManageNotifications
+        ? el(
+            "div",
+            { class: "na-status-row" },
+            badge(
+              onlineSyncAvailable ? "企微在线同步可用" : "文件导入匹配模式",
+              onlineSyncAvailable ? "success" : "muted",
+            ),
+            badge(
+              managedAuthorization ? "支持纯企微反馈者" : "纯企微需托管采集",
+              managedAuthorization ? "info" : "muted",
+            ),
+            directoryGaps.length ? badge("人员目录存在缺口", "warn") : null,
+          )
+        : null,
       el(
         "p",
         { class: "na-muted" },
@@ -1583,8 +1719,9 @@ export async function renderPeoplePage(container, ctx) {
                 });
               }
             : undefined;
-        const openNotify =
-          person.kind === "zentao" && matchRow?.wecomUserId
+        const openNotify = !canManageNotifications
+          ? undefined
+          : person.kind === "zentao" && matchRow?.wecomUserId
             ? () => editGrants([matchRow])
             : person.kind === "wecom_only" && managedAuthorization
               ? () => {
@@ -2265,12 +2402,42 @@ export async function renderPeoplePage(container, ctx) {
     }),
   );
 
+  function openAccountEditor() {
+    const accountInput = el("input", {
+      type: "text",
+      class: "bzt-input",
+      maxlength: 128,
+    });
+    openDrawer({
+      title: "按禅道账号维护",
+      buildContent: () =>
+        el("label", { class: "na-form" }, "禅道账号", accountInput),
+      buildFooter: (_, drawer) =>
+        button(
+          "读取职责",
+          async () => {
+            const account = accountInput.value.trim();
+            const view = await drawer.run(
+              async () => {
+                if (!account) throw new Error("请输入禅道账号。");
+                return request("people/roles", { account });
+              },
+              { closeOnSuccess: true },
+            );
+            if (view)
+              await openRoleEditor(pageCtx, { zentaoAccount: account }, view);
+          },
+          { class: "btn-primary" },
+        ),
+    });
+  }
+
   // ---- Tabs orchestration ----
   const tabs = [
     ["profiles", "统一人员档案（" + configuredRows.length + "）"],
     ["grants", "通讯录匹配与批量授权（" + directory.size + "）"],
     ["external", "纯企微反馈者（" + externalGrants.length + "）"],
-  ];
+  ].filter(([id]) => id === "profiles" || canManageNotifications);
   let currentTab = activeTabByScope.get(scope) ?? "profiles";
   if (!tabs.some(([id]) => id === currentTab)) currentTab = "profiles";
 
@@ -2361,9 +2528,9 @@ export async function renderPeoplePage(container, ctx) {
     }
   }
 
-  draw(filterBar.getFilters());
+  if (canManageNotifications) draw(filterBar.getFilters());
   drawProfiles(profileFilter.getFilters());
-  drawExternal();
+  if (canManageNotifications) drawExternal();
   switchTab(currentTab);
 
   container.replaceChildren(
@@ -2383,11 +2550,17 @@ export async function renderPeoplePage(container, ctx) {
             "统一查看人员身份、工作台职责、业务数据范围与企微通知授权；两条权限链路相互独立。",
           ),
         ),
-        headerOptions,
+        canManageNotifications ? headerOptions : null,
+        ctx.unifiedPeople && canManagePeople && !canManageNotifications
+          ? button("按禅道账号维护", openAccountEditor, {
+              disabled: configReadOnly,
+            })
+          : null,
       ),
       saveHost,
       boundaryPanel,
-      !onlineSyncAvailable &&
+      canManageNotifications &&
+        !onlineSyncAvailable &&
         (state.capabilities?.wecomDirectorySyncAvailable === false ||
           catalog.capabilities?.wecomDirectorySyncAvailable === false)
         ? el(
@@ -2410,10 +2583,10 @@ export async function renderPeoplePage(container, ctx) {
           )
         : null,
       kpiStrip,
-      tabBar,
+      canManageNotifications ? tabBar : null,
       profilePanel,
-      grantsPanel,
-      externalPanel,
+      canManageNotifications ? grantsPanel : null,
+      canManageNotifications ? externalPanel : null,
     ),
   );
 }

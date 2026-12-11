@@ -55,6 +55,7 @@ export async function renderNotificationAdminPage(
   const current = () => mounts.get(container) === mount && scope.current();
   let state;
   let catalog;
+  let unifiedPeople = false;
   let loads = 0;
   const ctx = {
     scope,
@@ -68,8 +69,19 @@ export async function renderNotificationAdminPage(
     get catalog() {
       return catalog;
     },
+    get unifiedPeople() {
+      return unifiedPeople;
+    },
     async request(action, body) {
       if (!current()) throw new Error("通知管理页面已切换。");
+      if (
+        unifiedPeople &&
+        ["people/roles", "people/roles/save"].includes(action)
+      ) {
+        if (state.canManagePeople !== true)
+          throw new Error("当前账号无权维护人员授权。");
+        return scope.requestRoles(action.slice("people/".length), body);
+      }
       return body === undefined
         ? scope.request(action)
         : scope.request(action, body);
@@ -96,14 +108,32 @@ export async function renderNotificationAdminPage(
   async function refresh({ render: redraw = true } = {}) {
     if (!current()) return;
     const load = ++loads;
-    const [nextState, nextCatalog] = await Promise.all([
-      scope.request("state"),
-      scope.request("catalog"),
-    ]);
+    let directory;
+    if (pageId === "notify-people" && scope.peopleDirectory) {
+      try {
+        directory = await scope.peopleDirectory();
+      } catch (error) {
+        if (error?.status !== 404 || error.code !== "NOT_FOUND") throw error;
+        if (scope.canManageNotifications !== true)
+          throw new Error("此 Server 版本尚未开放独立人员管理入口。");
+      }
+    }
     if (!current() || load !== loads) return;
-    state = nextState;
+    const canManageNotifications = directory
+      ? directory.canManageNotifications === true &&
+        scope.canManageNotifications === true
+      : true;
+    const [nextState, nextCatalog] = canManageNotifications
+      ? await Promise.all([scope.request("state"), scope.request("catalog")])
+      : [{}, {}];
+    if (!current() || load !== loads) return;
+    unifiedPeople = Boolean(directory);
+    state = directory
+      ? { ...nextState, ...directory, canManageNotifications }
+      : nextState;
     catalog = nextCatalog;
-    helpers?.updateNotifyBadges?.(sidebarBadges(state, catalog));
+    if (canManageNotifications)
+      helpers?.updateNotifyBadges?.(sidebarBadges(state, catalog));
     if (redraw && current()) await render(container, ctx);
     return { state, catalog };
   }
@@ -111,7 +141,13 @@ export async function renderNotificationAdminPage(
   async function mountPage() {
     if (!current()) return;
     container.replaceChildren(
-      el("p", { class: "na-muted", role: "status" }, "正在读取通知管理配置…"),
+      el(
+        "p",
+        { class: "na-muted", role: "status" },
+        pageId === "notify-people"
+          ? "正在读取人员与授权…"
+          : "正在读取通知管理配置…",
+      ),
     );
     try {
       await refresh();
