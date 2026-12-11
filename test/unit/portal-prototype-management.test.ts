@@ -11,7 +11,11 @@ const { renderReleaseRisks, renderSchedule } = (await import(
 const reviewModule = "../../web/review-page.js";
 const { sectionsFor, renderReview, renderGuide, renderShortcuts } =
   (await import(reviewModule)) as {
-    sectionsFor: (role: { id: string; actions: string[] }) => {
+    sectionsFor: (
+      role: { id: string; actions: string[] },
+      serverReadOnly?: boolean,
+      serverMode?: boolean,
+    ) => {
       id: string;
       enabled: boolean;
       readOnly: boolean;
@@ -554,10 +558,15 @@ describe("WEB-03 / WEB-04 原型管理页面", () => {
 });
 
 describe("v11 评审与说明抽屉", () => {
-  it("业务反馈者只显示两个入口，其余职责按职责标记只读", () => {
+  it("业务反馈者本地保留两个入口，集中模式增加个人待办", () => {
     expect(
       sectionsFor({ id: "FB", actions: ["create_story"] }).map(({ id }) => id),
     ).toEqual(["workbench", "intake"]);
+    expect(
+      sectionsFor({ id: "FB", actions: ["create_story"] }, false, true).map(
+        ({ id }) => id,
+      ),
+    ).toEqual(["home", "workbench", "intake"]);
     const dm = sectionsFor({
       id: "DM",
       actions: ["query_stories", "create_story"],

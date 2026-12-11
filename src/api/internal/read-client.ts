@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type {
   CollectorReadScope,
@@ -7,7 +8,12 @@ import type {
 import { BztError } from "../../core/errors.ts";
 import { isIanaTimezone } from "../../core/calendar.ts";
 import { normalizeZentaoBaseUrl } from "./base-url.ts";
-import { createZentaoHttp } from "./http.ts";
+import {
+  createZentaoHttp,
+  type ReadCapture,
+  type ReadRequest,
+  type ReadResponse,
+} from "./http.ts";
 
 interface ReadClientState {
   readonly baseUrl: string;
@@ -40,20 +46,60 @@ export function registerReadClient(
   if (!baseUrl || !isIanaTimezone(timezone)) {
     throw new BztError("INVALID_INPUT", "禅道读取地址或时区不合法。");
   }
-  const { read, write, getProbeSender, revoke } = createZentaoHttp({
-    ...config,
-    baseUrl: baseUrl.href,
-  });
+  const shared = { ...config, baseUrl: baseUrl.href };
+  const primary = createZentaoHttp(shared);
+  const primaryToken = "token" in config ? config.token : undefined;
+  // ADR-27（提议）：同一账号的多个登录 Token 组成读取池。每个 Token 仍各自串行发送，
+  // 相同请求固定路由到同一 Token，以保留单 Token 内的合并与 401 复核语义。
+  const extra = [...new Set(config.tokens ?? [])].filter(
+    (token) => token && token !== primaryToken,
+  );
+  const members = [
+    primary,
+    ...extra.map((token) => createZentaoHttp({ ...shared, token })),
+  ];
+  function read<T>(request: ReadRequest, schema: z.ZodType<T>): Promise<T>;
+  function read<T>(
+    request: ReadRequest,
+    schema: z.ZodType<T>,
+    capture: ReadCapture,
+  ): Promise<ReadResponse<T>>;
+  function read<T>(
+    request: ReadRequest,
+    schema: z.ZodType<T>,
+    capture?: ReadCapture,
+  ): Promise<T | ReadResponse<T>> {
+    if (members.length === 1)
+      return capture === undefined
+        ? primary.read(request, schema)
+        : primary.read(request, schema, capture);
+    const key = JSON.stringify([
+      request.pathTemplate,
+      request.params ?? null,
+      request.query ?? null,
+    ]);
+    const member =
+      members[
+        createHash("sha256").update(key).digest().readUInt32BE(0) %
+          members.length
+      ];
+    if (!member) throw new BztError("ZENTAO_UNAVAILABLE", "读取通道未初始化。");
+    return capture === undefined
+      ? member.read(request, schema)
+      : member.read(request, schema, capture);
+  }
   readClients.set(client, {
     read: {
       baseUrl: baseUrl.href,
       account: config.account,
       timezone,
-      http: { read },
-      getProbeSender,
+      http: { read: members.length === 1 ? primary.read : read },
+      getProbeSender: primary.getProbeSender,
     },
-    write: { http: { write } },
-    revoke,
+    write: { http: { write: primary.write } },
+    revoke() {
+      for (const member of members) member.revoke();
+    },
   });
 }
 

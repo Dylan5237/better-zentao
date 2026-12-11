@@ -32,6 +32,7 @@ import {
   scanResponsibleTasks,
   taskDeadlineTimeState,
   type TaskDeadlineScope,
+  type TaskScan,
 } from "./task-deadline-notify.ts";
 
 interface PreviewOptions {
@@ -43,10 +44,14 @@ interface PreviewOptions {
   readonly adjustEnabled: boolean;
   readonly workbenchUrl?: string;
   readonly managerScopes?: readonly ManagerScopeRule[];
+  readonly onScan?: (scan: TaskScan) => void;
 }
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
+  // 缓存命中时 scope.inventory 已存在；只有真实扫描才刷新缓存时间。
+  const cachedScan = scope.inventory !== undefined;
   const scan = await scanResponsibleTasks(scope);
+  if (!cachedScan) options.onScan?.(scan);
   const personalPolicy = summarizeTaskPreview(scope, scan.tasks);
   const summary = {
     total: scan.tasks.length,

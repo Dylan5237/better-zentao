@@ -28,6 +28,7 @@ import {
 } from "../core/store/notification-admin-config-store.ts";
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
+import { buildPeopleDirectory } from "./people-directory.ts";
 import {
   deadlineChangeRequestId,
   deadlineReviewInput,
@@ -91,6 +92,8 @@ export const notificationAdminActions = [
   "simulate",
   "collector/rotate",
   "collector/revoke",
+  "people/roles",
+  "people/roles/save",
 ] as const;
 export type NotificationAdminAction = (typeof notificationAdminActions)[number];
 const text = z.string().trim().min(1).max(128);
@@ -211,6 +214,7 @@ interface AdminContext {
 
 export function createNotificationAdmin(options: {
   readonly admins: readonly string[];
+  readonly peopleAdmins: readonly string[];
   readonly settings: NotificationAdminConfigStore;
   readonly grants: RecipientGrantStore;
   readonly authorization: ReturnType<typeof createRecipientAuthorization>;
@@ -219,7 +223,10 @@ export function createNotificationAdmin(options: {
   const { settings, grants, hub, authorization } = options;
   return async (
     context: AdminContext,
-    action: NotificationAdminAction,
+    action: Exclude<
+      NotificationAdminAction,
+      "people/roles" | "people/roles/save"
+    >,
     body: unknown,
   ) => {
     const { scope } = context;
@@ -383,6 +390,7 @@ export function createNotificationAdmin(options: {
         return {
           instanceId,
           capabilities: available,
+          canManagePeople: options.peopleAdmins.includes(account),
           collector: context.collector?.status() ?? {
             state: "unconfigured",
             scope: { products: [], projects: [] },
@@ -390,6 +398,7 @@ export function createNotificationAdmin(options: {
           recentCollectorEvents: context.recentCollectorEvents,
           gaps: context.recentGaps,
           grants: grants.list(instanceId),
+          people: buildPeopleDirectory(scope.team, grants.list(instanceId)),
           managerScopes: settings.listManagerScopes(instanceId),
           pilotScope: settings.getPilotScope(instanceId),
           policy,

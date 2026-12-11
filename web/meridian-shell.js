@@ -15,6 +15,7 @@ const modes = [
   ["meridian", "工作台视图"],
 ];
 const navIcons = {
+  home: "UserCheck",
   workbench: "LayoutDashboard",
   intake: "CirclePlus",
   stories: "GitPullRequestDraft",
@@ -33,6 +34,13 @@ export const notificationAdminSections = Object.freeze(
     ["notify-records", "通知记录", "SquareCheckBig"],
   ].map(([id, label, icon]) => Object.freeze({ id, label, icon })),
 );
+
+export function managementSectionsFor(identity) {
+  if (identity?.notificationAdmin === true) return notificationAdminSections;
+  return identity?.peopleAdmin === true
+    ? notificationAdminSections.filter(({ id }) => id === "notify-people")
+    : [];
+}
 
 function el(tag, cls, text) {
   const element = document.createElement(tag);
@@ -72,6 +80,8 @@ export function createMeridianShell({
   showAccount,
   selectRole,
   toolsFor,
+  allToolsFor,
+  openRoleTool,
   contextFor,
 }) {
   const sidebar = byId("sidebar"),
@@ -174,7 +184,7 @@ export function createMeridianShell({
     const compact = roleList.length > 3;
     tabs.classList.toggle("is-compact", compact);
     if (!compact) {
-      for (const [key, label, , order] of groups) {
+      for (const [, , , order] of groups) {
         const entries = order
           .map((id) => identity.roles.find((r) => r.id === id))
           .filter(Boolean);
@@ -182,11 +192,10 @@ export function createMeridianShell({
         const cluster = el("div", "role-group-cluster");
         if (tabs.childElementCount)
           cluster.append(el("span", "role-group-sep"));
-        cluster.append(el("span", "role-group-tag grp-" + key, label));
         for (const entry of entries) {
           const active = entry.id === role?.id;
           const control = btn(
-            "role-pill" + (active ? " is-active grp-" + key : ""),
+            "role-pill" + (active ? " is-active" : ""),
             entry.label,
             () => {
               if (!active) selectRole(entry.id);
@@ -202,7 +211,6 @@ export function createMeridianShell({
       }
       return;
     }
-    const currentGroup = groups.find((g) => g[3].includes(role?.id));
     const trigger = btn("role-dropdown-trigger", null, (e) => {
       e.stopPropagation();
       const next = menu.hidden;
@@ -212,17 +220,24 @@ export function createMeridianShell({
     trigger.setAttribute("aria-haspopup", "true");
     trigger.setAttribute("aria-expanded", "false");
     trigger.title = "切换已分配的角色视角 (Alt+1–8)";
-    if (currentGroup)
-      trigger.append(
-        el("span", "role-chip grp-" + currentGroup[0], currentGroup[1]),
-      );
+    if (identity?.serverMode)
+      trigger.append(el("span", "role-count-hint", "视角："));
     trigger.append(
       el("span", null, role?.label || "选择角色"),
-      el("span", "mono sidebar-asof", `${identity.roles.length} 角色`),
+      el("span", "mono sidebar-asof", `${roleList.length} 项职责`),
       icon("ChevronDown", 14),
     );
     const menu = el("div", "role-dropdown-menu");
     menu.hidden = true;
+    if (identity?.serverMode) {
+      menu.append(
+        el(
+          "div",
+          "role-dropdown-hint",
+          "切换职责工作区视角（个人待办默认聚合全部授权）",
+        ),
+      );
+    }
     for (const [key, label, , order] of groups) {
       const entries = order
         .map((id) => identity.roles.find((r) => r.id === id))
@@ -278,23 +293,41 @@ export function createMeridianShell({
     const label = byId("account-label");
     if (label) label.textContent = name;
     const roleTag = byId("account-role-tag");
-    const match = role ? groups.find((g) => g[3].includes(role.id)) : undefined;
     if (roleTag) {
-      roleTag.hidden = !role;
-      roleTag.textContent = role?.label ?? "";
-      roleTag.className = match ? "role-chip grp-" + match[0] : "role-chip";
+      roleTag.hidden = true;
+      roleTag.textContent = "";
+      roleTag.className = "role-chip";
     }
+    const match = role ? groups.find((g) => g[3].includes(role.id)) : undefined;
     const chip = byId("role-group");
     if (chip) {
-      chip.hidden = !match;
+      chip.hidden = !role;
       chip.className = match ? "role-chip grp-" + match[0] : "role-chip";
-      chip.textContent = match ? match[2] : "";
+      chip.textContent = role?.label ?? "";
     }
     const focusEl = byId("role-focus");
     const focusText = role ? roleGuide[role.id]?.focus || "" : "";
     if (focusEl) {
       focusEl.textContent = focusText;
       focusEl.hidden = !focusText;
+    }
+    const popHead = byId("account-popover")?.querySelector(".account-pop-head");
+    if (popHead) {
+      let summary = popHead.querySelector(".account-pop-roles");
+      const rolesList = identity?.roles ?? [];
+      if (rolesList.length > 1) {
+        if (!summary) {
+          summary = el("p", "account-pop-roles");
+          popHead.append(summary);
+        }
+        summary.textContent =
+          "已授权 " +
+          rolesList.length +
+          " 项职责：" +
+          rolesList.map(({ label: rLabel }) => rLabel).join("、");
+      } else {
+        summary?.remove();
+      }
     }
     baseBrandSub = identity?.readOnly
       ? "禅道协作工作台 · 只读视图"
@@ -305,7 +338,9 @@ export function createMeridianShell({
   function navigateSection(id) {
     if (
       notificationAdminSections.some((section) => section.id === id) &&
-      !isNotificationAdmin()
+      !managementSectionsFor(session.identity).some(
+        (section) => section.id === id,
+      )
     )
       return;
     openSection(id);
@@ -319,7 +354,11 @@ export function createMeridianShell({
   }
   function setActiveSection(id) {
     for (const item of notifyNav?.querySelectorAll("[data-view]") ?? []) {
-      const active = item.dataset.view === id && isNotificationAdmin();
+      const active =
+        item.dataset.view === id &&
+        managementSectionsFor(session.identity).some(
+          ({ id: sectionId }) => sectionId === id,
+        );
       item.classList.toggle("is-active", active);
       if (active) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
@@ -352,8 +391,8 @@ export function createMeridianShell({
   }
   function drawNotifySidebar(identity = session.identity) {
     if (!notifySection || !notifyNav) return;
-    notifySection.hidden =
-      identity?.notificationAdmin !== true || !isNotificationAdmin();
+    const sections = managementSectionsFor(identity);
+    notifySection.hidden = sections.length === 0;
     notifyNav.replaceChildren();
     if (notifySection.hidden) {
       notifyBadges = {};
@@ -364,7 +403,7 @@ export function createMeridianShell({
       notifyAccount = account;
       notifyBadges = {};
     }
-    for (const section of notificationAdminSections) {
+    for (const section of sections) {
       const control = btn("bzt-nav-item", null, () =>
         navigateSection(section.id),
       );
@@ -386,13 +425,33 @@ export function createMeridianShell({
     drawNotifySidebar(identity);
     nav.replaceChildren();
     drawAccount(identity, role);
+    byId("nav-heading").hidden = !role;
+    if (!role) return;
+    const multiRole = (identity?.roles?.length ?? 0) > 1;
     byId("nav-heading").textContent =
-      role.id === "FB" ? "业务反馈入口" : "工作导航";
+      role.id === "FB" && !multiRole
+        ? "业务反馈入口"
+        : identity?.serverMode
+          ? "个人与职责工作区"
+          : "工作导航";
     byId("fb-perm-note").hidden = role.id !== "FB";
     const asOf = byId("as-of");
     if (asOf) asOf.textContent = "未读取";
     drawModes();
-    for (const [i, section] of roleSections(role).entries()) {
+    const sections = roleSections(role);
+    const hasHome = sections.some(({ id }) => id === "home");
+    let insertedRoleGroup = false;
+    for (const [i, section] of sections.entries()) {
+      if (hasHome && section.id !== "home" && !insertedRoleGroup) {
+        insertedRoleGroup = true;
+        nav.append(
+          el(
+            "div",
+            "nav-sub-label",
+            multiRole ? "职责工作区 · " + role.label : "工作区",
+          ),
+        );
+      }
       if (section.id === "review-board") nav.append(el("div", "nav-divider"));
       const control = btn(
         "bzt-nav-item" + (section.recommended ? " is-recommended" : ""),
@@ -411,7 +470,7 @@ export function createMeridianShell({
       ico.append(icon(navIcons[section.id], 15));
       control.append(ico, el("span", "nav-item-label truncate", section.label));
       if (section.recommended) control.append(el("span", "rec-dot"));
-      if (section.readOnly && role.id !== "FB")
+      if (section.readOnly && role.id !== "FB" && !identity?.readOnly)
         control.append(el("span", "nav-ro-tag", "只读"));
       nav.append(control);
     }
@@ -504,22 +563,35 @@ export function createMeridianShell({
           sym: navIcons[s.id],
           run: () => navigateSection(s.id),
         })),
-      ...(isNotificationAdmin()
-        ? notificationAdminSections.map((section) => ({
-            name: section.label,
-            group: "通知管理",
-            sym: section.icon,
-            run: () => navigateSection(section.id),
-          }))
-        : []),
-      ...toolsFor(session.role, Boolean(session.identity?.readOnly))
-        .filter((t) => t.tool !== "create_story")
-        .map((t) => ({
-          name: t.label,
-          group: "操作",
-          sym: "ArrowRight",
-          run: () => openTool(t.tool),
-        })),
+      ...managementSectionsFor(session.identity).map((section) => ({
+        name: section.label,
+        group: "管理配置",
+        sym: section.icon,
+        run: () => navigateSection(section.id),
+      })),
+      ...(session.identity?.serverMode &&
+      typeof allToolsFor === "function" &&
+      typeof openRoleTool === "function"
+        ? allToolsFor(session.identity)
+            .filter((t) => t.tool !== "create_story")
+            .map((t) => ({
+              name: t.label,
+              roleLabel:
+                t.shared || t.roleId !== session.role?.id
+                  ? t.roleLabel
+                  : undefined,
+              group: "操作",
+              sym: "ArrowRight",
+              run: () => openRoleTool(t.roleId, t.tool),
+            }))
+        : toolsFor(session.role, Boolean(session.identity?.readOnly))
+            .filter((t) => t.tool !== "create_story")
+            .map((t) => ({
+              name: t.label,
+              group: "操作",
+              sym: "ArrowRight",
+              run: () => openTool(t.tool),
+            }))),
       ...(session.identity?.roles ?? [])
         .filter((r) => r.id !== session.role?.id)
         .map((r) => ({
@@ -570,6 +642,8 @@ export function createMeridianShell({
         sym.append(icon(item.sym, 15));
         left.append(sym, el("span", "cmd-item-label", item.name));
         b.append(left);
+        if (item.roleLabel)
+          b.append(el("span", "cmd-item-role", item.roleLabel));
         target.append(b);
       }
       if (notice || (!rows.length && showEmpty))
@@ -803,7 +877,7 @@ export function createMeridianShell({
     setMode,
     toast,
     clear: () => {
-      if (!isNotificationAdmin() || !session.role) {
+      if (!managementSectionsFor(session.identity).length) {
         notifyAccount = undefined;
         notifyBadges = {};
         if (notifySection) notifySection.hidden = true;

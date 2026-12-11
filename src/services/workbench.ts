@@ -44,6 +44,7 @@ import {
 } from "./flow.ts";
 import { IntakeService } from "./intake.ts";
 import { OperationExecutor } from "./operation.ts";
+import type { OperationPlan, OperationStep } from "../contracts/operation.ts";
 import { RiskService } from "./risk.ts";
 import { ScheduleService } from "./schedule.ts";
 import { TrackingService } from "./tracking.ts";
@@ -132,6 +133,8 @@ export interface ServerWorkbenchOptions {
   readonly logSink?: (line: string) => void;
   readonly writeCoordinator?: TargetWriteCoordinator;
   readonly assertBeforeDispatch?: () => void;
+  readonly assertAuthorizedPlan?: (plan: OperationPlan) => void;
+  readonly assertAuthorizedStep?: (step: OperationStep) => Promise<void>;
   readonly freshReads?: boolean;
 }
 
@@ -155,6 +158,8 @@ function assembleFromParts({
   logSink,
   writeCoordinator,
   assertBeforeDispatch,
+  assertAuthorizedPlan,
+  assertAuthorizedStep,
   freshReads = false,
 }: ServerWorkbenchOptions) {
   const latestConfig = async () =>
@@ -208,6 +213,8 @@ function assembleFromParts({
       instanceVersion,
       writeCoordinator,
       assertBeforeDispatch,
+      assertAuthorizedPlan,
+      assertAuthorizedStep,
     });
   const history = createExecutor(config);
 

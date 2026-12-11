@@ -1,14 +1,19 @@
 import { icon } from "./meridian-icons.js";
 import {
   createMeridianShell,
+  managementSectionsFor,
   notificationAdminSections,
 } from "./meridian-shell.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 import { querySkeleton, roleOptionsSkeleton } from "./portal-skeleton.js";
+import { renderPersonalHome } from "./personal-home.js";
 import { sectionsFor as prototypeSections } from "./review-page.js";
 
-const sectionsFor = (role, readOnly = false) =>
-  prototypeSections(role, readOnly).filter(({ id }) => id !== "review-board");
+export function sectionsFor(role, readOnly = false, serverMode = false) {
+  return prototypeSections(role, readOnly, serverMode).filter(
+    ({ id }) => id !== "review-board",
+  );
+}
 const notificationSectionIds = new Set(
   notificationAdminSections.map(({ id }) => id),
 );
@@ -297,6 +302,23 @@ export function navigationFor(role, readOnly = false) {
   });
 }
 
+export function aggregatedNavigation(roles, readOnly = false) {
+  const items = roles.flatMap((role) =>
+    navigationFor(role, readOnly).map((item) => ({
+      ...item,
+      roleId: role.id,
+      roleLabel: role.label,
+    })),
+  );
+  const counts = new Map();
+  for (const item of items)
+    counts.set(item.tool, (counts.get(item.tool) ?? 0) + 1);
+  return items.map((item) => ({
+    ...item,
+    shared: (counts.get(item.tool) ?? 0) > 1,
+  }));
+}
+
 export function initialAction(role) {
   const items = navigationFor(role);
   const preferred = roleHome[role.id]?.view
@@ -574,10 +596,16 @@ export function createPortalSession(send = fetch) {
 
   function setIdentity(next, preferred) {
     identity = next;
+    const retained =
+      identity.account === preferred?.account &&
+      (identity.instanceId ?? "") === (preferred?.instanceId ?? "")
+        ? identity.roles.find(({ id }) => id === preferred.role)
+        : undefined;
     role =
-      (identity.account === preferred?.account &&
-        (identity.instanceId ?? "") === (preferred?.instanceId ?? "") &&
-        identity.roles.find(({ id }) => id === preferred.role)) ||
+      retained ??
+      (identity.serverMode === true
+        ? identity.roles.find(({ id }) => id !== "FB")
+        : undefined) ??
       identity.roles[0];
   }
 
@@ -632,7 +660,12 @@ export function createPortalSession(send = fetch) {
         retained &&
         JSON.stringify(retained.actions) === JSON.stringify(role.actions);
       identity = next;
-      role = retained ?? next?.roles[0];
+      role =
+        retained ??
+        (next?.serverMode === true
+          ? next.roles.find(({ id }) => id !== "FB")
+          : undefined) ??
+        next?.roles[0];
       if (preserveForm) return "roles";
       ++version;
       return "workspace";
@@ -689,12 +722,12 @@ export function createPortalSession(send = fetch) {
       role = next;
       return true;
     },
-    scope(signal) {
+    scope(signal, roleOverride) {
       const versionAtOpen = version;
       const accountAtOpen = identity?.account;
       const instanceAtOpen = identity?.instanceId ?? "";
       const csrfAtOpen = identity?.csrfToken;
-      const roleAtOpen = role;
+      const roleAtOpen = roleOverride ?? role;
       const current = () =>
         Boolean(roleAtOpen && version === versionAtOpen && !signal?.aborted);
       function check() {
@@ -718,7 +751,11 @@ export function createPortalSession(send = fetch) {
           if (latest.roles.some(({ id }) => id === roleAtOpen.id)) return false;
           ++version;
           identity = latest;
-          role = latest.roles[0];
+          if (roleOverride === undefined)
+            role =
+              (latest.serverMode === true
+                ? latest.roles.find(({ id }) => id !== "FB")
+                : undefined) ?? latest.roles[0];
           return true;
         },
         async call(tool, input, readMode, month) {
@@ -790,22 +827,39 @@ export function createPortalSession(send = fetch) {
         submit: (body) => request("/api/tasks/deadline-adjust", body),
       };
     },
-    notificationAdminScope(signal) {
+    notificationAdminScope(signal, { people = false } = {}) {
       const initial = identity;
+      const canManageNotifications = initial?.notificationAdmin === true;
+      const canManagePeople = initial?.peopleAdmin === true;
       const current = () =>
         identity === initial &&
-        initial?.notificationAdmin === true &&
+        (canManageNotifications || (people && canManagePeople)) &&
         !signal.aborted;
+      function request(path, body) {
+        if (!current()) throw new Error("管理会话已结束。");
+        return requestJson(send, path, {
+          body,
+          json: true,
+          csrfToken: initial.csrfToken,
+          signal,
+        });
+      }
       return {
         current,
+        canManageNotifications,
+        peopleDirectory:
+          people && initial?.serverMode === true
+            ? () => request("/api/admin/people/directory")
+            : undefined,
+        requestRoles(action, body) {
+          if (!people || !canManagePeople)
+            throw new Error("当前账号无权维护人员授权。");
+          return request("/api/admin/people/" + action, body);
+        },
         request(action, body) {
-          if (!current()) throw new Error("管理会话已结束。");
-          return requestJson(send, "/api/admin/notifications/" + action, {
-            body,
-            json: true,
-            csrfToken: initial.csrfToken,
-            signal,
-          });
+          if (!canManageNotifications)
+            throw new Error("当前账号无权维护通知授权。");
+          return request("/api/admin/notifications/" + action, body);
         },
       };
     },
@@ -1210,7 +1264,11 @@ function mountPortal(
     byId,
     session,
     sectionsFor: (role) =>
-      sectionsFor(role, Boolean(session.identity?.readOnly)),
+      sectionsFor(
+        role,
+        Boolean(session.identity?.readOnly),
+        session.identity?.serverMode === true,
+      ),
     openSection,
     openStory,
     openTool,
@@ -1223,6 +1281,14 @@ function mountPortal(
       if (session.selectRole(id)) showSession();
     },
     toolsFor: (role, readOnly) => navigationFor(role, readOnly),
+    allToolsFor: (identity) =>
+      identity?.serverMode
+        ? aggregatedNavigation(identity.roles ?? [], Boolean(identity.readOnly))
+        : undefined,
+    openRoleTool: (roleId, tool, initial) => {
+      const target = session.identity?.roles.find(({ id }) => id === roleId);
+      if (target) openTool(tool, initial, { role: target });
+    },
     contextFor: viewContext,
   });
 
@@ -1294,9 +1360,13 @@ function mountPortal(
     portal.hidden = !identity;
     if (notificationPreview)
       notificationPreview.hidden = !identity?.notificationPreview;
-    if (notificationAdmin)
+    const managementSections = managementSectionsFor(identity);
+    if (notificationAdmin) {
       notificationAdmin.hidden =
-        identity?.notificationAdmin !== true || Boolean(role);
+        managementSections.length === 0 || Boolean(role);
+      notificationAdmin.textContent =
+        identity?.notificationAdmin === true ? "通知配置管理" : "人员与授权";
+    }
     loginStatus.textContent = identity ? "" : message;
     sessionStatus.textContent = identity ? message : "";
     sessionStatus.hidden = !sessionStatus.textContent;
@@ -1329,27 +1399,36 @@ function mountPortal(
     passwordInput.value = "";
     showRoleOptions(identity, role);
     showPeriod();
-    sidebar.hidden = !role;
+    sidebar.hidden = !role && !managementSections.length;
     nav.hidden = !role;
     const requestedAdminSection = notificationSectionFromLocation();
+    const allowedAdminSection = (id) =>
+      managementSections.some((section) => section.id === id);
+    shell.drawSidebar(identity, role);
     if (role) {
-      shell.drawSidebar(identity, role);
       const saved = readSavedSection();
       const restored =
         saved?.id &&
-        (notificationSectionIds.has(saved.id) ||
-          sectionsFor(role, Boolean(identity.readOnly)).some(
-            (s) => s.id === saved.id && s.enabled,
-          ))
+        (allowedAdminSection(saved.id) ||
+          sectionsFor(
+            role,
+            Boolean(identity.readOnly),
+            identity.serverMode === true,
+          ).some((s) => s.id === saved.id && s.enabled))
           ? saved
-          : { id: "workbench" };
-      if (requestedAdminSection) openSection(requestedAdminSection);
+          : { id: session.identity?.serverMode ? "home" : "workbench" };
+      if (allowedAdminSection(requestedAdminSection))
+        openSection(requestedAdminSection);
       else openSection(restored.id, restored.tab ? { tab: restored.tab } : {});
       loadBadges();
       activityScope = session.scope();
       activityTimer = setInterval(() => void checkActivity(), 5 * 60_000);
-    } else if (requestedAdminSection && identity.notificationAdmin === true) {
-      openSection(requestedAdminSection);
+    } else if (managementSections.length) {
+      openSection(
+        allowedAdminSection(requestedAdminSection)
+          ? requestedAdminSection
+          : managementSections[0].id,
+      );
     } else if (identity.roleSetup) {
       showRoleSetup();
     } else {
@@ -1923,9 +2002,9 @@ function mountPortal(
     activeStory = { id, tab };
   }
 
-  function viewContext(signal, pageView = false) {
-    const scope = session.scope(signal);
-    const role = session.role;
+  function viewContext(signal, pageView = false, roleOverride) {
+    const scope = session.scope(signal, roleOverride);
+    const role = roleOverride ?? session.role;
     const month = selectedMonth ?? currentMonth();
     function recoverSession(error) {
       if (!scope.current()) return;
@@ -1979,6 +2058,18 @@ function mountPortal(
     };
     return {
       role,
+      roles: session.identity.roles,
+      navigation: session.identity.serverMode
+        ? aggregatedNavigation(
+            session.identity.roles,
+            Boolean(session.identity?.readOnly),
+          )
+        : navigationFor(role, Boolean(session.identity?.readOnly)),
+      openRoleTool: (roleId, tool, initial) => {
+        const target = session.identity.roles.find(({ id }) => id === roleId);
+        if (!target) return;
+        openTool(tool, initial, { role: target });
+      },
       month,
       readOnly: Boolean(session.identity?.readOnly),
       account: session.identity.account,
@@ -2063,18 +2154,21 @@ function mountPortal(
   function openSection(id, initial = {}, { readMode } = {}) {
     if (
       notificationSectionIds.has(id) &&
-      session.identity?.notificationAdmin !== true
+      !managementSectionsFor(session.identity).some(
+        (section) => section.id === id,
+      )
     ) {
-      id = "workbench";
-      initial = {};
+      return;
     }
     const adminPage = notificationSectionIds.has(id);
     if (
       !adminPage &&
       (!session.role ||
-        !sectionsFor(session.role, Boolean(session.identity?.readOnly)).find(
-          (section) => section.id === id,
-        )?.enabled)
+        !sectionsFor(
+          session.role,
+          Boolean(session.identity?.readOnly),
+          session.identity?.serverMode === true,
+        ).find((section) => section.id === id)?.enabled)
     )
       return;
     discardPage();
@@ -2091,7 +2185,9 @@ function mountPortal(
     shell.setActiveSection(id);
     if (adminPage) {
       showDataStatus();
-      const adminScope = session.notificationAdminScope(page.signal);
+      const adminScope = session.notificationAdminScope(page.signal, {
+        people: id === "notify-people",
+      });
       return runView(
         async (content, scope) => {
           const { renderNotificationAdminPage } =
@@ -2112,6 +2208,7 @@ function mountPortal(
       );
     }
     const renderer = {
+      home: renderPersonalHome,
       workbench: (content, ctx) => renderWorkbench(content, ctx, readMode),
       intake: renderIntake,
       stories: renderStories,
@@ -2131,7 +2228,8 @@ function mountPortal(
   }
 
   function openTool(tool, initial = {}, options = {}) {
-    if (!session.role?.actions.includes(tool)) return;
+    const targetRole = options.role ?? session.role;
+    if (!targetRole?.actions.includes(tool)) return;
     if (session.identity?.readOnly && Object.hasOwn(writes, tool)) {
       shell.toast?.(
         "当前为集中只读模式，请在本地 Agent 或禅道执行写入操作。",
@@ -2144,22 +2242,32 @@ function mountPortal(
     const fromStory = activeStory;
     if (fromStory) pendingReturnStory = fromStory;
     closeOverlay({ preserveReturn: true });
-    openOverlay(action.label, false, (body, ctx) => {
-      if (Object.hasOwn(writes, tool))
-        return ctx.renderWrite(body, tool, initial, {
-          ...options,
-          inModal: true,
-          onClose: () => closeOverlay(),
-          onReceipt: (receipt) => {
-            options.onReceipt?.(receipt);
-            if (receipt?.status === "confirmed") {
-              needsSectionRefresh = true;
-              shell.toast?.("操作已完成", "success");
-            }
-          },
-        });
-      renderQuery(body, ctx, tool, initial);
-    });
+    const overlayOptions = options.role
+      ? {
+          createContext: (signal) => viewContext(signal, false, options.role),
+        }
+      : {};
+    openOverlay(
+      action.label,
+      false,
+      (body, ctx) => {
+        if (Object.hasOwn(writes, tool))
+          return ctx.renderWrite(body, tool, initial, {
+            ...options,
+            inModal: true,
+            onClose: () => closeOverlay(),
+            onReceipt: (receipt) => {
+              options.onReceipt?.(receipt);
+              if (receipt?.status === "confirmed") {
+                needsSectionRefresh = true;
+                shell.toast?.("操作已完成", "success");
+              }
+            },
+          });
+        renderQuery(body, ctx, tool, initial);
+      },
+      overlayOptions,
+    );
   }
 
   function renderQuery(body, ctx, tool, initial) {
@@ -2312,7 +2420,7 @@ function mountPortal(
     if (session.identity && id) openSection(id);
   });
   notificationAdmin?.addEventListener("click", () =>
-    openSection("notify-overview"),
+    openSection(managementSectionsFor(session.identity)[0]?.id),
   );
   void restore("", true);
 }

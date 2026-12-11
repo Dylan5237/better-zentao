@@ -198,11 +198,13 @@ export const serverConfigSchema = z
         perInstanceConcurrency: positiveInt.default(16),
         perUserConcurrency: positiveInt.default(4),
         authReserve: positiveInt.default(2),
+        tokensPerSession: positiveInt.max(4).default(1),
       })
       .prefault({}),
     notify: serverNotifySchema.prefault({}),
     taskDeadlineAdjust: taskDeadlineAdjustSchema.prefault({}),
     adminAccounts: z.array(text).default([]),
+    peopleAdminAccounts: z.array(text).default([]),
     managerScopes: z.array(managerScopeRuleSchema).default([]),
     taskNotifyPolicy: legacyTaskNotifyPolicySchema,
     instances: z

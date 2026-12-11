@@ -275,6 +275,19 @@ const notify = z
   })
   .prefault({});
 
+export const teamRoleAliasSchema = z.string().refine((value) => {
+  const length = [...value].length;
+  return length >= 1 && length <= 64 && !/[\u0000-\u001f\u007f]/u.test(value);
+});
+
+export const roleProductScopeSchema = z.strictObject({
+  role: z.enum(["PM", "PJ", "DM", "RM", "FB", "DS", "RD", "QA"]),
+  productIds: z
+    .array(positiveInt)
+    .min(1)
+    .transform((ids) => [...new Set(ids)].sort((a, b) => a - b)),
+});
+
 export const teamConfigSchema = z
   .strictObject({
     $schema: text.optional(),
@@ -325,6 +338,22 @@ export const teamConfigSchema = z
       )
       .default({}),
     aliases: z.record(text, text).default({}),
+    roleProductScopes: z
+      .array(roleProductScopeSchema.extend({ account: text }))
+      .superRefine((scopes, ctx) => {
+        const seen = new Set<string>();
+        for (const [index, { account, role }] of scopes.entries()) {
+          const key = JSON.stringify([account, role]);
+          if (seen.has(key))
+            ctx.addIssue({
+              code: "custom",
+              path: [index],
+              message: "同一账号和职责只能配置一个范围。",
+            });
+          seen.add(key);
+        }
+      })
+      .optional(),
     naming,
     versionTag: z
       .strictObject({

@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   assertNoConfigCredentials,
   resolveLogLevel,
+  teamRoleAliasSchema,
   type ConfigEnv,
 } from "./config.ts";
 import { BztError, errorCodes } from "./errors.ts";
@@ -76,12 +77,11 @@ export function writeHttpLog(
   if (severity >= minimum) sink(JSON.stringify(event.data) + "\n");
 }
 
-const logText = (max: number) =>
-  z
-    .string()
-    .min(1)
-    .max(max)
-    .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value));
+const safeLogText = z
+  .string()
+  .min(1)
+  .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value));
+const logText = (max: number) => safeLogText.max(max);
 
 const logInstanceId = logText(64);
 const logAccount = logText(256);
@@ -193,6 +193,35 @@ const serverEventSchema = z.discriminatedUnion("event", [
     scenario: notificationScenarioSchema.optional(),
     objectId: z.int().positive().optional(),
   }),
+  z.strictObject({
+    event: z.literal("people_roles_save"),
+    instanceId: logInstanceId,
+    actorAccount: logAccount,
+    targetAccount: logAccount,
+    beforeRoles: z.array(logRole).max(20),
+    afterRoles: z.array(logRole).max(20),
+    beforeAliases: z.array(safeLogText).max(20),
+    afterAliases: z.array(teamRoleAliasSchema).max(20),
+    beforeProductScopes: z
+      .array(
+        z.strictObject({
+          role: logRole,
+          productIds: z.array(z.int().positive()),
+        }),
+      )
+      .max(8)
+      .optional(),
+    afterProductScopes: z
+      .array(
+        z.strictObject({
+          role: logRole,
+          productIds: z.array(z.int().positive()),
+        }),
+      )
+      .max(8)
+      .optional(),
+    outcome: z.literal("saved"),
+  }),
 ]);
 
 export type ServerEvent = z.infer<typeof serverEventSchema>;
@@ -226,6 +255,8 @@ function serverEventSeverity(event: ServerEvent): number {
       return logLevels.warn;
     case "notification_rejected":
       return logLevels.error;
+    case "people_roles_save":
+      return logLevels.info;
   }
 }
 

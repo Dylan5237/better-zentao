@@ -1,5 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { createZentaoReadClient } from "../../src/api/client.ts";
 import { getPlanProgressOutputSchema } from "../../src/contracts/tools/get_plan_progress.ts";
+import { createPartitionedReadPool } from "../../src/core/http-policy.ts";
 import { getMonthlyDevQueueOutputSchema } from "../../src/contracts/tools/get_monthly_dev_queue.ts";
 import { parseZentaoDateTime } from "../../src/core/calendar.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
@@ -242,6 +244,97 @@ it("AC-60/61 按负责人汇总，父任务和重复需求不进入分母，零�
       taskCompletionRate: { rate: null },
     });
   }
+});
+
+it("M2 计划页需求与任务读取按批有界，不会一次打满上游读队列", async () => {
+  const storyCount = 40;
+  const executionCount = 20;
+  const executions = Array.from({ length: executionCount }, (_, index) => ({
+    ...execution,
+    id: 100 + index,
+    name: `【产品甲】【研发】2026年11月迭代${index + 1}`,
+  }));
+  const rowFor = (id: number) => {
+    const linked = executions[id % executionCount];
+    if (!linked) throw new Error("missing execution fixture");
+    return { ...story, id, executions: [linked] };
+  };
+  const stories = Array.from({ length: storyCount }, (_, index) =>
+    rowFor(1000 + index),
+  );
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const send = vi.fn<typeof fetch>(async (input) => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace("/zentao", "");
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    inFlight -= 1;
+    if (path === "/api.php/v1/tokens")
+      return Response.json({ token: "bounded-read-token" }, { status: 201 });
+    if (path === "/api.php/v1/executions") return Response.json({ executions });
+    if (path === "/api.php/v1/products/29/plans")
+      return Response.json({ plans: [plan] });
+    if (path === "/api.php/v2/productplan/view")
+      return Response.json({
+        plan,
+        planStories: stories,
+        modulePairs: [],
+      });
+    if (path.startsWith("/api.php/v1/executions/")) {
+      const executionId = Number(path.split("/").at(-2));
+      return Response.json({
+        tasks: stories
+          .filter(({ executions: linked }) =>
+            linked.some(({ id }) => id === executionId),
+          )
+          .map(({ id }, index) => ({
+            ...testTask,
+            id: 5000 + index,
+            story: id,
+            execution: executionId,
+          })),
+      });
+    }
+    if (path.startsWith("/api.php/v1/stories/")) {
+      const id = Number(path.split("/").at(-1));
+      return Response.json(stories.find((row) => row.id === id) ?? {});
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal("fetch", send);
+  const client = createZentaoReadClient({
+    baseUrl,
+    account: "acct_fixture",
+    password: "offline-contract-password",
+    clock: () => 0,
+    readPool: createPartitionedReadPool({
+      perInstanceLimit: 16,
+      perUserLimit: 1,
+      authReserve: 2,
+      maxQueueSize: 32,
+    }),
+    instanceHash: "bounded-read-fixture",
+  });
+  const service = new ManagementService({
+    client,
+    config,
+    clock,
+    baseUrl,
+  });
+  const output = getPlanProgressOutputSchema.parse(
+    await service.getPlanProgress({
+      view: "plan",
+      month: "本月",
+      product: "29",
+      groupBy: "owner",
+    }),
+  );
+  expect(output.data).toMatchObject({ view: "plan", total: storyCount });
+  expect(output.completeness).toBe("complete");
+  expect(output.gaps).toEqual([]);
+  expect(maxInFlight).toBeLessThanOrEqual(16);
 });
 
 it("AC-62/64 产品 Bug 无执行仍阻塞发布，未验证发布读取按日历降级", async () => {

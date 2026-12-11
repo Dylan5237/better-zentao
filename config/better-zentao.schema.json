@@ -204,6 +204,33 @@
         "pattern": "\\S"
       }
     },
+    "roleProductScopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": ["PM", "PJ", "DM", "RM", "FB", "DS", "RD", "QA"]
+          },
+          "productIds": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "account": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "required": ["role", "productIds", "account"],
+        "additionalProperties": false
+      }
+    },
     "naming": {
       "default": {},
       "type": "object",

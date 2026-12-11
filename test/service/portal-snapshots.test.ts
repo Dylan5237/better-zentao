@@ -64,6 +64,37 @@ it("O-11 临时 SQLite 锁不阻止其他清理，意外存储错误会向上传
   expect(snapshots.aclVersion()).toBe(1);
 });
 
+it("O-11 淘汰失败后禁用报表缓存并改为实时读取", async () => {
+  const storage = {
+    get: vi.fn(() =>
+      JSON.stringify({
+        savedAt: 0,
+        report: { ok: true, completeness: "complete" },
+      }),
+    ),
+    set: vi.fn(),
+    delete: vi.fn(() => {
+      throw new Error("broken delete");
+    }),
+    pruneExpired: () => 0,
+    trimPrefix: vi.fn(),
+  };
+  const snapshots = createPortalSnapshots(
+    storage,
+    () => 8 * 24 * 60 * 60 * 1000,
+    async () => [],
+  );
+  const first = vi.fn(async () => ({ ok: true, completeness: "complete" }));
+  await snapshots.read("RD", "get_my_work", {}, "sync", first);
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(storage.get).toHaveBeenCalledTimes(1);
+  expect(storage.set).not.toHaveBeenCalled();
+  const second = vi.fn(async () => ({ ok: true, completeness: "complete" }));
+  await snapshots.read("RD", "get_my_work", {}, "sync", second);
+  expect(second).toHaveBeenCalledTimes(1);
+  expect(storage.get).toHaveBeenCalledTimes(1);
+});
+
 it("O-11 权限失效后拦截在途报表，普通数据缺口仍可返回", async () => {
   const storage = {
     get: () => undefined,

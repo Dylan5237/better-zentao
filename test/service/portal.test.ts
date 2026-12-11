@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { teamConfigSchema } from "../../src/core/config.ts";
 import { BztError } from "../../src/core/errors.ts";
+import { CacheRepository } from "../../src/core/store/repositories.ts";
 import {
   loginPortal,
   portalRoles,
+  portalWriteTools,
   runPortalAction,
 } from "../../src/services/portal.ts";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -13,7 +15,83 @@ import { draft, fakeZentao } from "../eval/fake-zentao.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 import { z } from "zod";
 
+it.each(["portal-report-v1:", "story:"])(
+  "O-11 登录后 %s 清理失败，普通需求查询实时校验",
+  async (failurePrefix) => {
+    const home = await mkdtemp(join(tmpdir(), "bzt-portal-acl-"));
+    const file = join(home, "team.json");
+    const fixture = fakeZentao();
+    let allowed = true;
+    const readStory = vi.fn((url: RequestInfo | URL, init?: RequestInit) =>
+      allowed
+        ? fixture.fake(url, init)
+        : Promise.resolve(Response.json({}, { status: 403 })),
+    );
+    vi.stubGlobal("fetch", (url: RequestInfo | URL, init?: RequestInit) =>
+      String(url).endsWith("/api.php/v1/stories/31")
+        ? readStory(url, init)
+        : fixture.fake(url, init),
+    );
+    const runtime = {
+      env: {
+        ZENTAO_BASE_URL: "https://eval.fixture.test",
+        BZT_CONFIG: file,
+        BZT_HOME: home,
+      },
+      clock: () => Date.UTC(2026, 10, 24),
+      logSink: () => undefined,
+    };
+    const originalTrim = CacheRepository.prototype.trimPrefix;
+    const trim = vi.spyOn(CacheRepository.prototype, "trimPrefix");
+    let session: Awaited<ReturnType<typeof loginPortal>> | undefined;
+    try {
+      await writeFile(
+        file,
+        JSON.stringify({
+          roles: { DM: ["alice"] },
+          products: { 29: { name: "产品甲", state: "runtime" } },
+        }),
+      );
+      session = await loginPortal(runtime, "alice", "fixture-pw");
+      expect(
+        await session.call("DM", "get_story_progress", { storyId: 31 }),
+      ).toMatchObject({ data: { story: { id: 31 } } });
+      session.close();
+      session = undefined;
+      readStory.mockClear();
+      allowed = false;
+      trim.mockImplementation(function (this: CacheRepository, prefix, keep) {
+        if (prefix === failurePrefix) throw new Error("cache locked");
+        return originalTrim.call(this, prefix, keep);
+      });
+      session = await loginPortal(runtime, "alice", "fixture-pw");
+      expect(session.identity.account).toBe("alice");
+      await expect(
+        session.call("DM", "get_story_progress", { storyId: 31 }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+      expect(readStory).toHaveBeenCalledTimes(1);
+      allowed = true;
+      expect(
+        await session.call("DM", "get_story_progress", { storyId: 31 }),
+      ).toMatchObject({ data: { story: { id: 31 } } });
+      expect(readStory).toHaveBeenCalledTimes(2);
+    } finally {
+      trim.mockRestore();
+      session?.close();
+      vi.unstubAllGlobals();
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
 describe("CR-002 WEB-01 至 WEB-04", () => {
+  it("写入入口与查询入口明确区分，写入不使用请求级读取缓存", () => {
+    expect(portalWriteTools.has("confirm_operation")).toBe(true);
+    expect(portalWriteTools.has("assign_story")).toBe(true);
+    expect(portalWriteTools.has("get_my_work")).toBe(false);
+    expect(portalWriteTools.has("get_operation")).toBe(false);
+  });
+
   it("CR-007 月份加入快照筛选，同时保持风险巡检只读本人的职责范围", async () => {
     const execute = vi.fn(async () => {
       throw new Error("scope verified");

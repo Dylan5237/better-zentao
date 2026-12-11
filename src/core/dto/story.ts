@@ -24,6 +24,12 @@ const storyBugBrand: unique symbol = Symbol("StoryBugRef");
 const storyReferenceBrand: unique symbol = Symbol("StoryRef");
 
 const storyType = z.enum(["story", "requirement", "epic"]);
+export const storyAssignmentTargetDto = z.object({
+  id: zId,
+  type: z.literal("story"),
+  product: zId,
+  deleted: zBool.optional(),
+});
 const nullableText = z
   .string()
   .nullable()
