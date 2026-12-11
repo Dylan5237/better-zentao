@@ -182,6 +182,24 @@ function isFeature(row: StoryRow) {
   return !row.deleted && row.type === "story" && row.category !== "design";
 }
 
+// M2 读取治理：计划页会同时展开上百条需求与执行。按批并发，避免一次把
+// 上游读池队列打满（队列满时读取会被拒绝并记为数据缺口）。
+const readBatch = 16;
+const evidenceBatch = 8;
+
+async function mapLimit<T, R>(
+  rows: readonly T[],
+  limit: number,
+  run: (row: T) => Promise<R>,
+): Promise<R[]> {
+  const result: R[] = [];
+  for (let index = 0; index < rows.length; index += limit)
+    result.push(
+      ...(await Promise.all(rows.slice(index, index + limit).map(run))),
+    );
+  return result;
+}
+
 function bounded(value: string, size = 200) {
   return value
     .trim()
@@ -489,8 +507,8 @@ class ManagementRead {
   }
 
   async tasks(ids: readonly number[]) {
-    const pages = await Promise.all(
-      [...new Set(ids)].map((id) => this.taskPage(id)),
+    const pages = await mapLimit([...new Set(ids)], readBatch, (id) =>
+      this.taskPage(id),
     );
     return {
       rows: [
@@ -755,8 +773,8 @@ async function storyEvidence(
         .map(({ id }) => id),
     ]),
   ];
-  const loadedDetails = await Promise.all(
-    inspect.map((id) => state.taskDetail(id)),
+  const loadedDetails = await mapLimit(inspect, evidenceBatch, (id) =>
+    state.taskDetail(id),
   );
   for (const task of loadedDetails) {
     if (!task || task.deleted || (task.story != null && task.story !== row.id))
@@ -904,12 +922,10 @@ async function monthlyPool(
   ]);
   const selected = state.devExecutions(executions, month);
   const [planned, taskRows] = await Promise.all([
-    Promise.all(
-      plans.map(async (plan) => ({
-        plan,
-        rows: await state.planStories(plan),
-      })),
-    ),
+    mapLimit(plans, readBatch, async (plan) => ({
+      plan,
+      rows: await state.planStories(plan),
+    })),
     state.tasks(selected.map(({ id }) => id)),
   ]);
   const iteration = await iterationStories(state, products, selected, taskRows);
@@ -1033,7 +1049,7 @@ export class ManagementService {
     const rows = [
       ...indexById(
         (
-          await Promise.all(plans.map((plan) => state.planStories(plan)))
+          await mapLimit(plans, readBatch, (plan) => state.planStories(plan))
         ).flat(),
       ).values(),
     ];
@@ -1049,10 +1065,8 @@ export class ManagementService {
     const complete =
       tasks.complete &&
       !state.gaps.some(({ source }) => source === "executions");
-    const evidence = await Promise.all(
-      rows.map((row) =>
-        storyEvidence(state, row, grouped.get(row.id) ?? [], complete),
-      ),
+    const evidence = await mapLimit(rows, evidenceBatch, (row) =>
+      storyEvidence(state, row, grouped.get(row.id) ?? [], complete),
     );
     if (evidence.some(({ detail }) => !detail))
       state.inferences.push({
@@ -1118,13 +1132,11 @@ export class ManagementService {
       );
     });
     const legacyRows = (
-      await Promise.all(
-        legacyPlans.map(async (plan) =>
-          (await state.planStories(plan)).map((row) => ({
-            ...row,
-            plan: [...new Set([...(row.plan ?? []), plan.id])],
-          })),
-        ),
+      await mapLimit(legacyPlans, readBatch, async (plan) =>
+        (await state.planStories(plan)).map((row) => ({
+          ...row,
+          plan: [...new Set([...(row.plan ?? []), plan.id])],
+        })),
       )
     ).flat();
     const selected = [
@@ -1160,27 +1172,25 @@ export class ManagementService {
     const complete =
       tasks.complete &&
       !state.gaps.some(({ source }) => source === "executions");
-    const evidence = await Promise.all(
-      selected.map(async (row) => {
-        const storyBugs = related.get(row.id) ?? [];
-        const known = grouped.get(row.id) ?? [];
-        const test = summarizeStages(stageInputs(known, config)).stages.test;
-        return storyEvidence(state, row, known, complete, {
-          detail:
-            row.isParent !== false ||
-            test?.status !== "completed" ||
-            storyBugs.some(isSerious),
-          bugs: storyBugs,
-        });
-      }),
-    );
+    const evidence = await mapLimit(selected, evidenceBatch, async (row) => {
+      const storyBugs = related.get(row.id) ?? [];
+      const known = grouped.get(row.id) ?? [];
+      const test = summarizeStages(stageInputs(known, config)).stages.test;
+      return storyEvidence(state, row, known, complete, {
+        detail:
+          row.isParent !== false ||
+          test?.status !== "completed" ||
+          storyBugs.some(isSerious),
+        bugs: storyBugs,
+      });
+    });
     const releaseLeaves = leafStories(evidence);
     state.hints.push("发布门禁按叶子需求计算，父需求及其直属任务不计入。");
     const waivers = (
-      await Promise.all(
-        releaseLeaves
-          .filter(({ progress }) => progress !== "已取消")
-          .map((item) => releaseWaivers(state, item, version)),
+      await mapLimit(
+        releaseLeaves.filter(({ progress }) => progress !== "已取消"),
+        evidenceBatch,
+        (item) => releaseWaivers(state, item, version),
       )
     ).flat();
     const releaseInput: RuleInput["release"] = {
@@ -1345,12 +1355,13 @@ export class ManagementService {
     const scopeComplete = !state.gaps.some(({ source }) =>
       /^(?:stories:|plans:|plan:|executions$|tasks:|story:)/u.test(source),
     );
-    const evidence = await Promise.all(
-      [...indexById([...current.values(), ...missing]).values()]
-        .filter(isFeature)
-        .map((row) =>
-          storyEvidence(state, row, grouped.get(row.id) ?? [], tasks.complete),
-        ),
+    const evidence = await mapLimit(
+      [...indexById([...current.values(), ...missing]).values()].filter(
+        isFeature,
+      ),
+      evidenceBatch,
+      (row) =>
+        storyEvidence(state, row, grouped.get(row.id) ?? [], tasks.complete),
     );
     const compare = compareCommitmentSnapshot(
       snapshotIds,
@@ -1417,12 +1428,10 @@ export class ManagementService {
     const storyIds = new Set(stories.map(({ id }) => id));
     const grouped = groupTasks(tasks.rows);
     const plansById = indexById(plans.flat());
-    const evidence = await Promise.all(
-      stories.map((row) =>
-        storyEvidence(state, row, grouped.get(row.id) ?? [], tasks.complete, {
-          detail: true,
-        }),
-      ),
+    const evidence = await mapLimit(stories, evidenceBatch, (row) =>
+      storyEvidence(state, row, grouped.get(row.id) ?? [], tasks.complete, {
+        detail: true,
+      }),
     );
     const scopedTaskIds = new Set(
       tasks.rows
