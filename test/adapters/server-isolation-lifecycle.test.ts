@@ -296,9 +296,15 @@ it.each(["cached", "default"])(
 );
 
 it("SRV-ISO-03 query_stories 在途时上游撤销 ACL，迟到报表不返回也不留给缓存读取", async () => {
-  const client = browser(await fixture.start());
+  const server = await fixture.start();
+  const client = browser(server);
+  const observer = browser(server);
   await login(client);
+  await login(observer);
   const upstream = fixture.upstream();
+  const [clientToken, observerToken] = upstream.tokens();
+  expect(observerToken).toBeTypeOf("string");
+  expect(observerToken).not.toBe(clientToken);
   const { initialTitle } = upstream.instances.instanceA;
   const slow = upstream.pauseNextDetail();
   const pending = client.call(report);
@@ -311,10 +317,18 @@ it("SRV-ISO-03 query_stories 在途时上游撤销 ACL，迟到报表不返回�
     ]);
     upstream.fail("instanceA", "alice", reportPath, 403);
     const before = upstream.requests.length;
-    // 改用显式产品筛选，让另一条报表请求实际观察到同一上游端点的拒绝。
-    await client.call({ ...report, input: { product: "29", limit: 1 } });
+    // 用本人第二个会话观察拒绝，避免在暂停请求持有的 Token 队列中等待。
+    const observed = await observer.call({
+      ...report,
+      input: { product: "29", limit: 1 },
+    });
+    expect(JSON.stringify(observed.body)).not.toContain(initialTitle);
     expect(upstream.requests.slice(before)).toContainEqual(
-      expect.objectContaining({ account: "alice", path: reportPath }),
+      expect.objectContaining({
+        account: "alice",
+        path: reportPath,
+        token: observerToken,
+      }),
     );
   } finally {
     slow.release();
