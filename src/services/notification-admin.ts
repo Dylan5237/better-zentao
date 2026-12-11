@@ -29,8 +29,6 @@ import {
 import type { RecipientGrantStore } from "../core/store/recipient-grant-store.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { buildPeopleDirectory } from "./people-directory.ts";
-import { readTeamRoleAdmin, saveTeamRoleAdmin } from "./team-role-admin.ts";
-import { writeServerEvent } from "../core/logger.ts";
 import {
   deadlineChangeRequestId,
   deadlineReviewInput,
@@ -196,8 +194,6 @@ interface AdminContext {
     bugId: number,
   ) => ReporterNotifications;
   readonly wecomChannelConfigured: boolean;
-  readonly teamConfigPath?: string;
-  readonly logSink?: (line: string) => void;
   readonly readWecomDirectory?: () => Promise<WecomDirectorySyncResult>;
   readonly workbenchUrl?: string;
   readonly readDirectory: () => Promise<readonly RecipientDirectoryEntry[]>;
@@ -227,7 +223,10 @@ export function createNotificationAdmin(options: {
   const { settings, grants, hub, authorization } = options;
   return async (
     context: AdminContext,
-    action: NotificationAdminAction,
+    action: Exclude<
+      NotificationAdminAction,
+      "people/roles" | "people/roles/save"
+    >,
     body: unknown,
   ) => {
     const { scope } = context;
@@ -238,38 +237,9 @@ export function createNotificationAdmin(options: {
       if (!scope.isAuthorized() || scope.signal?.aborted)
         throw new BztError("AUTH_FAILED", "禅道登录会话已失效，请重新登录。");
     };
-    const assertPeopleAdmin = () => {
-      if (!options.peopleAdmins.includes(account))
-        throw new BztError(
-          "PERMISSION_DENIED",
-          "当前账号无权维护人员角色与别名。",
-        );
-      if (!scope.isAuthorized() || scope.signal?.aborted)
-        throw new BztError("AUTH_FAILED", "禅道登录会话已失效，请重新登录。");
-    };
     assertAdmin();
-    if (action === "people/roles/save") {
-      // revision 是团队配置内容哈希，不是凭据；其余字段仍按自由文本扫描。
-      const candidate = z
-        .strictObject({
-          account: text,
-          roles: z.array(text).max(20),
-          aliases: z.array(text).max(20),
-          revision: text,
-        })
-        .safeParse(body);
-      if (candidate.success)
-        assertSafeNotificationData(
-          {
-            account: candidate.data.account,
-            roles: candidate.data.roles,
-            aliases: candidate.data.aliases,
-          },
-          scope.env,
-        );
-    } else if (action !== "bugs/test-title") {
+    if (action !== "bugs/test-title")
       assertSafeNotificationData(body, scope.env);
-    }
     const capabilities = async () => ({
       collectorConfigured: Boolean(context.collector),
       managedAuthorization: context.managedAuthorization,
@@ -408,67 +378,6 @@ export function createNotificationAdmin(options: {
             ? "receipt_confirm"
             : "unknown_ack",
         );
-      }
-      case "people/roles": {
-        const input = parse(z.strictObject({ account: text }), body);
-        if (!context.teamConfigPath)
-          throw new BztError("CONFIG_MISSING", "当前实例未配置团队配置文件。");
-        assertPeopleAdmin();
-        const view = await readTeamRoleAdmin(
-          context.teamConfigPath,
-          input.account,
-        );
-        assertPeopleAdmin();
-        return view;
-      }
-      case "people/roles/save": {
-        const input = parse(
-          z.strictObject({
-            account: text,
-            roles: z.array(text).max(20),
-            aliases: z.array(text).max(20),
-            revision: text,
-          }),
-          body,
-        );
-        if (!context.teamConfigPath)
-          throw new BztError("CONFIG_MISSING", "当前实例未配置团队配置文件。");
-        assertPeopleAdmin();
-        const before = await readTeamRoleAdmin(
-          context.teamConfigPath,
-          input.account,
-        );
-        // 实际提交前再次复核：等待读取期间可能已被撤权或会话失效。
-        assertPeopleAdmin();
-        const view = await saveTeamRoleAdmin(
-          context.teamConfigPath,
-          input,
-          scope.env ?? {},
-          {
-            // 最终提交（rename 覆盖团队配置）前的授权复核。
-            authorize: assertPeopleAdmin,
-          },
-        );
-        try {
-          writeServerEvent(
-            {
-              event: "people_roles_save",
-              instanceId,
-              actorAccount: account,
-              targetAccount: input.account,
-              beforeRoles: before.roles,
-              afterRoles: view.roles,
-              beforeAliases: before.aliases,
-              afterAliases: view.aliases,
-              outcome: "saved",
-            },
-            context.logSink,
-            scope.env,
-          );
-        } catch {
-          // 审计失败不改变已保存结果。
-        }
-        return view;
       }
       case "state": {
         const policy =

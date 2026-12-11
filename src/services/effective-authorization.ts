@@ -47,7 +47,10 @@ export interface EffectiveAuthorization extends BusinessAuthorization {
 
 type AuthorizationTeam = Pick<TeamConfig, "roles" | "roleProductScopes">;
 
-function isPersonal(role: PortalRole, operation: PageTool): boolean {
+export function usesPersonalSelection(
+  role: PortalRole,
+  operation: string,
+): boolean {
   return (
     operation === "get_my_work" ||
     (role === "FB" &&
@@ -59,15 +62,12 @@ function isPersonal(role: PortalRole, operation: PageTool): boolean {
   );
 }
 
-export function effectiveRoleGrants(
-  team: AuthorizationTeam,
-  subject: BusinessSubject,
-) {
-  if (isWecomOnlyPrincipalKey(subject.account)) return [];
-  return portalRoles(team.roles, subject.account).map(
+export function effectiveRoleGrants(team: AuthorizationTeam, account: string) {
+  if (isWecomOnlyPrincipalKey(account)) return [];
+  return portalRoles(team.roles, account).map(
     ({ id: role, label, actions }) => {
       const productIds = team.roleProductScopes?.find(
-        (scope) => scope.account === subject.account && scope.role === role,
+        (scope) => scope.account === account && scope.role === role,
       )?.productIds;
       return { role, label, actions, productIds };
     },
@@ -79,12 +79,12 @@ export function resolveEffectiveAuthorization(
   subject: BusinessSubject,
   { role, operation, selection }: AuthorizationRequest,
 ): BusinessAuthorization {
-  const grant = effectiveRoleGrants(team, subject).find(
+  const grant = effectiveRoleGrants(team, subject.account).find(
     (entry) => entry.role === role,
   );
   const action = grant?.actions.find((allowed) => allowed === operation);
   if (!grant || !action) throw authorizationDenied();
-  const selfOnly = isPersonal(grant.role, action);
+  const selfOnly = usesPersonalSelection(grant.role, action);
   if (
     selfOnly &&
     !(
@@ -93,19 +93,37 @@ export function resolveEffectiveAuthorization(
     )
   )
     throw authorizationDenied();
-  if (
-    grant.productIds &&
-    (selection.kind !== "products" ||
+  let scope: AuthorizationScope;
+  if (selection.kind === "products") {
+    if (
       selection.productIds.length === 0 ||
-      !selection.productIds.every((id) => grant.productIds?.includes(id)))
-  )
-    throw authorizationDenied();
-  const scope: AuthorizationScope = grant.productIds
-    ? { kind: "products", productIds: grant.productIds, selfOnly }
-    : selfOnly
-      ? { kind: "self", account: subject.account }
-      : { kind: "native" };
-  return { ...subject, role: grant.role, operation: action, scope };
+      !selection.productIds.every(
+        (id) =>
+          Number.isSafeInteger(id) &&
+          id > 0 &&
+          (grant.productIds === undefined || grant.productIds.includes(id)),
+      )
+    )
+      throw authorizationDenied();
+    scope = {
+      kind: "products",
+      productIds: [...new Set(selection.productIds)].sort((a, b) => a - b),
+      selfOnly: selfOnly || selection.self === true,
+    };
+  } else {
+    if (grant.productIds) throw authorizationDenied();
+    scope =
+      selection.kind === "self"
+        ? { kind: "self", account: subject.account }
+        : { kind: "native" };
+  }
+  return {
+    instanceId: subject.instanceId,
+    account: subject.account,
+    role: grant.role,
+    operation: action,
+    scope,
+  };
 }
 
 function authorizationDenied(): BztError {

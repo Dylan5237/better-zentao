@@ -1,6 +1,7 @@
 import type { Clock } from "../core/clock.ts";
 import type { PartitionedReadPool } from "../core/http-policy.ts";
 import { exchangeZentaoToken } from "./internal/http.ts";
+import { withZentaoWriteAuthorization as runWithWriteAuthorization } from "./internal/write-authorization.ts";
 import {
   getReadClient,
   registerReadClient,
@@ -11,6 +12,13 @@ import {
 const readClientBrand: unique symbol = Symbol("ZentaoReadClient");
 
 export type ZentaoReadClient = Readonly<{ [readClientBrand]: true }>;
+
+export function withZentaoWriteAuthorization<T>(
+  assertCurrent: () => void,
+  run: () => Promise<T>,
+): Promise<T> {
+  return runWithWriteAuthorization(assertCurrent, run);
+}
 
 type ZentaoReadCredentials =
   | { readonly password: string; readonly token?: never }

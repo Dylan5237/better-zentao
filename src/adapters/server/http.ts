@@ -6,6 +6,7 @@ import {
 } from "node:http";
 import { z } from "zod";
 import { notificationAdminActions } from "../../services/notification-admin.ts";
+import { peopleAdminRoutes } from "../../services/people-admin.ts";
 import {
   deadlineChangeRequestId,
   taskDeadlineAdjustReplayInput,
@@ -221,13 +222,19 @@ export async function startServer(options: StartServerOptions) {
     setSecurityHeaders(res);
     const rawPath = req.url ?? "";
     const path = rawPath.startsWith("/?") ? "/" : rawPath;
-    const adminAction = notificationAdminActions.find(
-      (action) => path === "/api/admin/notifications/" + action,
-    );
+    const peopleAction = Object.entries(peopleAdminRoutes).find(
+      ([route]) => path === "/api/admin/people/" + route,
+    )?.[1];
+    const adminAction =
+      peopleAction ??
+      notificationAdminActions.find(
+        (action) => path === "/api/admin/notifications/" + action,
+      );
     const adminGet =
       adminAction === "state" ||
       adminAction === "catalog" ||
-      adminAction === "bugs";
+      adminAction === "bugs" ||
+      adminAction === "directory";
     if (req.method === "GET" && path === "/healthz") {
       return reply(res, 200, { ok: true, mode: "server" });
     }
@@ -360,7 +367,15 @@ export async function startServer(options: StartServerOptions) {
         return reply(
           res,
           200,
-          await runtime.notificationAdminAction(sessionId, adminAction, body),
+          adminAction === "directory" ||
+            adminAction === "roles" ||
+            adminAction === "roles/save"
+            ? await runtime.peopleAdminAction(sessionId, adminAction, body)
+            : await runtime.notificationAdminAction(
+                sessionId,
+                adminAction,
+                body,
+              ),
         );
       } catch (error) {
         return businessError(res, runtime.projectError(error));

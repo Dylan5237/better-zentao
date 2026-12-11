@@ -10,13 +10,10 @@ const roles = { FB: ["alice"], RM: ["alice"], QA_LEAD: ["bob"] };
 
 it("保留旧角色和测试主管的原生数据边界", () => {
   const team = teamConfigSchema.parse({ roles });
-  expect(effectiveRoleGrants(team, subject).map(({ role }) => role)).toEqual([
-    "FB",
-    "RM",
-  ]);
   expect(
-    effectiveRoleGrants(team, { ...subject, account: "bob" })[0]?.role,
-  ).toBe("QA");
+    effectiveRoleGrants(team, subject.account).map(({ role }) => role),
+  ).toEqual(["FB", "RM"]);
+  expect(effectiveRoleGrants(team, "bob")[0]?.role).toBe("QA");
   expect(
     resolveEffectiveAuthorization(team, subject, {
       role: "RM",
@@ -37,7 +34,7 @@ it("同一账号的 FB 产品范围不会扩大 RM 的指派权限", () => {
   const team = teamConfigSchema.parse({
     roles,
     roleProductScopes: [
-      { account: "alice", role: "RM", productIds: [29] },
+      { account: "alice", role: "RM", productIds: [29, 31] },
       { account: "alice", role: "FB", productIds: [30] },
     ],
   });

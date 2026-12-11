@@ -202,6 +202,24 @@ const serverEventSchema = z.discriminatedUnion("event", [
     afterRoles: z.array(logRole).max(20),
     beforeAliases: z.array(logText(64)).max(20),
     afterAliases: z.array(logText(64)).max(20),
+    beforeProductScopes: z
+      .array(
+        z.strictObject({
+          role: logRole,
+          productIds: z.array(z.int().positive()),
+        }),
+      )
+      .max(8)
+      .optional(),
+    afterProductScopes: z
+      .array(
+        z.strictObject({
+          role: logRole,
+          productIds: z.array(z.int().positive()),
+        }),
+      )
+      .max(8)
+      .optional(),
     outcome: z.literal("saved"),
   }),
 ]);

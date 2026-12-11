@@ -1,11 +1,14 @@
 import type { TeamConfig } from "../core/config.ts";
 import type { RecipientGrant } from "../core/store/recipient-grant-store.ts";
-import { portalRoles } from "./portal.ts";
+import { effectiveRoleGrants } from "./effective-authorization.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
+import { productBoundPortalTools } from "./portal-authorization.ts";
 
 export interface PersonRoleView {
   readonly id: string;
   readonly label: string;
   readonly actions: readonly string[];
+  readonly products: readonly number[] | "native";
 }
 
 export interface PersonNotificationView {
@@ -42,7 +45,7 @@ function zentaoKey(account: string): string {
  * 只聚合现有权威来源，不写入、不改变任何权限判断；写路径仍走既有管理接口。
  */
 export function buildPeopleDirectory(
-  team: Pick<TeamConfig, "roles" | "aliases">,
+  team: Pick<TeamConfig, "roles" | "aliases" | "roleProductScopes">,
   grants: readonly RecipientGrant[],
 ): PersonView[] {
   const people = new Map<string, PersonView>();
@@ -71,13 +74,13 @@ export function buildPeopleDirectory(
 
   for (const accounts of Object.values(team.roles)) {
     for (const account of accounts ?? []) {
-      if (!account) continue;
+      if (!account || isWecomOnlyPrincipalKey(account)) continue;
       const person = ensure(zentaoKey(account), account, "zentao");
       person.zentaoAccount = account;
     }
   }
   for (const [alias, account] of Object.entries(team.aliases)) {
-    if (!account) continue;
+    if (!account || isWecomOnlyPrincipalKey(account)) continue;
     const person = ensure(zentaoKey(account), account, "zentao");
     person.zentaoAccount = account;
     addAlias(person, alias);
@@ -114,8 +117,15 @@ export function buildPeopleDirectory(
   }
   for (const person of people.values()) {
     if (person.kind === "zentao" && person.zentaoAccount) {
-      person.roles = portalRoles(team.roles, person.zentaoAccount).map(
-        ({ id, label, actions }) => ({ id, label, actions }),
+      person.roles = effectiveRoleGrants(team, person.zentaoAccount).map(
+        ({ role: id, label, actions, productIds }) => ({
+          id,
+          label,
+          actions: productIds
+            ? actions.filter((action) => productBoundPortalTools.has(action))
+            : actions,
+          products: productIds ?? "native",
+        }),
       );
     }
   }

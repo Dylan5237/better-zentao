@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { currentZentaoWriteAuthorization } from "./write-authorization.ts";
 import { untilAbort } from "../../core/abort.ts";
 import type { Clock } from "../../core/clock.ts";
 import { resolveZentaoTimeout } from "../../core/config.ts";
@@ -978,6 +979,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     request: WriteRequest,
     schema: z.ZodType<T>,
   ): Promise<WriteReceipt<T>> {
+    const assertCurrentAuthorization = currentZentaoWriteAuthorization();
     if (!writeMethod.safeParse(request.method).success) {
       throw new BztError("INVALID_INPUT", "禅道写入方法不合法。");
     }
@@ -1013,6 +1015,13 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         ) {
           auth.invalidate(session);
           throw preSendAuthFailure(authFailed());
+        }
+        try {
+          assertCurrentAuthorization?.();
+        } catch (error) {
+          if (error instanceof BztError && error.code === "AUTH_FAILED")
+            throw preSendAuthFailure(error);
+          throw error;
         }
       };
       const result = await send(prepared, session.token, undefined, guard);

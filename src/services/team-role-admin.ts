@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, renameSync } from "node:fs";
 import {
   access,
   lstat,
   mkdir,
   readFile,
-  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -147,7 +146,10 @@ export async function saveTeamRoleAdmin(
   path: string,
   input: unknown,
   env: ConfigEnv,
-  guards: { readonly authorize?: () => void } = {},
+  guards: {
+    readonly authorize?: () => void;
+    readonly onCommitted?: () => void;
+  } = {},
 ): Promise<TeamRoleAdminView> {
   const parsed = teamRoleAdminSaveInput.safeParse(input);
   if (!parsed.success) throw invalid("角色或别名字段不合法。");
@@ -256,7 +258,8 @@ export async function saveTeamRoleAdmin(
       if (revisionOf(latest) !== revision) throw stale();
       // 最终提交前复核：等待锁与写临时文件期间操作人可能已被撤权或会话失效。
       guards.authorize?.();
-      await rename(pending, path);
+      renameSync(pending, path);
+      guards.onCommitted?.();
     } finally {
       await rm(pending, { force: true });
     }

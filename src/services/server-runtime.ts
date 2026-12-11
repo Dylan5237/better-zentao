@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,11 +8,12 @@ import {
   createZentaoReadClient,
   exchangeZentaoSessionToken,
   revokeZentaoReadClient,
+  withZentaoWriteAuthorization,
   type ZentaoReadClient,
 } from "../api/client.ts";
 import { sampleMyActivity } from "../api/my.ts";
 import { createWecomApplicationChannel } from "../api/wecom-application.ts";
-import { getCurrentUser, getInstanceWebRoute } from "../api/org.ts";
+import { getCurrentUser, getInstanceWebRoute, listUsers } from "../api/org.ts";
 import { getTaskDetail } from "../api/task.ts";
 import { listExecutions } from "../api/execution.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
@@ -69,6 +70,21 @@ import {
 } from "./recipient-authorization.ts";
 import { flattenDepartments } from "./notification-admin-views.ts";
 import { buildNotificationPreview } from "./notification-preview.ts";
+import { buildPeopleDirectory } from "./people-directory.ts";
+import { editPersonRoles } from "./people-admin.ts";
+import {
+  effectiveRoleGrants,
+  resolveEffectiveAuthorization,
+  type AuthorizationRequest,
+  type AuthorizationSelection,
+  type EffectiveAuthorization,
+} from "./effective-authorization.ts";
+import {
+  assertPortalQueryProducts,
+  productBoundPortalTools,
+  selectPortalAuthorizationData,
+  selectStoryProducts,
+} from "./portal-authorization.ts";
 import {
   createTaskDeadlineAdjustService,
   type TaskDeadlineAdjustScope,
@@ -176,6 +192,9 @@ interface UserContext {
 interface PreviewGrant {
   readonly role: PortalRole;
   readonly configVersion: string;
+  readonly operation: string;
+  readonly selection: AuthorizationSelection;
+  readonly storyIds?: readonly number[];
 }
 
 type SessionEndReason =
@@ -225,6 +244,18 @@ const storedInstanceSchema = z.object({ instanceHash: z.string() });
 const storedOpGrantSchema = z.strictObject({
   instanceId: z.string(),
   role: z.string(),
+  operation: z.string().optional(),
+  selection: z
+    .discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("self") }),
+      z.strictObject({ kind: z.literal("workspace") }),
+      z.strictObject({
+        kind: z.literal("products"),
+        productIds: z.array(z.int().positive()).min(1),
+        self: z.boolean().optional(),
+      }),
+    ])
+    .optional(),
 });
 const opGrantPrefix = "portal-op-grant-v1:";
 const previewIdSchema = z.object({
@@ -293,6 +324,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   const sessions = new Map<string, ServerSession>();
   const userContexts = new Map<string, UserContext>();
+  const peopleRevisions = new Map<string, number>();
   let closed = false;
   let scheduling: Promise<void> | undefined;
   let bugScheduling: Promise<BugLifecycleScanResult[]> | undefined;
@@ -861,9 +893,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     return session;
   }
 
-  async function loadInstanceTeamConfig(
-    instanceId: string,
-  ): Promise<{ config: TeamConfig; version: string }> {
+  async function loadInstanceTeamConfig(instanceId: string): Promise<{
+    config: TeamConfig;
+    version: string;
+    assertUnchanged: () => void;
+  }> {
     const instance = config.instances[instanceId];
     if (!instance || instance.enabled === false)
       throw new BztError("PERMISSION_DENIED", "所选禅道实例不可用。");
@@ -873,8 +907,46 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       optionalTeamConfig: false,
       includeTeamDocument: true,
     });
-    const version = hashText(loaded.teamDocument?.contents ?? "");
-    return { config: loaded.config, version };
+    const digest = hashText(loaded.teamDocument?.contents ?? "");
+    const revision = peopleRevisions.get(instanceId) ?? 0;
+    const assertUnchanged = () => {
+      let current: string | undefined;
+      try {
+        current = hashText(readFileSync(instance.teamConfigPath, "utf8"));
+      } catch {
+        // 无法重读团队授权时拒绝使用进行中的授权。
+      }
+      if (
+        current !== digest ||
+        (peopleRevisions.get(instanceId) ?? 0) !== revision
+      )
+        throw new BztError(
+          "PERMISSION_DENIED",
+          "人员授权已变更，请重新读取或预览。",
+        );
+    };
+    return {
+      config: loaded.config,
+      version: `${revision}:${digest}`,
+      assertUnchanged,
+    };
+  }
+
+  function authorizationFor(
+    session: ServerSession,
+    team: Awaited<ReturnType<typeof loadInstanceTeamConfig>>,
+    request: AuthorizationRequest,
+  ): EffectiveAuthorization {
+    const assertCurrent = () => {
+      getActiveSession(session.sessionId, false);
+      team.assertUnchanged();
+    };
+    assertCurrent();
+    return {
+      ...resolveEffectiveAuthorization(team.config, session, request),
+      version: team.version,
+      assertCurrent,
+    };
   }
 
   function deadlineAllowed(instanceId: string, account: string): boolean {
@@ -1959,11 +2031,99 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
   }
 
+  async function peopleAdminAction(
+    sessionId: string,
+    action: "directory" | "roles" | "roles/save",
+    body: unknown,
+  ) {
+    const session = getActiveSession(sessionId, true);
+    const { instanceId, account } = session;
+    const canManagePeople = peopleAdmins.includes(account);
+    const canManageNotifications = admins.includes(account);
+    const authorize = () => {
+      getActiveSession(sessionId, false);
+      if (!(
+        canManagePeople ||
+        (action === "directory" && canManageNotifications)
+      ))
+        throw new BztError("PERMISSION_DENIED", "当前账号无权维护人员授权。");
+    };
+    authorize();
+    if (action === "directory") {
+      const team = await loadInstanceTeamConfig(instanceId);
+      authorize();
+      team.assertUnchanged();
+      return {
+        instanceId,
+        canManagePeople,
+        canManageNotifications,
+        people: buildPeopleDirectory(
+          team.config,
+          stores?.grants.list(instanceId) ?? [],
+        ),
+      };
+    }
+    const instance = config.instances[instanceId];
+    if (!instance || instance.enabled === false)
+      throw new BztError("PERMISSION_DENIED", "所选禅道实例不可用。");
+    return editPersonRoles({
+      action,
+      body,
+      path: instance.teamConfigPath,
+      instanceId,
+      actor: account,
+      env: baseEnv,
+      authorize,
+      verifyActiveAccount: async (target) => {
+        if (isWecomOnlyPrincipalKey(target))
+          throw new BztError("INVALID_INPUT", "纯企微反馈者不支持禅道职责。");
+        const { items, truncated } = await listUsers(
+          session.client,
+          sessionReadScope(session),
+        );
+        if (
+          !items.some(
+            ({ account, enabled, deleted }) =>
+              account === target && enabled !== false && !deleted,
+          )
+        )
+          throw new BztError(
+            truncated ? "ZENTAO_UNAVAILABLE" : "NOT_FOUND",
+            "无法在当前禅道实例中确认该账号可用。",
+          );
+      },
+      logSink,
+      onCommitted: (target) => {
+        peopleRevisions.set(
+          instanceId,
+          (peopleRevisions.get(instanceId) ?? 0) + 1,
+        );
+        for (const active of sessions.values()) {
+          if (active.instanceId !== instanceId || active.account !== target)
+            continue;
+          active.previews.clear();
+          try {
+            active.userContext.snapshots.invalidate();
+          } catch {
+            // 快照层在清理失败时停用缓存。团队版本仍然拒绝旧结果与预览。
+          }
+        }
+        previewScans.delete(instanceId + "\n" + target);
+      },
+    });
+  }
+
   async function notificationAdminAction(
     sessionId: string,
     action: NotificationAdminAction,
     body: unknown,
   ) {
+    if (action === "people/roles" || action === "people/roles/save")
+      return peopleAdminAction(
+        sessionId,
+        action === "people/roles" ? "roles" : "roles/save",
+        body,
+      );
     const session = getActiveSession(sessionId, true);
     const service = notification?.admin;
     if (!service || !admins.includes(session.account))
@@ -2044,8 +2204,6 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               };
             })(),
             wecomChannelConfigured: channel.configured(),
-            teamConfigPath: config.instances[instanceId]?.teamConfigPath,
-            logSink,
             readWecomDirectory: channel.configured()
               ? () => channel.readVisibleDirectory(scope.signal)
               : undefined,
@@ -2131,7 +2289,16 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   }
 
   function buildIdentity(session: ServerSession, teamConfig: TeamConfig) {
-    const roles = portalRoles(teamConfig.roles, session.account);
+    const roles = effectiveRoleGrants(teamConfig, session.account).map(
+      ({ role: id, label, actions, productIds }) => ({
+        id,
+        label,
+        actions: productIds
+          ? actions.filter((action) => productBoundPortalTools.has(action))
+          : actions,
+        products: productIds ?? "native",
+      }),
+    );
     const granted = new Set<string>(roles.map(({ id }) => id));
     for (const [opId, grant] of session.previews) {
       if (!granted.has(grant.role)) session.previews.delete(opId);
@@ -2164,13 +2331,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         : {}),
       dataMonth: formatLocalDate(clock(), teamConfig.timezone).slice(0, 7),
       roles,
-      ...(roles.some((role) => role.id !== "FB")
+      ...(roles.some((role) => role.actions.includes("get_plan_progress"))
         ? { releaseCalendar: wb.releaseCalendar }
         : {}),
-      ...(roles.some((role) => role.id === "DM") && teams.designMaintainers
+      ...(roles.some(
+        (role) => role.id === "DM" && role.products === "native",
+      ) && teams.designMaintainers
         ? { designMaintainers: teams.designMaintainers }
         : {}),
-      ...(roles.some((role) => ["DM", "PM", "PJ", "RM"].includes(role.id))
+      ...(roles.some(
+        (role) =>
+          role.products === "native" &&
+          ["DM", "PM", "PJ", "RM"].includes(role.id),
+      )
         ? { developmentTeams: teams.developmentTeams }
         : {}),
       ...(roles.some((role) => role.actions.includes("create_story"))
@@ -2323,6 +2496,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         if (viewer.account !== account)
           throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
         verifiedAccount = viewer.account;
+        team.assertUnchanged();
 
         const userKey = userKeyOf(instanceHash, account);
         const userSessions = [...sessions.values()]
@@ -2453,6 +2627,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     },
 
     notificationAdminAction,
+    peopleAdminAction,
+
+    async resolveEffectiveAuthorization(
+      sessionId: string,
+      request: AuthorizationRequest,
+    ) {
+      const session = getActiveSession(sessionId, true);
+      return authorizationFor(
+        session,
+        await loadInstanceTeamConfig(session.instanceId),
+        request,
+      );
+    },
 
     async getNotificationPreview(sessionId: string) {
       const session = getActiveSession(sessionId, false);
@@ -2470,8 +2657,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.instanceId,
           session.account,
         );
-        const version =
-          String(team.version) + "\n" + String(initialGrant?.updatedAt ?? "");
+        const grantVersion = JSON.stringify(initialGrant);
+        const version = `${team.version}\n${hashText(grantVersion ?? "")}`;
         const now = clock();
         for (const [key, entry] of previewScans)
           if (now - entry.at > 30_000) previewScans.delete(key);
@@ -2510,23 +2697,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         );
         if (!scope.isAuthorized())
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        team.assertUnchanged();
         const grant = stores?.grants.get(session.instanceId, session.account);
-        const grantChanged =
-          JSON.stringify(initialGrant) !== JSON.stringify(grant);
+        if (JSON.stringify(grant) !== grantVersion)
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "接收授权已更新，请刷新预览。",
+          );
         return {
           ...preview,
-          ...(!admin && grantChanged
-            ? {
-                bugLifecycle: {
-                  mode: bugSettings.mode,
-                  mappingStatus: grant?.mappingStatus ?? "missing",
-                  items: [],
-                  completeness: "partial",
-                  gaps: [],
-                  statusNote: "接收授权已更新，请刷新预览。",
-                },
-              }
-            : {}),
           effectivePolicy: {
             enabled: scope.notificationPolicy?.enabled ?? false,
             conflicted: personalPolicy?.conflicted ?? false,
@@ -2597,8 +2776,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
-        if (session.revoked)
-          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        getActiveSession(sessionId, false);
+        team.assertUnchanged();
         return buildIdentity(session, team.config);
       } finally {
         session.busy -= 1;
@@ -2657,8 +2836,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           logSink,
           writeCoordinator,
           assertBeforeDispatch: () => {
-            if (session.revoked)
-              throw new BztError("AUTH_FAILED", "本次会话已结束。");
+            getActiveSession(sessionId, false);
+            team.assertUnchanged();
           },
         });
 
@@ -2669,7 +2848,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           if (!parsed.success || !parsed.data.opId)
             throw new BztError("PERMISSION_DENIED", "当前职责无权执行该操作。");
           const opId = parsed.data.opId;
-          let grantMatches = false;
+          let storedGrant: z.output<typeof storedOpGrantSchema> | undefined;
           try {
             const rawGrant = session.userContext.store.cache.get(
               opGrantPrefix + opId,
@@ -2678,17 +2857,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             const parsedGrant = rawGrant
               ? storedOpGrantSchema.safeParse(JSON.parse(rawGrant))
               : undefined;
-            grantMatches =
+            if (
               parsedGrant !== undefined &&
               parsedGrant.success &&
               parsedGrant.data.instanceId === session.instanceId &&
-              parsedGrant.data.role === page.id;
+              parsedGrant.data.role === page.id
+            )
+              storedGrant = parsedGrant.data;
           } catch {
-            grantMatches = false;
+            storedGrant = undefined;
           }
-          if (!grantMatches)
+          if (!storedGrant)
             throw new BztError("PERMISSION_DENIED", "无权查看该操作回执。");
           const hasPreview = session.previews.get(opId)?.role === page.id;
+          let operation = storedGrant.operation;
           if (!hasPreview) {
             let ownedDispatched = false;
             try {
@@ -2699,6 +2881,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               const roleAllowsKind = page.actions.some(
                 (action) => action === record.kind,
               );
+              operation ??= record.kind;
               ownedDispatched =
                 record.actor === session.account &&
                 meta.success &&
@@ -2711,12 +2894,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             if (!ownedDispatched)
               throw new BztError("PERMISSION_DENIED", "无权查看该操作回执。");
           }
+          if (!operation)
+            throw new BztError("PERMISSION_DENIED", "无权查看该操作回执。");
+          const authorization = authorizationFor(session, team, {
+            role: page.id,
+            operation,
+            selection: storedGrant.selection ?? { kind: "workspace" },
+          });
           const receipt = allTools.get_operation.output.parse(
             wb.getOperation(parsed.data),
           );
           const projected = await projectLinks(session, receipt);
-          if (session.revoked)
-            throw new BztError("AUTH_FAILED", "本次会话已结束。");
+          authorization.assertCurrent();
           return projected;
         }
 
@@ -2737,8 +2926,24 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           }
           if (parsed.data.previewAck !== true)
             throw new BztError("PREVIEW_REQUIRED", "请先确认已阅读预览。");
+          const authorization = authorizationFor(session, team, {
+            role: page.id,
+            operation: grant.operation,
+            selection: grant.selection,
+          });
+          if (authorization.scope.kind === "products" && grant.storyIds) {
+            await selectStoryProducts(
+              { client: session.client, boundary: sessionReadScope(session) },
+              grant.storyIds,
+              authorization.scope.productIds,
+            );
+            authorization.assertCurrent();
+          }
           const result = allTools.confirm_operation.output.parse(
-            await wb.confirmOperation(parsed.data),
+            await withZentaoWriteAuthorization(
+              authorization.assertCurrent,
+              () => wb.confirmOperation(parsed.data),
+            ),
           );
           session.previews.delete(parsed.data.opId);
           const receiptStatus = z
@@ -2747,8 +2952,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           if (["confirmed", "partial", "unknown"].includes(receiptStatus))
             session.userContext.snapshots.invalidate();
           const projected = await projectLinks(session, result);
-          if (session.revoked)
-            throw new BztError("AUTH_FAILED", "本次会话已结束。");
+          authorization.assertCurrent();
           if (receiptStatus === "failed") {
             // 明确的失败回执不是工具调用成功；HTTP 仍返回 200 与原始回执。
             failureCode = "ZENTAO_BUSINESS_ERROR";
@@ -2756,6 +2960,22 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           return projected;
         }
 
+        const selection = await selectPortalAuthorizationData(
+          team.config,
+          {
+            account: session.account,
+            client: session.client,
+            boundary: sessionReadScope(session),
+          },
+          page.id,
+          request.tool,
+          request.input,
+        );
+        const authorization = authorizationFor(session, team, {
+          role: page.id,
+          operation: request.tool,
+          selection,
+        });
         const sessionPreviews = new Map<string, PortalRole>();
         for (const [opId, grant] of session.previews) {
           sessionPreviews.set(opId, grant.role);
@@ -2802,6 +3022,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.userContext.snapshots.invalidate();
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
         }
+        authorization.assertCurrent();
+        if (
+          request.tool === "query_stories" &&
+          authorization.scope.kind === "products" &&
+          reportExists(value)
+        )
+          assertPortalQueryProducts(value, authorization.scope.productIds);
         const prepared = previewIdSchema.safeParse(value);
         if (prepared.success) {
           session.userContext.store.cache.setPermanent(
@@ -2809,11 +3036,21 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             JSON.stringify({
               instanceId: session.instanceId,
               role: page.id,
+              operation: request.tool,
+              selection,
             }),
           );
           session.previews.set(prepared.data.opId, {
             role: page.id,
             configVersion: team.version,
+            operation: request.tool,
+            selection,
+            ...(request.tool === "assign_story" && selection.kind === "products"
+              ? {
+                  storyIds: allTools.assign_story.input.parse(request.input)
+                    .storyIds,
+                }
+              : {}),
           });
         }
         const projected =
@@ -2830,6 +3067,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             "上游权限已变更，请重新读取。",
           );
         }
+        authorization.assertCurrent();
         return projected;
       } catch (error) {
         const finalError = session.revoked
@@ -2872,17 +3110,18 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
-        const roles = portalRoles(team.config.roles, session.account);
-        if (!roles.some(({ id }) => id === request.role))
-          throw new BztError("PERMISSION_DENIED", "当前职责无权执行该操作。");
+        const authorization = authorizationFor(session, team, {
+          role: request.role,
+          operation: "get_my_work",
+          selection: { kind: "self" },
+        });
         const result = await session.userContext.snapshots.check(
           request.role,
           request.acknowledge,
           request.section,
           () => sampleMyActivity(session.client),
         );
-        if (session.revoked)
-          throw new BztError("AUTH_FAILED", "本次会话已结束。");
+        authorization.assertCurrent();
         return result;
       } finally {
         session.busy -= 1;
