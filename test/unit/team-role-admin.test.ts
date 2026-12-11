@@ -168,3 +168,38 @@ it("拒绝占用其他成员的反馈别名", async () => {
     ),
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 });
+
+it("产品范围随角色保存和撤销，旧客户端编辑不会清除已配范围", async () => {
+  const path = fixture({ roles: { FB: ["alice"], RM: ["alice"] } });
+  const view = await readTeamRoleAdmin(path, "alice");
+  const saved = await saveTeamRoleAdmin(
+    path,
+    {
+      account: "alice",
+      roles: ["FB", "RM"],
+      aliases: [],
+      revision: view.revision,
+      scopes: [
+        { role: "RM", productIds: [29] },
+        { role: "FB", productIds: [30] },
+      ],
+    },
+    {},
+  );
+  const restarted = await readTeamRoleAdmin(path, "alice");
+  expect(restarted.scopes).toEqual(saved.scopes);
+  expect(restarted.scopes).toHaveLength(2);
+  await saveTeamRoleAdmin(
+    path,
+    {
+      account: "alice",
+      roles: ["FB"],
+      aliases: [],
+      revision: restarted.revision,
+    },
+    {},
+  );
+  expect((await readTeamRoleAdmin(path, "alice")).scopes).toEqual([
+    { role: "FB", productIds: [30] },
+  ]);
+});

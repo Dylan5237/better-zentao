@@ -14,11 +14,13 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   assertNoConfigCredentials,
+  roleProductScopeSchema,
   teamConfigSchema,
   type ConfigEnv,
   type TeamConfig,
 } from "../core/config.ts";
 import { BztError } from "../core/errors.ts";
+import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { portalRoleChoices } from "./portal.ts";
 
 type PortalRole = (typeof portalRoleChoices)[number]["id"];
@@ -40,11 +42,15 @@ const ioError = z.object({ code: z.string() });
 const sqliteError = z.object({ errcode: z.number() });
 const SQLITE_BUSY = 5;
 
-const saveInput = z.strictObject({
+export const teamRoleAdminSaveInput = z.strictObject({
   account: z.string().trim().min(1).max(128),
   roles: z.array(z.string()).max(portalRoleChoices.length),
   aliases: z.array(z.string()).max(20),
   revision: z.string().min(1),
+  scopes: z
+    .array(roleProductScopeSchema)
+    .max(portalRoleChoices.length)
+    .optional(),
 });
 
 export interface TeamRoleAdminView {
@@ -52,6 +58,7 @@ export interface TeamRoleAdminView {
   readonly roles: PortalRole[];
   readonly aliases: string[];
   readonly locked: PortalRole[];
+  readonly scopes: readonly z.output<typeof roleProductScopeSchema>[];
   readonly revision: string;
   readonly choices: typeof portalRoleChoices;
 }
@@ -118,6 +125,11 @@ function viewOf(
     roles,
     aliases,
     locked,
+    scopes: (config.roleProductScopes ?? [])
+      .filter(
+        (scope) => scope.account === account && roles.includes(scope.role),
+      )
+      .map(({ role, productIds }) => ({ role, productIds })),
     revision,
     choices: portalRoleChoices,
   };
@@ -137,9 +149,11 @@ export async function saveTeamRoleAdmin(
   env: ConfigEnv,
   guards: { readonly authorize?: () => void } = {},
 ): Promise<TeamRoleAdminView> {
-  const parsed = saveInput.safeParse(input);
+  const parsed = teamRoleAdminSaveInput.safeParse(input);
   if (!parsed.success) throw invalid("角色或别名字段不合法。");
   const { account, revision } = parsed.data;
+  if (isWecomOnlyPrincipalKey(account))
+    throw invalid("纯企微反馈者不支持禅道职责。");
   const roles: TeamRoleKey[] = [];
   for (const value of parsed.data.roles) {
     const role = teamRoleSchema.safeParse(value);
@@ -151,6 +165,8 @@ export async function saveTeamRoleAdmin(
       throw invalid("角色不在允许范围内。");
     if (!roles.includes(role.data)) roles.push(role.data);
   }
+  if (parsed.data.scopes?.some(({ role }) => !roles.includes(role)))
+    throw invalid("产品范围须关联本次保存的角色。");
   const aliases = [
     ...new Set(
       parsed.data.aliases
@@ -199,7 +215,23 @@ export async function saveTeamRoleAdmin(
       nextAliases[alias] = account;
     }
 
-    const next = { ...document, roles: table, aliases: nextAliases };
+    const oldScopes = config.roleProductScopes ?? [];
+    const scopes = [
+      ...oldScopes.filter(
+        (scope) =>
+          scope.account !== account ||
+          (parsed.data.scopes === undefined && roles.includes(scope.role)),
+      ),
+      ...(parsed.data.scopes ?? []).map((scope) => ({ ...scope, account })),
+    ];
+    const next = {
+      ...document,
+      roles: table,
+      aliases: nextAliases,
+      ...(scopes.length > 0 || config.roleProductScopes !== undefined
+        ? { roleProductScopes: scopes }
+        : {}),
+    };
     let nextConfig: TeamConfig;
     try {
       nextConfig = teamConfigSchema.parse(next);

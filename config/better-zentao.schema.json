@@ -204,6 +204,25 @@
         "pattern": "\\S"
       }
     },
+    "roleProductScopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account", "role", "productIds"],
+        "properties": {
+          "account": { "type": "string", "pattern": "\\S" },
+          "role": {
+            "enum": ["PM", "PJ", "DM", "RM", "FB", "DS", "RD", "QA"]
+          },
+          "productIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
     "naming": {
       "default": {},
       "type": "object",
