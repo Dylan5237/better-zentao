@@ -800,15 +800,26 @@ it("B3 只读取未关闭的候选详情，命中统一缓存键，缓存失效�
 
 it("M2 只请求任务分组时读“指派给我”清单，不扫描全部执行与需求，结果与扫描一致", async () => {
   const input = { groups: ["action", "new"] as const, markSeen: false };
-  const fast = setup();
+  const teamConfig = teamConfigSchema.parse({
+    ...config,
+    products: { 29: { ...config.products[29], name: "本地产品简称" } },
+  });
+  const stories = [{ ...story, assignedDate: "2026-11-24 10:00:00" }];
+  const fast = setup({ stories, teamConfig });
   const fastResult = await fast.service.getMyWork(input);
-  const scanned = setup({ myWorkStatus: 403 });
+  const scanned = setup({ myWorkStatus: 403, stories, teamConfig });
   const scanResult = await scanned.service.getMyWork(input);
   // 快路径不引入新的不完整：扫描完整时快路径同样完整。
   if (scanResult.completeness === "complete")
     expect(fastResult.completeness).toBe("complete");
   expect(fastResult.data.action).toEqual(scanResult.data.action);
   expect(fastResult.data.new).toEqual(scanResult.data.new);
+  expect(fastResult.data.new).toContainEqual(
+    expect.objectContaining({
+      id: story.id,
+      product: expect.objectContaining({ name: "示例产品" }),
+    }),
+  );
   const heavy = (list: string[]) =>
     list.filter(
       (path) =>

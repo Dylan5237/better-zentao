@@ -2,7 +2,7 @@ import { z } from "zod";
 import { bugDtoFor, type Bug } from "./bug.ts";
 import { brandDto, zCollection, zCount } from "./common.ts";
 import { storySummaryDtoFor, type StorySummary } from "./story.ts";
-import { taskDtoFor, type Task } from "./task.ts";
+import { myTaskDtoFor, type Task } from "./task.ts";
 
 const myWorkPageBrand: unique symbol = Symbol("MyWorkPage");
 const myContributePageBrand: unique symbol = Symbol("MyContributePage");
@@ -48,7 +48,7 @@ function myCollectionFor(
 } {
   switch (mode) {
     case "task":
-      return { key: "tasks", item: taskDtoFor(timezone) };
+      return { key: "tasks", item: myTaskDtoFor(timezone) };
     case "bug":
       return { key: "bugs", item: bugDtoFor(timezone) };
     default:

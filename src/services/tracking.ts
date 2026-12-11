@@ -2231,12 +2231,16 @@ export class TrackingService {
       );
     }
 
-    const details = await Promise.all(
-      [...candidates].map(async (id) => ({
-        id,
-        story: await state.detail(id),
-      })),
-    );
+    const [details] = await Promise.all([
+      Promise.all(
+        [...candidates].map(async (id) => ({
+          id,
+          story: await state.detail(id),
+        })),
+      ),
+      // The assigned list skips the product scan that supplies story labels.
+      fastStories && candidates.size > 0 ? state.products() : undefined,
+    ]);
     for (const { id, story } of details) {
       const fresh = freshStories.get(id);
       if (!story) {

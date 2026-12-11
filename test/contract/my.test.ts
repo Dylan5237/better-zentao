@@ -72,6 +72,22 @@ it("我的待办从空页夹具构造任务数字键对象与字符串计数", a
   });
 });
 
+it("CR-017 原生待办的小时显示值投影为工时数字", async () => {
+  const tasks = z.object({ tasks: z.array(z.looseObject({})).nonempty() });
+  const task = tasks.parse(readFixture("execution-tasks").body).tasks[0];
+  const { client } = mockReadClient(() =>
+    Response.json({
+      tasks: [{ ...task, estimate: "2.50h", consumed: "1.25h", left: "0.00h" }],
+      pager: { recTotal: 1 },
+      todoCount: zeroCounts,
+    }),
+  );
+  await expect(listMyWork(client, myWork)).resolves.toMatchObject({
+    items: [{ estimate: 2.5, consumed: 1.25, left: 0 }],
+    truncated: false,
+  });
+});
+
 it("我的贡献合并两页，保留第一页的待办汇总", async () => {
   const fixture = readFixture("my-contribute");
   const page = z
