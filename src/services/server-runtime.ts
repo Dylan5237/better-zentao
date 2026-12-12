@@ -346,11 +346,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   };
   const readPool = createPartitionedReadPool({
     perInstanceLimit: config.http.perInstanceConcurrency,
-    // 同一 Token 的实际发送在 HTTP 层始终串行；读取池只限制单账号同时在途的 Token 数。
-    perUserLimit: Math.max(
-      config.http.perUserConcurrency,
-      config.http.tokensPerSession,
-    ),
+    // 额外登录令牌不能扩大管理员给单个账号设定的并发预算。
+    perUserLimit: config.http.perUserConcurrency,
     authReserve: config.http.authReserve,
   });
   const collectorReadPool = createPartitionedReadPool({
@@ -2556,7 +2553,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           });
         const { token } = await exchange();
         // ADR-27（提议）：登录时额外换取读取池 Token；任何一次失败只缩小池，不影响登录。
-        const poolSize = config.http.tokensPerSession;
+        const poolSize = Math.min(
+          config.http.tokensPerSession,
+          config.http.perUserConcurrency,
+          config.http.perInstanceConcurrency,
+        );
         const extraTokens =
           poolSize > 1
             ? await Promise.allSettled(
@@ -2576,30 +2577,54 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
         const team = await loadInstanceTeamConfig(input.instanceId);
         const bound: { session?: ServerSession } = {};
-        const client = createZentaoReadClient({
-          baseUrl: instance.baseUrl,
-          account,
-          token,
-          tokens,
-          clock,
-          timezone: team.config.timezone,
-          env: baseEnv,
-          logSink,
-          readPool,
-          instanceHash,
-          sessionTraceId,
-          onAuthFailed: () => {
-            if (bound.session) {
-              bound.session.userContext.snapshots.invalidate();
-              revokeSession(bound.session, "auth_rejected");
-            }
-          },
-          isRevoked: () => bound.session?.revoked === true,
-        });
-        // 登录必须先回读并核对禅道身份，核对通过前不创建会话也不打开 state.db。
-        const viewer = await getCurrentUser(client);
-        if (viewer.account !== account)
+        const connect = (token: string, tokens?: readonly string[]) =>
+          createZentaoReadClient({
+            baseUrl: instance.baseUrl,
+            account,
+            token,
+            ...(tokens && { tokens }),
+            clock,
+            timezone: team.config.timezone,
+            env: baseEnv,
+            logSink,
+            readPool,
+            instanceHash,
+            sessionTraceId,
+            onAuthFailed: () => {
+              if (bound.session) {
+                bound.session.userContext.snapshots.invalidate();
+                revokeSession(bound.session, "auth_rejected");
+              }
+            },
+            isRevoked: () => bound.session?.revoked === true,
+          });
+        // 同一路径在读取池中固定走同一通道。建池前逐一验证，避免只核对到一个令牌。
+        const primary = connect(token);
+        const viewer = await getCurrentUser(primary);
+        if (viewer.account !== account) {
+          revokeZentaoReadClient(primary);
           throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
+        }
+        let client = primary;
+        if (tokens.length > 1) {
+          revokeZentaoReadClient(primary);
+          await Promise.all(
+            tokens.slice(1).map(async (extra) => {
+              const candidate = connect(extra);
+              try {
+                const identity = await getCurrentUser(candidate);
+                if (identity.account !== account || identity.id !== viewer.id)
+                  throw new BztError(
+                    "AUTH_FAILED",
+                    "登录账号与禅道返回的身份不一致。",
+                  );
+              } finally {
+                revokeZentaoReadClient(candidate);
+              }
+            }),
+          );
+          client = connect(token, tokens);
+        }
         verifiedAccount = viewer.account;
         team.assertUnchanged();
 

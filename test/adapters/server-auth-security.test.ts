@@ -105,6 +105,57 @@ it("SRV-AUTH-01 两个浏览器并行登录，各自以本人 Token 执行工具
   );
 });
 
+const pooled = {
+  http: {
+    perInstanceConcurrency: 8,
+    perUserConcurrency: 4,
+    authReserve: 2,
+    tokensPerSession: 4,
+  },
+};
+
+it("CR-020 登录逐一核对各读取通道归属且不持久化凭据", async () => {
+  const client = browser(await fixture.start(pooled));
+  const upstream = fixture.upstream();
+  await login(client, "instanceA", "alice");
+  const checked = upstream.requests.filter(({ path }) => path === viewerPath);
+  expect(new Set(checked.map(({ token }) => token))).toEqual(
+    new Set(upstream.tokens()),
+  );
+  expect(checked).toHaveLength(4);
+  expect(JSON.stringify(fixture.logs)).not.toContain("synthetic-srv-token");
+});
+
+it("CR-020 读取通道数不会覆盖实例和单账号的并发配置", async () => {
+  const client = browser(
+    await fixture.start({ http: { ...pooled.http, perUserConcurrency: 1 } }),
+  );
+  await login(client, "instanceA", "alice");
+  expect(fixture.upstream().tokens()).toHaveLength(1);
+});
+
+it.each([1, 2, 3, 4])(
+  "CR-020 读取通道 %d 身份不符，整次登录关闭且不建状态库",
+  async (index) => {
+    const client = browser(await fixture.start(pooled));
+    fixture.upstream().mismatchViewer(index);
+    const result = await client.send("/api/login", credentials);
+    expect(result.status).toBe(401);
+    expect(result.headers.getSetCookie()).toEqual([]);
+    expect(
+      (await filesBelow(fixture.root())).map((path) => basename(path)),
+    ).not.toContain("state.db");
+  },
+);
+
+it("CR-020 附加读取通道登录复核 401 时不能继续建立会话", async () => {
+  const client = browser(await fixture.start(pooled));
+  fixture.upstream().fail("instanceA", "alice", viewerPath, 401, 1);
+  const result = await client.send("/api/login", credentials);
+  expect(result.status).toBe(401);
+  expect(result.headers.getSetCookie()).toEqual([]);
+});
+
 it.each(["密码错误", "上游身份不一致"])(
   "SRV-AUTH-01 %s 返回 401，未签发会话或创建状态库",
   async (reason) => {

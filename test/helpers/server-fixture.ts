@@ -98,7 +98,7 @@ function fakeZentao() {
   const faults = new Map<string, number | "network" | "timeout">();
   const passBeforeFault = new Map<string, number>();
   const unexpected: string[] = [];
-  let wrongViewer = false;
+  let wrongViewer: boolean | number = false;
   let redirectViewer = false;
   let malformedToken = false;
   let rejectAssignment = false;
@@ -264,7 +264,9 @@ function fakeZentao() {
         return Response.json({
           profile: {
             ...instance.people.find((person) =>
-              wrongViewer
+              wrongViewer === true ||
+              (typeof wrongViewer === "number" &&
+                token?.endsWith("-" + wrongViewer))
                 ? person.account !== account
                 : person.account === account,
             ),
@@ -352,8 +354,8 @@ function fakeZentao() {
       requests.filter(
         ({ path }) => path === assignmentPath || path === secondAssignmentPath,
       ),
-    mismatchViewer: () => {
-      wrongViewer = true;
+    mismatchViewer: (issuedIndex?: number) => {
+      wrongViewer = issuedIndex ?? true;
     },
     redirectViewer: () => {
       redirectViewer = true;
