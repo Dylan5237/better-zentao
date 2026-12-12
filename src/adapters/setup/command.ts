@@ -3,6 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { parseArgs, promisify } from "node:util";
+import { createCentralAgentClient } from "../mcp/central-client.ts";
+import {
+  centralEnvironment,
+  type CentralDestination,
+} from "../../services/setup-registration.ts";
 import { getDoctorStatus } from "../../services/doctor.ts";
 import {
   setupAgent,
@@ -45,6 +50,13 @@ function describe(plan: SetupPlan) {
     skipped: "跳过凭据初始化",
   };
   return (
+    (plan.central
+      ? "集中服务 " +
+        plan.central.origin +
+        "（实例 " +
+        plan.central.instance +
+        "）。"
+      : "") +
     plan.agent +
     " 接入计划｜" +
     action[plan.installStatus] +
@@ -107,6 +119,7 @@ async function verifyRenderer(node: string, renderer: string) {
 export async function runSetupCommand(
   args: string[],
   runtime: SetupRuntime,
+  central?: CentralDestination,
 ): Promise<number> {
   let values;
   try {
@@ -131,6 +144,10 @@ export async function runSetupCommand(
       token.kind === "option" ? [token.name] : [],
     );
     if (
+      (central &&
+        flags.some((flag) =>
+          ["entry", "config", "skill-dir"].includes(flag),
+        )) ||
       flags.length !== new Set(flags).size ||
       parsed.values.home?.trim() === ""
     )
@@ -149,8 +166,21 @@ export async function runSetupCommand(
     values.home === undefined
       ? runtime.env
       : { ...runtime.env, BZT_HOME: undefined };
+  async function verifyCentral(credentials: ConfigEnv) {
+    const client = createCentralAgentClient({
+      ...credentials,
+      ...centralEnvironment(central),
+    });
+    if (!client.ok) return false;
+    try {
+      return await client.verify();
+    } finally {
+      await client.close();
+    }
+  }
   const result = await setupAgent(
     {
+      central,
       agent: values.agent,
       config: values.config,
       project: values.project,
@@ -174,15 +204,33 @@ export async function runSetupCommand(
     },
     {
       initialize: async (baseUrl, credentialRuntime) => {
-        const initialized = await runSetupCredentialInit(credentialRuntime, {
-          baseUrl,
-          open: (url) => openCredentialPage(url, runtime.env),
-        });
+        const initialized = await runSetupCredentialInit(
+          credentialRuntime,
+          {
+            baseUrl,
+            central,
+            open: (url) => openCredentialPage(url, runtime.env),
+          },
+          central
+            ? async (input, signal) => {
+                signal.throwIfAborted();
+                if (
+                  !(await verifyCentral({
+                    ZENTAO_BASE_URL: input.baseUrl,
+                    ZENTAO_ACCOUNT: input.account,
+                    ZENTAO_PASSWORD: input.password,
+                  }))
+                )
+                  throw new Error();
+              }
+            : undefined,
+        );
         if (initialized.status !== "saved") throw new Error();
         return initialized.path;
       },
       verifyRenderer,
       doctor: async (checkEnv, homeDir, live) => {
+        if (central && live) return verifyCentral(checkEnv);
         const status = await getDoctorStatus(checkEnv, runtime.nodeVersion, {
           homeDir,
           clock: runtime.clock,
@@ -225,7 +273,8 @@ export async function runSetupCommand(
   runtime.stdout(
     "本机安装状态 " +
       statusLabel[result.status] +
-      "。资源与离线自检通过。禅道只读检查" +
+      "。资源与离线自检通过。" +
+      (central ? "集中登录检查" : "禅道只读检查") +
       (result.verification.live === "passed" ? "通过" : "已跳过") +
       "。\n" +
       result.next +

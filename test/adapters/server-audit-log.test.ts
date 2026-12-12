@@ -205,10 +205,11 @@ it("SRV-OBS-01 同账号独立会话的复核、工具调用和结束原因可�
 
   const upstream = fixture.upstream();
   upstream.fail("instanceA", "alice", reportPath, 401);
-  upstream.fail("instanceA", "alice", viewerPath, 503);
+  // 放行每次报表前的主动身份检查，专门验证业务 401 后同一令牌的复核与撤销。
+  upstream.fail("instanceA", "alice", viewerPath, 503, 1);
   const unavailable = await left.call(report);
   expect(unavailable.status).toBe(503);
-  upstream.fail("instanceA", "alice", viewerPath, 401);
+  upstream.fail("instanceA", "alice", viewerPath, 401, 1);
   const expired = await left.call(report);
   expect(expired.status).toBe(401);
   expect((await right.send("/api/session")).status).toBe(200);
@@ -250,6 +251,25 @@ it("SRV-OBS-01 同账号独立会话的复核、工具调用和结束原因可�
       reason: "logout",
       statusCode: 200,
     }),
+  ]);
+});
+
+it("CR-018 主动身份核验失败时不发业务请求，只有明确失效才撤销会话", async () => {
+  const server = await fixture.start();
+  const client = browser(server);
+  await login(client);
+  const upstream = fixture.upstream();
+  upstream.fail("instanceA", "alice", viewerPath, 503);
+  expect((await client.call(report)).status).toBe(503);
+  expect((await client.send("/api/session")).status).toBe(200);
+  upstream.fail("instanceA", "alice", viewerPath, 401);
+  expect((await client.call(report)).status).toBe(401);
+  expect((await client.send("/api/session")).status).toBe(401);
+  expect(upstream.requests.some(({ path }) => path === reportPath)).toBe(false);
+  expect(auditEvents().filter(({ event }) => event !== "login")).toEqual([
+    expect.objectContaining({ event: "tool_call", statusCode: 503 }),
+    expect.objectContaining({ event: "session_end", reason: "auth_rejected" }),
+    expect.objectContaining({ event: "tool_call", statusCode: 401 }),
   ]);
 });
 

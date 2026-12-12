@@ -16,6 +16,7 @@ import {
   type CredentialInput,
   type CredentialWriteResult,
 } from "../../services/credentials.ts";
+import type { CentralDestination } from "../../services/setup-registration.ts";
 import type { WorkbenchRuntime } from "../../services/workbench.ts";
 
 const loopback = "127.0.0.1";
@@ -49,6 +50,7 @@ const credentialForm = z
   .strict();
 
 interface CredentialInitPage {
+  central?: CentralDestination;
   baseUrl: string;
   accountHint?: string;
   open: (url: string) => void | Promise<void>;
@@ -76,7 +78,18 @@ function escapeAttribute(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
-function page(baseUrl: string, accountHint = ""): string {
+function page(
+  baseUrl: string,
+  accountHint = "",
+  central?: CentralDestination,
+): string {
+  const notice = central
+    ? "登录时将把禅道账号和密码发送至集中服务 " +
+      escapeAttribute(central.origin) +
+      "（实例 " +
+      escapeAttribute(central.instance) +
+      "）验证。请核对地址后再提交。凭据保存在本机当前用户目录。"
+    : "better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里";
   return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
@@ -193,9 +206,9 @@ function page(baseUrl: string, accountHint = ""): string {
   #status[data-state="error"] { background: var(--err-bg); color: var(--err-fg); }
 </style>
 <main class="card">
-  <span class="badge">本机凭据初始化 · 仅本地使用</span>
+  <span class="badge">本机凭据初始化 · ${central ? "集中接入" : "仅本地使用"}</span>
   <h1>登录 better-zentao</h1>
-  <p class="lead">better-zentao 只在本机使用禅道。账号和密码只保存在这台电脑的当前用户目录，不会出现在 Agent 对话里</p>
+  <p class="lead">${notice}</p>
   <form autocomplete="off">
     <label>禅道实例<input value="${escapeAttribute(baseUrl)}" readonly></label>
     <label>禅道登录名（不是姓名）<input id="account" value="${escapeAttribute(accountHint)}" autocomplete="off" required maxlength="256"><span class="hint">请填写用于登录禅道的英文或工号账号；密码验证通过后才会写入本机。</span></label>
@@ -372,7 +385,7 @@ export async function runCredentialInit(
         ...headers,
         "Content-Type": "text/html; charset=utf-8",
       });
-      res.end(page(baseUrl, options.accountHint));
+      res.end(page(baseUrl, options.accountHint, options.central));
       return;
     }
     if (req.method !== "POST" || req.url !== "/api/credential") {
@@ -478,10 +491,12 @@ export async function runCredentialInit(
 export async function runSetupCredentialInit(
   runtime: WorkbenchRuntime,
   options: CredentialInitPage,
+  validate?: CredentialInitOptions["validate"],
 ): Promise<CredentialInitResult> {
   return runCredentialInit({
     ...options,
     windowsSystemRoot: runtime.env.SystemRoot ?? runtime.env.SYSTEMROOT,
     ...(await prepareCredentialValidation(runtime)),
+    ...(validate && { validate }),
   });
 }

@@ -20,6 +20,7 @@ import { build } from "esbuild";
 import type { Metafile } from "esbuild";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
+import { agentLoginSchema } from "../src/contracts/central-agent.ts";
 import { normalizeZentaoBaseUrl } from "../src/core/base-url.ts";
 import { assertNoConfigCredentials } from "../src/core/config.ts";
 
@@ -44,7 +45,7 @@ const maxTotalBytes = 20 * 1024 ** 2;
 const maxFiles = 1000;
 const deferredBuiltins = new Map([
   ["node:sqlite", "DatabaseSync"],
-  ["node:util", "parseArgs, parseEnv, promisify"],
+  ["node:util", "isDeepStrictEqual, parseArgs, parseEnv, promisify"],
   ["node:zlib", "crc32, inflateRawSync"],
 ]);
 const packageIdentity = z.object({
@@ -232,8 +233,34 @@ async function main() {
       "skill-dir": { type: "string" },
       "team-config": { type: "string" },
       "instance-url": { type: "string" },
+      "central-origin": { type: "string" },
+      "central-instance": { type: "string" },
     },
   });
+  const origin = values["central-origin"];
+  const instance = values["central-instance"];
+  let central;
+  if (origin !== undefined || instance !== undefined) {
+    const url = URL.parse(origin ?? "");
+    const baseUrl = normalizeZentaoBaseUrl(
+      values["instance-url"]?.trim() ?? "",
+    )?.href;
+    if (
+      !url ||
+      origin !== url.origin ||
+      !(
+        url.protocol === "https:" ||
+        (url.protocol === "http:" && url.hostname === "127.0.0.1")
+      ) ||
+      !agentLoginSchema.shape.instanceId.safeParse(instance).success ||
+      !agentLoginSchema.shape.baseUrl.safeParse(baseUrl).success ||
+      !values["team-config"]?.trim()
+    )
+      throw new Error(
+        "集中包须同时提供 --central-origin（HTTPS 裸源或 HTTP 127.0.0.1）、--central-instance、--instance-url 与 --team-config。",
+      );
+    central = { origin, instance, baseUrl };
+  }
   const sha = values["source-sha"] ?? readGitHead();
   if (!sha || !/^[a-f0-9]{40}$/iu.test(sha))
     throw new Error("请通过 --source-sha 指定 40 位 Git 提交 SHA。");
@@ -267,7 +294,11 @@ async function main() {
       writeInstanceConfig(stage, values["instance-url"]);
     const result = await build({
       absWorkingDir: repo,
-      entryPoints: ["dist/adapters/cli/bzt.js"],
+      // 集中包直接编译当前入口，避免旧 dist 缺少集中限制。
+      entryPoints: [
+        central ? "src/adapters/cli/bzt.ts" : "dist/adapters/cli/bzt.js",
+      ],
+      define: { __BZT_CENTRAL__: JSON.stringify(central ?? null) },
       outfile: bundleName,
       bundle: true,
       platform: "node",

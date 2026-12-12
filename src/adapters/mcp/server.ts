@@ -12,9 +12,19 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { allTools } from "../../contracts/tools/index.ts";
+import { centralReadTools } from "../../contracts/central-agent.ts";
 import { createWorkbench, projectToolError } from "../../services/workbench.ts";
 import type { Workbench, WorkbenchRuntime } from "../../services/workbench.ts";
 import { renderScheduleHtml } from "../cli/render/schedule-html.ts";
+import type { AgentCallResult } from "./central-client.ts";
+
+interface CentralBackend {
+  call(tool: string, input: unknown): Promise<AgentCallResult>;
+  close(): Promise<void>;
+}
+
+type McpBackend =
+  { local: ReturnType<typeof createWorkbench> } | { central: CentralBackend };
 
 function jsonResult(payload: unknown, isError = false): CallToolResult {
   return {
@@ -141,7 +151,7 @@ function register<Input extends z.ZodType>(
   return {
     description: contract.description,
     inputSchema,
-    async call(workbench: ReturnType<typeof createWorkbench>, raw: unknown) {
+    async call(name: string, raw: unknown, backend: McpBackend) {
       const input = contract.input.safeParse(raw);
       if (!input.success) {
         let hasUnrecognized = false;
@@ -181,9 +191,15 @@ function register<Input extends z.ZodType>(
           true,
         );
       }
+      if ("central" in backend) {
+        const result = await backend.central.call(name, raw);
+        return result.ok
+          ? jsonResult(contract.output.parse(result.value))
+          : jsonResult(result.error, true);
+      }
       return jsonResult(
         contract.output.parse(
-          await run(await workbench.get(), input.data, raw),
+          await run(await backend.local.get(), input.data, raw),
         ),
       );
     },
@@ -297,24 +313,42 @@ function isToolName(name: string): name is keyof typeof tools {
   return Object.hasOwn(tools, name);
 }
 
-export function createMcpServer(runtime?: WorkbenchRuntime): Server {
-  const workbench = createWorkbench(runtime);
+export function createMcpServer(
+  runtime?: WorkbenchRuntime,
+  central?: CentralBackend,
+): Server {
+  const backend: McpBackend = central
+    ? { central }
+    : { local: createWorkbench(runtime) };
   const server = new Server(
     { name: "better-zentao", version: "0.0.0" },
     { capabilities: { tools: {} } },
   );
-  server.onclose = () => workbench.close();
+  server.onclose = () => {
+    if ("local" in backend) backend.local.close();
+    else void backend.central.close();
+  };
   server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: Object.entries(tools).map(
-      ([name, { description, inputSchema }]) => ({
+    tools: Object.entries(tools)
+      .filter(([name]) => "local" in backend || centralReadTools.has(name))
+      .map(([name, { description, inputSchema }]) => ({
         name,
         description,
         inputSchema,
-      }),
-    ),
+      })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {
+      if ("central" in backend && !centralReadTools.has(params.name))
+        return jsonResult(
+          {
+            ok: false,
+            code: "PERMISSION_DENIED",
+            message: "当前集中入口未开放该工具。",
+            retryable: false,
+          },
+          true,
+        );
       if (!isToolName(params.name))
         return jsonResult(
           isDeleteToolRequest(params.name)
@@ -333,7 +367,11 @@ export function createMcpServer(runtime?: WorkbenchRuntime): Server {
               },
           true,
         );
-      return await tools[params.name].call(workbench, params.arguments ?? {});
+      return await tools[params.name].call(
+        params.name,
+        params.arguments ?? {},
+        backend,
+      );
     } catch (error) {
       return jsonResult(projectToolError(error, runtime?.env), true);
     }
@@ -343,6 +381,7 @@ export function createMcpServer(runtime?: WorkbenchRuntime): Server {
 
 export async function startMcpServer(
   runtime?: WorkbenchRuntime,
+  central?: CentralBackend,
 ): Promise<void> {
-  await createMcpServer(runtime).connect(new StdioServerTransport());
+  await createMcpServer(runtime, central).connect(new StdioServerTransport());
 }

@@ -32,6 +32,9 @@ import {
   SecurityCheckError,
 } from "./credential-file-access.ts";
 import {
+  centralEnvironment,
+  matchesDestination,
+  type CentralDestination,
   credentialReferences,
   isFullyQualifiedPath,
   parseSetupRegistration,
@@ -66,6 +69,7 @@ export interface InstallAgentOptions {
   readonly envFilePath?: string;
   readonly skillDir?: string;
   readonly setupTarget?: string;
+  readonly central?: CentralDestination;
   /** Setup can retain the original Node flags of the selected host. */
   readonly existingEnvFile?: { args: string[]; cwd?: string };
   readonly homeDir?: string;
@@ -116,7 +120,11 @@ function assertManagedLauncher(
   setup?: { entry: string; appDir: string },
 ): void {
   if (command === undefined && rawArgs === undefined) return;
-  const args = launcherArgs.safeParse(rawArgs).data;
+  const parsed = launcherArgs.safeParse(rawArgs).data;
+  const args =
+    launcher.args.at(-1) === "--central" && parsed?.at(-1) === "--central"
+      ? parsed.slice(0, -1)
+      : parsed;
   if (typeof command === "string" && args) {
     if (
       command === launcher.command &&
@@ -180,6 +188,7 @@ function mergeJson(
   config?: string,
   setup?: { entry: string; appDir: string },
   setupTarget?: string,
+  central?: CentralDestination,
 ) {
   const bom = original?.startsWith("\uFEFF") ? "\uFEFF" : "";
   const old =
@@ -200,6 +209,7 @@ function mergeJson(
     throw new BztError("INVALID_INPUT", "同名 MCP 条目未指向 better-zentao。");
   assertManagedLauncher(command, args, launcher, setup);
   const managedEnv = {
+    ...centralEnvironment(central),
     ...(config !== undefined && { BZT_CONFIG: config }),
     ...(setupTarget !== undefined && { BZT_SETUP_TARGET: setupTarget }),
   };
@@ -892,6 +902,7 @@ export async function installAgent(
     envFilePath,
     skillDir: inputSkillDir,
     setupTarget,
+    central,
     existingEnvFile,
     ownerProcess,
   } = options;
@@ -978,6 +989,7 @@ export async function installAgent(
               ])),
           entry,
           "mcp",
+          ...(central ? ["--central"] : []),
         ],
       };
     }
@@ -1011,6 +1023,8 @@ export async function installAgent(
         homeDir,
       );
       if (
+        !matchesDestination(current, central) ||
+        (central && central.baseUrl !== setupTarget) ||
         [current.setupTarget, current.registeredBaseUrl].some(
           (saved) =>
             saved !== undefined &&
@@ -1037,6 +1051,7 @@ export async function installAgent(
               assertManagedLauncher(command, args, launcher, setup),
             config,
             setupTarget,
+            centralEnvironment(central),
           )
         : mergeJson(
             before,
@@ -1045,6 +1060,7 @@ export async function installAgent(
             config,
             setup,
             setupTarget,
+            central,
           );
     const updates = [{ path: configFile, before, after: mcp.after }];
     if (guideFile && (agent === "codex" || agent === "gemini"))

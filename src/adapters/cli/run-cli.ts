@@ -13,10 +13,17 @@ import {
 import { runProbeCapture } from "../../services/probe-capture.ts";
 import { runProbeWrite } from "../../services/probe-write.ts";
 import { startMcpServer } from "../mcp/server.ts";
+import { createCentralAgentClient } from "../mcp/central-client.ts";
 import { runServeCommand } from "../server/command.ts";
 import { runWebCommand } from "../web/command.ts";
 import { runSetupCommand } from "../setup/command.ts";
 import { resolveMcpCredentialEnvironment } from "../setup/mcp-credentials.ts";
+
+import type { CentralDestination } from "../../services/setup-registration.ts";
+
+// Only the distributor can select the mode. An incomplete registration must fail closed.
+declare const __BZT_CENTRAL__: CentralDestination | null;
+const pinned = typeof __BZT_CENTRAL__ === "undefined" ? null : __BZT_CENTRAL__;
 
 interface CliRuntime {
   readonly stdout: (text: string) => void;
@@ -53,6 +60,7 @@ const help = `用法
   bzt digest [--config 路径] [--force] [--dry-run]    生成每日摘要
   bzt schedule-task <install|status|uninstall> <digest|snapshot> [--config 路径] [--dry-run]
   bzt mcp       启动 stdio 服务
+  bzt mcp --central   启用集中 Server 代理（BZT_CENTRAL_ORIGIN、BZT_CENTRAL_INSTANCE）
 `;
 
 function invalidArgs(runtime: CliRuntime): number {
@@ -65,6 +73,28 @@ export async function runCli(
   runtime: CliRuntime,
 ): Promise<number> {
   const [first, ...rest] = args;
+  if (pinned) {
+    if (!first || args.includes("--help") || args.includes("-h")) {
+      runtime.stdout(
+        "集中接入\n  bzt setup [--agent workbuddy|codex|claude|gemini] [--project 目录] [--home 目录] [--credentials 绝对路径] [--skip-credentials] [--relogin] [--dry-run] [--json]\n  bzt mcp [--central]\n",
+      );
+      return 0;
+    }
+    if (first === "setup") return runSetupCommand(rest, runtime, pinned);
+    if (
+      first !== "mcp" ||
+      (rest.length && (rest.length !== 1 || rest[0] !== "--central"))
+    )
+      return invalidArgs(runtime);
+    if (
+      runtime.env.BZT_CENTRAL_ORIGIN !== pinned.origin ||
+      runtime.env.BZT_CENTRAL_INSTANCE !== pinned.instance ||
+      runtime.env.BZT_SETUP_TARGET !== pinned.baseUrl
+    ) {
+      runtime.stderr("CONFIG_MISSING 请使用与集中包一致的宿主注册。\n");
+      return 1;
+    }
+  }
   if (!rest.includes("--help") && !rest.includes("-h")) {
     if (first === "setup") return runSetupCommand(rest, runtime);
     if (first === "web") return runWebCommand(rest, runtime);
@@ -93,6 +123,7 @@ export async function runCli(
       options: {
         help: { type: "boolean", short: "h" },
         config: { type: "string" },
+        central: { type: "boolean" },
         product: { type: "string" },
         out: { type: "string" },
         live: { type: "boolean" },
@@ -129,6 +160,7 @@ export async function runCli(
   const configUi = command === "config-ui";
   if (
     positionals.length > (write ? 3 : probe || install ? 2 : 1) ||
+    (command !== "mcp" && values.central !== undefined) ||
     (!probe && command === "probe") ||
     (!capture && !write && !configUi && values.out !== undefined) ||
     (!write &&
@@ -307,10 +339,25 @@ export async function runCli(
     values.config === undefined &&
     values.product === undefined
   ) {
-    const env = await resolveMcpCredentialEnvironment(runtime);
+    const env = await resolveMcpCredentialEnvironment({
+      ...runtime,
+      requirePrivateFile: Boolean(pinned),
+    });
     if (!env.ok) {
       runtime.stderr(env.code + " " + env.message + "\n");
       return 1;
+    }
+    if (pinned || values.central) {
+      const central = createCentralAgentClient(env.values);
+      if (!central.ok) {
+        runtime.stderr(
+          "CONFIG_MISSING 请核对集中 Server 源地址、实例及本人禅道凭据。\n",
+        );
+        return 1;
+      }
+      runtime.onShutdown?.(() => central.close());
+      await startMcpServer(undefined, central);
+      return 0;
     }
     await startMcpServer({
       env: env.values,

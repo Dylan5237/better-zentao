@@ -513,6 +513,13 @@ export default [
     },
   },
   {
+    // M3 stdio-to-Server transport. 禅道与企微请求仍经 api/internal。
+    files: ["src/adapters/mcp/central-client.ts"],
+    rules: {
+      "no-restricted-globals": restrictedGlobals(nonFetchNetworkGlobals),
+    },
+  },
+  {
     files: ["src/services/credential-file-access.ts"],
     rules: {
       "no-restricted-imports": [

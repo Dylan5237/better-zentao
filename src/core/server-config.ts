@@ -180,6 +180,7 @@ export const serverConfigSchema = z
     trustedProxies: z.array(text).default([]),
     dataDir: text.refine(isAbsolute, "dataDir 必须是绝对路径。"),
     readOnly: z.boolean().default(true),
+    centralAgent: z.boolean().default(false),
     session: z
       .strictObject({
         idleTimeoutMinutes: positiveInt.default(480),

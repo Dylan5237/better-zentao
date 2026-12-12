@@ -5,6 +5,11 @@ import {
   type ServerResponse,
 } from "node:http";
 import { z } from "zod";
+import {
+  agentCallSchema,
+  agentLoginSchema,
+  agentPaths,
+} from "../../contracts/central-agent.ts";
 import { notificationAdminActions } from "../../services/notification-admin.ts";
 import { peopleAdminRoutes } from "../../services/people-admin.ts";
 import {
@@ -72,6 +77,7 @@ const assets = new Map<string, readonly [string, string]>([
     "management-skeleton",
     "meridian-home-native",
     "meridian-home-controls",
+    "plan-members",
     "personal-home",
     "daily-pages",
     "management-pages",
@@ -184,19 +190,20 @@ export async function startServer(options: StartServerOptions) {
   });
 
   let cookieName = isHttps ? "__Host-bzt_session" : "";
+  let agentCookieName = isHttps ? "__Host-bzt_agent_session" : "";
 
-  function setSessionCookie(res: ServerResponse, value: string): void {
-    const cookie = isHttps
-      ? `${cookieName}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict`
-      : `${cookieName}=${value}; Path=/api/; HttpOnly; SameSite=Strict`;
-    res.setHeader("Set-Cookie", cookie);
-  }
-
-  function clearSessionCookie(res: ServerResponse): void {
-    const cookie = isHttps
-      ? `${cookieName}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
-      : `${cookieName}=; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=0`;
-    res.setHeader("Set-Cookie", cookie);
+  function setSessionCookie(
+    res: ServerResponse,
+    name: string,
+    value: string,
+  ): void {
+    const attributes = isHttps
+      ? "Path=/; HttpOnly; Secure; SameSite=Strict"
+      : "Path=/api/; HttpOnly; SameSite=Strict";
+    res.setHeader(
+      "Set-Cookie",
+      `${name}=${value}; ${attributes}${value ? "" : "; Max-Age=0"}`,
+    );
   }
 
   function setSecurityHeaders(res: ServerResponse): void {
@@ -222,6 +229,7 @@ export async function startServer(options: StartServerOptions) {
     setSecurityHeaders(res);
     const rawPath = req.url ?? "";
     const path = rawPath.startsWith("/?") ? "/" : rawPath;
+    const agent = Object.values(agentPaths).some((entry) => entry === path);
     const peopleAction = Object.entries(peopleAdminRoutes).find(
       ([route]) => path === "/api/admin/people/" + route,
     )?.[1];
@@ -274,6 +282,7 @@ export async function startServer(options: StartServerOptions) {
 
     if (
       !adminAction &&
+      !(agent && config.centralAgent) &&
       ![
         "/api/startup",
         "/api/login",
@@ -332,9 +341,10 @@ export async function startServer(options: StartServerOptions) {
       return reply(res, 200, runtime.startup());
     }
 
-    if (path === "/api/login") {
+    const sessionCookie = agent ? agentCookieName : cookieName;
+    if (path === "/api/login" || path === agentPaths.login) {
       const body = await readJsonBody(req);
-      const fields = loginForm.safeParse(body);
+      const fields = (agent ? agentLoginSchema : loginForm).safeParse(body);
       if (!fields.success) {
         return failure(
           res,
@@ -344,21 +354,40 @@ export async function startServer(options: StartServerOptions) {
         );
       }
       try {
-        const previousSessionId = readCookie(req.headers.cookie, cookieName);
-        const { sessionId, identity } = await runtime.login({
-          ...fields.data,
-          previousSessionId,
-        });
-        setSessionCookie(res, sessionId);
-        return reply(res, 200, identity);
+        const { sessionId, identity } = await runtime.login(
+          {
+            ...fields.data,
+            previousSessionId: readCookie(req.headers.cookie, sessionCookie),
+          },
+          "baseUrl" in fields.data && typeof fields.data.baseUrl === "string"
+            ? { baseUrl: fields.data.baseUrl }
+            : undefined,
+        );
+        setSessionCookie(res, sessionCookie, sessionId);
+        return reply(
+          res,
+          200,
+          agent
+            ? {
+                account: identity.account,
+                instanceId: identity.instanceId,
+                csrfToken: identity.csrfToken,
+              }
+            : identity,
+        );
       } catch (error) {
         return businessError(res, runtime.projectError(error));
       }
     }
 
-    const sessionId = readCookie(req.headers.cookie, cookieName);
+    const sessionId = readCookie(req.headers.cookie, sessionCookie);
     if (!sessionId) {
       return failure(res, 401, "AUTH_FAILED", "请先登录。");
+    }
+    try {
+      runtime.assertSessionChannel(sessionId, agent ? "agent" : "portal");
+    } catch (error) {
+      return businessError(res, runtime.projectError(error));
     }
     if (adminAction) {
       try {
@@ -468,13 +497,13 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
-    if (path === "/api/logout") {
+    if (path === "/api/logout" || path === agentPaths.logout) {
       if (!emptyForm.safeParse(body).success) {
         return failure(res, 400, "INVALID_INPUT", "退出参数不合法。");
       }
       try {
         runtime.logout(sessionId);
-        clearSessionCookie(res);
+        setSessionCookie(res, sessionCookie, "");
         return reply(res, 200, { ok: true });
       } catch (error) {
         return businessError(res, runtime.projectError(error));
@@ -497,12 +526,20 @@ export async function startServer(options: StartServerOptions) {
       }
     }
 
-    const fields = actionForm.safeParse(body);
+    const fields = (agent ? agentCallSchema : actionForm).safeParse(body);
     if (!fields.success) {
       return failure(res, 400, "INVALID_INPUT", "表单参数不合法。");
     }
     try {
-      return reply(res, 200, await runtime.invokeTool(sessionId, fields.data));
+      return reply(
+        res,
+        200,
+        await runtime.invokeTool(
+          sessionId,
+          fields.data,
+          agent ? "agent" : "portal",
+        ),
+      );
     } catch (error) {
       // 不在工具请求上清 Cookie：旧请求可能在新标签页重新登录后才返回 401，
       // 它对同名 Cookie 的 Max-Age=0 会覆盖浏览器里刚签发的新会话。
@@ -540,6 +577,7 @@ export async function startServer(options: StartServerOptions) {
   }
   if (!isHttps) {
     cookieName = `bzt_session_${address.port}`;
+    agentCookieName = `bzt_agent_session_${address.port}`;
   }
 
   const timer = setInterval(() => {

@@ -442,3 +442,111 @@ it("CR-013 旧版 zentao-mcp 检测遇到损坏或缺失配置文件时安全返
   expect(result).toMatchObject({ ok: true, dryRun: true });
   if (result.ok) expect(result.warnings).toBeUndefined();
 });
+
+it.each(["codex", "workbuddy", "claude", "gemini"])(
+  "CR-018 %s 集中重新登录中止时保留原有注册和凭据引用",
+  async (agent) => {
+    const deps = dependencies();
+    const credentials = join(homeDir, "account.env");
+    await writeFile(
+      credentials,
+      `ZENTAO_BASE_URL=${baseUrl}\nZENTAO_ACCOUNT=alice\nZENTAO_PASSWORD=${secret}\n`,
+    );
+    protectFixture(credentials);
+    const initial = {
+      ...options(),
+      agent,
+      central: {
+        origin: "https://central.fixture.test",
+        instance: "demo",
+        baseUrl,
+      },
+    };
+    expect(await setupAgent({ ...initial, credentials }, deps)).toMatchObject({
+      ok: true,
+    });
+    const install = await deps.install.mock.results.at(-1)?.value;
+    if (!install?.ok) throw new Error();
+    const before = await readFile(install.mcp.path, "utf8");
+    expect(before).toContain("account.env");
+    deps.initialize.mockRejectedValue(new Error("cancelled"));
+    expect(await setupAgent({ ...initial, relogin: true }, deps)).toMatchObject(
+      { ok: false, code: "CREDENTIAL_INIT_FAILED" },
+    );
+    expect(await readFile(install.mcp.path, "utf8")).toBe(before);
+    const alternative = join(homeDir, "new-login.env");
+    await writeFile(alternative, await readFile(credentials));
+    protectFixture(alternative);
+    deps.doctor.mockResolvedValue(false);
+    expect(
+      await setupAgent({ ...initial, credentials: alternative }, deps),
+    ).toMatchObject({ ok: false, code: "VERIFICATION_FAILED" });
+    expect(await readFile(install.mcp.path, "utf8")).toBe(before);
+  },
+);
+
+it.each(["codex", "workbuddy", "claude", "gemini"])(
+  "CR-018 binds %s to one central destination across reinstall and upgrade",
+  async (agent) => {
+    const central = {
+      origin: "https://central.fixture.test",
+      instance: "demo",
+      baseUrl,
+    };
+    const deps = dependencies();
+    const bundle = async (version: string) => {
+      const file = join(
+        homeDir,
+        ".better-zentao",
+        "app",
+        version,
+        "agent",
+        "bzt.mjs",
+      );
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, "");
+      return file;
+    };
+    const initial = {
+      ...options(),
+      agent,
+      central,
+      entry: await bundle("1.0.0"),
+      skipCredentials: true,
+    };
+    expect(await setupAgent(initial, deps)).toMatchObject({
+      ok: true,
+      status: "installed",
+    });
+    expect(await setupAgent(initial, deps)).toMatchObject({
+      ok: true,
+      status: "unchanged",
+    });
+    const upgrade = { ...initial, entry: await bundle("1.0.1") };
+    expect(await setupAgent(upgrade, deps)).toMatchObject({
+      ok: true,
+      status: "upgraded",
+    });
+    const result = await setupAgent(upgrade, deps);
+    expect(result).toMatchObject({ ok: true, status: "unchanged" });
+    const install = await deps.install.mock.results.at(-1)?.value;
+    if (!install?.ok) throw new Error();
+    const text = await readFile(install.mcp.path, "utf8");
+    expect(text).toContain("BZT_CENTRAL_ORIGIN");
+    expect(text).toContain("BZT_CENTRAL_INSTANCE");
+    expect(install.mcp.args).toEqual([upgrade.entry, "mcp", "--central"]);
+    for (const change of [
+      { origin: "https://other.test" },
+      { instance: "other" },
+      { baseUrl: "https://other.test/" },
+    ]) {
+      expect(
+        await setupAgent(
+          { ...upgrade, central: { ...central, ...change } },
+          deps,
+        ),
+      ).toMatchObject({ ok: false, code: "CREDENTIAL_INSTANCE_MISMATCH" });
+    }
+    expect(await readFile(install.mcp.path, "utf8")).toBe(text);
+  },
+);

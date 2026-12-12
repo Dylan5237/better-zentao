@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,10 +16,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { protectFixture } from "../helpers/setup-private-file.ts";
 import packageJson from "../../package.json" with { type: "json" };
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -395,3 +397,250 @@ it("拒绝经由符号链接读取必需 Skill 资源", () => {
   expect(result.stderr).toContain("符号链接");
   expect(existsSync(out)).toBe(false);
 });
+
+it("CR-018 pins central bundles and blocks local command dispatch", () => {
+  const team = join(fixture, "team.json");
+  writeFileSync(team, "{}");
+  const args = [
+    "--out",
+    out,
+    "--team-config",
+    team,
+    "--instance-url",
+    instanceUrl,
+    "--central-origin",
+  ];
+  for (const invalid of [
+    ["https://central.test"],
+    ["http://central.test", "--central-instance", "demo"],
+    ["https://central.test/path", "--central-instance", "demo"],
+    ["https://central.test", "--central-instance", "a/b"],
+  ]) {
+    expect(runBundle(...args, ...invalid).status).not.toBe(0);
+    expect(existsSync(out)).toBe(false);
+  }
+  expectSuccess(
+    runBundle(...args, "http://127.0.0.1:18461", "--central-instance", "demo"),
+  );
+  expect(runPlainBundle("--help").stdout).toContain("集中");
+  for (const cmd of [
+    ["doctor", "--live"],
+    ["web"],
+    ["serve"],
+    ["probe", "write"],
+    ["delete"],
+    ["digest"],
+    ["snapshot"],
+    ["schedule-task"],
+    ["install-agent", "codex"],
+    ["setup", "--entry", script],
+    ["--config", team, "doctor"],
+  ]) {
+    expect(runPlainBundle(...cmd).status).toBe(2);
+  }
+  const plan = runPlainBundle(
+    "setup",
+    "--agent",
+    "workbuddy",
+    "--dry-run",
+    "--json",
+  );
+  expect(JSON.parse(plan.stdout)).toMatchObject({
+    ok: true,
+    plan: { credentialSource: "initialize" },
+  });
+  for (const cmd of [["mcp"], ["mcp", "--central"]]) {
+    const result = runPlainBundle(...cmd);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("CONFIG_MISSING");
+  }
+}, 60000);
+
+it("CR-018 verifies through central login and launches both registered and bare MCP with the installed file", async () => {
+  const team = join(fixture, "team.json");
+  const credentials = join(fixture, "test.env");
+  const mock = join(fixture, "offline.mjs");
+  writeFileSync(team, "{}");
+  writeFileSync(
+    credentials,
+    "ZENTAO_BASE_URL=" +
+      instanceUrl +
+      "\nZENTAO_ACCOUNT=fixture-user\nZENTAO_PASSWORD=fixture-credential\n",
+  );
+  protectFixture(credentials);
+  writeFileSync(
+    mock,
+    `
+    globalThis.fetch = async (url, options) => {
+      const root="http://127.0.0.1:18461/api/agent/";
+      const body=JSON.parse(options.body);
+      if(url===root+"login" && body.account==="fixture-user" && body.password==="fixture-credential" && body.instanceId==="demo" && body.baseUrl==="http://127.0.0.1:9/"){
+        return Response.json({account:body.account,instanceId:body.instanceId,csrfToken:"b".repeat(64)},{headers:{"set-cookie":"bzt_agent_session_18461="+"a".repeat(64)}});
+      }
+      if(url===root+"logout") return Response.json({});
+      if(url===root+"call" && body.tool==="get_my_work") return Response.json({}, {status:403});
+      throw new Error("unexpected request");
+    };
+  `,
+  );
+  expectSuccess(
+    runBundle(
+      "--out",
+      out,
+      "--team-config",
+      team,
+      "--instance-url",
+      instanceUrl,
+      "--central-origin",
+      "http://127.0.0.1:18461",
+      "--central-instance",
+      "demo",
+    ),
+  );
+  const env = {
+    HOME: fixture,
+    USERPROFILE: fixture,
+    SystemRoot: process.env.SystemRoot ?? "",
+  };
+  const setup = (...args: string[]) =>
+    spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(mock).href,
+        join(out, "bzt.mjs"),
+        "setup",
+        "--agent",
+        "workbuddy",
+        "--json",
+        ...args,
+      ],
+      {
+        env,
+        cwd: fixture,
+        windowsHide: true,
+        encoding: "utf8",
+        timeout: 40000,
+      },
+    );
+  for (const args of [["--credentials", credentials], []]) {
+    const result = setup(...args);
+    expect(result.stdout + result.stderr).not.toMatch(
+      /fixture-user|fixture-credential/u,
+    );
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: true,
+      status: args.length ? "installed" : "unchanged",
+      verification: { live: "passed" },
+    });
+  }
+  const registration = readFileSync(
+    join(fixture, ".workbuddy", "mcp.json"),
+    "utf8",
+  );
+  expect(registration).not.toMatch(/fixture-user|fixture-credential/u);
+  const launcher = JSON.parse(registration).mcpServers["better-zentao"];
+  expect(launcher.args.slice(-2)).toEqual(["mcp", "--central"]);
+  // A cancelled login or --skip-credentials must not pick up unrelated host credentials.
+  const incomplete = spawnSync(
+    launcher.command,
+    ["--import", blockNetwork, join(out, "bzt.mjs"), "mcp"],
+    {
+      env: { ...env, ...launcher.env, ...credentialsEnv },
+      cwd: fixture,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+    },
+  );
+  expect(incomplete.status).toBe(1);
+  expect(incomplete.stderr).toContain("CONFIG_MISSING");
+  const lostTarget = spawnSync(
+    launcher.command,
+    ["--import", blockNetwork, join(out, "bzt.mjs"), "mcp", "--central"],
+    {
+      env: {
+        ...env,
+        ...launcher.env,
+        ...credentialsEnv,
+        BZT_SETUP_TARGET: undefined,
+      },
+      cwd: fixture,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+    },
+  );
+  expect.soft(lostTarget.status).toBe(1);
+  expect.soft(lostTarget.stderr).toContain("CONFIG_MISSING");
+  for (const drift of [
+    { BZT_CENTRAL_ORIGIN: "https://other.test" },
+    { BZT_CENTRAL_INSTANCE: "other" },
+    { BZT_SETUP_TARGET: "https://other.test/" },
+  ]) {
+    const failed = spawnSync(
+      launcher.command,
+      ["--import", blockNetwork, ...launcher.args],
+      {
+        env: { ...env, ...launcher.env, ...drift },
+        cwd: fixture,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 10000,
+      },
+    );
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain("CONFIG_MISSING");
+  }
+  for (const args of [launcher.args, launcher.args.slice(0, -1)]) {
+    const client = new Client({ name: "central-install", version: "1" });
+    const transport = new StdioClientTransport({
+      command: launcher.command,
+      args: ["--import", pathToFileURL(mock).href, ...args],
+      env: { ...env, ...launcher.env },
+      cwd: fixture,
+      stderr: "pipe",
+    });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.map((t) => t.name)).not.toContain("create_story");
+      const result = await client.callTool({
+        name: "get_my_work",
+        arguments: { groups: ["raised"], markSeen: false },
+      });
+      expect(JSON.stringify(result)).toContain("PERMISSION_DENIED");
+    } finally {
+      await client.close();
+    }
+  }
+  // 安装后文件的访问策略发生变化，重启和重装都必须重新检查。
+  if (process.platform === "win32") {
+    execFileSync(
+      join(env.SystemRoot, "System32", "icacls.exe"),
+      [credentials, "/grant", "*S-1-5-18:(R)"],
+      { windowsHide: true },
+    );
+  } else chmodSync(credentials, 0o644);
+  const rejected = spawnSync(
+    launcher.command,
+    ["--import", blockNetwork, ...launcher.args],
+    {
+      env: { ...env, ...launcher.env },
+      cwd: fixture,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    },
+  );
+  expect.soft(rejected.status).toBe(1);
+  expect.soft(rejected.stderr).toContain("CONFIG_REQUIRED");
+  const retry = setup("--skip-credentials");
+  expect(JSON.parse(retry.stdout)).toMatchObject({
+    ok: false,
+    code: "INSTALL_FAILED",
+  });
+  expect(readFileSync(join(fixture, ".workbuddy", "mcp.json"), "utf8")).toBe(
+    registration,
+  );
+}, 120000);

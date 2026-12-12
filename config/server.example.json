@@ -7,6 +7,7 @@
   "trustedProxies": ["127.0.0.1", "::1", "::ffff:127.0.0.1"],
   "dataDir": "/var/lib/bzt",
   "readOnly": true,
+  "centralAgent": false,
   "session": {
     "idleTimeoutMinutes": 480,
     "absoluteTimeoutMinutes": 1440,

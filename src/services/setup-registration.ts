@@ -3,7 +3,47 @@ import { z } from "zod";
 import { readCodexSetupRegistration } from "./install-agent-toml.ts";
 
 export type SetupAgentName = "codex" | "claude" | "gemini" | "workbuddy";
+export interface CentralDestination {
+  readonly origin: string;
+  readonly instance: string;
+  readonly baseUrl: string;
+}
+
+export function centralEnvironment(
+  central?: CentralDestination,
+): Record<string, string> {
+  return central
+    ? {
+        BZT_CENTRAL_ORIGIN: central.origin,
+        BZT_CENTRAL_INSTANCE: central.instance,
+      }
+    : {};
+}
+
+export function matchesDestination(
+  saved: SetupRegistration,
+  central?: CentralDestination,
+) {
+  if (!saved.registered && !saved.args) return true;
+  if (!central)
+    return (
+      saved.centralOrigin === undefined &&
+      saved.centralInstance === undefined &&
+      !saved.args?.includes("--central")
+    );
+  return (
+    saved.centralOrigin === central.origin &&
+    saved.centralInstance === central.instance &&
+    saved.setupTarget === central.baseUrl &&
+    saved.args?.at(-1) === "--central" &&
+    !saved.accountInRegistration &&
+    !saved.passwordInRegistration
+  );
+}
+
 export interface SetupRegistration {
+  centralOrigin?: string;
+  centralInstance?: string;
   registered?: boolean;
   args?: string[];
   config?: string;
@@ -76,6 +116,8 @@ const jsonRegistration = z.object({
           cwd: z.string().optional(),
           env: z
             .object({
+              BZT_CENTRAL_ORIGIN: z.string().optional(),
+              BZT_CENTRAL_INSTANCE: z.string().optional(),
               BZT_CONFIG: z.string().optional(),
               BZT_SETUP_TARGET: z.string().optional(),
               ZENTAO_BASE_URL: z.string().optional(),
@@ -126,6 +168,8 @@ export function parseSetupRegistration(
     args: entry?.args,
     cwd,
     cwdIsStable: isFullyQualifiedPath(cwd ?? ""),
+    centralOrigin: entry?.env?.BZT_CENTRAL_ORIGIN,
+    centralInstance: entry?.env?.BZT_CENTRAL_INSTANCE,
     config: entry?.env?.BZT_CONFIG,
     setupTarget: entry?.env?.BZT_SETUP_TARGET,
     registeredBaseUrl: entry?.env?.ZENTAO_BASE_URL,
