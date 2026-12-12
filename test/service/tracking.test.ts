@@ -333,6 +333,50 @@ function setup({
   };
 }
 
+it("CR-020 设计人员无本人任务时只并行补查相关执行，保留隐藏执行缺口", async () => {
+  const extraExecutions = [8, 9, 10].map((id) => ({ ...execution, id }));
+  const stories = [execution, ...extraExecutions].map((item, i) => ({
+    ...story,
+    id: 31 + i,
+    executions: [item],
+    ...(item.id === 10 && { openedBy: "other" }),
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    extraExecutions,
+    stories,
+    tasks: [],
+    bugs: [],
+    myContributions: stories.slice(0, 3),
+  });
+  const respond = fetch.getMockImplementation()!;
+  const started: number[] = [];
+  let beforeFirstFinished = 0;
+  fetch.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (/\/executions\/\d+\/tasks$/u.test(path)) {
+      started.push(Number(path.split("/").at(-2)));
+      if (started.length === 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        beforeFirstFinished = started.length;
+      }
+    }
+    return respond(input, init);
+  });
+  const full = await service.getMyWork(
+    { groups: ["raised", "action"], markSeen: false },
+    "2026-11",
+  );
+  expect(full.completeness).toBe("partial");
+  expect(full.gaps).toContainEqual(
+    expect.objectContaining({ source: "tasks:9" }),
+  );
+  expect(full.data.raised.map((row) => row.id).sort()).toEqual([31, 32, 33]);
+  expect(started.sort((a, b) => a - b)).toEqual([7, 8, 9]);
+  expect(beforeFirstFinished).toBe(3);
+});
+
 it.each([false, true])(
   "CR-020 大清单不挤满集中读取队列，保留末项和真实权限缺口（拒绝=%s）",
   async (denied) => {

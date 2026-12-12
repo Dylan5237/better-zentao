@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { mapWithConcurrency as mapLimit } from "./read-concurrency.ts";
 import { listProductBugs } from "../api/bug.ts";
 import { getCapability } from "../api/capabilities.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
@@ -198,23 +199,10 @@ function samePlanStory(expected: StoryRow, actual: StoryRow) {
   );
 }
 
-// M2 读取治理：计划页会同时展开上百条需求与执行。按批并发，避免一次把
+// M2 读取治理：计划页会同时展开上百条需求与执行。限制在途数，避免一次把
 // 上游读池队列打满（队列满时读取会被拒绝并记为数据缺口）。
 const readBatch = 16;
 const evidenceBatch = 8;
-
-async function mapLimit<T, R>(
-  rows: readonly T[],
-  limit: number,
-  run: (row: T) => Promise<R>,
-): Promise<R[]> {
-  const result: R[] = [];
-  for (let index = 0; index < rows.length; index += limit)
-    result.push(
-      ...(await Promise.all(rows.slice(index, index + limit).map(run))),
-    );
-  return result;
-}
 
 function bounded(value: string, size = 200) {
   return value
@@ -1006,16 +994,11 @@ function snapshotSummary(
 }
 
 async function mapDetails(state: ManagementRead, ids: readonly number[]) {
-  const rows: StoryDetail[] = [];
-  const unique = [...new Set(ids)];
   // 公开接口没有迭代需求列表，限制补读并发，避免将整产品请求同时打到禅道。
-  for (let i = 0; i < unique.length; i += 16) {
-    const batch = await Promise.all(
-      unique.slice(i, i + 16).map((id) => state.detail(id)),
-    );
-    rows.push(...batch.filter((row) => row !== undefined));
-  }
-  return rows;
+  const rows = await mapLimit([...new Set(ids)], readBatch, (id) =>
+    state.detail(id),
+  );
+  return rows.filter((row) => row !== undefined);
 }
 
 async function iterationStories(
@@ -1261,7 +1244,7 @@ export class ManagementService {
     const rows = [...unique.values()].filter(({ id }) => !conflicts.has(id));
     // 先逐项核对成员身份，拒绝把旧关系与新详情拼成一条看似完整的需求。
     const verified = (
-      await mapLimit(rows, evidenceBatch, async (row) =>
+      await mapLimit(rows, readBatch, async (row) =>
         (await state.detail(row.id, row)) ? row : undefined,
       )
     ).filter((row): row is Story => row !== undefined);

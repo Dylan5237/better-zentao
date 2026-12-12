@@ -542,6 +542,38 @@ it("CR-018 AC-60b 同批叶子去重，取消、逾期、未指派及历史执�
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 });
 
+it("CR-020 计划中的慢详情不阻止空闲通道继续读后面的需求", async () => {
+  const stories = Array.from({ length: 24 }, (_, i) => ({
+    ...story,
+    id: 100 + i,
+  }));
+  const { service, requests } = setup({ stories, tasks: [], bugs: [] });
+  const respond = requests.getMockImplementation()!;
+  const started: number[] = [];
+  let beforeFirstFinished = 0;
+  requests.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (/\/v1\/stories\/\d+$/u.test(path)) {
+      started.push(Number(path.split("/").at(-1)));
+      if (started.length === 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        beforeFirstFinished = started.length;
+      }
+    }
+    return respond(input, init);
+  });
+  const result = await service.getPlanProgress({
+    view: "plan",
+    product: "29",
+    month: "本月",
+    includeMembers: true,
+  });
+  expect(result.completeness).toBe("complete");
+  expect(result.data).toMatchObject({ total: stories.length });
+  expect(started).toEqual(stories.map(({ id }) => id));
+  expect(beforeFirstFinished).toBeGreaterThan(16);
+});
+
 it("M2 计划页需求与任务读取按批有界，不会一次打满上游读队列", async () => {
   const storyCount = 40;
   const executionCount = 20;

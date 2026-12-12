@@ -61,30 +61,6 @@ import type { LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { planOverlapDays } from "../domain/month.ts";
 
-// 在进入实例共享队列前限制单次查询的在途读取。不能用 Promise.all 一次塞入几百项，
-// 否则读池会拒绝队尾，制造本来可读的需求和执行缺口。
-const trackingReadConcurrency = 8;
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (!items.length) return [];
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const current = nextIndex++;
-        const item = items[current];
-        if (item !== undefined) results[current] = await fn(item);
-      }
-    }),
-  );
-  return results;
-}
 import { designProgress, featureProgress } from "../domain/progress.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { detectStage, summarizeStages, type Stage } from "../domain/stage.ts";
@@ -98,12 +74,17 @@ import {
   type RuleInput,
 } from "../rules/index.ts";
 import { DirectoryService } from "./directory.ts";
+import { mapWithConcurrency } from "./read-concurrency.ts";
 import { storyCachePrefixes, storyCacheState } from "./story-cache.ts";
 import {
   cachedWaiverEntries,
   foldRuleWaivers,
   foldStageRequirements,
 } from "./structured-notes.ts";
+
+// 详情串行阶段只有单层读取。多来源或嵌套查询预留一半位置，避免挤满共享队列。
+const trackingReadConcurrency = 8;
+const detailReadConcurrency = 16;
 
 interface TrackingOptions {
   readonly fresh?: boolean;
@@ -1066,6 +1047,26 @@ class TrackingRead {
         this.taskDetail(id),
       );
     }
+  }
+
+  // 无本人任务时没有预先扫描执行。仅合并本次确实要展示、且通过归属和
+  // 本人可见性核验的引用。下方 storyTasks 复用同一页并照常检查完整性。
+  async loadRelatedTasks(stories: StoryDetail[]) {
+    if (
+      !this.options.fresh ||
+      !stories.some((story) => story.executions.length)
+    )
+      return;
+    await this.allExecutions();
+    const pending = new Set<number>();
+    for (const story of stories)
+      for (const ref of story.executions)
+        if (
+          !this.executionTasks.has(ref.id) &&
+          this.visibleExecution(story.product, ref)
+        )
+          pending.add(ref.id);
+    if (pending.size) await this.loadTasks([...pending]);
   }
 
   async storyTasks(story: StoryDetail) {
@@ -2606,7 +2607,7 @@ export class TrackingService {
     const [details] = await Promise.all([
       mapWithConcurrency(
         [...candidates],
-        trackingReadConcurrency,
+        detailReadConcurrency,
         async (id) => ({
           id,
           story: await state.detail(id, expectedStories.get(id)),
@@ -2615,6 +2616,7 @@ export class TrackingService {
       // 指派清单跳过产品扫描，只补原生名称字典。
       fastStories && candidates.size > 0 ? state.products() : undefined,
     ]);
+    const eligible = [];
     for (const { id, story } of details) {
       if (state.rejectedStories.has(id)) continue;
       const fresh = freshStories.get(id);
@@ -2625,14 +2627,14 @@ export class TrackingService {
             `story:${id}:progress`,
             "仅已确认指派，需求进展待确认。",
           );
-          data.new.push(
-            state.storyItem(
+          eligible.push({
+            unverified: state.storyItem(
               fresh,
               people,
               { value: "无法判断", level: "inferred" },
               [],
             ),
-          );
+          });
         }
         continue;
       }
@@ -2676,6 +2678,40 @@ export class TrackingService {
         (waiting && selected.has("waiting_ready"))
       ))
         continue;
+      eligible.push({
+        id,
+        story,
+        people,
+        assigned,
+        waiting,
+        maintained,
+        raised,
+        action,
+        canStart,
+        fresh,
+      });
+    }
+    await state.loadRelatedTasks(
+      eligible.flatMap((row) => (row.story ? [row.story] : [])),
+    );
+    for (const row of eligible) {
+      if (!row.story) {
+        data.new.push(row.unverified);
+        continue;
+      }
+      const {
+        id,
+        story,
+        people,
+        assigned,
+        waiting,
+        maintained,
+        raised,
+        action,
+        canStart,
+        fresh,
+      } = row;
+      const { roles } = people;
       const evidence = await storyEvidence(state, story, people);
       const { item } = evidence;
       if (fresh || freshAssignedIds.has(id))
