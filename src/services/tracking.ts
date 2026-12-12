@@ -61,6 +61,10 @@ import type { LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { planOverlapDays } from "../domain/month.ts";
 
+// 在进入实例共享队列前限制单次查询的在途读取。不能用 Promise.all 一次塞入几百项，
+// 否则读池会拒绝队尾，制造本来可读的需求和执行缺口。
+const trackingReadConcurrency = 8;
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -899,8 +903,10 @@ class TrackingRead {
   }
 
   private async loadTasks(executions: number[]) {
-    return Promise.all(
-      [...new Set(executions)].map((id) => {
+    return mapWithConcurrency(
+      [...new Set(executions)],
+      trackingReadConcurrency,
+      (id) => {
         const pending =
           this.executionTasks.get(id) ??
           this.page(`tasks:${id}`, async () => {
@@ -925,7 +931,7 @@ class TrackingRead {
           });
         this.executionTasks.set(id, pending);
         return pending;
-      }),
+      },
     );
   }
 
@@ -1056,7 +1062,9 @@ class TrackingRead {
       );
       if (!pending.length) return;
       for (const { id } of pending) checked.add(id);
-      await Promise.all(pending.map(({ id }) => this.taskDetail(id)));
+      await mapWithConcurrency(pending, trackingReadConcurrency, ({ id }) =>
+        this.taskDetail(id),
+      );
     }
   }
 
@@ -2596,11 +2604,13 @@ export class TrackingService {
       }
     }
     const [details] = await Promise.all([
-      Promise.all(
-        [...candidates].map(async (id) => ({
+      mapWithConcurrency(
+        [...candidates],
+        trackingReadConcurrency,
+        async (id) => ({
           id,
           story: await state.detail(id, expectedStories.get(id)),
-        })),
+        }),
       ),
       // 指派清单跳过产品扫描，只补原生名称字典。
       fastStories && candidates.size > 0 ? state.products() : undefined,
@@ -3136,7 +3146,9 @@ export class TrackingService {
       throw new BztError("NOT_FOUND", "没有找到相关的研发需求。");
     let details =
       storyId === undefined
-        ? await Promise.all(ids.map((id) => state.detail(id)))
+        ? await mapWithConcurrency(ids, trackingReadConcurrency, (id) =>
+            state.detail(id),
+          )
         : [await state.requiredDetail(storyId)];
     // CR-002：反馈者按编号或受理回执打开详情时，也沿用「我提出或反馈」的范围。
     if (raisedByMe) {

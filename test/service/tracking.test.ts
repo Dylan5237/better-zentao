@@ -11,6 +11,8 @@ import {
 } from "../../src/contracts/tools/get_story_progress.ts";
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
+import { createPartitionedReadPool } from "../../src/core/http-policy.ts";
+import { createZentaoReadClient } from "../../src/api/client.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { buildIntakeSpec } from "../../src/domain/templates.ts";
 import { createPortalSnapshots } from "../../src/services/portal-snapshots.ts";
@@ -136,6 +138,7 @@ function setup({
   myWorkStatus = 200,
   myWorkTaskTruncated = false,
   extraExecutions = [],
+  limitedQueue = false,
   bugs = [
     {
       id: 81,
@@ -177,6 +180,7 @@ function setup({
   myWorkStatus?: number;
   myWorkTaskTruncated?: boolean;
   extraExecutions?: (typeof execution)[];
+  limitedQueue?: boolean;
   bugs?: unknown[];
 } = {}) {
   const allUsers = [...users, ...extraUsers];
@@ -297,7 +301,22 @@ function setup({
   });
   return {
     service: new TrackingService({
-      client,
+      client: limitedQueue
+        ? createZentaoReadClient({
+            account,
+            baseUrl,
+            clock,
+            token: "offline-contract-token",
+            logSink: () => undefined,
+            instanceHash: "isolated",
+            readPool: createPartitionedReadPool({
+              perInstanceLimit: 4,
+              perUserLimit: 2,
+              authReserve: 1,
+              maxQueueSize: 16,
+            }),
+          })
+        : client,
       fresh,
       clock: queryClock,
       config: teamConfig,
@@ -313,6 +332,46 @@ function setup({
     fetch,
   };
 }
+
+it.each([false, true])(
+  "CR-020 大清单不挤满集中读取队列，保留末项和真实权限缺口（拒绝=%s）",
+  async (denied) => {
+    const extraExecutions = Array.from({ length: 35 }, (_, i) => ({
+      ...execution,
+      id: 500 + i,
+    }));
+    const stories = Array.from({ length: 58 }, (_, i) => ({
+      ...story,
+      id: i + 31,
+      openedBy: "dev",
+      executions: [
+        i === 0 ? execution : extraExecutions[i % extraExecutions.length]!,
+      ],
+    }));
+    const { service, fetch } = setup({
+      fresh: true,
+      limitedQueue: true,
+      extraExecutions,
+      stories,
+      detailStatus: denied ? { 59: 403 } : {},
+    });
+    const full = await service.getMyWork(
+      { homeView: "full", markSeen: false },
+      "2026-11",
+    );
+    const calls = paths(fetch);
+    expect(
+      calls.filter((p) => /\/executions\/\d+\/tasks$/u.test(p)),
+    ).toHaveLength(36);
+    expect(calls.filter((p) => /\/stories\/\d+$/u.test(p))).toHaveLength(58);
+    expect(full.completeness).toBe(denied ? "partial" : "complete");
+    expect(full.data.raised.map(({ id }) => id).sort((a, b) => a - b)).toEqual(
+      stories.map(({ id }) => id).filter((id) => !denied || id !== 59),
+    );
+    expect(full.data.action.overdue.map(({ id }) => id)).toEqual([11]);
+    expect(full.gaps.length > 0).toBe(denied);
+  },
+);
 
 function paths(fetch: ReturnType<typeof setup>["fetch"]) {
   return fetch.mock.calls.map(([input]) =>
