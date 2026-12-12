@@ -89,7 +89,7 @@ function policyValue(value, labels = ["是", "否"]) {
   return value ?? "未设置";
 }
 
-function effectivePolicy(policy) {
+function effectivePolicy(policy, deadline) {
   const card = section("我的任务通知策略");
   if (!policy) {
     card.append(el("p", muted, "当前没有可展示的个人策略。"));
@@ -169,10 +169,17 @@ function effectivePolicy(policy) {
       ["Bug 受理", "bugNotifyAuthorized"],
       ["Bug 最小披露", "bugMinimalDisclosureApproved"],
       ["主管改期通知", "managerNotifyAuthorized"],
-      ["任务改期权限", "taskDeadlineAdjustAuthorized"],
+      ["改期专项授权", "taskDeadlineAdjustAuthorized"],
     ];
     card.append(
       el("h3", {}, "场景授权"),
+      el(
+        "p",
+        muted,
+        deadline?.writeAvailable
+          ? "当前账号可在工作台申请改期，具体以每项任务的权限和状态为准。"
+          : "当前账号无法在工作台改期。",
+      ),
       stats(
         grants.map(([label, key]) => [
           label,
@@ -243,13 +250,31 @@ function personalSummary(summary) {
   );
 }
 
-function taskPreview(value) {
+function taskPreview(value, scope) {
   if (value.statusNote)
     return section("我的任务到期提醒", el("p", muted, value.statusNote));
   const { summary, items } = value;
+  const order = {
+    overdue: 0,
+    due_today: 1,
+    due_soon: 2,
+    unscheduled: 3,
+    normal: 4,
+  };
+  const sorted = [...items].sort(
+    (a, b) =>
+      (order[a.timeState] ?? 5) - (order[b.timeState] ?? 5) ||
+      (a.deadline ?? "").localeCompare(b.deadline ?? "") ||
+      a.id - b.id,
+  );
   const digestMessage = value.digest?.message ?? value.digest?.previewMessage;
   return section(
     "我的任务到期提醒",
+    value.mode === "dry-run"
+      ? el("p", muted, "模拟预览，不会发送企微任务提醒。")
+      : value.mode === "off"
+        ? el("p", muted, "任务提醒未开启，以下仅供核对。")
+        : el("p", muted, "按当前由你负责的任务展示。提醒以实际投递记录为准。"),
     gaps(value),
     stats([
       ["已逾期", summary.overdue],
@@ -260,16 +285,16 @@ function taskPreview(value) {
     ]),
     digestMessage &&
       el(
-        "div",
+        "details",
         {},
-        el("h3", {}, "每日汇总预览"),
+        el("summary", {}, "每日汇总预览"),
         renderWecomMessagePreview(digestMessage),
       ),
     items.length
       ? el(
           "ul",
           { class: "notification-preview-list" },
-          items.map((task) => {
+          sorted.map((task) => {
             const timing = el(
               "span",
               {
@@ -301,13 +326,33 @@ function taskPreview(value) {
                   " · 截止 " +
                   (task.deadline || "未设置"),
               ),
-              el("p", muted, deadlineManagerHint(task) || "主管路由待核对。"),
-              task.previewMessage
+              task.canAdjust && value.writeAvailable && scope.openDeadline
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn-secondary btn-sm",
+                      "aria-label": "调整截止日期 #" + task.id,
+                      onclick: () => {
+                        if (scope.current()) scope.openDeadline(task.id);
+                      },
+                    },
+                    "调整截止日期",
+                  )
+                : null,
+              task.previewMessage || deadlineManagerHint(task)
                 ? el(
                     "details",
                     {},
-                    el("summary", {}, "查看企微文案"),
-                    renderWecomMessagePreview(task.previewMessage),
+                    el(
+                      "summary",
+                      {},
+                      task.previewMessage ? "查看企微文案" : "查看主管通知范围",
+                    ),
+                    task.previewMessage &&
+                      renderWecomMessagePreview(task.previewMessage),
+                    deadlineManagerHint(task) &&
+                      el("p", muted, deadlineManagerHint(task)),
                   )
                 : null,
             );
@@ -383,11 +428,14 @@ export async function renderNotificationPreview(container, scope) {
       scope.notificationAdmin === true &&
       Boolean(result.collector && result.taskPolicy);
     container.replaceChildren(
-      el("p", muted, result.sessionBoundaryNote),
-      effectivePolicy(result.effectivePolicy),
-      personalSummary(result.personalSummary),
-      taskPreview(result.taskDeadline),
+      ...(result.effectivePolicy?.conflicted
+        ? [status("任务提醒策略冲突，投递已暂停。请联系管理员。", "danger")]
+        : []),
+      taskPreview(result.taskDeadline, scope),
       bugPreview(result.bugLifecycle, admin),
+      personalSummary(result.personalSummary),
+      effectivePolicy(result.effectivePolicy, result.taskDeadline),
+      el("p", muted, result.sessionBoundaryNote),
       ...(admin
         ? [
             section(

@@ -532,6 +532,15 @@ export function clearDeadlineLocation(location, history) {
   return changed;
 }
 
+export function clearNotificationPreviewLocation(location, history) {
+  const url = new URL(location.href);
+  if (url.hash === "#notifications-preview") url.hash = "";
+  if (url.searchParams.get("view") === "notifications-preview")
+    url.searchParams.delete("view");
+  if (url.href !== location.href && history?.replaceState)
+    history.replaceState(history.state, "", url.href);
+}
+
 export function aboutModeText(identity) {
   if (identity.readOnly) return "集中只读工作台";
   if (identity.instanceId) return "团队集中工作台";
@@ -1384,7 +1393,6 @@ function mountPortal(
       periodAccount = nextPeriodKey;
     }
     if (!identity) {
-      openedPreviewLocation = undefined;
       closeAccountMenu();
       accountDisplay.textContent = "";
       if (aboutMode) aboutMode.textContent = "禅道协作工作台";
@@ -1441,25 +1449,22 @@ function mountPortal(
     openPreviewFromLocation();
   }
 
-  let openedPreviewLocation;
   function openPreviewFromLocation() {
     const location = new URL(window.location.href);
     if (
       location.hash !== "#notifications-preview" &&
       location.searchParams.get("view") !== "notifications-preview"
     ) {
-      openedPreviewLocation = undefined;
       return;
     }
-    const identity = session.identity;
-    if (!identity?.notificationPreview) return;
-    const marker = JSON.stringify([
-      identity.instanceId,
-      identity.account,
-      location.href,
-    ]);
-    if (openedPreviewLocation === marker) return;
-    openedPreviewLocation = marker;
+    clearNotificationPreviewLocation(location, window.history);
+    if (!session.identity?.notificationPreview) {
+      shell.toast(
+        "当前工作台未启用通知预览，可在个人待办核对任务。",
+        "warning",
+      );
+      return;
+    }
     openNotificationPreview();
   }
 
@@ -1472,7 +1477,13 @@ function mountPortal(
         content.classList.add("notification-preview-body");
         const { renderNotificationPreview } =
           await import("./notification-preview.js");
-        if (scope.current()) await renderNotificationPreview(content, scope);
+        if (scope.current())
+          await renderNotificationPreview(content, {
+            ...scope,
+            openDeadline: session.identity?.taskDeadlineAdjust
+              ? openDeadlineAdjust
+              : undefined,
+          });
       },
       { createContext: session.notificationPreviewScope },
     );

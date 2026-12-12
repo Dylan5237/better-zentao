@@ -1046,23 +1046,28 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     allowHttpCard,
   );
 
+  function canOpenDeadline(scope: TaskDeadlineScope, task: TaskDetail) {
+    if (
+      getCapability("task.deadline.update").state !== "verified" ||
+      !deadlineTaskAllowed(scope.instanceId, scope.account, task.product)
+    )
+      return false;
+    try {
+      assertTaskDeadlineEditable(task, scope.account);
+      return true;
+    } catch (error) {
+      if (error instanceof BztError) return false;
+      throw error;
+    }
+  }
+
   function withTaskCardLinks(scope: TaskDeadlineScope): TaskDeadlineScope {
     return {
       ...scope,
       // 只决定卡片入口。打开后始终要登录，再按当前本人权限和任务状态核验。
       deadlineLinkFor(task) {
-        if (
-          !notificationPreviewLink ||
-          getCapability("task.deadline.update").state !== "verified" ||
-          !deadlineTaskAllowed(scope.instanceId, scope.account, task.product)
-        )
+        if (!notificationPreviewLink || !canOpenDeadline(scope, task))
           return undefined;
-        try {
-          assertTaskDeadlineEditable(task, scope.account);
-        } catch (error) {
-          if (error instanceof BztError) return undefined;
-          throw error;
-        }
         return buildVerifiedWorkbenchLink(
           cardBase,
           { view: "task-deadline", taskId: task.id },
@@ -2814,6 +2819,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             bug: bugSettings,
             identities,
             adjustEnabled: deadlineAllowed(session.instanceId, session.account),
+            canAdjust: (task) => canOpenDeadline(scope, task),
             workbenchUrl: notificationPreviewLink,
             managerScopes: managerRules(session.instanceId),
             onScan: (scan) =>

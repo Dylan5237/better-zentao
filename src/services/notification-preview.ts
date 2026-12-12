@@ -45,6 +45,7 @@ interface PreviewOptions {
   readonly collectorState?: string;
   readonly identities: WecomIdentityResolver;
   readonly adjustEnabled: boolean;
+  readonly canAdjust: (task: TaskDetail) => boolean;
   readonly workbenchUrl?: string;
   readonly managerScopes?: readonly ManagerScopeRule[];
   readonly onScan?: (scan: TaskScan) => void;
@@ -142,6 +143,7 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
         status: task.status,
         deadline: task.deadline,
         timeState,
+        canAdjust: options.canAdjust(task),
         isMultiPerson:
           task.mode === "multi" ||
           task.mode === "linear" ||

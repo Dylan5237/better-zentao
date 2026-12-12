@@ -332,6 +332,41 @@ it("CR-020 试点外的通知预览说明范围，不能显示空的到期统计
   expect(root.text).not.toMatch(/今日到期|当前没有可预览的本人任务/u);
 });
 
+it("CR-020 任务先于策略显示，演练不冒充投递，改期入口逐条授权", async () => {
+  const root = deadlineDocument();
+  const ids: number[] = [];
+  await renderNotificationPreview(root, {
+    current: () => true,
+    openDeadline: (id: number) => ids.push(id),
+    preview: async () => ({
+      sessionBoundaryNote: "演练",
+      effectivePolicy: { enabled: true, grantStatus: "missing" },
+      taskDeadline: {
+        mode: "dry-run",
+        adjustEnabled: true,
+        writeAvailable: true,
+        summary: { overdue: 1 },
+        items: [
+          { id: 10, name: "按期任务", timeState: "normal", canAdjust: false },
+          {
+            id: 38,
+            name: "已延误的任务",
+            timeState: "overdue",
+            canAdjust: true,
+          },
+        ],
+      },
+      bugLifecycle: { mode: "off", statusNote: "未启用" },
+    }),
+  });
+  expect(root.text).toMatch(
+    /模拟.*不会发送.*已延误的任务.*按期任务.*我的任务通知策略/su,
+  );
+  expect(root.text.match(/调整截止日期/gu)).toHaveLength(1);
+  root.find("li").find("button").dispatchEvent(new Event("click"));
+  expect(ids).toEqual([38]);
+});
+
 it("通知预览使用 textContent 保留未知标签文字并换行显示白卡片", async () => {
   const root = deadlineDocument();
   await renderNotificationPreview(root, {
@@ -360,7 +395,7 @@ it("通知预览使用 textContent 保留未知标签文字并换行显示白卡
       bugLifecycle: { mode: "off", productsPreview: [] },
     }),
   });
-  const bubble = root.find("details").children[1];
+  const bubble = root.find("li").find("details").children[1];
   expect(bubble?.find("strong").text.trim()).toBe("任务提醒");
   const lines = bubble?.children
     .filter((node) => node.tag === "p")

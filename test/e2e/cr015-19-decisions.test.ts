@@ -583,6 +583,9 @@ it.each([
     const session = await f.login("alice");
     const preview = await f.preview(session);
     expect(
+      preview.taskDeadline.items.find(({ id }) => id === 33)?.canAdjust,
+    ).toBe(direct);
+    expect(
       preview.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
     ).toMatchObject({ url: target });
     f.setGrant("alice", {
@@ -591,6 +594,9 @@ it.each([
       allowedProducts: [29],
     });
     const revoked = await f.preview(session);
+    expect(revoked.taskDeadline.items.some((task) => task.canAdjust)).toBe(
+      false,
+    );
     expect(
       revoked.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
     ).toMatchObject({ url: previewUrl });

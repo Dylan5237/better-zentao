@@ -7,6 +7,7 @@ const {
   aggregatedNavigation,
   buildReadInput,
   clearDeadlineLocation,
+  clearNotificationPreviewLocation,
   createPortalSession,
   initialAction,
   initializePortalSession,
@@ -732,6 +733,27 @@ describe("本机门户首次登录与职责设置", () => {
       ),
     ).toBe(false);
     expect(history.replaceState).not.toHaveBeenCalled();
+  });
+
+  it("CR-020 企微预览只打开一次，保留非预览参数和锚点", () => {
+    const history = { state: { s: 1 }, replaceState: vi.fn() };
+    const base = "https://work.internal/";
+    for (const [url, expected] of [
+      ["?view=notifications-preview&keep=yes#work", "?keep=yes#work"],
+      ["?keep=yes#notifications-preview", "?keep=yes"],
+    ] as const) {
+      clearNotificationPreviewLocation(new URL(base + url), history);
+      expect(history.replaceState).toHaveBeenLastCalledWith(
+        history.state,
+        "",
+        base + expected,
+      );
+    }
+    clearNotificationPreviewLocation(
+      new URL(base + "?view=task-deadline&taskId=37"),
+      history,
+    );
+    expect(history.replaceState).toHaveBeenCalledTimes(2);
   });
 
   it("M2 预备：本机门户显示冻结与迁移至集中工作台提示", () => {
