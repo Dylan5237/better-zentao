@@ -96,11 +96,13 @@ function fakeZentao() {
     account: Account;
   }[] = [];
   const faults = new Map<string, number | "network" | "timeout">();
+  const passBeforeFault = new Map<string, number>();
   const unexpected: string[] = [];
   let wrongViewer = false;
   let redirectViewer = false;
   let malformedToken = false;
   let rejectAssignment = false;
+  let hideAssignmentReadback = false;
   let serial = 0;
   let nextPause:
     | {
@@ -204,7 +206,10 @@ function fakeZentao() {
         headers: { Location: "https://unregistered.invalid/redirect" },
       });
     }
-    const fault = faults.get(`${instanceId}:${account}:${path}`);
+    const faultKey = `${instanceId}:${account}:${path}`;
+    const remaining = passBeforeFault.get(faultKey) ?? 0;
+    if (remaining > 0) passBeforeFault.set(faultKey, remaining - 1);
+    const fault = remaining > 0 ? undefined : faults.get(faultKey);
     if (fault === "network") throw new TypeError("Fixture network failure");
     if (fault === "timeout") {
       const { signal } = init ?? {};
@@ -242,6 +247,11 @@ function fakeZentao() {
       const target =
         path === assignmentPath ? instance.story : instance.secondStory;
       target.assignedTo = body.assignedTo;
+      if (hideAssignmentReadback)
+        faults.set(
+          `${instanceId}:${account}:/api.php/v1/stories/${target.id}`,
+          "network",
+        );
       return pauseResponse(
         path,
         Response.json({ id: target.id }, { status: 200 }),
@@ -283,6 +293,26 @@ function fakeZentao() {
         );
         return pauseResponse(path, result);
       }
+      case "/api.php/v1/products/29/plans":
+        return Response.json({
+          plans: [
+            {
+              id: 12,
+              product: 29,
+              parent: 10,
+              title: "本月计划",
+              status: "wait",
+              begin: "2026-11-01",
+              end: "2026-11-30",
+              deleted: false,
+            },
+          ],
+        });
+      case "/api.php/v2/productplan/view":
+        return Response.json({
+          plan: { id: 12, product: 29, deleted: false },
+          planStories: [instance.story],
+        });
       case storyPath:
       case secondStoryPath:
         return pauseResponse(
@@ -294,14 +324,19 @@ function fakeZentao() {
       case "/api.php/v1/products/30/bugs":
       case "/api.php/v1/products/29/bugs":
         return Response.json({ bugs: [], total: 0 });
+      case "/api.php/v1/executions":
+        return Response.json({ executions: [], total: 0 });
       case "/api.php/v2/my/contribute":
       case "/api.php/v2/my/work":
-        return Response.json({
-          stories: [],
-          tasks: [],
-          pager: { recTotal: 0 },
-          todoCount: {},
-        });
+        return pauseResponse(
+          path,
+          Response.json({
+            stories: [],
+            tasks: [],
+            pager: { recTotal: 0 },
+            todoCount: {},
+          }),
+        );
       default:
         return rejectRequest(path);
     }
@@ -329,17 +364,23 @@ function fakeZentao() {
     rejectAssignment: () => {
       rejectAssignment = true;
     },
+    hideAssignmentReadback: () => {
+      hideAssignmentReadback = true;
+    },
     fail(
       instanceId: InstanceId,
       account: Account,
       path: string,
       status?: number | "network" | "timeout",
+      skip = 0,
     ) {
       const key = `${instanceId}:${account}:${path}`;
+      passBeforeFault.set(key, skip);
       if (status === undefined) faults.delete(key);
       else faults.set(key, status);
     },
     pauseNextDetail: () => pauseNext(storyPath),
+    pauseNext,
     pauseSecondStoryDetail: (skip: number) => pauseNext(secondStoryPath, skip),
     pauseNextAssignment: () => pauseNext(assignmentPath),
   };
@@ -388,6 +429,7 @@ export function useServerFixture() {
   return {
     root: () => root,
     upstream: () => upstream,
+    clock: () => now,
     teamPath: (id: InstanceId) => join(root, id + ".json"),
     advance: (ms: number) => {
       now += ms;

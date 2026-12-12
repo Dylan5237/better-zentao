@@ -1,8 +1,14 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { platform, tmpdir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
+import { openLocalPage } from "../web/open-local-page.ts";
+import { createCentralAgentClient } from "../mcp/central-client.ts";
+import {
+  centralEnvironment,
+  type CentralDestination,
+} from "../../services/setup-registration.ts";
 import { getDoctorStatus } from "../../services/doctor.ts";
 import {
   setupAgent,
@@ -45,6 +51,13 @@ function describe(plan: SetupPlan) {
     skipped: "跳过凭据初始化",
   };
   return (
+    (plan.central
+      ? "集中服务 " +
+        plan.central.origin +
+        "（实例 " +
+        plan.central.instance +
+        "）。"
+      : "") +
     plan.agent +
     " 接入计划｜" +
     action[plan.installStatus] +
@@ -52,42 +65,6 @@ function describe(plan: SetupPlan) {
     credentials[plan.credentialSource] +
     "。\n"
   );
-}
-
-async function openCredentialPage(url: string, env: ConfigEnv) {
-  const system = platform();
-  const root = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
-  if (system === "win32" && !win32.isAbsolute(root)) throw new Error();
-  const command =
-    system === "win32"
-      ? win32.join(root, "System32", "rundll32.exe")
-      : system === "darwin"
-        ? "/usr/bin/open"
-        : "xdg-open";
-  const args =
-    system === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  const child = spawn(command, args, {
-    windowsHide: true,
-    detached: true,
-    stdio: "ignore",
-    env: {
-      SystemRoot: root,
-      PATH: env.PATH ?? env.Path,
-      HOME: env.HOME,
-      USERPROFILE: env.USERPROFILE,
-      DISPLAY: env.DISPLAY,
-      WAYLAND_DISPLAY: env.WAYLAND_DISPLAY,
-      XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR,
-      DBUS_SESSION_BUS_ADDRESS: env.DBUS_SESSION_BUS_ADDRESS,
-    },
-  });
-  await new Promise<void>((accept, reject) => {
-    child.once("error", reject);
-    child.once("spawn", () => {
-      child.unref();
-      accept();
-    });
-  });
 }
 
 async function verifyRenderer(node: string, renderer: string) {
@@ -107,6 +84,7 @@ async function verifyRenderer(node: string, renderer: string) {
 export async function runSetupCommand(
   args: string[],
   runtime: SetupRuntime,
+  central?: CentralDestination,
 ): Promise<number> {
   let values;
   try {
@@ -131,6 +109,10 @@ export async function runSetupCommand(
       token.kind === "option" ? [token.name] : [],
     );
     if (
+      (central &&
+        flags.some((flag) =>
+          ["entry", "config", "skill-dir"].includes(flag),
+        )) ||
       flags.length !== new Set(flags).size ||
       parsed.values.home?.trim() === ""
     )
@@ -149,8 +131,21 @@ export async function runSetupCommand(
     values.home === undefined
       ? runtime.env
       : { ...runtime.env, BZT_HOME: undefined };
+  async function verifyCentral(credentials: ConfigEnv) {
+    const client = createCentralAgentClient({
+      ...credentials,
+      ...centralEnvironment(central),
+    });
+    if (!client.ok) return false;
+    try {
+      return await client.verify();
+    } finally {
+      await client.close();
+    }
+  }
   const result = await setupAgent(
     {
+      central,
       agent: values.agent,
       config: values.config,
       project: values.project,
@@ -174,15 +169,33 @@ export async function runSetupCommand(
     },
     {
       initialize: async (baseUrl, credentialRuntime) => {
-        const initialized = await runSetupCredentialInit(credentialRuntime, {
-          baseUrl,
-          open: (url) => openCredentialPage(url, runtime.env),
-        });
+        const initialized = await runSetupCredentialInit(
+          credentialRuntime,
+          {
+            baseUrl,
+            central,
+            open: (url) => openLocalPage(url, runtime.env),
+          },
+          central
+            ? async (input, signal) => {
+                signal.throwIfAborted();
+                if (
+                  !(await verifyCentral({
+                    ZENTAO_BASE_URL: input.baseUrl,
+                    ZENTAO_ACCOUNT: input.account,
+                    ZENTAO_PASSWORD: input.password,
+                  }))
+                )
+                  throw new Error();
+              }
+            : undefined,
+        );
         if (initialized.status !== "saved") throw new Error();
         return initialized.path;
       },
       verifyRenderer,
       doctor: async (checkEnv, homeDir, live) => {
+        if (central && live) return verifyCentral(checkEnv);
         const status = await getDoctorStatus(checkEnv, runtime.nodeVersion, {
           homeDir,
           clock: runtime.clock,
@@ -225,7 +238,8 @@ export async function runSetupCommand(
   runtime.stdout(
     "本机安装状态 " +
       statusLabel[result.status] +
-      "。资源与离线自检通过。禅道只读检查" +
+      "。资源与离线自检通过。" +
+      (central ? "集中登录检查" : "禅道只读检查") +
       (result.verification.live === "passed" ? "通过" : "已跳过") +
       "。\n" +
       result.next +

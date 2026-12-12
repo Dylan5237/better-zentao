@@ -1,24 +1,19 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-interface CachedRead {
-  readonly status: number;
-  readonly text: string;
-}
+// CR-018 P1-04：只传递在途合并范围，不保存凭据、响应或投影结果。
+const scope = new AsyncLocalStorage<number | null>();
+let nextScope = 0;
 
-const storage = new AsyncLocalStorage<Map<string, CachedRead>>();
-
-/**
- * M2 授权安全读取缓存：只在一次业务调用内复用相同 Token + URL 的成功响应。
- * 调用结束即丢弃，不跨请求保留权限结论；每个读取仍按当前会话状态复核。
- */
 export function withReadCache<T>(run: () => Promise<T>): Promise<T> {
-  return storage.run(new Map(), run);
+  return scope.run(scope.getStore() === null ? null : ++nextScope, run);
 }
 
-export function getCachedRead(key: string): CachedRead | undefined {
-  return storage.getStore()?.get(key);
+/** 权限复核、写入预检与读回必须独立发送，嵌套普通读取不能放宽。 */
+export function withFreshReads<T>(run: () => Promise<T>): Promise<T> {
+  return scope.run(null, run);
 }
 
-export function setCachedRead(key: string, value: CachedRead): void {
-  storage.getStore()?.set(key, value);
+export function currentReadScope(): number | null {
+  const current = scope.getStore();
+  return current === undefined ? 0 : current;
 }

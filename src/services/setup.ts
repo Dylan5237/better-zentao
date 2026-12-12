@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
@@ -31,6 +32,8 @@ import {
   type CredentialReference,
   type SetupAgentName,
   type SetupRegistration,
+  matchesDestination,
+  type CentralDestination,
 } from "./setup-registration.ts";
 import {
   checkRenderer,
@@ -88,6 +91,7 @@ type CredentialSelection = {
   | { source: Exclude<CredentialSource, "initialize"> }
 );
 export interface SetupPlan {
+  central?: CentralDestination;
   agent: SetupAgentName;
   configSource: ConfigSource;
   credentialSource: CredentialSource;
@@ -98,6 +102,7 @@ export interface SetupPlan {
 }
 
 export interface SetupOptions {
+  readonly central?: CentralDestination;
   agent?: string;
   config?: string;
   project?: string;
@@ -376,6 +381,7 @@ async function prepareCredentials(
       ),
     );
     if (inaccessible) {
+      if (options.central) throw unusableCredentialPath();
       if (refs.length > 1)
         throw invalidInput(
           "旧注册含多个凭据文件，请用 --credentials 指定受保护的凭据文件。",
@@ -413,8 +419,10 @@ async function prepareCredentials(
     if (refs.length > 1)
       throw invalidInput("旧注册含多个凭据文件，请指定正确的凭据文件。");
     const reference = refs[0];
-    if (reference && !(await requireProtectedReference(reference.path, env)))
+    if (reference && !(await requireProtectedReference(reference.path, env))) {
+      if (options.central) throw unusableCredentialPath();
       return retainInsecureReference(reference);
+    }
     return { source: "skipped" as const, reference };
   }
   // An unreadable existing file may belong to an instance we cannot identify.
@@ -574,6 +582,8 @@ export async function setupAgent(
         )
       );
     });
+    if (!matchesDestination(registration, options.central))
+      throw instanceMismatch();
     if (registration.passwordInRegistration)
       throw new SetupError(
         "INSTALL_FAILED",
@@ -596,11 +606,35 @@ export async function setupAgent(
       (registration.setupTarget === undefined
         ? undefined
         : normalizeCredentialInstance(registration.setupTarget));
+    if (options.central && target !== options.central.baseUrl)
+      throw instanceMismatch();
+    // 首装及跨宿主安装只能自动发现同一集中目的地的文件。
+    const credentialEnv = options.central
+      ? {
+          ...env,
+          ZENTAO_ACCOUNT: undefined,
+          ZENTAO_PASSWORD: undefined,
+          ZENTAO_BASE_URL: target,
+          BZT_HOME: join(
+            env.BZT_HOME?.trim() || join(homeDir, ".better-zentao"),
+            "central",
+            createHash("sha256")
+              .update(
+                JSON.stringify([
+                  options.central.origin,
+                  options.central.instance,
+                  target,
+                ]),
+              )
+              .digest("hex"),
+          ),
+        }
+      : env;
     const credentials = await prepareCredentials(
       options,
       deps,
       homeDir,
-      env,
+      credentialEnv,
       target,
       registration,
     );
@@ -618,6 +652,7 @@ export async function setupAgent(
       env,
       ownerProcess: options.ownerProcess,
       setupTarget: target,
+      central: options.central,
       envFilePath: reference?.path ?? candidate?.path,
       ...(reference &&
         (credentials.warning ||
@@ -648,6 +683,7 @@ export async function setupAgent(
     if (credentials.warning)
       warnings = [...(warnings ?? []), credentials.warning];
     plan = {
+      ...(options.central && { central: options.central }),
       agent,
       configSource: source,
       credentialSource: credentials.source,
@@ -665,12 +701,41 @@ export async function setupAgent(
         ...(warnings && { warnings }),
       };
     options.onPlan?.(plan);
-    let installation = await checkedInstall(installOptions);
-    status = installation.status;
+    const verifyEnv = {
+      BZT_CONFIG: config,
+      BZT_HOME: env.BZT_HOME,
+      ZENTAO_TIMEOUT_MS: env.ZENTAO_TIMEOUT_MS,
+    };
+    const verifyLogin = async (): Promise<Check> => {
+      if (candidate && !options.skipCredentials) {
+        try {
+          const values = await (deps.load ?? loadCredentialEnv)(candidate, env);
+          if (!(await deps.doctor({ ...verifyEnv, ...values }, homeDir, true)))
+            throw new Error();
+        } catch (error) {
+          const message = options.central
+            ? "集中登录检查未通过，请核对服务地址、实例、授权及凭据。若密码已修改，请运行 bzt setup --relogin。"
+            : candidate.kind === "ambient-env"
+              ? "禅道只读连接自检未通过，请检查当前环境变量中的凭据和团队配置。"
+              : "禅道只读连接自检未通过，请检查凭据和团队配置；若已修改禅道密码，可运行 bzt setup --relogin 重新登录更新本机凭据。";
+          throw (
+            unfinishedCheck(error) ??
+            new SetupError("VERIFICATION_FAILED", message)
+          );
+        }
+        return "passed";
+      }
+      return "skipped";
+    };
+    // 保留历史本地模式的中断恢复能力。集中模式等新凭据核验通过才切换注册。
+    const firstInstall = options.central
+      ? undefined
+      : await checkedInstall(installOptions);
+    status = firstInstall?.status;
     if (credentials.source === "initialize") {
       try {
         const path = await deps.initialize(credentials.target, {
-          env,
+          env: credentialEnv,
           homeDir,
           clock: options.clock,
         });
@@ -688,12 +753,18 @@ export async function setupAgent(
           )
         );
       }
-      installation = await checkedInstall({
-        ...installOptions,
-        envFilePath: candidate.path,
-      });
-      if (status === "unchanged") status = installation.status;
     }
+    let live: Check = options.central ? await verifyLogin() : "skipped";
+    const installation =
+      firstInstall && credentials.source !== "initialize"
+        ? firstInstall
+        : await checkedInstall({
+            ...installOptions,
+            ...(credentials.source === "initialize" && {
+              envFilePath: candidate?.path,
+            }),
+          });
+    if (!status || status === "unchanged") status = installation.status;
 
     const installed = await readSkill(installation.skill.dir).catch(() => {
       throw new SkillAssetError();
@@ -721,31 +792,9 @@ export async function setupAgent(
         "VERIFICATION_FAILED",
         "MCP 启动器引用的文件无法读取。",
       );
-    const verifyEnv = {
-      BZT_CONFIG: config,
-      BZT_HOME: env.BZT_HOME,
-      ZENTAO_TIMEOUT_MS: env.ZENTAO_TIMEOUT_MS,
-    };
     if (!(await deps.doctor(verifyEnv, homeDir, false)))
       throw new SetupError("VERIFICATION_FAILED", "离线自检未通过。");
-    let live: Check = "skipped";
-    if (candidate && !options.skipCredentials) {
-      try {
-        const values = await (deps.load ?? loadCredentialEnv)(candidate, env);
-        if (!(await deps.doctor({ ...verifyEnv, ...values }, homeDir, true)))
-          throw new Error();
-      } catch (error) {
-        const message =
-          candidate.kind === "ambient-env"
-            ? "禅道只读连接自检未通过，请检查当前环境变量中的凭据和团队配置。"
-            : "禅道只读连接自检未通过，请检查凭据和团队配置；若已修改禅道密码，可运行 bzt setup --relogin 重新登录更新本机凭据。";
-        throw (
-          unfinishedCheck(error) ??
-          new SetupError("VERIFICATION_FAILED", message)
-        );
-      }
-      live = "passed";
-    }
+    if (!options.central) live = await verifyLogin();
     return {
       ok: true,
       dryRun: false,
@@ -759,7 +808,12 @@ export async function setupAgent(
             ? "reused"
             : "skipped",
       verification: { assets: "passed", offline: "passed", live },
-      next: setupNext,
+      next:
+        options.central && !installation.envFilePath
+          ? "运行 setup 完成本人登录后再启动集中 Agent。"
+          : options.central
+            ? "重启宿主并新开会话，询问「我有哪些待办工作？」"
+            : setupNext,
     };
   } catch (error) {
     const failure =

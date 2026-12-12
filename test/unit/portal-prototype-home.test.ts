@@ -56,6 +56,10 @@ class ElementStub {
     this.attributes.set(name, value);
   }
 
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+
   addEventListener(event: string, listener: (event: unknown) => void) {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
   }
@@ -202,6 +206,147 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
+  it.each(["替换", "撤权", "部分"])(
+    "AC-60c 集中首页先出已核实任务，完整查询%s后不残留旧内容",
+    async (outcome) => {
+      const root = new ElementStub("div");
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const call = vi.fn(
+        async (_tool: string, input: { homeView?: string }) => {
+          if (input.homeView === "tasks")
+            return data({ action: { dueToday: [task] } });
+          await gate;
+          if (outcome === "撤权") throw new Error("没有权限");
+          return data(
+            { raised: [story] },
+            outcome === "部分"
+              ? {
+                  completeness: "partial",
+                  gaps: [{ source: "me", reason: "未能核对来源" }],
+                }
+              : {},
+          );
+        },
+      );
+      const pending = renderPersonalHome(root, {
+        serverMode: true,
+        navigation: [],
+        call,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const first = root.textContent;
+      const ready = root.children[0]?.attributes.get("data-home-ready");
+      finish();
+      await pending;
+      expect(first).toContain(task.name);
+      expect(first).toContain("正在核对交接");
+      expect(ready).toBe("true");
+      expect(call.mock.calls.map(([, input]) => input)).toEqual([
+        { homeView: "tasks", markSeen: false },
+        { homeView: "full", markSeen: false },
+      ]);
+      expect(root.textContent).not.toContain(task.name);
+      if (outcome === "撤权") {
+        expect(
+          root.children[0]?.attributes.get("data-home-ready"),
+        ).toBeUndefined();
+        expect(root.textContent).toContain("已清除");
+      } else {
+        expect(root.textContent).toContain(story.title);
+        expect(root.children[0]?.attributes.get("data-home-complete")).toBe(
+          "true",
+        );
+        if (outcome === "部分")
+          expect(root.textContent).toContain("未能核对来源");
+      }
+    },
+  );
+
+  it("AC-60c 首批没有任务不能把加载提示计为可行动结果", async () => {
+    const root = new ElementStub("div");
+    let early: string | undefined;
+    let reads = 0;
+    await renderPersonalHome(root, {
+      serverMode: true,
+      navigation: [],
+      call: async () => {
+        if (++reads === 1) return data({});
+        early = root.children[0]?.attributes.get("data-home-ready");
+        return data({ action: { toReview: [story] } });
+      },
+    });
+    expect(early).toBeUndefined();
+    expect(root.children[0]?.attributes.get("data-home-ready")).toBe("true");
+    expect(root.textContent).toContain(story.title);
+  });
+
+  it("AC-60c 反馈职责只读本人提出，省去无意义的任务区和第二次读取", async () => {
+    const root = new ElementStub("div");
+    const call = vi.fn(async () => data({ raised: [story] }));
+    await renderPersonalHome(root, {
+      serverMode: true,
+      role: { id: "FB" },
+      navigation: [],
+      call,
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith("get_my_work", {
+      groups: ["raised"],
+      markSeen: false,
+    });
+    expect(root.textContent).toContain(story.title);
+    expect(root.textContent).not.toContain("待接收与评审");
+    expect(root.children[0]?.attributes.get("data-home-complete")).toBe("true");
+  });
+
+  it("CR-018 同一任务只展示一次，同时保留时间与开测证据，可就地筛选和展开余下需求", async () => {
+    const root = new ElementStub("div");
+    const check = {
+      ...task,
+      name: "验证移动排期",
+      status: "wait",
+      timeState: "due_today",
+    };
+    const rows = Array.from({ length: 9 }, (_, i) => ({
+      ...story,
+      id: 200 + i,
+      title: "跟进项" + i,
+    }));
+    const call = vi.fn(async () =>
+      data({
+        action: { dueToday: [check], toReview: [rows[0]] },
+        can_start: { tests: [check] },
+        raised: rows,
+      }),
+    );
+    await renderPersonalHome(root, {
+      call,
+      current: () => true,
+      navigation: [],
+      openStory: vi.fn(),
+    });
+    const matches = () =>
+      root.descendants(
+        (n) => n.tag === "li" && n.textContent.includes("验证移动排期"),
+      );
+    expect(matches()).toHaveLength(1);
+    shows(matches()[0]!, "可开测", "今日到期", "核对提测范围");
+    expect(
+      root.descendants(
+        (n) => n.tag === "button" && n.textContent === "跟进项0",
+      ),
+    ).toHaveLength(1);
+    expect(root.textContent).not.toContain("按服务端");
+    find(root, "button", "测试与验收 (1)").click();
+    expect(matches()).toHaveLength(1);
+    find(root, "button", "展开其余 2 条需求").click();
+    shows(root, "跟进项8");
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
   it("聚合全部有效职责，按优先级排序、明确任务-需求关系并去重工作入口", async () => {
     const root = new ElementStub("div");
     const overdueTask = {
@@ -329,7 +474,8 @@ describe("M2 集中模式个人待办", () => {
       "所属需求",
       "#37 <b>权限筛选</b>",
       "未关联需求",
-      "关联我的 2 项任务",
+      // #10、#11 和只在可开测清单出现的 #77 均属于 #37。
+      "关联我的 3 项任务",
     );
 
     // 不应暴露技术标识符或重复能力标题
@@ -349,7 +495,8 @@ describe("M2 集中模式个人待办", () => {
     );
     expect(rows[0]?.textContent).toContain("修复紧急权限越权");
     expect(rows[1]?.textContent).toContain("校验部门筛选");
-    expect(rows[2]?.textContent).toContain("新分配同号任务");
+    expect(rows[2]?.textContent).toContain("可开测任务");
+    expect(rows[3]?.textContent).toContain("新分配同号任务");
 
     // 切换按所属需求分组
     find(root, "button", "按所属需求").click();
@@ -381,6 +528,54 @@ describe("M2 集中模式个人待办", () => {
     )[0];
     adjust?.click();
     expect(ctx.openDeadlineAdjust).toHaveBeenCalledWith(53);
+  });
+
+  it("CR-018 交接、个人任务和跟进区分已建与已开始，缺证据不冒认", async () => {
+    const root = new ElementStub("div");
+    const call = vi.fn(async () =>
+      data(
+        {
+          action: {
+            toReceive: [{ ...story, id: 60 }],
+            dueToday: [{ ...task, status: "wait", stage: "dev" }],
+          },
+          maintained: [
+            { ...story, progress: { value: "测试中" }, nextStage: "test" },
+          ],
+          raised: [{ ...story, id: 39, progress: { value: "无法判断" } }],
+        },
+        {
+          inferences: [
+            {
+              field: "story:37:followUp",
+              level: "recorded",
+              basis: "测试任务已建，待开测",
+            },
+            {
+              field: "story:99:followUp",
+              level: "recorded",
+              basis: "其他需求证据",
+            },
+          ],
+        },
+      ),
+    );
+    await renderPersonalHome(root, {
+      call,
+      current: () => true,
+      navigation: [],
+    });
+    shows(
+      root,
+      "拆解即接收",
+      "核对前置条件",
+      "测试任务已建，待开测",
+      "下一步：功能测试",
+      "核对需求详情",
+    );
+    expect(root.textContent).not.toContain("其他需求证据");
+    expect(root.textContent).not.toContain("下一步：test");
+    expect(call).toHaveBeenCalledTimes(2);
   });
 
   it("两屏渐进加载：首屏就绪即可交互，第二屏未完不闪 0", async () => {
@@ -676,6 +871,30 @@ describe("WEB-03 原型角色工作台", () => {
       "intake",
       expect.objectContaining({ requirementId: requirement.id }),
     );
+  });
+
+  it("CR-018 反馈者看得懂下一步，已移交不点亮研发测试", async () => {
+    const { root, ctx } = page(
+      "FB",
+      "业务反馈者",
+      ["get_my_work", "get_story_progress"],
+      {
+        get_my_work: data({
+          raised: [
+            {
+              ...story,
+              nextStage: "dev",
+              progress: { value: "已移交", level: "inferred" },
+            },
+          ],
+        }),
+      },
+      { readOnly: true },
+    );
+    await renderWorkbench(root, ctx);
+    shows(root, "已移交", "核对接收", "下一步：功能研发");
+    expect(root.textContent).not.toContain("下一步：dev");
+    expect(root.textContent).not.toContain("研发测试中");
   });
 
   it("业务反馈显示本人诉求的四步进度，带着原话进入预览流程", async () => {
@@ -1021,7 +1240,129 @@ describe("WEB-03 原型角色工作台", () => {
       view: "plan",
       month: "本月",
       groupBy: "module",
+      includeMembers: true,
     });
+  });
+
+  it.each([
+    ["DM", "设计主管"],
+    ["RM", "研发主管"],
+  ])("CR-018 %s 只读职责没有可写操作的承诺", async (id, label) => {
+    const { root, ctx } = page(
+      id,
+      label,
+      [
+        "get_my_work",
+        "query_stories",
+        "get_team_work",
+        "get_monthly_dev_queue",
+      ],
+      {
+        get_my_work: data({
+          action: { toReceive: [] },
+          maintained: [],
+          waiting_ready: [],
+          new: [],
+        }),
+        query_stories: data({ items: [], total: 0, countsByProgress: {} }),
+        get_team_work: data({ members: [], totals: { overdue: 0 } }),
+        get_monthly_dev_queue: data({ buckets: { toReceive: [] }, counts: {} }),
+      },
+      { readOnly: true },
+    );
+    await renderWorkbench(root, ctx);
+    expect(root.textContent).not.toMatch(/一键|建齐阶段任务|去批量拆解/);
+  });
+
+  it("CR-018 PM 从本月同一批叶子直接筛选、翻页、跟进，不自动查询版本或全产品需求", async () => {
+    const members = Array.from({ length: 12 }, (_, i) => ({
+      id: 100 + i,
+      product: 29,
+      module: 2,
+      title: "本月事项" + i,
+      productName: "演示产品",
+      moduleName: "示例模块",
+      ...(i === 1 ? { phaseNote: "测试任务已建，待开测" } : {}),
+      owner: i === 2 ? null : "dev",
+      progress: "待测试",
+      bucket: i === 10 ? "completed" : i === 11 ? "cancelled" : "inProgress",
+      leafTasks: 2,
+      doneTasks: 1,
+      overdue: i === 1 ? 1 : 0,
+      ...(i === 1 && {
+        earliestOverdue: { owner: "qa-lead", deadline: "2026-11-03" },
+      }),
+      unassigned: i === 3 ? 1 : 0,
+      untrusted: true,
+      url: "https://example.invalid/story-view-" + (100 + i) + ".html",
+    }));
+    const responses = {
+      get_plan_progress: data({ view: "plan", members, total: 12, groups: [] }),
+    };
+    const { root, ctx } = page(
+      "PM",
+      "产品管理",
+      ["get_plan_progress", "get_story_progress", "query_stories"],
+      responses,
+      { releaseCalendar: [{ product: 29, version: "v7", date: "2026-11-30" }] },
+    );
+    await renderWorkbench(root, ctx);
+    expect(ctx.call).toHaveBeenCalledOnce();
+    shows(root, "待跟进 10", "有逾期 1", "待指派 2", "全部 12", "本月事项1");
+    shows(
+      root,
+      "qa-lead",
+      "11-03",
+      "确认新的交付时间",
+      "演示产品",
+      "示例模块",
+      "测试任务已建，待开测",
+    );
+    expect(root.textContent).not.toContain("本月事项11");
+    find(root, "button", "下一页").click();
+    shows(root, "本月事项9");
+    find(root, "button", "有逾期 1").click();
+    expect(root.textContent).not.toContain("本月事项2");
+    find(root, "button", "本月事项1").click();
+    expect(ctx.openStory).toHaveBeenCalledWith(101, "full");
+    find(root, "button", "全部 12").click();
+    const search = root.descendants(
+      (n) =>
+        n.tag === "input" &&
+        n.attributes.get("aria-label") === "搜索计划内需求或处理人",
+    )[0];
+    search?.edit("#111");
+    shows(root, "本月事项11");
+    expect(root.textContent).not.toContain("本月事项9");
+    expect(ctx.call).toHaveBeenCalledOnce();
+    const native = page(
+      "PM",
+      "产品管理",
+      ["get_plan_progress", "query_stories"],
+      responses,
+      {
+        mode: "zentao",
+        releaseCalendar: [{ product: 29, version: "v7", date: "2026-11-30" }],
+      },
+    );
+    await renderWorkbench(native.root, native.ctx);
+    expect(native.ctx.call).toHaveBeenCalledOnce();
+    shows(native.root, "计划内需求");
+  });
+
+  it("CR-018 PM 不把读取缺口显示成全量交付", async () => {
+    const { root, ctx } = page("PM", "产品管理", ["get_plan_progress"], {
+      get_plan_progress: data(
+        { view: "plan", members: [], groups: [], total: 0 },
+        {
+          completeness: "partial",
+          gaps: [{ source: "plan", reason: "分页未读完整" }],
+        },
+      ),
+    });
+    await renderWorkbench(root, ctx);
+    shows(root, "仅显示已核实范围", "分页未读完整");
+    expect(root.textContent).not.toContain("全部交付");
   });
 
   it("项目管理去重快照基线，只数有原因的顺延并将真实风险链接到详情", async () => {

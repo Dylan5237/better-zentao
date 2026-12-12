@@ -21,11 +21,13 @@ export async function readMyPage(
 ) {
   const { http, timezone } = getReadClient(client);
   const firstPage: { todoCount?: TodoCount } = {};
-  const schema = myPageDtoFor(query.mode, timezone).transform((page) => {
-    // 后续页只补集合，待办汇总保留第一页的快照。
-    firstPage.todoCount ??= page.todoCount;
-    return page;
-  });
+  const schema = myPageDtoFor(query.mode, timezone, endpoint).transform(
+    (page) => {
+      // 后续页只补集合，待办汇总保留第一页的快照。
+      firstPage.todoCount ??= page.todoCount;
+      return page;
+    },
+  );
   const result = await paginate(
     http,
     {

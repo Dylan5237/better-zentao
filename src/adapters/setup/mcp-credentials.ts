@@ -1,5 +1,6 @@
 import {
   normalizeCredentialInstance,
+  readEnvFile,
   readLauncherEnvFile,
 } from "../../services/credentials.ts";
 import { credentialReferences } from "../../services/setup-registration.ts";
@@ -10,10 +11,12 @@ export async function resolveMcpCredentialEnvironment({
   env,
   execArgs,
   cwd,
+  requirePrivateFile = false,
 }: {
   env: ConfigEnv;
   execArgs?: string[];
   cwd?: string;
+  requirePrivateFile?: boolean;
 }) {
   const { resolved: refs, hasUnresolved } = credentialReferences(
     execArgs ?? [],
@@ -25,6 +28,12 @@ export async function resolveMcpCredentialEnvironment({
     const target = env.BZT_SETUP_TARGET;
     const validationTarget = target && normalizeCredentialInstance(target);
     if (!refs.length) {
+      if (requirePrivateFile)
+        return {
+          ok: false as const,
+          code: "CONFIG_MISSING",
+          message: "集中包需要单独的受保护凭据文件，请重新运行 setup。",
+        };
       if (
         validationTarget &&
         (!env.ZENTAO_BASE_URL ||
@@ -35,7 +44,9 @@ export async function resolveMcpCredentialEnvironment({
     }
     const source = refs.length === 1 && refs[0];
     if (!source) return invalidSource();
-    const values = await readLauncherEnvFile(source.path);
+    const values = requirePrivateFile
+      ? await readEnvFile(source.path, env.SystemRoot ?? env.SYSTEMROOT)
+      : await readLauncherEnvFile(source.path);
     if (
       !values.ZENTAO_BASE_URL ||
       !values.ZENTAO_ACCOUNT?.trim() ||

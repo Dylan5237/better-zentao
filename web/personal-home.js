@@ -5,9 +5,9 @@ import {
   button,
   count,
   externalLink,
-  pendingBlock,
   person,
   progressTitle,
+  stageLabels,
 } from "./meridian-home-controls.js";
 import { pendingItems } from "./workbench-skeleton.js";
 
@@ -60,17 +60,6 @@ const timeStates = [
   },
 ];
 const timeStateMap = new Map(timeStates.map((entry) => [entry.key, entry]));
-
-const stageLabels = {
-  design: "方案设计",
-  review: "方案评审",
-  handoff: "传递设计方案",
-  dev: "功能研发",
-  interface: "接口联调",
-  test: "功能测试",
-  acceptance: "产品验收",
-  delivery: "交付使用",
-};
 
 const toolSummaries = {
   get_my_work: "按单一职责查看该职责下的个人待办与风险明细",
@@ -228,7 +217,25 @@ function timeStateLabel(task) {
   return { label: meta.label, tone: meta.tone };
 }
 
+// 时间和阶段是同一件事的两个侧面。复用任务编号合并，不凭标题去重。
+function stageActions(data) {
+  const byId = new Map();
+  for (const [items, label, action] of [
+    [data.can_start.tests, "可开测", "核对提测范围后，在禅道开始测试"],
+    [data.can_start.upcomingTests, "即将开测", "等待上游完成，先准备用例"],
+    [data.can_start.acceptDeliver, "待验收交付", "核对测试结果与验收条件"],
+  ]) {
+    for (const task of items ?? []) {
+      if (typeof task?.id !== "number" || task.isParent || byId.has(task.id))
+        continue;
+      byId.set(task.id, { task, label, action });
+    }
+  }
+  return byId;
+}
+
 function collectTasks(data) {
+  const actions = stageActions(data);
   const action = data.action ?? {};
   const newTasks = (data.new ?? []).filter((item) => !storyOf(item));
   const raw = uniqueById([
@@ -237,6 +244,7 @@ function collectTasks(data) {
     ...(action.dueSoon ?? []),
     ...(action.unscheduled ?? []),
     ...newTasks,
+    ...[...actions.values()].map(({ task }) => task),
   ]).filter((item) => !item.isParent);
   const storyTitles = new Map();
   for (const story of [
@@ -252,6 +260,9 @@ function collectTasks(data) {
   }
   return raw
     .map((task) => {
+      const phase = actions.get(task.id);
+      if (phase)
+        task = { ...task, phase: { label: phase.label, action: phase.action } };
       const title = storyTitles.get(task.story?.id);
       return title && !task.story.title
         ? { ...task, story: { ...task.story, title } }
@@ -314,22 +325,35 @@ function renderStoryRelation(parent, story, ctx) {
   }
 }
 
-function renderTaskRow(list, task, { isNew, ctx, sourceBadge }) {
+const taskActions = new Map([
+  ["wait", "核对前置条件，确认后在禅道开始"],
+  ["doing", "进行中，在禅道更新进度"],
+  ["pause", "已暂停，核对阻塞原因"],
+]);
+const storyActions = new Map([
+  ["无法判断", "证据不足，请核对需求详情"],
+  ["已关闭·证据缺失", "证据不足，请核对需求详情"],
+  ["待传递", "核对评审结论与接收人，再移交研发"],
+  ["待接收", "联系接收人核对拆解"],
+  ["待验收", "按验收条件核对结果"],
+  ["可关闭", "核对验收记录与关闭条件"],
+  ["待交付", "核对交付范围与时间"],
+]);
+
+function renderTaskRow(list, task, { isNew, ctx }) {
   const row = add(list, "li", undefined, "item-row ph-task-row");
   const main = add(row, "div", undefined, "item-row-main");
   const titleRow = add(main, "div", undefined, "item-row-title");
-  if (sourceBadge) {
-    badge(titleRow, sourceBadge.label, sourceBadge.tone);
-  } else {
-    const state = timeStateLabel(task);
-    badge(titleRow, state.label, state.tone);
-  }
+  const state = timeStateLabel(task);
+  row.setAttribute("data-urgency", task.timeState ?? "unknown");
+  badge(titleRow, state.label, state.tone);
+  if (task.phase) badge(titleRow, task.phase.label, "primary");
   if (isNew) badge(titleRow, "新到", "primary");
   if (typeof task.id === "number") {
     add(titleRow, "span", "#" + task.id, "mono req-id");
   }
   add(titleRow, "span", titleOf(task), "ph-item-name");
-  if (task.stage && stageLabels[task.stage]) {
+  if (!task.phase && task.stage && stageLabels[task.stage]) {
     badge(
       titleRow,
       stageLabels[task.stage] +
@@ -337,13 +361,15 @@ function renderTaskRow(list, task, { isNew, ctx, sourceBadge }) {
       "muted",
     );
   }
+  const action = task.phase?.action ?? taskActions.get(task.status);
+  if (action) add(main, "span", action, "ph-action-line");
   renderStoryRelation(main, task.story, ctx);
   const metaParts = [
-    task.execution?.name ? "迭代：" + task.execution.name : "",
     "截止 " + (task.deadline || "未设定"),
     typeof task.left === "number" ? "剩余 " + task.left + "h" : "",
+    task.execution?.name,
   ].filter(Boolean);
-  add(main, "span", metaParts.join(" · "), "item-row-sub");
+  add(main, "span", metaParts.join(" · "), "item-row-sub ph-task-dates");
 
   const actions = add(row, "div", undefined, "row-actions");
   if (
@@ -370,12 +396,7 @@ function renderNavigationCard(root, ctx) {
   const head = add(section, "div", undefined, "panel-head");
   const copy = add(head, "div", undefined, "workbench-panel-heading");
   add(copy, "h2", "工作入口", "panel-title");
-  add(
-    copy,
-    "p",
-    "同名能力已合并去重；多职责共享时按对应职责独立授权执行，不切换当前页面视角。",
-    "panel-sub",
-  );
+  add(copy, "p", "选择要做的事，再按需要选择职责。", "panel-sub");
 
   if (!reads.length && !writes.length && !workByRole?.entries.length) {
     add(section, "p", "当前账号暂无额外可用工作入口。", "empty-inline");
@@ -466,6 +487,8 @@ function renderNavigationCard(root, ctx) {
 
 export async function renderPersonalHome(container, ctx) {
   container.replaceChildren();
+  const feedbackOnly = ctx.serverMode && ctx.role?.id === "FB";
+  const staged = ctx.serverMode && !feedbackOnly;
   const root = add(
     container,
     "div",
@@ -478,13 +501,8 @@ export async function renderPersonalHome(container, ctx) {
   const titleRow = add(titleWrap, "div", undefined, "page-title-row");
   add(titleRow, "h1", "个人待办", "page-title");
   if (ctx.readOnly) badge(titleRow, "只读视图", "muted");
-  add(
-    titleWrap,
-    "p",
-    (ctx.displayName || "本人") +
-      " · 汇总本人任务与需求，按动作入口自动使用对应授权职责",
-    "page-sub",
-  );
+  const priorityNote = add(titleWrap, "p", undefined, "ph-priority-note");
+  priorityNote.setAttribute("aria-live", "polite");
   const headActions = add(head, "div", undefined, "page-head-actions");
   const reloadBtn = button(
     headActions,
@@ -496,37 +514,66 @@ export async function renderPersonalHome(container, ctx) {
   );
 
   const statusHost = add(root, "div", undefined, "ph-status-host");
-  const kpiHost = add(root, "div", undefined, "kpi-grid-4 ph-kpi-grid");
-  const mainGrid = add(root, "div", undefined, "ph-main-grid");
+  const mainGrid = add(
+    root,
+    "div",
+    undefined,
+    feedbackOnly ? "ph-feedback-grid" : "ph-main-grid",
+  );
+  const primaryStack = add(mainGrid, "div", undefined, "ph-primary-stack");
   const tasksCard = add(
-    mainGrid,
+    primaryStack,
     "section",
     undefined,
     "panel-card ph-tasks-card",
   );
+  const storiesCard = add(
+    primaryStack,
+    "section",
+    undefined,
+    "panel-card ph-stories-card",
+  );
   const sideStack = add(mainGrid, "div", undefined, "ph-side-stack");
-  const toHandleCard = add(sideStack, "section", undefined, "panel-card");
-  const risksCard = add(sideStack, "section", undefined, "panel-card");
-
-  const secondaryGrid = add(root, "div", undefined, "ph-secondary-grid");
-  const storiesCard = add(secondaryGrid, "section", undefined, "panel-card");
-  const testingCard = add(secondaryGrid, "section", undefined, "panel-card");
-
+  const toHandleCard = add(
+    sideStack,
+    "section",
+    undefined,
+    "panel-card ph-handoff",
+  );
+  const risksCard = add(sideStack, "section", undefined, "panel-card ph-risks");
+  if (feedbackOnly) {
+    primaryStack.replaceChildren(storiesCard);
+    mainGrid.replaceChildren(primaryStack);
+  }
   renderNavigationCard(root, ctx);
 
   let data = emptyData();
+  const followUps = new Map();
+  function rememberEvidence(result) {
+    for (const { field, level, basis } of result?.inferences ?? []) {
+      if (typeof field === "string" && field.endsWith(":followUp"))
+        followUps.set(field, (level === "inferred" ? "推测：" : "") + basis);
+    }
+  }
   let stage1 = { status: "loading", gaps: [], errorMessage: "" };
   let stage2 = { status: "idle", gaps: [], errorMessage: "" };
   let activeFilter = "all";
   let taskViewMode = "priority";
   let tasksExpanded = false;
+  let storiesExpanded = false;
+  let incomingExpanded = false;
+  let risksExpanded = false;
   let runId = 0;
 
   const isCurrent = () => (ctx.current ? ctx.current() : true);
-  const read = (groups, mode) =>
-    mode
-      ? ctx.call("get_my_work", { groups, markSeen: false }, mode)
-      : ctx.call("get_my_work", { groups, markSeen: false });
+  const read = (groups, mode) => {
+    const input = staged
+      ? { homeView: groups === firstGroups ? "tasks" : "full", markSeen: false }
+      : { groups: feedbackOnly ? ["raised"] : groups, markSeen: false };
+    return mode
+      ? ctx.call("get_my_work", input, mode)
+      : ctx.call("get_my_work", input);
+  };
 
   function renderStatusBanner() {
     statusHost.replaceChildren();
@@ -558,16 +605,26 @@ export async function renderPersonalHome(container, ctx) {
       add(
         copy,
         "strong",
-        stage1.status === "loading"
-          ? "正在读取个人任务与待处理事项…"
-          : "任务与风险已就绪，正在补充需求与测试区块…",
+        feedbackOnly
+          ? "正在读取我提出的需求…"
+          : staged && stage2.status === "loading"
+            ? "正在核对交接、评审、测试和需求进展…"
+            : stage1.status === "loading"
+              ? "正在读取个人任务与待处理事项…"
+              : "任务与风险已就绪，正在补充需求与测试区块…",
       );
       add(
         copy,
         "div",
-        stage1.status === "loading"
-          ? "首屏优先拉取本人任务、待接收/评审与父任务风险。"
-          : "您可以直接处理上方任务，需求与测试稍后自动补齐。",
+        feedbackOnly
+          ? "只显示本人提出且当前可见的需求。"
+          : staged
+            ? stage1.status === "loading"
+              ? "先核对本人任务与父任务风险。"
+              : "可先查看已核实的任务，其他事项仍在核对。"
+            : stage1.status === "loading"
+              ? "首屏优先拉取本人任务、待接收/评审与父任务风险。"
+              : "您可以直接处理上方任务，需求与测试稍后自动补齐。",
         "alert-sub",
       );
     }
@@ -634,113 +691,56 @@ export async function renderPersonalHome(container, ctx) {
     }
   }
 
-  function renderKpis(tasks, newTaskIds) {
-    kpiHost.replaceChildren();
-    const pending1 = stage1.status === "loading";
-    const error1 = stage1.status === "error";
-    const s1Source = {
-      data: !pending1 && !error1 ? data : undefined,
-      completeness: stage1.status === "partial" ? "partial" : "complete",
-    };
-    const combinedSource = {
-      data: !pending1 && !error1 ? data : undefined,
-      completeness:
-        stage1.status === "partial" || stage2.status !== "ready"
-          ? "partial"
-          : "complete",
-    };
-
-    const overdueCount = tasks.filter((t) => t.timeState === "overdue").length;
-    const dueTodayCount = tasks.filter(
-      (t) => t.timeState === "due_today",
-    ).length;
-    const attentionCount = tasks.filter(
-      (t) => t.timeState === "due_soon" || t.timeState === "unscheduled",
-    ).length;
-    const handleList = uniqueById([
-      ...(data.action.toReceive ?? []),
-      ...(data.action.toReview ?? []),
-      ...(data.waiting_ready ?? []),
-    ]);
-
-    function addMetricCard(label, value, hint, { click, tone, pending } = {}) {
-      const card = add(
-        kpiHost,
-        click ? "button" : "div",
-        undefined,
-        click ? "kpi-card is-clickable" : "kpi-card",
-      );
-      if (click) {
-        card.type = "button";
-        card.addEventListener("click", click);
-      }
-      add(card, "div", label, "kpi-label");
-      const num = add(
-        card,
-        "div",
-        pending ? undefined : value,
-        tone ? "kpi-num tabular workbench-" + tone : "kpi-num tabular",
-      );
-      if (pending) pendingBlock(num, "value");
-      const foot = add(card, "div", undefined, "kpi-foot");
-      add(foot, "span", hint);
-      if (click) addIcon(foot, "ArrowRight", 13);
+  function renderPriority(tasks) {
+    if (feedbackOnly) {
+      priorityNote.textContent = "跟进你提出的需求，查看当前处理人和下一步。";
+      return;
     }
+    if (stage1.status === "loading") {
+      priorityNote.textContent = "正在核对本人任务与交接…";
+      return;
+    }
+    if (stage1.status === "error") {
+      priorityNote.textContent = "任务读取失败，暂时无法判断优先顺序。";
+      return;
+    }
+    const limited =
+      stage1.status === "partial" ||
+      ["error", "partial"].includes(stage2.status);
+    const urgent = tasks.filter((t) => t.timeState === "overdue").length;
+    const today = tasks.filter((t) => t.timeState === "due_today").length;
+    const incoming = uniqueById([
+      ...data.action.toReceive,
+      ...data.action.toReview,
+    ]).length;
+    const summary = [];
+    if (urgent) summary.push("先跟进 " + urgent + " 项逾期任务");
+    if (today) summary.push(today + " 项任务今天到期");
+    if (incoming) summary.push(incoming + " 条需求待接收或评审");
+    if (!summary.length && tasks.length)
+      summary.push("查看 " + tasks.length + " 项任务的下一步");
+    if (!summary.length && data.waiting_ready.length)
+      summary.push("跟进尚未就绪的需求");
+    if (!summary.length && (data.maintained.length || data.raised.length))
+      summary.push("查看你维护或提出的需求进展");
+    priorityNote.textContent = summary.length
+      ? (limited ? "已核实范围内，" : "") + summary.join("，") + "。"
+      : limited
+        ? "仅显示已核实内容，请先检查读取缺口。"
+        : stage2.status !== "ready"
+          ? "正在核对需求、测试与验收…"
+          : "当前没有需要你处理的事项。";
+  }
 
-    const selectFilter = (next) => {
-      activeFilter = next;
-      tasksExpanded = false;
-      renderTasks(tasks, newTaskIds);
-    };
-
-    addMetricCard(
-      "已逾期",
-      count(s1Source, overdueCount),
-      overdueCount > 0 ? "优先处理逾期任务" : emptyLabel(s1Source, "逾期任务"),
-      {
-        pending: pending1,
-        tone:
-          pending1 || error1
-            ? undefined
-            : overdueCount > 0
-              ? "danger"
-              : "success",
-        click: () => selectFilter("overdue"),
-      },
+  function expandList(card, remaining, expanded, unit, onToggle) {
+    if (remaining <= 0) return;
+    const ctl = button(
+      add(card, "div", undefined, "ph-list-footer"),
+      expanded ? "收起" : "展开其余 " + remaining + unit,
+      onToggle,
+      "btn-ghost btn-sm",
     );
-    addMetricCard(
-      "今日到期",
-      count(s1Source, dueTodayCount),
-      "今日到期不算逾期",
-      {
-        pending: pending1,
-        tone: pending1 || error1 || dueTodayCount === 0 ? undefined : "warn",
-        click: () => selectFilter("due_today"),
-      },
-    );
-    addMetricCard(
-      "临近 / 缺少排期",
-      count(s1Source, attentionCount),
-      newTaskIds.size > 0
-        ? "含新到任务 " + count(s1Source, newTaskIds.size) + " 项"
-        : "临近截止与待设定日期",
-      {
-        pending: pending1,
-        click: () => selectFilter("attention"),
-      },
-    );
-    addMetricCard(
-      "待接收与评审",
-      count(combinedSource, handleList.length),
-      stage2.status === "loading"
-        ? "正在补充未就绪需求…"
-        : "待接收 · 待评审 · 未就绪",
-      {
-        pending: pending1,
-        tone:
-          pending1 || error1 || handleList.length === 0 ? undefined : "warn",
-      },
-    );
+    ctl.setAttribute("aria-expanded", String(expanded));
   }
 
   function renderTasks(tasks, newTaskIds) {
@@ -754,16 +754,14 @@ export async function renderPersonalHome(container, ctx) {
         stage1.status !== "loading" && stage1.status !== "error"
           ? data
           : undefined,
-      completeness: stage1.status === "partial" ? "partial" : "complete",
+      completeness:
+        stage1.status === "partial" ||
+        stage2.status === "partial" ||
+        stage2.status === "error"
+          ? "partial"
+          : "complete",
     };
     badge(titleRow, count(s1Source, tasks.length, " 项"), "primary");
-    add(
-      titleWrap,
-      "p",
-      "按服务端时间状态排优先级，明确每条任务的所属需求并直达详情或改期。",
-      "panel-sub",
-    );
-
     const seg = add(head, "div", undefined, "segmented-tabs");
     for (const [modeId, modeLabel] of [
       ["priority", "按优先级"],
@@ -806,6 +804,7 @@ export async function renderPersonalHome(container, ctx) {
 
     const filterCounts = {
       all: tasks.length,
+      quality: tasks.filter((t) => t.phase).length,
       overdue: tasks.filter((t) => t.timeState === "overdue").length,
       due_today: tasks.filter((t) => t.timeState === "due_today").length,
       attention: tasks.filter(
@@ -821,7 +820,10 @@ export async function renderPersonalHome(container, ctx) {
       ["due_today", "今日到期"],
       ["attention", "临近 / 未排期"],
       ["new", "新到达"],
+      ["quality", "测试与验收"],
     ]) {
+      if (filterCounts[key] === 0 && key !== "all" && activeFilter !== key)
+        continue;
       const control = button(
         filterRow,
         label + " (" + count(s1Source, filterCounts[key]) + ")",
@@ -835,9 +837,20 @@ export async function renderPersonalHome(container, ctx) {
       control?.setAttribute("aria-pressed", String(activeFilter === key));
     }
 
+    if (stage2.status === "partial" && !filterCounts.quality)
+      add(
+        tasksCard,
+        "p",
+        emptyLabel(
+          { completeness: "partial" },
+          "可开测、即将开测或待验收交付的事项",
+        ),
+        "empty-inline",
+      );
     const filtered = tasks.filter((task) => {
       if (activeFilter === "all") return true;
       if (activeFilter === "new") return newTaskIds.has(task.id);
+      if (activeFilter === "quality") return Boolean(task.phase);
       if (activeFilter === "attention") {
         return (
           task.timeState === "due_soon" || task.timeState === "unscheduled"
@@ -851,10 +864,12 @@ export async function renderPersonalHome(container, ctx) {
       add(
         box,
         "p",
-        emptyLabel(
-          s1Source,
-          activeFilter === "all" ? "待处理任务" : "匹配任务",
-        ),
+        staged && stage2.status === "loading"
+          ? "正在核对完整任务与阶段信息…"
+          : emptyLabel(
+              s1Source,
+              activeFilter === "all" ? "待处理任务" : "匹配任务",
+            ),
         "empty-inline",
       );
       if (activeFilter !== "all") {
@@ -959,6 +974,11 @@ export async function renderPersonalHome(container, ctx) {
       add(toHandleCard, "p", "待接收与评审暂未能读取。", "empty-inline");
       return;
     }
+    if (staged && stage2.status === "loading") {
+      add(toHandleCard, "p", "正在核对交接与评审…", "panel-sub");
+      pendingItems(toHandleCard, { tag: true, actions: 0 });
+      return;
+    }
 
     const combined = [];
     const seen = new Set();
@@ -998,11 +1018,18 @@ export async function renderPersonalHome(container, ctx) {
       );
     } else {
       const ul = add(toHandleCard, "ul", undefined, "item-list");
-      for (const { story, kindLabel, kindTone } of combined.slice(0, 6)) {
+      for (const { story, kindLabel, kindTone } of incomingExpanded
+        ? combined
+        : combined.slice(0, 6)) {
         const li = add(ul, "li", undefined, "item-row");
         const main = add(li, "div", undefined, "item-row-main");
         const rowTitle = add(main, "div", undefined, "item-row-title");
         badge(rowTitle, kindLabel, kindTone);
+        if (data.maintained.some((s) => s.id === story.id))
+          badge(rowTitle, "我维护", "muted");
+        if (data.raised.some((s) => s.id === story.id))
+          badge(rowTitle, "我提出", "muted");
+        const note = followUps.get("story:" + story.id + ":followUp");
         if (typeof story.id === "number") {
           add(rowTitle, "span", "#" + story.id, "mono req-id");
         }
@@ -1017,6 +1044,12 @@ export async function renderPersonalHome(container, ctx) {
           add(rowTitle, "span", titleOf(story));
         }
         const meta = [
+          story.product?.name,
+          kindLabel === "待接收"
+            ? "核对移交范围，按适用阶段拆解即接收"
+            : kindLabel === "待评审"
+              ? "核对范围与验收条件，在禅道评审"
+              : "等待补齐材料后再启动",
           story.waitingFor
             ? "等待 " + person(story.waitingFor)
             : story.currentOwner
@@ -1027,6 +1060,7 @@ export async function renderPersonalHome(container, ctx) {
           .filter(Boolean)
           .join(" · ");
         if (meta) add(main, "span", meta, "item-row-sub");
+        if (note) add(main, "span", note, "ph-action-line");
         if (story.url) {
           externalLink(
             add(li, "div", undefined, "row-actions"),
@@ -1036,14 +1070,16 @@ export async function renderPersonalHome(container, ctx) {
           );
         }
       }
-      if (combined.length > 6) {
-        add(
-          toHandleCard,
-          "p",
-          "另有 " + (combined.length - 6) + " 项，可在对应工作台查看。",
-          "panel-sub",
-        );
-      }
+      expandList(
+        toHandleCard,
+        combined.length - 6,
+        incomingExpanded,
+        " 条交接",
+        () => {
+          incomingExpanded = !incomingExpanded;
+          renderToHandle();
+        },
+      );
     }
 
     if (stage2.status === "error") {
@@ -1096,7 +1132,7 @@ export async function renderPersonalHome(container, ctx) {
       return;
     }
     const ul = add(risksCard, "ul", undefined, "item-list");
-    for (const risk of risks.slice(0, 6)) {
+    for (const risk of risksExpanded ? risks : risks.slice(0, 6)) {
       const task = risk?.task;
       const riskId = task?.id ?? risk?.object?.id;
       const riskUrl = task?.url;
@@ -1119,14 +1155,27 @@ export async function renderPersonalHome(container, ctx) {
         );
       }
     }
+    expandList(risksCard, risks.length - 6, risksExpanded, " 项风险", () => {
+      risksExpanded = !risksExpanded;
+      renderParentRisks();
+    });
   }
 
   function renderStories(tasks) {
     storiesCard.replaceChildren();
     const head = add(storiesCard, "div", undefined, "panel-head");
     const titleRow = add(head, "div", undefined, "page-title-row");
-    add(titleRow, "h2", "我的需求", "panel-title");
+    add(
+      titleRow,
+      "h2",
+      feedbackOnly ? "我提出的需求" : "我的需求",
+      "panel-title",
+    );
 
+    if (stage1.status === "error") {
+      add(storiesCard, "p", "请先重试读取个人待办。", "empty-inline");
+      return;
+    }
     if (
       stage1.status === "loading" ||
       stage2.status === "idle" ||
@@ -1134,10 +1183,6 @@ export async function renderPersonalHome(container, ctx) {
     ) {
       add(storiesCard, "p", "正在读取需求…", "panel-sub");
       pendingItems(storiesCard, { tag: true, actions: 0 });
-      return;
-    }
-    if (stage1.status === "error") {
-      add(storiesCard, "p", "请先重试读取个人任务与待办。", "empty-inline");
       return;
     }
     if (stage2.status === "error") {
@@ -1182,7 +1227,16 @@ export async function renderPersonalHome(container, ctx) {
       attach(story, "我维护", "purple");
     for (const story of data.raised ?? []) attach(story, "我提出", "primary");
 
-    const rows = [...mergedStories.values()];
+    const incoming = new Set(
+      [
+        ...data.action.toReview,
+        ...data.action.toReceive,
+        ...data.waiting_ready,
+      ].map((s) => s.id),
+    );
+    const rows = [...mergedStories.values()].filter(
+      ({ story }) => !incoming.has(story.id),
+    );
     const s2Source = {
       data,
       completeness: stage2.status === "partial" ? "partial" : "complete",
@@ -1193,14 +1247,17 @@ export async function renderPersonalHome(container, ctx) {
       add(
         storiesCard,
         "p",
-        emptyLabel(s2Source, "维护或提出的需求"),
+        emptyLabel(
+          s2Source,
+          feedbackOnly ? "我提出的需求" : "维护或提出的需求",
+        ),
         "empty-inline",
       );
       return;
     }
 
     const ul = add(storiesCard, "ul", undefined, "item-list");
-    for (const { story, tags } of rows.slice(0, 6)) {
+    for (const { story, tags } of storiesExpanded ? rows : rows.slice(0, 6)) {
       const li = add(ul, "li", undefined, "item-row");
       const main = add(li, "div", undefined, "item-row-main");
       const rowTitle = add(main, "div", undefined, "item-row-title");
@@ -1218,15 +1275,38 @@ export async function renderPersonalHome(container, ctx) {
       } else {
         add(rowTitle, "span", titleOf(story));
       }
-      if (story.progress) {
+      const followUp = followUps.get("story:" + story.id + ":followUp");
+      const progress = story.progress?.value;
+      if (
+        story.progress &&
+        !(followUp && ["测试中", "研发中", "待测试"].includes(progress))
+      ) {
         badge(rowTitle, progressTitle(story.progress), "muted");
       }
+      if (followUp) add(main, "span", followUp, "item-row-sub");
+      const guidance =
+        storyActions.get(progress) ??
+        (!followUp && progress === "测试中" ? "请核对测试任务与严重 Bug" : "");
+      if (guidance) add(main, "span", guidance, "item-row-sub");
+      if (story.url && !ctx.openStory)
+        externalLink(
+          add(li, "div", undefined, "row-actions"),
+          "在禅道查看",
+          story.url,
+          "btn-ghost btn-sm",
+        );
       const taskCount = linkedTaskCount.get(story.id) ?? 0;
       const subParts = [
+        story.product?.name,
         story.currentOwner ? "当前跟进：" + person(story.currentOwner) : "",
+        !story.currentOwner && tags.some(([label]) => label === "我提出")
+          ? story.maintainer
+            ? "向维护人咨询：" + person(story.maintainer)
+            : "跟进人待确认"
+          : "",
         story.nextStage
           ? "下一步：" +
-            story.nextStage +
+            (stageLabels[story.nextStage] ?? "核对需求详情") +
             (story.nextDeadline ? "（" + story.nextDeadline + "）" : "")
           : "",
         taskCount > 0 ? "关联我的 " + taskCount + " 项任务" : "",
@@ -1234,95 +1314,10 @@ export async function renderPersonalHome(container, ctx) {
       if (subParts.length)
         add(main, "span", subParts.join(" · "), "item-row-sub");
     }
-    if (rows.length > 6) {
-      add(
-        storiesCard,
-        "p",
-        "另有 " + (rows.length - 6) + " 条需求，可在对应工作台查看全部。",
-        "panel-sub",
-      );
-    }
-  }
-
-  function renderTesting() {
-    testingCard.replaceChildren();
-    const head = add(testingCard, "div", undefined, "panel-head");
-    const titleRow = add(head, "div", undefined, "page-title-row");
-    add(titleRow, "h2", "测试与验收", "panel-title");
-
-    if (
-      stage1.status === "loading" ||
-      stage2.status === "idle" ||
-      stage2.status === "loading"
-    ) {
-      add(testingCard, "p", "正在读取测试与验收…", "panel-sub");
-      pendingItems(testingCard, { tag: true, actions: 0 });
-      return;
-    }
-    if (stage1.status === "error") {
-      add(testingCard, "p", "请先重试读取个人任务与待办。", "empty-inline");
-      return;
-    }
-    if (stage2.status === "error") {
-      const box = add(testingCard, "div", undefined, "empty-state-action");
-      add(box, "p", "需求读取失败，请稍后重试。", "empty-inline");
-      button(
-        box,
-        "重试需求",
-        () => {
-          void loadStage2(runId, "sync");
-        },
-        "btn-secondary btn-sm",
-      );
-      return;
-    }
-
-    const entries = [];
-    const seen = new Set();
-    const pushTask = (task, label, tone) => {
-      if (!task || (typeof task.id === "number" && seen.has(task.id))) return;
-      if (typeof task.id === "number") seen.add(task.id);
-      entries.push({ task, label, tone });
-    };
-    for (const task of data.can_start.tests ?? [])
-      pushTask(task, "可开测", "success");
-    for (const task of data.can_start.upcomingTests ?? [])
-      pushTask(task, "即将开测", "primary");
-    for (const task of data.can_start.acceptDeliver ?? [])
-      pushTask(task, "待验收交付", "warn");
-
-    const s2Source = {
-      data,
-      completeness: stage2.status === "partial" ? "partial" : "complete",
-    };
-    badge(titleRow, count(s2Source, entries.length, " 项"), "primary");
-
-    if (!entries.length) {
-      add(
-        testingCard,
-        "p",
-        emptyLabel(s2Source, "可开测、即将开测或待验收交付的事项"),
-        "empty-inline",
-      );
-      return;
-    }
-
-    const ul = add(testingCard, "ul", undefined, "item-list");
-    for (const { task, label, tone } of entries.slice(0, 6)) {
-      renderTaskRow(ul, task, {
-        isNew: false,
-        ctx,
-        sourceBadge: { label, tone },
-      });
-    }
-    if (entries.length > 6) {
-      add(
-        testingCard,
-        "p",
-        "另有 " + (entries.length - 6) + " 项，进入对应工作台查看。",
-        "panel-sub",
-      );
-    }
+    expandList(storiesCard, rows.length - 6, storiesExpanded, " 条需求", () => {
+      storiesExpanded = !storiesExpanded;
+      renderStories(tasks);
+    });
   }
 
   function redrawAll() {
@@ -1333,12 +1328,13 @@ export async function renderPersonalHome(container, ctx) {
         .map((item) => item.id),
     );
     renderStatusBanner();
-    renderKpis(tasks, newTaskIds);
-    renderTasks(tasks, newTaskIds);
-    renderToHandle();
-    renderParentRisks();
+    renderPriority(tasks);
+    if (!feedbackOnly) {
+      renderTasks(tasks, newTaskIds);
+      renderToHandle();
+      renderParentRisks();
+    }
     renderStories(tasks);
-    renderTesting();
   }
 
   async function loadStage2(currentRun, mode) {
@@ -1348,8 +1344,23 @@ export async function renderPersonalHome(container, ctx) {
     try {
       const rest = await read(restGroups, mode);
       if (!isCurrent() || currentRun !== runId) return;
-      merge(data, rest?.data ?? {});
-      const gaps = Array.isArray(rest?.gaps) ? rest.gaps : [];
+      const gaps = Array.isArray(rest?.gaps) ? [...rest.gaps] : [];
+      // 两次查询间可能发生改派或撤权，第二次只交付当前能证明的集合。
+      if (staged) {
+        const previous = collectTasks(data);
+        data = merge(emptyData(), rest?.data ?? {});
+        followUps.clear();
+        const current = new Set(collectTasks(data).map(({ id }) => id));
+        if (previous.some(({ id }) => !current.has(id))) {
+          gaps.push({
+            reason:
+              "两次核对的任务范围有变化，已移除未能再次核实的记录。请重新读取。",
+          });
+        }
+      } else {
+        merge(data, rest?.data ?? {});
+      }
+      rememberEvidence(rest);
       stage2 = {
         status:
           rest?.completeness === "partial" || gaps.length > 0
@@ -1358,10 +1369,27 @@ export async function renderPersonalHome(container, ctx) {
         gaps,
         errorMessage: "",
       };
+      if (staged) {
+        stage1 = { ...stage2, gaps: [] };
+        root.setAttribute("data-home-ready", "true");
+      }
       root.setAttribute("data-home-complete", "true");
       redrawAll();
     } catch (error) {
       if (!isCurrent() || currentRun !== runId) return;
+      if (staged) {
+        data = emptyData();
+        followUps.clear();
+        root.removeAttribute("data-home-ready");
+        stage1 = {
+          status: "error",
+          gaps: [],
+          errorMessage: "无法重新核实本人待办，已清除先前的任务。请重新读取。",
+        };
+        stage2 = { status: "idle", gaps: [], errorMessage: "" };
+        redrawAll();
+        return;
+      }
       stage2 = {
         status: "error",
         gaps: [],
@@ -1373,7 +1401,10 @@ export async function renderPersonalHome(container, ctx) {
 
   async function loadAll(mode) {
     const currentRun = ++runId;
+    root.removeAttribute?.("data-home-ready");
+    root.removeAttribute?.("data-home-complete");
     data = emptyData();
+    followUps.clear();
     stage1 = { status: "loading", gaps: [], errorMessage: "" };
     stage2 = { status: "idle", gaps: [], errorMessage: "" };
     redrawAll();
@@ -1394,6 +1425,7 @@ export async function renderPersonalHome(container, ctx) {
     }
     if (!isCurrent() || currentRun !== runId) return;
     merge(data, first?.data ?? {});
+    rememberEvidence(first);
     const gaps = Array.isArray(first?.gaps) ? first.gaps : [];
     stage1 = {
       status:
@@ -1403,8 +1435,16 @@ export async function renderPersonalHome(container, ctx) {
       gaps,
       errorMessage: "",
     };
-    // 首屏核心业务数据（本人任务、待接收与评审、父任务风险）已完整可用。
-    root.setAttribute("data-home-ready", "true");
+    if (feedbackOnly) {
+      stage2 = { ...stage1, gaps: [] };
+      root.setAttribute("data-home-ready", "true");
+      root.setAttribute("data-home-complete", "true");
+      redrawAll();
+      return;
+    }
+    // 空的首批结果不足以判断本人今天是否有事需要处理。
+    if (!staged || collectTasks(data).length || data.parentRisks.length)
+      root.setAttribute("data-home-ready", "true");
     await loadStage2(currentRun, mode);
   }
 

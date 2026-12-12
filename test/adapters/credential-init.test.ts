@@ -91,6 +91,18 @@ async function start(
   return { url, page: () => send("/"), post, token, done, validate };
 }
 
+it("CR-018 本机登录页在提交前说明集中服务和实例", async () => {
+  const session = await start({
+    central: { origin: "https://central.test", instance: "demo", baseUrl },
+  });
+  const { text } = await session.page();
+  await session.post();
+  await session.done;
+  expect(text).toContain("https://central.test");
+  expect(text).toContain("demo");
+  expect(text).not.toContain("仅本地使用");
+});
+
 it("SETUP-04 首选端口被占用时在浏览器可用的高端口打开一次", async () => {
   const occupied = createServer();
   await new Promise<void>((resolve) =>

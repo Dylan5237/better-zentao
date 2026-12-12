@@ -273,6 +273,15 @@ describe("CR-002 WEB-01 至 WEB-04", () => {
       session = await loginPortal(runtime, "alice", "demo");
       expect(session.identity.roles.map((row) => row.id)).toEqual(["FB", "DM"]);
       expect(
+        await session.call("FB", "get_my_work", {
+          homeView: "tasks",
+          markSeen: true,
+        }),
+      ).toMatchObject({
+        scope: { filters: { groups: ["raised"], markSeen: false } },
+        data: { action: { overdue: [], toReceive: [], toReview: [] }, new: [] },
+      });
+      expect(
         await session.call("FB", "query_stories", {
           role: "assigned",
           who: "bob",

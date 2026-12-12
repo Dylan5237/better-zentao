@@ -15,14 +15,17 @@ import {
   pendingBlock,
   person,
   progressTitle,
+  stageLabels,
   storyAction,
   storyChoices,
   storySearch,
   taskSearch,
   toolAction,
+  transferHint,
   unique,
 } from "./meridian-home-controls.js";
 import { renderNativeWorkbench } from "./meridian-home-native.js";
+import { renderPlanMembers } from "./plan-members.js";
 import { beginSkeleton } from "./skeleton.js";
 import {
   pendingDistribution,
@@ -53,13 +56,13 @@ const unlinkedAssigned = [
 const profiles = {
   FB: {
     group: "biz",
-    headline: "一句话提诉求，随时看处理进度",
+    headline: "先记下问题，再跟进你提出的需求。",
     reads: [work("raised")],
     render: renderFeedback,
   },
   DM: {
     group: "design",
-    headline: "接住所有诉求，把关设计与移交",
+    headline: "核对待关联的诉求、评审进展和设计移交。",
     reads: [unlinked, work("maintained", "action")],
     render: renderDesign,
   },
@@ -71,7 +74,7 @@ const profiles = {
   },
   RM: {
     group: "rd",
-    headline: "待办清爽不杂乱，一站拆任务看排期",
+    headline: "先确认哪些需求还没人接，再跟进团队逾期任务。",
     reads: [
       work("action", "waiting_ready", "new"),
       ["team", "团队逾期任务", "get_team_work", { view: "overdue" }],
@@ -93,13 +96,18 @@ const profiles = {
   },
   PM: {
     group: "mgmt",
-    headline: "掌握 L3 月度完成率与发布门禁",
+    headline: "先处理逾期和待指派的需求，再核对月度交付和发布条件。",
     reads: [
       [
         "plan",
         "L3 月度计划",
         "get_plan_progress",
-        { view: "plan", month: "本月", groupBy: "module" },
+        {
+          view: "plan",
+          month: "本月",
+          groupBy: "module",
+          includeMembers: true,
+        },
       ],
     ],
     render: renderProduct,
@@ -309,12 +317,10 @@ function attentionTone(total) {
 const feedbackSteps = ["已受理", "设计方案", "研发测试中", "验收上线"];
 const stepIndexes = new Map([
   ["未就绪", 0],
-  ["待接收", 0],
   ["设计中", 1],
   ["待评审", 1],
   ["待传递", 1],
   ["待移交", 1],
-  ["已移交", 2],
   ["研发中", 2],
   ["待测试", 2],
   ["测试中", 2],
@@ -387,6 +393,8 @@ function renderFeedback(parent, ctx, { work, feedback }) {
       : work;
   const activeStep = (story) =>
     story.requirement ? 0 : stepIndexes.get(story.progress?.value);
+  const handoff = (story) =>
+    !story.requirement && transferHint(story.progress?.value);
   filteredList(panel, ctx, {
     rows,
     source,
@@ -394,8 +402,11 @@ function renderFeedback(parent, ctx, { work, feedback }) {
       choice(
         "全部阶段",
         rows,
-        activeStep,
-        (story) => feedbackSteps[Math.min(3, activeStep(story))],
+        (story) => (handoff(story) ? "handoff" : activeStep(story)),
+        (story) =>
+          handoff(story)
+            ? "交接待核对"
+            : feedbackSteps[Math.min(3, activeStep(story))],
       ),
       choice(
         "全部模块",
@@ -438,7 +449,8 @@ function renderFeedback(parent, ctx, { work, feedback }) {
         );
       }
       const stage = activeStep(story);
-      if (stage !== undefined) feedbackStepper(surface, stage);
+      if (handoff(story)) add(surface, "p", handoff(story), "page-sub");
+      else if (stage !== undefined) feedbackStepper(surface, stage);
       const meta = add(
         surface,
         "div",
@@ -454,7 +466,7 @@ function renderFeedback(parent, ctx, { work, feedback }) {
         add(
           meta,
           "span",
-          `下一步：${story.nextStage}${story.nextDeadline ? `（预计 ${story.nextDeadline}）` : ""}`,
+          `下一步：${stageLabels[story.nextStage] ?? "核对需求详情"}${story.nextDeadline ? `（预计 ${story.nextDeadline}）` : ""}`,
         );
     },
   });
@@ -563,7 +575,7 @@ function renderDesignMember(parent, ctx, { unlinked }) {
   }
 
   const { panel, header } = card(parent, "我的研发需求", {
-    subtitle: "研发需求优先视图 · 组合筛选直查服务端并分页",
+    subtitle: "按与你的关系、产品和状态查找需求。",
     grouped: true,
   });
   const totalTag = resultBadge(header, ctx, "primary");
@@ -837,8 +849,9 @@ function renderDesignMember(parent, ctx, { unlinked }) {
           add(
             tr,
             "td",
-            [story.nextStage, story.nextDeadline].filter(Boolean).join(" · ") ||
-              "—",
+            [stageLabels[story.nextStage], story.nextDeadline]
+              .filter(Boolean)
+              .join(" · ") || "—",
           );
           const tdAct = add(tr, "td");
           button(
@@ -1009,7 +1022,9 @@ function renderDesign(parent, ctx, { work, unlinked, design }) {
   addMetric(
     "待关联用户需求",
     count(unlinkedScope, unlinkedTotal),
-    "点击一键带入建研发需求",
+    allowed(ctx, "create_story")
+      ? "选择用户需求，带入提报草稿"
+      : "核对诉求与研发需求的对应关系",
     {
       click: allowed(ctx, "create_story") ? intake(ctx) : undefined,
     },
@@ -1017,7 +1032,7 @@ function renderDesign(parent, ctx, { work, unlinked, design }) {
   addMetric(
     "设计完成待移交",
     count(source, handoffs.length),
-    "评审过一键生成研发需求",
+    "核对设计评审记录和接收人",
     {
       click: go(ctx, "stories"),
     },
@@ -1288,7 +1303,7 @@ function renderDevelopmentLead(
   addMetric(
     "待接收并拆解",
     count(source, toReceive.length),
-    "点击进入一站式建齐阶段任务",
+    "核对接收人和缺少的阶段任务",
     {
       click: go(ctx, "schedule", "queue"),
     },
@@ -1351,7 +1366,7 @@ function renderDevelopmentLead(
   const { panel, header } = card(columns, "新到的待接收需求（拆解即接收）");
   button(
     header,
-    "去批量拆解 →",
+    allowed(ctx, "decompose_stories") ? "去批量拆解 →" : "查看研发队列",
     go(ctx, "schedule", "queue"),
     "btn-primary btn-sm",
   );
@@ -1842,6 +1857,11 @@ function renderProduct(parent, ctx, { plan, gate }) {
       report.total,
       true,
     );
+    if (renderPlanMembers(panel, ctx, plan)) {
+      button(badges, "模块与承诺", go(ctx, "release-risks", "plans"), "btn-xs");
+      releaseGate(parent, ctx, true, gate);
+      return;
+    }
   }
   const label = (group) =>
     group.key == null ? "未归属模块" : `模块 #${group.key}`;
@@ -2100,11 +2120,7 @@ function homeQueries(ctx, profile, selectedTeam) {
     ]);
   }
   const release = ctx.releaseCalendar?.[0];
-  if (
-    (id === "QA" || id === "PM") &&
-    release &&
-    allowed(ctx, "get_plan_progress")
-  ) {
+  if (id === "QA" && release && allowed(ctx, "get_plan_progress")) {
     reads.push([
       "gate",
       "版本发布门禁",
@@ -2114,14 +2130,6 @@ function homeQueries(ctx, profile, selectedTeam) {
         product: String(release.product),
         version: release.version,
       },
-    ]);
-  }
-  if (id === "PM" && native) {
-    reads.push([
-      "releaseStories",
-      "版本需求",
-      "query_stories",
-      { type: "story", status: ["all"], limit: 100 },
     ]);
   }
   if (id === "PJ" && native) {
@@ -2255,6 +2263,8 @@ export async function renderWorkbench(container, ctx, initialReadMode) {
       developer ? "GitPullRequestDraft" : "Plus",
     );
   }
+  if (ctx.readOnly && ctx.role.id === "FB")
+    button(actions, "起草诉求", go(ctx, "intake"), "btn-primary", "Plus");
   if (ctx.role.id === "FB" && mode !== "zentao") feedbackForm(root, ctx);
 
   const teams = ctx.role.id === "RM" ? (ctx.developmentTeams ?? []) : [];

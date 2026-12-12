@@ -548,9 +548,18 @@ describe("WEB-03 / WEB-04 原型管理页面", () => {
       ),
     );
     renderReleaseRisks(root, ctx, { tab: "plans" });
+    await vi.waitFor(() => expect(root.textContent).toContain("50%（2 / 4）"));
+    expect(ctx.call).toHaveBeenCalledOnce();
+    expect(ctx.call).toHaveBeenCalledWith("get_plan_progress", {
+      view: "plan",
+      groupBy: "module",
+      includeMembers: true,
+    });
+    root.button("查看月度承诺与迭代").emit("click");
     await vi.waitFor(() =>
       expect(root.textContent).toContain("缺少月初承诺快照"),
     );
+    expect(ctx.call).toHaveBeenCalledTimes(3);
     expect(root.textContent).toContain("50%（2 / 4）");
     expect(root.textContent).toContain("75%（3 / 4）");
     expect(root.textContent).toContain("#29");
@@ -663,6 +672,11 @@ describe("v11 评审与说明抽屉", () => {
     );
     expect(() => scheduleRoot.button("一键建齐阶段任务")).toThrow();
     expect(() => scheduleRoot.button("挪至下月")).toThrow();
+    expect(scheduleRoot.textContent).toContain("核对接收人和缺少的阶段任务");
+    expect(scheduleRoot.textContent).toContain("月度排期与人选试算");
+    expect(scheduleRoot.textContent).not.toMatch(
+      /一站式建齐|一键建齐|仅研发主管|批量拆解|临时指派/u,
+    );
 
     const releaseCtx = {
       ...context("PM", ["get_plan_progress", "set_story_meta"], () =>

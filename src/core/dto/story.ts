@@ -7,6 +7,7 @@ import {
   zAccount,
   zBool,
   zCollection,
+  zCount,
   zHours,
   zId,
   zNullableId,
@@ -74,6 +75,7 @@ function storySummaryShape(timezone?: string) {
     id: zId,
     type: storyType,
     product: zId,
+    branch: zCount.optional(),
     title: z.string(),
     status: z.string(),
     module: zNullableId.optional(),
@@ -115,7 +117,9 @@ export function storySummaryDtoFor(timezone: string) {
 }
 
 function storyShape(timezone?: string) {
-  return storySummaryShape(timezone).extend({ estimate: zHours.optional() });
+  return storySummaryShape(timezone).extend({
+    estimate: zHours.optional(),
+  });
 }
 
 export function storyDtoFor(timezone: string) {

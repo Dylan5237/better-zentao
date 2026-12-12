@@ -4,7 +4,7 @@ import { getCapability } from "../api/capabilities.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { getCurrentUser } from "../api/org.ts";
-import { getPlanDetail, listProductPlans } from "../api/plan.ts";
+import { listPlanStories, listProductPlans } from "../api/plan.ts";
 import { listProducts } from "../api/product.ts";
 import { listReleases } from "../api/release.ts";
 import { getStoryDetail, listProductStories } from "../api/story.ts";
@@ -44,6 +44,7 @@ import {
 import {
   classifyMonthlyDevQueue,
   compareCommitmentSnapshot,
+  measureStory,
   summarizePlan,
   type PlanStory,
 } from "../domain/plan-summary.ts";
@@ -54,7 +55,11 @@ import {
 } from "../domain/progress.ts";
 import { summarizeRelease } from "../domain/release.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
-import { detectStage, summarizeStages } from "../domain/stage.ts";
+import {
+  detectStage,
+  groupStageLeaves,
+  summarizeStages,
+} from "../domain/stage.ts";
 import {
   isCancelledTask,
   isTaskFinished,
@@ -182,6 +187,17 @@ function isFeature(row: StoryRow) {
   return !row.deleted && row.type === "story" && row.category !== "design";
 }
 
+// 22.6 由正向计划关系确定成员，不能用详情中可能滞后的 plan 字段重建集合。
+function samePlanStory(expected: StoryRow, actual: StoryRow) {
+  return (
+    expected.id === actual.id &&
+    expected.product === actual.product &&
+    expected.type === actual.type &&
+    isFeature(actual) &&
+    (expected.branch === undefined || actual.branch === expected.branch)
+  );
+}
+
 // M2 读取治理：计划页会同时展开上百条需求与执行。按批并发，避免一次把
 // 上游读池队列打满（队列满时读取会被拒绝并记为数据缺口）。
 const readBatch = 16;
@@ -253,7 +269,10 @@ class ManagementRead {
   private peopleLoad?: Promise<void>;
   private readonly productsById = new Map<number, ProductScope>();
 
-  constructor(readonly options: ManagementOptions) {
+  constructor(
+    readonly options: ManagementOptions,
+    readonly planReport = false,
+  ) {
     const now = options.clock();
     this.now = now;
     this.today = formatLocalDate(now, options.config.timezone);
@@ -286,6 +305,8 @@ class ManagementRead {
   }
 
   gap(source: string, reason: string) {
+    // CR-018：上游关系不构成授权，缺口合并到数据源，不回显引用或失败对象的编号。
+    if (this.planReport) source = source.split(":")[0] ?? "plan";
     if (
       !this.gaps.some((gap) => gap.source === source && gap.reason === reason)
     )
@@ -296,6 +317,18 @@ class ManagementRead {
     try {
       return await load();
     } catch (error) {
+      if (
+        this.planReport &&
+        error instanceof BztError &&
+        (error.code === "AUTH_FAILED" ||
+          error.code === "PERMISSION_DENIED" ||
+          error.code === "NOT_FOUND" ||
+          error.details?.phase === "auth_recheck")
+      )
+        throw new BztError(
+          error.code,
+          "当前账号无法确认计划范围，请重新核对访问权限。",
+        );
       this.gap(
         source,
         error instanceof BztError ? readGapReason(source, error) : "读取失败。",
@@ -325,17 +358,22 @@ class ManagementRead {
     let rows: ProductScope[] = configured.filter(
       ({ enabled, probeOnly }) => enabled !== false && !probeOnly,
     );
-    if (
+    const discover =
       !configured.length ||
-      (ref && !configured.some(({ id, name }) => matches(ref, id, name)))
-    ) {
+      (ref && !configured.some(({ id, name }) => matches(ref, id, name)));
+    if (this.planReport || discover) {
       const page = await this.page("products", () => listProducts(client));
-      rows = [
-        ...rows,
-        ...(page?.items ?? [])
-          .filter(({ id, deleted }) => !deleted && !config.products[id])
-          .map(({ id, name }) => ({ id, name, projects: [] })),
-      ];
+      const visible = new Set(
+        (page?.items ?? []).filter((row) => !row.deleted).map((row) => row.id),
+      );
+      if (this.planReport) rows = rows.filter(({ id }) => visible.has(id));
+      if (discover)
+        rows = [
+          ...rows,
+          ...(page?.items ?? [])
+            .filter(({ id, deleted }) => !deleted && !config.products[id])
+            .map(({ id, name }) => ({ id, name, projects: [] })),
+        ];
     }
     for (const row of rows) this.productsById.set(row.id, row);
     if (!ref) return rows;
@@ -359,7 +397,9 @@ class ManagementRead {
   private executionList() {
     return (this.executions ??= this.page("executions", () =>
       listExecutionsIncludingClosed(this.options.client),
-    ).then((page) => [...indexById(page?.items ?? []).values()]));
+    ).then((page) =>
+      [...indexById(page?.items ?? []).values()].filter((row) => !row.deleted),
+    ));
   }
 
   async executionsFor(products: readonly ProductScope[]) {
@@ -415,14 +455,11 @@ class ManagementRead {
   planStories(plan: ProductPlan) {
     const prior = this.planRows.get(plan.id);
     if (prior) return prior;
-    const next = this.read(`plan:${plan.id}`, async () => {
-      const detail = await getPlanDetail(this.options.client, plan.id);
-      if (detail.plan.product !== plan.product)
-        throw new BztError("ZENTAO_SCHEMA_MISMATCH", "计划所属产品不一致。");
-      return detail.planStories.filter(
-        (row) => isFeature(row) && row.product === plan.product,
-      );
-    }).then((rows) => rows ?? []);
+    const next = this.page(`plan:${plan.id}`, () =>
+      listPlanStories(this.options.client, plan),
+    ).then((page) =>
+      page && !page.truncated ? page.items.filter(isFeature) : [],
+    );
     this.planRows.set(plan.id, next);
     return next;
   }
@@ -451,12 +488,16 @@ class ManagementRead {
     return next;
   }
 
-  detail(id: number) {
+  detail(id: number, expected?: Story) {
     const prior = this.details.get(id);
     if (prior) return prior;
     const next = this.read(`story:${id}`, async () => {
       const row = await getStoryDetail(this.options.client, id);
-      if (row.id !== id || row.deleted)
+      if (
+        row.id !== id ||
+        row.deleted ||
+        (expected && !samePlanStory(expected, row))
+      )
         throw new BztError(
           "ZENTAO_SCHEMA_MISMATCH",
           "需求详情与查询对象不一致。",
@@ -510,12 +551,60 @@ class ManagementRead {
     const pages = await mapLimit([...new Set(ids)], readBatch, (id) =>
       this.taskPage(id),
     );
+    const rows = pages.flatMap((page) => page?.items ?? []);
+    const indexed = new Map<number, Task>();
+    const conflicts = new Set<number>();
+    for (const row of rows) {
+      if (indexed.has(row.id)) conflicts.add(row.id);
+      else if (!row.deleted) indexed.set(row.id, row);
+    }
+    // 两个执行都可见也不能跨执行借用父任务。丢弃整条冲突路径，避免用后一条覆盖前一条。
+    const accepted = [...indexed.values()].filter((row) => {
+      let cursor: Task | undefined = row;
+      const chain = new Set<number>();
+      while (cursor) {
+        if (
+          conflicts.has(cursor.id) ||
+          chain.has(cursor.id) ||
+          cursor.execution !== row.execution ||
+          (cursor.project != null &&
+            row.project != null &&
+            cursor.project !== row.project) ||
+          (cursor.product != null &&
+            row.product != null &&
+            cursor.product !== row.product) ||
+          (cursor.story != null &&
+            row.story != null &&
+            cursor.story !== row.story)
+        )
+          return false;
+        chain.add(cursor.id);
+        cursor = cursor.parent == null ? undefined : indexed.get(cursor.parent);
+      }
+      return true;
+    });
+    const consistent = accepted.length === indexed.size;
+    if (!consistent) this.gap("tasks", "部分任务编号或父子关系冲突，已排除。");
     return {
-      rows: [
-        ...indexById(pages.flatMap((page) => page?.items ?? [])).values(),
-      ].filter((task) => !task.deleted),
-      complete: pages.every((page) => page?.truncated === false),
+      rows: accepted,
+      complete: consistent && pages.every((page) => page?.truncated === false),
     };
+  }
+
+  private readonly productExecutions = new Map<
+    number,
+    Promise<Map<number, Execution>>
+  >();
+
+  visibleExecutions(product: number) {
+    const cached = this.productExecutions.get(product);
+    if (cached) return cached;
+    const scope = this.productsById.get(product);
+    const visible = this.executionsFor(scope ? [scope] : []).then(
+      indexById<Execution>,
+    );
+    this.productExecutions.set(product, visible);
+    return visible;
   }
 
   devExecutions(executions: readonly Execution[], month: string) {
@@ -756,36 +845,68 @@ async function storyEvidence(
   const detail = await (shouldRead
     ? state.detail(row.id)
     : state.cachedDetail(row.id));
+  if (detail && !samePlanStory(row, detail))
+    throw new BztError("ZENTAO_SCHEMA_MISMATCH", "需求详情与读取范围不一致。");
   const candidate = detail ?? row;
-  const loaded = detail
-    ? await state.tasks(detail.executions.map(({ id }) => id))
-    : undefined;
+  const visible = await state.visibleExecutions(row.product);
+  const linked = (detail?.executions ?? []).filter(({ id, project }) => {
+    const execution = visible.get(id);
+    return execution && (project == null || execution.project === project);
+  });
+  let excluded = linked.length !== (detail?.executions.length ?? 0);
+  // 计划汇总已取到范围内的完整任务页，按需求引用再补读既重复又会跨越可见执行边界。
+  const loaded =
+    detail && !state.planReport
+      ? await state.tasks(linked.map(({ id }) => id))
+      : undefined;
   const grouped = groupTasks(loaded?.rows ?? []).get(row.id) ?? [];
-  const taskMap = indexById([...known, ...grouped]);
+  const belongs = (task: WorkTask) => {
+    const execution = visible.get(task.execution);
+    return Boolean(
+      execution &&
+      !task.deleted &&
+      (task.project == null || task.project === execution.project) &&
+      (task.product == null || task.product === row.product) &&
+      (task.story == null || task.story === row.id),
+    );
+  };
+  const taskMap = new Map<number, WorkTask>();
+  for (const task of [...known, ...grouped]) {
+    if (belongs(task)) taskMap.set(task.id, task);
+    else excluded = true;
+  }
+  if (detail?.tasks?.some(({ id }) => !taskMap.has(id))) excluded = true;
   const parentIds = new Set([...taskMap.values()].map(({ parent }) => parent));
-  const inspect = [
-    ...new Set([
-      ...(detail?.tasks ?? [])
-        .map(({ id }) => id)
-        .filter((id) => !taskMap.has(id)),
-      ...[...taskMap.values()]
-        .filter(({ id, isParent }) => isParent && !parentIds.has(id))
-        .map(({ id }) => id),
-    ]),
-  ];
+  const inspect = [...taskMap.values()]
+    .filter(({ id, isParent }) => isParent && !parentIds.has(id))
+    .map(({ id }) => id);
   const loadedDetails = await mapLimit(inspect, evidenceBatch, (id) =>
     state.taskDetail(id),
   );
   for (const task of loadedDetails) {
-    if (!task || task.deleted || (task.story != null && task.story !== row.id))
+    if (
+      !task ||
+      !belongs(task) ||
+      taskMap.get(task.id)?.execution !== task.execution
+    ) {
+      excluded = true;
       continue;
+    }
     taskMap.set(task.id, task);
-    for (const child of task.children)
-      if (!child.deleted && (child.story == null || child.story === row.id))
+    for (const child of task.children) {
+      if (
+        belongs(child) &&
+        child.parent === task.id &&
+        child.execution === task.execution
+      )
         taskMap.set(child.id, child);
+      else excluded = true;
+    }
   }
+  if (excluded) state.gap("tasks", "部分任务关联无法核实，仅统计已核实内容。");
   const tasksComplete =
     complete &&
+    !excluded &&
     (!shouldRead || detail !== undefined) &&
     loaded?.complete !== false &&
     inspect.every((id) => taskMap.has(id));
@@ -942,7 +1063,12 @@ async function monthlyPool(
 
 function leafStories(evidence: readonly StoryEvidence[]) {
   const parents = new Set(
-    evidence.flatMap(({ row, detail }) => [row.parent, detail?.parent]),
+    evidence.flatMap(({ row, detail }) => [
+      row.parent,
+      detail?.parent,
+      ...(row.parentIds ?? []),
+      ...(detail?.parentIds ?? []),
+    ]),
   );
   return evidence.filter(
     ({ row, detail }) =>
@@ -966,6 +1092,66 @@ function normalizePlanStory(
     module: row.module ?? null,
     progress,
     ...(planKind ? { planKind } : {}),
+  };
+}
+
+function testingNote(evidence: StoryEvidence) {
+  if (
+    !evidence.tasksComplete ||
+    evidence.hasUnknownTasks ||
+    evidence.stages.test?.status !== "in_progress"
+  )
+    return undefined;
+  const leaves = groupStageLeaves(evidence.stageTasks).groups.get("test");
+  if (!leaves?.length) return undefined;
+  if (leaves.some(({ status }) => status === "doing")) return "测试进行中";
+  if (leaves.some(({ status }) => status === "pause")) return "有测试任务暂停";
+  if (leaves.every(({ status }) => status === "wait"))
+    return "测试任务已建，待开测";
+  return undefined;
+}
+
+function planMember(
+  state: ManagementRead,
+  evidence: StoryEvidence,
+  productName?: string,
+) {
+  const { row, tasks, owner, progress } = evidence;
+  const measured = measureStory(normalizePlanStory(evidence, "l3"));
+  const open = selectLeafTasks(tasks).filter(
+    (task) => !isTaskFinished(task.status),
+  );
+  const late = open.filter(
+    (task) => taskTimeStatus(task, state).status === "overdue",
+  );
+  const earliest = late.sort(
+    (a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? "") || a.id - b.id,
+  )[0];
+  return {
+    id: row.id,
+    product: row.product,
+    module: row.module ?? null,
+    productName: productName && bounded(productName),
+    moduleName: row.module
+      ? state.options.config.modules[row.product + ":" + row.module]?.name
+      : undefined,
+    phaseNote: testingNote(evidence),
+    title: bounded(row.title),
+    url: state.url("story", row.id),
+    untrusted: true as const,
+    owner,
+    progress,
+    bucket: measured.bucket,
+    leafTasks: measured.activeOrDoneLeafTasks,
+    doneTasks: measured.completedLeafTasks,
+    overdue: late.length,
+    ...(earliest?.deadline && {
+      earliestOverdue: {
+        owner: earliest.assignedTo || null,
+        deadline: earliest.deadline,
+      },
+    }),
+    unassigned: open.filter((task) => !task.assignedTo).length,
   };
 }
 
@@ -993,7 +1179,7 @@ export class ManagementService {
 
   async getPlanProgress(raw: unknown): Promise<GetPlanProgressOutput> {
     const input = parseInput(getPlanProgressInputSchema, raw);
-    const state = new ManagementRead(this.options);
+    const state = new ManagementRead(this.options, input.view === "plan");
     const month = monthOf(input.month, state.today);
     const products = await state.products(input.product);
     const filters = {
@@ -1046,17 +1232,29 @@ export class ManagementService {
     groupBy: NonNullable<GetPlanProgressInput["groupBy"]>,
   ): Promise<Extract<PlanData, { view: "plan" }>> {
     const plans = await state.selectPlans(products, month, input.plan);
-    const rows = [
-      ...indexById(
-        (
-          await mapLimit(plans, readBatch, (plan) => state.planStories(plan))
-        ).flat(),
-      ).values(),
-    ];
-    const executions = rows.length
+    const relations = (
+      await mapLimit(plans, readBatch, (plan) => state.planStories(plan))
+    ).flat();
+    const unique = new Map<number, Story>();
+    const conflicts = new Set<number>();
+    for (const row of relations) {
+      const prior = unique.get(row.id);
+      if (prior && (!samePlanStory(prior, row) || !samePlanStory(row, prior)))
+        conflicts.add(row.id);
+      unique.set(row.id, row);
+    }
+    if (conflicts.size) state.gap("plan", "部分计划成员归属无法核实，已排除。");
+    const rows = [...unique.values()].filter(({ id }) => !conflicts.has(id));
+    // 先逐项核对成员身份，拒绝把旧关系与新详情拼成一条看似完整的需求。
+    const verified = (
+      await mapLimit(rows, evidenceBatch, async (row) =>
+        (await state.detail(row.id, row)) ? row : undefined,
+      )
+    ).filter((row): row is Story => row !== undefined);
+    const executions = verified.length
       ? await state.executionsFor(
           products.filter(({ id }) =>
-            plans.some(({ product }) => product === id),
+            verified.some(({ product }) => product === id),
           ),
         )
       : [];
@@ -1065,22 +1263,26 @@ export class ManagementService {
     const complete =
       tasks.complete &&
       !state.gaps.some(({ source }) => source === "executions");
-    const evidence = await mapLimit(rows, evidenceBatch, (row) =>
+    const evidence = await mapLimit(verified, evidenceBatch, (row) =>
       storyEvidence(state, row, grouped.get(row.id) ?? [], complete),
     );
-    if (evidence.some(({ detail }) => !detail))
-      state.inferences.push({
-        field: "storyDeliveryRate",
-        level: "inferred",
-        basis: "需求详情读取不完整，按计划列表中的父子标记排除父需求。",
-      });
+    const leaves = leafStories(evidence);
     return {
       view: "plan",
       ...summarizePlan(
-        leafStories(evidence).map((item) => normalizePlanStory(item, "l3")),
+        leaves.map((item) => normalizePlanStory(item, "l3")),
         state.asOf,
         groupBy,
       ),
+      ...(input.includeMembers && {
+        members: leaves.map((item) =>
+          planMember(
+            state,
+            item,
+            products.find(({ id }) => id === item.row.product)?.name,
+          ),
+        ),
+      }),
       planIds: plans.map(({ id }) => id),
     };
   }

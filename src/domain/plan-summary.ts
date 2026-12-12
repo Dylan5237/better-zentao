@@ -35,7 +35,7 @@ const progressBucket = {
 } as const satisfies Record<FeatureProgress, string>;
 type PlanBucket = (typeof progressBucket)[FeatureProgress];
 
-function measureStory(story: PlanStory) {
+export function measureStory(story: PlanStory) {
   const leaves = selectLeafTasks(story.tasks).filter(
     (task) => !isCancelledTask(task),
   );

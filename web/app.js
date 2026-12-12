@@ -541,7 +541,7 @@ export function aboutModeText(identity) {
 export function loginModeNoteText(info, canSetBaseUrl, needsBaseUrl) {
   if (Array.isArray(info?.instances)) {
     return info.readOnly
-      ? "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。"
+      ? "查看个人待办和协作进度，也可以在本页起草需求。工作台只读，正式操作请在禅道按本人权限办理。"
       : "当前为团队集中工作台，请使用本人禅道账号登录。";
   }
   if (canSetBaseUrl || !needsBaseUrl) {
@@ -2071,6 +2071,7 @@ function mountPortal(
         openTool(tool, initial, { role: target });
       },
       month,
+      serverMode: session.identity?.serverMode === true,
       readOnly: Boolean(session.identity?.readOnly),
       account: session.identity.account,
       displayName: session.identity.displayName || session.identity.account,
@@ -2232,7 +2233,7 @@ function mountPortal(
     if (!targetRole?.actions.includes(tool)) return;
     if (session.identity?.readOnly && Object.hasOwn(writes, tool)) {
       shell.toast?.(
-        "当前为集中只读模式，请在本地 Agent 或禅道执行写入操作。",
+        "当前为集中只读模式，正式操作请在禅道按本人权限办理。",
         "warning",
       );
       return;

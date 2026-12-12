@@ -18,6 +18,8 @@ import { getTaskDetail } from "../api/task.ts";
 import { listExecutions } from "../api/execution.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
 import { allTools } from "../contracts/tools/index.ts";
+import { centralReadTools } from "../contracts/central-agent.ts";
+import { normalizeZentaoBaseUrl } from "../core/base-url.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { Clock } from "../core/clock.ts";
 import {
@@ -124,7 +126,7 @@ import {
   runPortalAction,
   type PortalRole,
 } from "./portal.ts";
-import { withReadCache } from "../core/read-cache.ts";
+import { withFreshReads, withReadCache } from "../core/read-cache.ts";
 import { createServerWorkbench, projectToolError } from "./workbench.ts";
 import { createTargetWriteCoordinator } from "./write-coordinator.ts";
 
@@ -211,6 +213,7 @@ type SessionEndReason =
 
 interface ServerSession {
   readonly sessionId: string;
+  readonly channel: "portal" | "agent";
   readonly sessionTraceId: string;
   readonly csrfToken: string;
   readonly instanceId: string;
@@ -278,6 +281,36 @@ function safeEqual(a: string, b: string): boolean {
 
 function reportExists(value: unknown): boolean {
   return z.object({ ok: z.literal(true) }).safeParse(value).success;
+}
+
+// 每次只选择一条完整授权，不将某个职责的动作与另一个职责的产品拼接。
+function agentRole(
+  team: TeamConfig,
+  account: string,
+  tool: string,
+  input: unknown,
+) {
+  if (!centralReadTools.has(tool)) return undefined;
+  if (
+    tool === "get_plan_progress" &&
+    !z.object({ view: z.literal("plan") }).safeParse(input).success
+  )
+    return undefined;
+  const product = z
+    .object({ product: z.string().regex(/^[1-9]\d*$/u) })
+    .safeParse(input).data?.product;
+  const grants = effectiveRoleGrants(team, account).filter(
+    (grant) =>
+      grant.actions.some((action) => action === tool) &&
+      (tool !== "get_plan_progress" ||
+        grant.role === "PM" ||
+        grant.role === "PJ") &&
+      (grant.productIds === undefined ||
+        (tool === "query_stories" &&
+          product !== undefined &&
+          grant.productIds.includes(Number(product)))),
+  );
+  return (grants.find(({ role }) => role !== "FB") ?? grants[0])?.role;
 }
 
 function acquireDataDirLock(dataDir: string): DatabaseSync {
@@ -881,10 +914,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   function getActiveSession(
     sessionId: string | undefined,
     touchLastUsed: boolean,
+    channel?: ServerSession["channel"],
   ): ServerSession {
     if (!sessionId) throw new BztError("AUTH_FAILED", "请先登录。");
     const session = sessions.get(sessionId);
-    if (!session || session.revoked)
+    if (!session || session.revoked || (channel && session.channel !== channel))
       throw new BztError("AUTH_FAILED", "请先登录。");
     const now = clock();
     const expiry = sessionExpiryReason(session, now);
@@ -894,6 +928,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     }
     if (touchLastUsed) session.lastUsedAt = now;
     return session;
+  }
+
+  function portalSessions() {
+    return [...sessions.values()].filter(({ channel }) => channel === "portal");
   }
 
   async function loadInstanceTeamConfig(instanceId: string): Promise<{
@@ -1013,7 +1051,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   function onlineSession(instanceId: string, account: string) {
     const now = clock();
-    const session = [...sessions.values()]
+    const session = portalSessions()
       .reverse()
       .filter(
         (entry) =>
@@ -1028,7 +1066,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
   function latestVerifiedSession(instanceId: string, account: string) {
     const now = clock();
-    return [...sessions.values()]
+    return portalSessions()
       .reverse()
       .filter(
         (entry) =>
@@ -1257,7 +1295,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     ) => Promise<T>,
     admin = false,
   ): Promise<T> {
-    const session = getActiveSession(sessionId, true);
+    const session = getActiveSession(sessionId, true, "portal");
     if (
       !notification ||
       !(admin
@@ -1314,7 +1352,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       nativeScans.set(scope.instanceId, scans);
     }
     const blocked = new Set<string>();
-    const online = [...sessions.values()].sort(
+    const online = portalSessions().sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
     );
     for (const session of online) {
@@ -1758,7 +1796,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     pruneExpiredSessions();
     const roundDeadline = clock() + collectorRoundBudgetMs;
     const roundTimer = AbortSignal.timeout(collectorRoundBudgetMs);
-    const online = [...sessions.values()].sort(
+    const online = portalSessions().sort(
       (first, second) => second.lastUsedAt - first.lastUsedAt,
     );
     const record = (result: BugLifecycleScanResult) => {
@@ -2041,12 +2079,12 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     action: "directory" | "roles" | "roles/save",
     body: unknown,
   ) {
-    const session = getActiveSession(sessionId, true);
+    const session = getActiveSession(sessionId, true, "portal");
     const { instanceId, account } = session;
     const canManagePeople = peopleAdmins.includes(account);
     const canManageNotifications = admins.includes(account);
     const authorize = () => {
-      getActiveSession(sessionId, false);
+      getActiveSession(sessionId, false, "portal");
       if (!(
         canManagePeople ||
         (action === "directory" && canManageNotifications)
@@ -2129,7 +2167,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         action === "people/roles" ? "roles" : "roles/save",
         body,
       );
-    const session = getActiveSession(sessionId, true);
+    const session = getActiveSession(sessionId, true, "portal");
     const service = notification?.admin;
     if (!service || !admins.includes(session.account))
       throw new BztError("PERMISSION_DENIED", "当前账号无权管理通知。");
@@ -2410,13 +2448,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       };
     },
 
-    async login(input: {
-      readonly instanceId: string;
-      readonly account: string;
-      readonly password: string;
-      readonly previousSessionId?: string;
-    }) {
+    async login(
+      input: {
+        readonly instanceId: string;
+        readonly account: string;
+        readonly password: string;
+        readonly previousSessionId?: string;
+      },
+      agent?: { readonly baseUrl: string },
+    ) {
       const started = clock();
+      const channel = agent ? "agent" : "portal";
       const sessionTraceId = `st_${randomBytes(16).toString("base64url")}`;
       const instanceId = input.instanceId;
       const account = input.account.trim();
@@ -2433,13 +2475,22 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         pruneExpiredSessions();
         if (input.previousSessionId) {
           const previous = sessions.get(input.previousSessionId);
-          if (previous) revokeSession(previous, "relogin");
+          if (previous?.channel === channel) revokeSession(previous, "relogin");
         }
         const instance = config.instances[input.instanceId];
         if (!instance || instance.enabled === false)
           throw new BztError(
             "PERMISSION_DENIED",
             "所选禅道实例未登记或已停用。",
+          );
+        if (
+          agent &&
+          (!config.centralAgent ||
+            normalizeZentaoBaseUrl(agent.baseUrl)?.href !== instance.baseUrl)
+        )
+          throw new BztError(
+            "PERMISSION_DENIED",
+            "集中接入未启用或凭据实例不匹配。",
           );
 
         const instanceHash = instanceHashOf(instance.baseUrl);
@@ -2510,9 +2561,19 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
               !entry.revoked &&
               userKeyOf(entry.instanceHash, entry.account) === userKey,
           )
-          .sort((left, right) => left.lastUsedAt - right.lastUsedAt);
+          .sort(
+            (left, right) =>
+              Number(left.channel === "portal") -
+                Number(right.channel === "portal") ||
+              left.lastUsedAt - right.lastUsedAt,
+          );
         while (userSessions.length >= config.session.maxSessionsPerUser) {
           const oldest = userSessions.shift();
+          if (channel === "agent" && oldest?.channel === "portal")
+            throw new BztError(
+              "ZENTAO_UNAVAILABLE",
+              "当前账号的在线会话数已达上限。",
+            );
           if (oldest) revokeSession(oldest, "session_limit");
         }
         if (sessions.size >= config.session.maxSessions)
@@ -2528,6 +2589,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         const now = clock();
         const session: ServerSession = {
           sessionId,
+          channel,
           sessionTraceId,
           csrfToken,
           instanceId,
@@ -2568,6 +2630,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           durationMs: Math.max(0, clock() - started),
         });
       }
+    },
+
+    assertSessionChannel(sessionId: string, channel: ServerSession["channel"]) {
+      getActiveSession(sessionId, false, channel);
     },
 
     verifyCsrf(sessionId: string, provided: string | undefined): void {
@@ -2638,7 +2704,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       sessionId: string,
       request: AuthorizationRequest,
     ) {
-      const session = getActiveSession(sessionId, true);
+      const session = getActiveSession(sessionId, true, "portal");
       return authorizationFor(
         session,
         await loadInstanceTeamConfig(session.instanceId),
@@ -2647,7 +2713,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     },
 
     async getNotificationPreview(sessionId: string) {
-      const session = getActiveSession(sessionId, false);
+      const session = getActiveSession(sessionId, false, "portal");
       if (!config.notify.enabled)
         throw new BztError("PERMISSION_DENIED", "管理员尚未启用通知预览。");
       const cacheKey = session.instanceId + "\n" + session.account;
@@ -2777,7 +2843,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     },
 
     async readIdentity(sessionId: string) {
-      const session = getActiveSession(sessionId, true);
+      const session = getActiveSession(sessionId, true, "portal");
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
@@ -2795,14 +2861,15 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     async invokeTool(
       sessionId: string,
       request: {
-        readonly role: string;
+        readonly role?: string;
         readonly tool: string;
         readonly input: unknown;
         readonly readMode?: PortalReadMode;
         readonly month?: string;
       },
+      channel: ServerSession["channel"] = "portal",
     ) {
-      const session = getActiveSession(sessionId, true);
+      const session = getActiveSession(sessionId, true, channel);
       const started = clock();
       let failureCode: ErrorCode | undefined;
       let statusCode = 200;
@@ -2814,16 +2881,23 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);
         const roles = portalRoles(team.config.roles, session.account);
-        auditRole = roles.some(({ id }) => id === request.role)
-          ? request.role
-          : "[unknown]";
+        const agent = channel === "agent";
+        if (
+          agent &&
+          (!config.centralAgent || !centralReadTools.has(request.tool))
+        )
+          throw new BztError("PERMISSION_DENIED", "当前集中入口未开放该工具。");
         const granted = new Set<string>(roles.map(({ id }) => id));
         for (const [opId, grant] of session.previews) {
           if (!granted.has(grant.role)) session.previews.delete(opId);
         }
-        const page = roles.find((entry) => entry.id === request.role);
+        const roleId = agent
+          ? agentRole(team.config, session.account, request.tool, request.input)
+          : request.role;
+        const page = roles.find((entry) => entry.id === roleId);
         if (!page)
           throw new BztError("PERMISSION_DENIED", "当前职责无权执行该操作。");
+        auditRole = page.id;
         if (config.readOnly && writeTools.has(request.tool))
           throw new BztError("PERMISSION_DENIED", "当前服务处于只读模式。");
 
@@ -2836,9 +2910,20 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           getActiveSession(sessionId, false);
           team.assertUnchanged();
         };
+        const assertViewer = (current: ServerSession["viewer"]) => {
+          if (
+            current.account !== session.account ||
+            current.id !== session.viewer.id
+          ) {
+            session.userContext.snapshots.invalidate();
+            revokeSession(session, "auth_rejected");
+            throw new BztError("AUTH_FAILED", "当前禅道身份与会话不一致。");
+          }
+        };
         const wb = createServerWorkbench({
           client: session.client,
           viewer: session.viewer,
+          assertViewer,
           config: team.config,
           reloadConfig: async () =>
             (await loadInstanceTeamConfig(session.instanceId)).config,
@@ -3014,8 +3099,40 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           operation: request.tool,
           selection,
         });
+        if (
+          agent &&
+          request.tool === "get_my_work" &&
+          allTools.get_my_work.input.safeParse(request.input).data?.groups
+            ?.length === 0
+        )
+          throw new BztError("INVALID_INPUT", "请选择要查询的分组。");
+        // 不允许上游在同一 Token 下切换账号后复用应用内职责。
+        if (
+          centralReadTools.has(request.tool) &&
+          request.tool !== "get_my_work" &&
+          request.readMode !== "cached"
+        ) {
+          const current = await withFreshReads(() =>
+            getCurrentUser(session.client),
+          );
+          assertViewer(current);
+          authorization.assertCurrent();
+        }
         const verifyReport = (value: unknown) => {
           authorization.assertCurrent();
+          if (request.tool === "get_my_work" && reportExists(value)) {
+            const work = allTools.get_my_work.output.parse(value);
+            if (work.scope.filters.account !== session.account) {
+              session.userContext.snapshots.invalidate();
+              revokeSession(session, "auth_rejected");
+              throw new BztError("AUTH_FAILED", "当前禅道身份与会话不一致。");
+            }
+            if (agent && (work.completeness !== "complete" || work.truncated))
+              throw new BztError(
+                "ZENTAO_UNAVAILABLE",
+                "无法完整核实本人工作，请稍后重试。",
+              );
+          }
           if (
             request.tool === "query_stories" &&
             authorization.scope.kind === "products" &&
@@ -3057,14 +3174,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
         // 写操作（含确认写入）不做请求级读取缓存：beforeSend 复核与写后回读必须实时。
         const runAction = () =>
           action(
-            request.role,
+            page.id,
             request.tool,
             request.input,
             request.readMode ?? "default",
-            request.month ?? currentMonth,
+            agent ? undefined : (request.month ?? currentMonth),
           );
         const value = portalWriteTools.has(request.tool)
-          ? await runAction()
+          ? await withFreshReads(runAction)
           : await withReadCache(runAction);
         if (session.revoked) {
           session.userContext.snapshots.invalidate();
@@ -3143,7 +3260,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       },
     ) {
       // 后台更新探测不续期空闲超时（SRV-LIFE-01）。
-      const session = getActiveSession(sessionId, false);
+      const session = getActiveSession(sessionId, false, "portal");
       session.busy += 1;
       try {
         const team = await loadInstanceTeamConfig(session.instanceId);

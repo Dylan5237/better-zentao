@@ -254,6 +254,31 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     expect(content.attributes.has("aria-busy")).toBe(false);
   });
 
+  it.each(["待接收", "已移交"])(
+    "CR-018 反馈记录 %s 保留交接含义，不推断研发测试已经开始",
+    async (value) => {
+      const call = vi.fn<Call>(async (_, input) =>
+        result({
+          items:
+            input.type === "requirement"
+              ? []
+              : [{ ...story, progress: { value, level: "inferred" } }],
+          countsByProgress: {},
+        }),
+      );
+      const ctx = {
+        ...context(call, ["query_stories", "get_story_progress"]),
+        readOnly: true,
+      };
+      ctx.role.id = "FB";
+      const root = new ElementStub("main");
+      await renderIntake(root, ctx);
+      expect(root.textContent).toContain(value);
+      expect(root.textContent).toContain("核对接收");
+      expect(root.textContent).not.toContain("研发测试");
+    },
+  );
+
   it("按 v11 呈现业务反馈专用提需与本人进度", async () => {
     const call = vi
       .fn<Call>()
@@ -670,6 +695,29 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     await button(root, "同步详情").emit("click");
     expect(root.textContent).toContain("同步失败，仍显示上次已加载的详情");
     expect(root.textContent).toContain("#88");
+  });
+
+  it("CR-018 只读提需允许一句话起草、回看与手动复制，不调用写入、不保存原文", async () => {
+    const call = vi.fn<Call>();
+    const ctx = { ...context(call), readOnly: true };
+    const root = new ElementStub("main");
+    await renderIntake(root, ctx);
+    const draft = root.find((n) => n.tagName === "textarea");
+    const copy = button(root, "复制草稿");
+    await copy.emit("click");
+    expect(root.textContent).toContain("先写下");
+    draft.value = "<b>列表筛选</b> 切换后希望保留";
+    await draft.emit("input");
+    await copy.emit("click");
+    expect(root.textContent).toContain("<b>列表筛选</b>");
+    expect(root.textContent).toContain("待确认");
+    expect(root.textContent).toContain("未提交");
+    expect(root.textContent).not.toContain("已受理");
+    expect(ctx.renderWrite).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
+    await renderIntake(root, ctx);
+    expect(root.find((n) => n.tagName === "textarea").value).toBe("");
+    expect(root.textContent).not.toContain("列表筛选");
   });
 
   it("CR-013 集中只读模式下禁用提需求写入并隐藏流转写操作按钮", async () => {

@@ -411,16 +411,11 @@
   gap: 14px;
   align-items: start;
 }
+.ph-primary-stack,
 .ph-side-stack {
   display: grid;
   gap: 14px;
   min-width: 0;
-}
-.ph-secondary-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  align-items: start;
 }
 .ph-task-row {
   align-items: flex-start;
@@ -552,8 +547,7 @@
   color: var(--ink-muted);
 }
 @media (max-width: 1140px) {
-  .ph-main-grid,
-  .ph-secondary-grid {
+  .ph-main-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -564,5 +558,198 @@
   }
   .ph-nav-roles {
     justify-content: flex-start;
+  }
+}
+
+/* 个人工作以行动与交接分栏，淡化辅助说明，时间与下一步不用展开即可读。 */
+.ph-page .page-head {
+  align-items: center;
+}
+.ph-page .page-title {
+  font-size: 22px;
+  letter-spacing: 0;
+}
+.ph-priority-note {
+  color: var(--ink-secondary);
+  font-size: 14px;
+  margin: 6px 0 0;
+  line-height: 1.6;
+}
+.ph-status-host:empty {
+  display: none;
+}
+.ph-page .panel-card {
+  box-shadow: none;
+  padding: 19px 20px;
+  gap: 14px;
+}
+.ph-page .panel-title {
+  font-size: 16px;
+  font-weight: 650;
+}
+.ph-page .item-list {
+  gap: 0;
+}
+.ph-page .item-row {
+  padding: 15px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.ph-page .item-row + .item-row {
+  border-top: 1px solid var(--border-hairline);
+}
+.ph-page .item-row:last-child {
+  padding-bottom: 2px;
+}
+.ph-page .item-row:first-child {
+  padding-top: 4px;
+}
+.ph-page .item-row-title {
+  font-size: 14px;
+  gap: 7px;
+  line-height: 1.55;
+}
+.ph-page .ph-item-name,
+.ph-page .title-link-btn {
+  font-size: 14.5px;
+  color: var(--ink-primary);
+  font-weight: 650;
+  line-height: 1.5;
+}
+.ph-page .title-link-btn:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.ph-page .item-row-sub,
+.ph-page .empty-inline {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+}
+.ph-page .ph-task-dates {
+  font-size: 12px;
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.ph-page .ph-action-line {
+  display: block;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+  margin: 6px 0 4px;
+  line-height: 1.6;
+}
+.ph-tasks-card .filter-pills-row {
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 10px;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ph-tasks-card .filter-pill-btn {
+  border-radius: 6px;
+  font-size: 12.5px;
+  padding: 5px 8px;
+  border-color: transparent;
+  color: var(--ink-secondary);
+  background: transparent;
+}
+.ph-tasks-card .filter-pill-btn.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 650;
+}
+.ph-page .ph-task-row {
+  position: relative;
+  padding-inline-start: 15px;
+}
+.ph-page .ph-task-row::before {
+  content: "";
+  position: absolute;
+  inset-block: 17px 14px;
+  inset-inline-start: 0;
+  width: 3px;
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+.ph-page .ph-task-row:first-child::before {
+  top: 6px;
+}
+.ph-page .ph-task-row:last-child::before {
+  bottom: 3px;
+}
+.ph-page .ph-task-row[data-urgency="overdue"]::before {
+  background: var(--danger);
+}
+.ph-page .ph-task-row[data-urgency="due_today"]::before {
+  background: var(--warn);
+}
+.ph-page .ph-task-row[data-urgency="due_soon"]::before {
+  background: var(--accent);
+}
+.ph-page .ph-task-row .row-actions {
+  justify-content: flex-end;
+  align-self: center;
+}
+.ph-page .ph-task-row .row-actions a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.ph-page .ph-task-row .row-actions a:hover {
+  text-decoration: underline;
+}
+.ph-page .ph-story-link {
+  font-size: 13px;
+  font-weight: 500;
+}
+.ph-page .ph-rel-label {
+  background: transparent;
+  padding: 0;
+  color: var(--ink-secondary);
+}
+.ph-page .ph-list-footer {
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 10px;
+}
+.ph-page button:focus-visible,
+.pm-follow button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+@media (min-width: 1100px) {
+  .ph-main-grid {
+    grid-template-columns: minmax(0, 1.75fr) minmax(305px, 1fr);
+    gap: 18px;
+  }
+}
+@media (max-width: 1020px) {
+  .ph-main-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ph-primary-stack,
+  .ph-side-stack {
+    display: contents;
+  }
+  .ph-tasks-card {
+    grid-row: 1;
+  }
+  .ph-handoff {
+    grid-row: 2;
+  }
+  .ph-risks {
+    grid-row: 3;
+  }
+  .ph-stories-card {
+    grid-row: 4;
+  }
+}
+@media (max-width: 620px) {
+  .ph-page .panel-card {
+    padding: 14px;
+  }
+  .ph-page .ph-task-row .row-actions {
+    align-self: flex-start;
+  }
+  .ph-page .page-head {
+    gap: 8px;
   }
 }

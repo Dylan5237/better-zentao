@@ -51,7 +51,17 @@ export const instanceWebRouteDto = z
 
 export const currentUserDto = z
   .object({
-    profile: z.object(directoryIdentity),
+    // 22.6 部分用户响应省略删除标记。显式停用和未知值均不可作为会话身份。
+    profile: z
+      .object({ ...directoryIdentity, deleted: zBool.optional() })
+      .refine((profile) => profile.deleted !== true)
+      .transform(({ id, account, realname, dept, role }) => ({
+        id,
+        account,
+        realname,
+        dept,
+        role,
+      })),
   })
   .transform(({ profile }) => brandDto(profile, currentUserBrand));
 

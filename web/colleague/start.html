@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+    />
+    <title>更好用的禅道 · 公司工作台</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: light;
+        --ink: #192e2c;
+        --muted: #596c68;
+        --green: #10644e;
+        --line: #dbe4df;
+      }
+      body {
+        margin: 0;
+        background: #f5f7f4;
+        color: var(--ink);
+        font:
+          15px/1.65 "Segoe UI",
+          "Microsoft YaHei UI",
+          "PingFang SC",
+          sans-serif;
+      }
+      main,
+      header,
+      footer {
+        width: min(996px, calc(100% - 40px));
+        margin: auto;
+      }
+      header,
+      footer,
+      .brand,
+      .row,
+      .tags,
+      .action {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      .row {
+        justify-content: space-between;
+        gap: 14px;
+      }
+      header {
+        height: 92px;
+      }
+      .brand {
+        font-weight: 730;
+        font-size: 18px;
+        letter-spacing: 0.01em;
+        gap: 11px;
+      }
+      .logo {
+        color: white;
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: var(--green);
+        display: grid;
+        place-items: center;
+      }
+      .muted,
+      small,
+      footer {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .panel {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        overflow: hidden;
+      }
+      .intro {
+        position: relative;
+        isolation: isolate;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: clamp(24px, 5vw, 54px);
+        background: #e4efe9;
+        border-bottom: 1px solid #d4e4dc;
+      }
+      .intro-text {
+        max-width: 500px;
+      }
+      .intro p {
+        color: #435e56;
+        max-width: 420px;
+        margin: 10px 0 26px;
+      }
+      .tags {
+        color: #245f4c;
+        font-size: 13px;
+        font-weight: 650;
+        gap: 9px;
+      }
+      .tags:before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #247b5b;
+      }
+      h1 {
+        font-size: clamp(29px, 4vw, 42px);
+        line-height: 1.27;
+        letter-spacing: -0.03em;
+        margin: 13px 0 0;
+      }
+      h2 {
+        font-size: 19px;
+        margin: 0;
+      }
+      .art {
+        width: 32%;
+        max-width: 290px;
+        flex-shrink: 0;
+      }
+      .action {
+        background: var(--green);
+        color: white;
+        font: inherit;
+        font-weight: 650;
+        width: max-content;
+        gap: 22px;
+        text-decoration: none;
+        cursor: pointer;
+        border: 0;
+        border-radius: 10px;
+        min-height: 48px;
+        padding: 10px 20px;
+      }
+      .action:hover {
+        background: #0c503e;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      summary:focus-visible {
+        outline: 3px solid #c58825;
+        outline-offset: 4px;
+      }
+      .destination {
+        font:
+          12px/1.6 Consolas,
+          monospace;
+        display: block;
+        color: #4c6d60;
+        margin-top: 11px;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
+      .paths {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 24px;
+        padding: 30px clamp(24px, 5vw, 54px);
+      }
+      .paths article + article {
+        border-left: 1px solid var(--line);
+        padding-left: 24px;
+      }
+      h3 {
+        font-size: 16px;
+        margin: 0 0 7px;
+      }
+      p {
+        margin: 0;
+      }
+      .paths p,
+      .draft-note,
+      .help {
+        font-size: 14px;
+        color: var(--muted);
+      }
+      details {
+        margin-top: 16px;
+      }
+      summary {
+        padding: 21px 28px;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 18px;
+        cursor: pointer;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary:after {
+        content: "+";
+        color: var(--green);
+        font-size: 25px;
+      }
+      details[open] > summary:after {
+        content: "−";
+      }
+      .draft {
+        padding: 0 28px 26px;
+      }
+      label {
+        display: block;
+        font-weight: 650;
+        margin: 16px 0 6px;
+      }
+      textarea,
+      input {
+        border: 1px solid #c1d1c8;
+        border-radius: 8px;
+        width: 100%;
+        padding: 11px 13px;
+        font: inherit;
+        background: #fbfcfb;
+        color: inherit;
+        resize: vertical;
+      }
+      textarea:focus,
+      input:focus {
+        outline: 2px solid #39846a;
+        outline-offset: 1px;
+      }
+      .row {
+        margin-top: 16px;
+        justify-content: flex-start;
+        flex-wrap: wrap;
+      }
+      button.clear {
+        color: var(--muted);
+        border: 0;
+        background: none;
+        padding: 9px;
+        cursor: pointer;
+        font: inherit;
+      }
+      #notice {
+        color: var(--green);
+        font-size: 14px;
+      }
+      .help {
+        padding: 24px 4px 0;
+        line-height: 1.85;
+      }
+      footer {
+        padding: 26px 4px 40px;
+        font-size: 12px;
+      }
+      @media (max-width: 700px) {
+        header {
+          height: 74px;
+        }
+        .brand {
+          font-size: 16px;
+        }
+        .art {
+          display: none;
+        }
+        .intro {
+          padding: 29px 23px;
+        }
+        .paths {
+          grid-template-columns: 1fr;
+          gap: 16px;
+          padding: 23px;
+        }
+        .paths article + article {
+          border-left: 0;
+          padding: 15px 0 0;
+          border-top: 1px solid var(--line);
+        }
+        summary {
+          padding: 18px 22px;
+        }
+        .draft {
+          padding: 0 22px 22px;
+        }
+        main,
+        header,
+        footer {
+          width: calc(100% - 28px);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo"
+          ><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 6h8M5 12h4M5 18h6M11 13l3 3 6-8"
+              fill="none"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2.2"
+            /></svg></span
+        >更好用的禅道
+      </div>
+      <span class="muted">公司内网 · 1.0</span>
+    </header>
+    <main>
+      <div class="panel">
+        <div class="intro">
+          <div class="intro-text">
+            <div class="tags">团队只读工作台</div>
+            <h1>看看今天该跟进什么</h1>
+            <p>
+              用自己的禅道账号登录，查看待办、需求进展和团队计划。能看到的内容由你的职责和禅道权限决定。
+            </p>
+            <a
+              class="action"
+              href="__PORTAL__/"
+              target="_blank"
+              rel="noopener noreferrer"
+              >打开公司工作台 <span aria-hidden="true">↗</span></a
+            >
+            <span class="destination">__PORTAL__/</span>
+          </div>
+          <svg class="art" viewBox="0 0 280 230" fill="none" aria-hidden="true">
+            <circle cx="142" cy="119" r="105" fill="#d1e4d9" />
+            <path
+              d="M32 179L228 198M19 190l95 10"
+              stroke="#b2cbc0"
+              stroke-width="2"
+              stroke-linecap="round"
+            />
+            <g transform="rotate(10 148 106)">
+              <rect
+                x="83"
+                y="30"
+                width="149"
+                height="163"
+                rx="14"
+                fill="#2a7661"
+              />
+              <path
+                d="M104 53h85M104 66h66"
+                stroke="#80ac9e"
+                stroke-width="5"
+                stroke-linecap="round"
+              />
+            </g>
+            <g transform="rotate(-7 128 124)">
+              <rect
+                x="48"
+                y="45"
+                width="156"
+                height="153"
+                rx="13"
+                fill="#fffffb"
+                stroke="#b4cfc3"
+                stroke-width="1.6"
+              />
+              <rect x="69" y="69" width="75" height="8" rx="4" fill="#244d41" />
+              <path
+                d="M98 102h72M98 132h56M98 162h67"
+                stroke="#b8cfc5"
+                stroke-width="6"
+                stroke-linecap="round"
+              />
+              <path
+                d="M69 100l6 6 10-12M69 130l6 6 10-12"
+                stroke="#247c60"
+                stroke-width="4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <rect
+                x="69"
+                y="154"
+                width="15"
+                height="15"
+                rx="4"
+                stroke="#a4bfb3"
+                stroke-width="2"
+              />
+            </g>
+            <circle
+              cx="204"
+              cy="164"
+              r="35"
+              fill="#f4cb76"
+              stroke="#fcf9ed"
+              stroke-width="5"
+            />
+            <path
+              d="M204 146v19l13 8"
+              stroke="#614820"
+              stroke-width="4"
+              stroke-linecap="round"
+            />
+          </svg>
+        </div>
+        <div class="paths">
+          <article>
+            <h3>我今天做什么</h3>
+            <p>选择自己的职责，先看逾期和今天到期的工作。注意核对当前月份。</p>
+          </article>
+          <article>
+            <h3>需求到哪一步了</h3>
+            <p>
+              在需求查询里找标题或编号，打开详情核对当前处理人和最近的进展。
+            </p>
+          </article>
+          <article>
+            <h3>计划还差什么</h3>
+            <p>
+              有计划权限时，先看未交付项和负责人。看到数据不完整提示时，回禅道核对。
+            </p>
+          </article>
+        </div>
+      </div>
+      <details class="panel" id="draft">
+        <summary>
+          <div>
+            <h2>我想提个需求</h2>
+            <span class="draft-note"
+              >先整理成一段可以发给同事的文字。内容只留在当前页面。</span
+            >
+          </div>
+        </summary>
+        <div class="draft">
+          <label for="where">在哪个产品或页面</label>
+          <input
+            id="where"
+            placeholder="例如，订单列表"
+            maxlength="160"
+            autocomplete="off"
+          />
+          <label for="need">遇到什么问题，希望怎样改</label>
+          <textarea
+            id="need"
+            rows="3"
+            placeholder="谁在什么情况下遇到了什么困难？"
+            maxlength="6000"
+            autocomplete="off"
+          ></textarea>
+          <label for="done">怎么判断已经解决</label>
+          <textarea
+            id="done"
+            rows="2"
+            placeholder="写下可以观察到的结果"
+            maxlength="3000"
+            autocomplete="off"
+          ></textarea>
+          <div class="row">
+            <button type="button" class="action" id="copy">复制草稿</button>
+            <button type="button" class="clear" id="clear">清空</button>
+            <span id="notice" role="status"></span>
+          </div>
+          <textarea
+            id="fallback"
+            aria-label="可手动复制的草稿"
+            rows="6"
+            hidden
+            readonly
+          ></textarea>
+          <p class="draft-note">
+            离开或刷新会清空。复制后可交给负责同事核对、查重和提报。这里不会自动提交或通知。
+          </p>
+        </div>
+      </details>
+      <p class="help">
+        <strong>打不开或没有看到工作？</strong>
+        先连接公司内网，核对地址和登录账号。证书异常请停止登录并联系
+        IT。缺少职责时请联系工作台管理员，不要借用他人账号。
+      </p>
+      <noscript
+        >打开公司工作台无需本页脚本。整理草稿需要启用 JavaScript。</noscript
+      >
+    </main>
+    <footer>
+      <span>仅供获准同事内部使用</span><span>请在使用后退出工作台</span>
+    </footer>
+    <script>
+      const el = (id) => document.getElementById(id);
+      const fields = ["where", "need", "done"];
+      let revision = 0;
+      function resetCopy() {
+        revision++;
+        el("fallback").hidden = true;
+        el("fallback").value = "";
+        el("notice").textContent = "";
+      }
+      function clearDraft() {
+        for (const key of fields) el(key).value = "";
+        resetCopy();
+      }
+      for (const key of fields) el(key).addEventListener("input", resetCopy);
+      el("clear").onclick = () => {
+        clearDraft();
+        el("where").focus();
+      };
+      el("copy").onclick = async () => {
+        resetCopy();
+        const stamp = revision;
+        const [where, need, done] = fields.map((key) => el(key).value.trim());
+        if (!need) {
+          el("need").focus();
+          el("notice").textContent = "请先写下遇到的问题。";
+          return;
+        }
+        const draft = [
+          "涉及范围　" + (where || "待确认"),
+          "问题与建议　" + need,
+          "验收条件　" + (done || "待确认"),
+        ].join("\n");
+        try {
+          await navigator.clipboard.writeText(draft);
+          if (stamp === revision)
+            el("notice").textContent = "已复制草稿，尚未提交。";
+        } catch {
+          if (stamp !== revision) return;
+          el("fallback").hidden = false;
+          el("fallback").value = draft;
+          el("fallback").select();
+          el("notice").textContent =
+            "浏览器未允许自动复制。请手动复制下面的文字。";
+        }
+      };
+      window.addEventListener("pagehide", clearDraft);
+    </script>
+  </body>
+</html>

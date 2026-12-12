@@ -243,11 +243,13 @@ function launcherString(value: string): string {
 
 export function readCodexSetupRegistration(original: string) {
   let section = "";
+  let registered = false;
   const values = new Map<string, string>();
   for (const line of statements(original, "\n")) {
     const header = table.exec(line);
     if (header?.[2]) {
       section = normalizeKey(header[2]);
+      if (section === server || section === envTable) registered = true;
       continue;
     }
     const entry = assignment(line);
@@ -266,12 +268,18 @@ export function readCodexSetupRegistration(original: string) {
       values.set(key, entry.value.trim());
     }
   }
+  const origin = values.get("env.BZT_CENTRAL_ORIGIN");
+  const instance = values.get("env.BZT_CENTRAL_INSTANCE");
   const config = values.get("env.BZT_CONFIG");
   const baseUrl = values.get("env.ZENTAO_BASE_URL");
   const setupTarget = values.get("env.BZT_SETUP_TARGET");
   const cwd = values.get("cwd");
   const args = values.get("args");
   return {
+    registered,
+    centralOrigin: origin === undefined ? undefined : launcherString(origin),
+    centralInstance:
+      instance === undefined ? undefined : launcherString(instance),
     config: config === undefined ? undefined : launcherString(config),
     cwd: cwd === undefined ? undefined : launcherString(cwd),
     setupTarget:
@@ -296,8 +304,10 @@ export function mergeCodexToml(
   assertManagedLauncher: (command?: string, args?: string[]) => void,
   config?: string,
   setupTarget?: string,
+  centralEnv: Record<string, string> = {},
 ) {
   const managedEnv = {
+    ...centralEnv,
     ...(config !== undefined && { BZT_CONFIG: config }),
     ...(setupTarget !== undefined && { BZT_SETUP_TARGET: setupTarget }),
   };

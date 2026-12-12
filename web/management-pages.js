@@ -14,11 +14,12 @@ import {
   scheduleMatrix,
 } from "./management-skeleton.js";
 import { icon } from "./meridian-icons.js";
+import { renderPlanMembers } from "./plan-members.js";
 import { permissionBanner } from "./review-page.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 
 const queueBuckets = [
-  ["toReceive", "① 待接收拆解", "勾选一键建齐五阶段"],
+  ["toReceive", "① 待接收拆解", "核对接收人和缺少的阶段任务"],
   ["inDev", "② 在研推进中", "研发至测试阶段"],
   ["carriedOver", "③ 上月遗留", "打标不重复计数"],
   ["planNoIteration", "④ 有计划未排迭代", "需拆解挂入迭代"],
@@ -648,7 +649,7 @@ function drawQueue(toolbar, output, ctx, report, query, mount) {
     const [id, label] = queueBuckets.find(([key]) => key === active);
     const { body, head } = card(area, label, "vp-card");
     const actions = add(head, "div", undefined, "row-actions");
-    if (!mayDecompose)
+    if (!mayDecompose && !ctx.readOnly)
       add(
         actions,
         "span",
@@ -787,7 +788,9 @@ function queue(parent, ctx, initial) {
   if (!canDecompose(ctx))
     permissionBanner(
       parent,
-      "当前角色为只读查看：批量拆解阶段任务、退回误指派草稿、月底挪月及历史任务清理仅研发主管（RM）可执行。",
+      ctx.readOnly
+        ? "此处只读。打开需求详情核对接收人和阶段任务，需要调整时请在禅道按本人权限办理。"
+        : "当前职责可查看队列。拆解研发任务、挪月和历史任务清理由获授权的研发主管办理。",
     );
   if (!allowed(ctx, "get_monthly_dev_queue")) {
     notice(parent, "当前职责没有读取月度研发队列的权限。");
@@ -1204,13 +1207,13 @@ export function renderSchedule(container, ctx, initial = {}) {
   const self = personalScope(ctx);
   const canWrite = canDecompose(ctx);
   const tabs = [
-    ["queue", "月度待研发与批量拆解", queue, "Layers"],
     [
-      "matrix",
-      self ? "我的月度排期" : "月度排期热力矩阵与临时指派",
-      matrix,
-      "Users",
+      "queue",
+      ctx.readOnly ? "月度研发队列" : "月度待研发与批量拆解",
+      queue,
+      "Layers",
     ],
+    ["matrix", self ? "我的月度排期" : "月度排期与人选试算", matrix, "Users"],
   ];
   mountTabs(
     container,
@@ -1219,7 +1222,9 @@ export function renderSchedule(container, ctx, initial = {}) {
       title: "拆解与排期",
       subtitle: self
         ? "查看所选月份的待研发队列、本人负荷与叶子任务"
-        : "一站式建齐【研发】【接口】【测试】【验收】【交付】任务，查看所选月份的成员可用容量",
+        : canWrite
+          ? "核对接收范围，按适用阶段拆解任务，再看成员当月负荷。"
+          : "先看哪些需求还在等人接收，再按团队排期判断谁有余量。",
       access: canWrite ? "可操作（研发主管）" : "只读查看",
       readOnly: !canWrite,
     },
@@ -2016,7 +2021,12 @@ function commitmentCard(parent, ctx, data, mount) {
       "seg-tab",
     ),
   );
-  add(head, "span", "仅研发主管可登记挪月", "readonly-muted-note");
+  add(
+    head,
+    "span",
+    ctx.readOnly ? "仅查看已登记的变更" : "仅研发主管可登记挪月",
+    "readonly-muted-note",
+  );
   if (mount) for (const control of controls.values()) control.disabled = true;
   render("baseline");
   return baseline;
@@ -2187,12 +2197,12 @@ function iterationPanels(left, right, ctx, iteration, mount) {
   });
 }
 
-function drawPlans(output, ctx, reports, mount) {
+function drawPlans(output, ctx, reports, mount, expand) {
   const [planReport, commitmentReport, iterationReport] = reports ?? [];
   if (reports) {
     resultGap(output, planReport, "L3 计划");
-    resultGap(output, commitmentReport, "月度承诺");
-    resultGap(output, iterationReport, "迭代过程指标");
+    if (commitmentReport) resultGap(output, commitmentReport, "月度承诺");
+    if (iterationReport) resultGap(output, iterationReport, "迭代过程指标");
   }
   const plan = planReport?.value?.data;
   const commitments = commitmentReport?.value?.data;
@@ -2223,6 +2233,33 @@ function drawPlans(output, ctx, reports, mount) {
   );
   const commitment = add(grid, "div", undefined, "kpi-card");
   add(commitment, "div", `${month ?? "月度"} 承诺基线与挪月`, "kpi-label");
+  if (expand) {
+    const more = button(
+      commitment,
+      "查看月度承诺与迭代",
+      () => expand(more),
+      "btn-secondary btn-sm",
+    );
+    add(
+      commitment,
+      "p",
+      "按产品和月份核对，单个 L3 筛选只适用于计划。",
+      "kpi-foot",
+    );
+    if (plan?.members) {
+      const card = add(
+        output,
+        "section",
+        undefined,
+        "panel-card pm-plan-detail",
+      );
+      add(card, "h2", "计划内需求", "panel-title");
+      renderPlanMembers(card, ctx, planReport.value);
+    }
+    l3Panel(output, plan, month);
+    showEvidence(output, planReport.value, "L3 计划统计口径与数据依据");
+    return;
+  }
   const total = add(commitment, "div", undefined, "kpi-num tabular");
   const ratioBar = add(commitment, "div", undefined, "kpi-ratio-bar");
   ratioBar.setAttribute("aria-hidden", "true");
@@ -2294,17 +2331,44 @@ function plans(parent, ctx, initial) {
     output,
     ctx,
     ({ plan, ...filters }) =>
-      Promise.allSettled([
-        read({
-          view: "plan",
-          groupBy: "module",
-          ...filters,
-          ...(plan && { plan }),
-        }),
-        read({ view: "commitment", ...filters }),
-        read({ view: "iteration", ...filters }),
-      ]),
-    (result) => drawPlans(output, ctx, result),
+      read({
+        view: "plan",
+        groupBy: "module",
+        includeMembers: true,
+        ...filters,
+        ...(plan && { plan }),
+      }),
+    (result, selection) => {
+      const slot = add(output, "div", undefined, "management-section");
+      const first = { status: "fulfilled", value: result };
+      // 二级查询只更新本次绘制的节点。重新筛选或切页后，迟到结果不会替换新内容。
+      drawPlans(slot, ctx, [first], undefined, async (control) => {
+        if (control.disabled || !ctx.current()) return;
+        control.disabled = true;
+        control.textContent = "正在核对月度承诺与迭代…";
+        const filters = selection.product ? { product: selection.product } : {};
+        const extra = await Promise.allSettled(
+          ["commitment", "iteration"].map((view) => read({ view, ...filters })),
+        );
+        if (!ctx.current()) return;
+        slot.replaceChildren();
+        if (
+          extra.some(
+            (r) =>
+              r.status === "rejected" &&
+              ([401, 403, 404].includes(r.reason?.status) ||
+                ["AUTH_FAILED", "PERMISSION_DENIED", "NOT_FOUND"].includes(
+                  r.reason?.code,
+                )),
+          )
+        ) {
+          notice(slot, "当前访问权限无法确认，请重新查询计划。", "danger");
+          return;
+        }
+        drawPlans(slot, ctx, [first, ...extra]);
+        button(slot, "返回计划内需求", () => run(selection));
+      });
+    },
     (mount) => drawPlans(output, ctx, undefined, mount),
   );
   const refresh = () => run(pick({ product, plan }));
@@ -2349,7 +2413,7 @@ export function renderReleaseRisks(container, ctx, initial = {}) {
       banner:
         readOnly &&
         (ctx.readOnly
-          ? "当前为集中只读工作台，仅保留查看与核对能力；登记例外或拆解收尾请在本地 Agent 或禅道执行。"
+          ? "当前为集中只读工作台。登记例外或拆解收尾请按权限联系相应负责人办理。"
           : "当前角色以只读核验为主，版本发布例外由产品管理审批并留痕。"),
     },
     tabs,

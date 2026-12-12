@@ -484,7 +484,11 @@ export default [
     },
   },
   {
-    files: ["src/adapters/web/server.ts", "src/adapters/server/http.ts"],
+    files: [
+      "src/adapters/web/server.ts",
+      "src/adapters/server/http.ts",
+      "src/adapters/colleague/server.ts",
+    ],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -513,7 +517,20 @@ export default [
     },
   },
   {
-    files: ["src/services/credential-file-access.ts"],
+    // 仅允许两个内网工作台客户端使用 fetch。禅道与企微请求仍经 api/internal。
+    files: [
+      "src/adapters/mcp/central-client.ts",
+      "src/adapters/colleague/client.ts",
+    ],
+    rules: {
+      "no-restricted-globals": restrictedGlobals(nonFetchNetworkGlobals),
+    },
+  },
+  {
+    files: [
+      "src/services/credential-file-access.ts",
+      "src/adapters/setup/command.ts",
+    ],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -538,7 +555,7 @@ export default [
     },
   },
   {
-    files: ["src/adapters/setup/command.ts"],
+    files: ["src/adapters/web/open-local-page.ts"],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -548,7 +565,7 @@ export default [
             "node:process",
             {
               name: "node:child_process",
-              allowImportNames: ["execFile", "spawn"],
+              allowImportNames: ["spawn"],
             },
           ],
           patterns: [
