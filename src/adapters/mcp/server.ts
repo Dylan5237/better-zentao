@@ -313,6 +313,18 @@ function isToolName(name: string): name is keyof typeof tools {
   return Object.hasOwn(tools, name);
 }
 
+// docs/07 §1。get_my_work 可推进已读，成员排期可导出文件，预览会落操作计划。
+const readOnlyTools: ReadonlySet<string> = new Set([
+  "resolve_context",
+  "get_team_work",
+  "query_stories",
+  "get_story_progress",
+  "scan_workflow_risks",
+  "get_operation",
+  "get_plan_progress",
+  "get_monthly_dev_queue",
+] satisfies Array<keyof typeof tools>);
+
 export function createMcpServer(
   runtime?: WorkbenchRuntime,
   central?: CentralBackend,
@@ -335,6 +347,9 @@ export function createMcpServer(
         name,
         description,
         inputSchema,
+        ...(readOnlyTools.has(name)
+          ? { annotations: { readOnlyHint: true } }
+          : {}),
       })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {

@@ -532,6 +532,7 @@ const candidateSchema = z.union([
   }),
 ]);
 const detailSchema = z.object({
+  reasonCode: z.string().optional(),
   fields: z.array(z.string()).optional(),
   missing: z.array(z.string()).optional(),
   candidates: z.array(candidateSchema).optional(),
@@ -545,6 +546,31 @@ const detailSchema = z.object({
 });
 const publicBusinessSentence =
   /^(?:(?:需求)?标题(?:已存在|不能为空|过长)|(?:该)?需求不存在|缺少必填(?:字段|项)|参数不合法|没有(?:创建|查看)需求的权限)$/u;
+
+// 只投影固定指引，不拼接禅道正文、未知异常、对象或人员字段。
+const ruleGuidance = new Map([
+  [
+    "HANDOFF_STATE",
+    "请先核对需求类别和原生状态。设计移交需要已激活的设计需求，激活移交需要草稿或已激活的研发需求。",
+  ],
+  ["HANDOFF_SCOPE", "还缺本次实现范围。请先补齐范围，再生成移交预览。"],
+  [
+    "HANDOFF_REVIEW",
+    "尚未核实设计评审已完成。请检查评审任务，完成实际评审并在禅道记录后再移交。",
+  ],
+  [
+    "INACTIVE_STORY",
+    "需求尚未激活，不能拆解任务。请先按评审与移交流程核对原生状态。",
+  ],
+  [
+    "EXECUTION_DATES",
+    "预计开始和截止日期应落在所属执行的起止日期内，且开始不能晚于截止。请核对排期。",
+  ],
+  [
+    "NO_MISSING_STAGE",
+    "没有需要补建的适用阶段任务。请查看现有任务及其状态，避免重复创建。",
+  ],
+]);
 
 export function projectToolError(
   error: unknown,
@@ -600,7 +626,10 @@ export function projectToolError(
   }
   const manual = parsed?.manual;
   const root = normalizeZentaoBaseUrl(env.ZENTAO_BASE_URL ?? "");
-  let guidance: string | undefined;
+  let guidance =
+    code === "RULE_VIOLATION" && parsed?.reasonCode
+      ? ruleGuidance.get(parsed.reasonCode)
+      : undefined;
   if (
     manual &&
     root &&

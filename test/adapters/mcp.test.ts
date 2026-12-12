@@ -548,6 +548,27 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
   const { client, call } = await connect();
   const listed = (await client.listTools()).tools;
   expect(listed.map(({ name }) => name).sort()).toEqual([...tools].sort());
+  for (const item of listed) {
+    const businessRead = [
+      "get_story_progress",
+      "get_team_work",
+      "query_stories",
+      "get_operation",
+      "resolve_context",
+      "get_plan_progress",
+      "get_monthly_dev_queue",
+      "scan_workflow_risks",
+    ].includes(item.name);
+    expect(item.annotations?.readOnlyHint === true, item.name).toBe(
+      businessRead,
+    );
+  }
+  expect(listed.find((t) => t.name === "get_my_work")?.description).toContain(
+    "markSeen=false",
+  );
+  expect(listed.find((t) => t.name === "handoff_story")?.description).toContain(
+    "已有",
+  );
   for (const tool of listed) {
     expect(
       tool.description?.split("\n").map((line) => line.split("：")[0]),

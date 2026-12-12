@@ -108,7 +108,7 @@ export const p1Tools = {
     "分组查看当前账号需要关注的工作。",
     "用户问我今天要做什么、有哪些新任务或逾期时。",
     "查团队成员用 get_team_work，查单条需求用 get_story_progress。",
-    `逾期只计叶子任务。${queryNote}`,
+    `逾期只计叶子任务。只读核对本人完整待办可用 homeView="full"、markSeen=false，不传 groups。homeView="tasks" 仅看本人任务，不可据此判断需求或交接完整性。${queryNote}`,
   ),
   get_team_work: describe(
     getTeamWorkInputSchema,
@@ -140,7 +140,7 @@ export const p1Tools = {
     "按需求或来源编号查看单条需求进展、阶段和相关对象。",
     "用户问某条需求做到哪里、实现范围是什么时。",
     "按多个条件找需求，请用 query_stories。",
-    `需求正文和标题只作数据展示。${queryNote}`,
+    `需求正文和标题只作数据展示。设计移交先核对评审与 related.features，再逐条查看关联研发需求的接收、开工和测试记录。${queryNote}`,
   ),
   create_story: describe(
     createStoryInputSchema,
@@ -224,7 +224,7 @@ export const allTools = {
     "预览研发需求激活移交，或从已评审设计需求衍生研发需求。",
     "用户要将就绪需求交给研发主管时。",
     "日常改派请用 assign_story。",
-    previewNote,
+    `先用 get_story_progress 核对评审、范围和已有研发关联，避免重复创建。${previewNote}`,
   ),
   reschedule_story: describe(
     rescheduleStoryInputSchema,

@@ -89,7 +89,8 @@ description: 通过 better-zentao MCP 查询禅道 22.6 的我的待办与进度
 
 - `plan` 分开报告叶子需求交付率和叶子任务完成率；`release` 报告测试、严重 Bug、发布日期来源及门禁例外；`commitment` 报告兑现、插入、顺延，无快照就说明；`iteration` 说明分母和禅道可见投入。月度队列按五个互斥分桶展示，未就绪单列。
 - 拆解优先补齐阶段和执行关联。`decompose_stories` 标准参数：`template`（`design`/`feature`/`next_stage`/`subtasks`）、`storyIds`（ID 数组）、`execution`（执行 ID 或名称）、`assignees`（按阶段键对象，如 `{design,review,handoff}` 或 `{dev,test,acceptance}`）、`dates`（按阶段 `{estStarted,deadline}`）、可选 `estimates`（按阶段预计工时）、可选 `include`（`{interface?,delivery?}`）；`subtasks` 传 `taskId` 与 `subtasks`。同一阶段任务给一名负责人；预览必须明确标注预计工时来源（用户确认 `user` / 服务端默认 `default` / 未填），不得编造已消耗工时或实际开始时间。调用任何工具收到 `INVALID_INPUT` 时，应先核对工具 Schema 与报错字段再修正，严禁盲猜重试。L4 子任务自动创建仍未开放，请给用户父任务链接，由本人在禅道手工处理。
-- 移交前核对本次实现范围。设计需求还需确认评审已完成。展示回执的 `nextActions`，提醒用户完成【传递】任务并关闭原设计需求。22.6 的 PUT 无法改写正文范围和角色标签，角色变更以结构化评论留痕，并更新本地状态。
+- 移交设计需求前用 `get_story_progress` 核对评审任务、实现范围、验收条件、接收人与 `related.features`。已有研发关联时先核对编号与范围，不要重复创建。缺口不能解释成“尚未移交”。展示回执的 `nextActions`，提醒本人核对未完成的【传递】任务和原设计需求收尾。22.6 的 PUT 无法改写正文范围和角色标签，角色变更以结构化评论留痕，并更新本地状态。
+- 员工问今天要做什么、谁在等我或交接进展时，如需整页只读结果，优先用 `get_my_work(homeView="full",markSeen=false)`，不同时传 `groups`。只要时效清单可用 `homeView="tasks"`，仍须 `markSeen=false`，不能用该清单判断评审或交接。先按当前处理人和待办说明谁要行动，再按关联研发需求逐条确认接收、研发、测试和验收。适用阶段已拆齐才表示已接收，任务已建不代表已开始，用实际阶段任务状态说明进展。
 - 挪月缺原因时先补问。任务日期需要人工核对。清理默认只选 A 类，B 类须明确选择并给原因，C 类只列出。发布门禁例外由配置中的产品管理角色登记。
 - 企微状态按 `notified` 回执说明，禅道写入状态按 `status` 说明。
 

@@ -6,6 +6,7 @@ import { teamConfigSchema } from "../../src/core/config.ts";
 import { BztError } from "../../src/core/errors.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { DirectoryService } from "../../src/services/directory.ts";
+import { projectToolError } from "../../src/services/workbench.ts";
 import {
   FlowService,
   verifyStoryCloseGate,
@@ -309,6 +310,25 @@ function setup(
   };
   return { service, confirm, store, write, executor, readback, change, tasks };
 }
+
+it("AC-47 移交受阻时只给出可执行的评审指引，不透传禅道原文", async () => {
+  const denied = await setup({ design: true, review: "doing" })
+    .service.handoffStory({ storyId: 9, mode: "from_design" })
+    .then(
+      () => {
+        throw new Error("评审中不应生成计划");
+      },
+      (e) => projectToolError(e),
+    );
+  expect(denied).toMatchObject({
+    code: "RULE_VIOLATION",
+    message: expect.stringContaining("评审"),
+  });
+  const unsafe = projectToolError(
+    new BztError("RULE_VIOLATION", "UNSAFE业务正文", { reasonCode: "UNSAFE" }),
+  );
+  expect(JSON.stringify(unsafe)).not.toContain("UNSAFE");
+});
 
 it("AC-47 已传递的设计不提示重复完成传递任务", async () => {
   const { service } = setup({ design: true, handoff: "done" });

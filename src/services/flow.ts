@@ -845,7 +845,9 @@ export class FlowService {
         : story.category !== "feature" ||
           !["draft", "active"].includes(story.status)
     )
-      throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。");
+      throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。", {
+        reasonCode: "HANDOFF_STATE",
+      });
     const sections = specSections(story.spec ?? "");
     const feature = fromDesign ? input.feature : undefined;
     const scope =
@@ -854,6 +856,7 @@ export class FlowService {
       throw new BztError(
         "RULE_VIOLATION",
         "缺少本次实现范围，请先补齐需求正文。",
+        { reasonCode: "HANDOFF_SCOPE" },
       );
 
     const warnings: Warnings = [];
@@ -868,6 +871,7 @@ export class FlowService {
         throw new BztError(
           "RULE_VIOLATION",
           "设计需求的【评审】任务尚未完成，无法移交。",
+          { reasonCode: "HANDOFF_REVIEW" },
         );
       const { handoff } = evidence;
       if (evidence.linked)
