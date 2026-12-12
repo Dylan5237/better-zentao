@@ -263,7 +263,7 @@ class ManagementRead {
   private readonly productStories = new Map<number, Promise<Story[]>>();
   private readonly productBugs = new Map<
     number,
-    Promise<{ items: Bug[]; truncated: boolean } | undefined>
+    ReturnType<ManagementRead["loadBugs"]>
   >();
   private people = new Map<string, string>();
   private peopleLoad?: Promise<void>;
@@ -481,11 +481,23 @@ class ManagementRead {
   bugs(productId: number) {
     const prior = this.productBugs.get(productId);
     if (prior) return prior;
-    const next = this.page(`bugs:${productId}`, () =>
-      listProductBugs(this.options.client, productId),
-    );
+    const next = this.loadBugs(productId);
     this.productBugs.set(productId, next);
     return next;
+  }
+
+  private async loadBugs(productId: number) {
+    const page = await this.page(`bugs:${productId}`, () =>
+      listProductBugs(this.options.client, productId),
+    );
+    if (!page) return undefined;
+    return {
+      ...page,
+      byStory: Map.groupBy(
+        page.items.filter((bug) => bug.product === productId),
+        (bug) => bug.story,
+      ),
+    };
   }
 
   detail(id: number, expected?: Story) {
@@ -859,7 +871,7 @@ async function storyEvidence(
     detail && !state.planReport
       ? await state.tasks(linked.map(({ id }) => id))
       : undefined;
-  const grouped = groupTasks(loaded?.rows ?? []).get(row.id) ?? [];
+  const grouped = loaded ? (groupTasks(loaded.rows).get(row.id) ?? []) : [];
   const belongs = (task: WorkTask) => {
     const execution = visible.get(task.execution);
     return Boolean(
@@ -945,13 +957,15 @@ async function storyEvidence(
     tasksComplete: tasksComplete && !incompleteTree,
   };
   // docs/04 §4.4。测试任务完成后，严重 Bug 仍可阻止需求退出测试阶段。
-  const bugs =
-    options.bugs ??
-    (candidate.status === "active" && stages.stages.test?.status === "completed"
-      ? (await state.bugs(row.product))?.items.filter(
-          (bug) => bug.product === row.product && bug.story === row.id,
-        )
-      : undefined);
+  let bugs = options.bugs;
+  if (
+    !bugs &&
+    candidate.status === "active" &&
+    stages.stages.test?.status === "completed"
+  ) {
+    const page = await state.bugs(row.product);
+    if (page) bugs = page.byStory.get(row.id) ?? [];
+  }
   const progress = featureProgress({
     ...candidate,
     ...summary,

@@ -630,10 +630,18 @@ class TrackingRead {
     return pending;
   }
 
-  private loadBugs(product: number) {
-    return this.page(`bugs:${product}`, () =>
+  private async loadBugs(product: number) {
+    const page = await this.page(`bugs:${product}`, () =>
       listProductBugs(this.options.client, product),
     );
+    if (!page) return undefined;
+    return {
+      truncated: page.truncated,
+      byStory: groupBy(
+        page.items.filter((bug) => !bug.deleted && bug.product === product),
+        (bug) => bug.story,
+      ),
+    };
   }
 
   async stories(
@@ -1731,16 +1739,7 @@ async function storyEvidence(
           ]).map((id) => state.detail(id)),
         )
       : [];
-  const bugs = [
-    ...indexById(
-      (bugPage?.items ?? []).filter(
-        (bug) =>
-          !bug.deleted &&
-          bug.product === story.product &&
-          bug.story === story.id,
-      ),
-    ).values(),
-  ];
+  const bugs = [...indexById(bugPage?.byStory.get(story.id) ?? []).values()];
   const stageInputs = state.stageInputs(tasks.rows);
   const stageIndex = indexById(stageInputs);
   const taskItems = tasks.rows.map((task) =>
@@ -2429,6 +2428,7 @@ export class TrackingService {
     const ownStoryIds = new Set(
       work.leaves.flatMap(({ item }) => (item.story ? [item.story.id] : [])),
     );
+    const monthlyPlans = new Map<number, Set<number>>();
     const stories = month
       ? (
           await Promise.all(
@@ -2440,10 +2440,16 @@ export class TrackingService {
                 return story;
               if (!story.plan?.length) return undefined;
               const plans = await state.plans(story.product);
-              return plans.some(
-                (plan) =>
-                  story.plan?.includes(plan.id) && overlapsPlan(plan, month),
-              )
+              let linked = monthlyPlans.get(story.product);
+              if (!linked) {
+                linked = new Set(
+                  plans
+                    .filter((plan) => overlapsPlan(plan, month))
+                    .map(({ id }) => id),
+                );
+                monthlyPlans.set(story.product, linked);
+              }
+              return story.plan.some((id) => linked.has(id))
                 ? story
                 : undefined;
             }),

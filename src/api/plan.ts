@@ -11,7 +11,7 @@ import {
 import type { PlanDetail, ProductPlan } from "../core/dto/plan.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
-import { getReadClient } from "./internal/read-client.ts";
+import { clientSchema, getReadClient } from "./internal/read-client.ts";
 import { pageSchema } from "./internal/read-page.ts";
 
 const planPage = pageSchema("plans", productPlanDto);
@@ -67,17 +67,21 @@ export async function getPlanDetail(
 
 const deniedPlan = z.object({ status: z.enum(["fail", "failed", "error"]) });
 const pageSize = 100;
+const planStoryPage = clientSchema((timezone) =>
+  z.preprocess((payload) => {
+    if (deniedPlan.safeParse(payload).success)
+      throw new BztError("PERMISSION_DENIED", "禅道未确认当前计划可读。");
+    return payload;
+  }, planStoryPageDtoFor(timezone)),
+);
 
 export async function listPlanStories(
   client: ZentaoReadClient,
   plan: Pick<ProductPlan, "id" | "product">,
 ): Promise<{ items: Story[]; truncated: boolean }> {
-  const { http, timezone } = getReadClient(client);
-  const schema = z.preprocess((payload) => {
-    if (deniedPlan.safeParse(payload).success)
-      throw new BztError("PERMISSION_DENIED", "禅道未确认当前计划可读。");
-    return payload;
-  }, planStoryPageDtoFor(timezone));
+  const state = getReadClient(client);
+  const { http } = state;
+  const schema = planStoryPage(state);
   const rows = new Map<number, Story>();
   let total: number | undefined;
   const mismatch = () =>

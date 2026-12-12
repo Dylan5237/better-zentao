@@ -32,6 +32,20 @@ interface WriteClientState {
   readonly http: Pick<ReturnType<typeof createZentaoHttp>, "write">;
 }
 
+// 同一客户端的时区固定。只复用白名单校验器，每个响应仍独立读取、投影和核对归属。
+export function clientSchema<T extends z.ZodType>(
+  build: (timezone: string) => T,
+) {
+  const schemas = new WeakMap<ReadClientState, T>();
+  return (state: ReadClientState) => {
+    const prior = schemas.get(state);
+    if (prior) return prior;
+    const schema = build(state.timezone);
+    schemas.set(state, schema);
+    return schema;
+  };
+}
+
 const readClients = new WeakMap<
   ZentaoReadClient,
   { read: ReadClientState; write: WriteClientState; revoke: () => void }

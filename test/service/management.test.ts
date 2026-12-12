@@ -1191,3 +1191,33 @@ it("D-03 汇总视图（get_plan_progress）忽略未授权评论与未授权本
     store.close();
   }
 });
+
+it("CR-020 AC-60a 计划成员逐条验证，共享同一批执行任务页", async () => {
+  const executions = Array.from({ length: 40 }, (_, i) => ({
+    ...execution,
+    id: 100 + i,
+  }));
+  const stories = Array.from({ length: 80 }, (_, i) => ({
+    ...story,
+    id: 200 + i,
+    executions: executions.slice(i % 40, (i % 40) + 1),
+  }));
+  const tasks = stories.map(({ id }, i) => ({
+    ...testTask,
+    id: 400 + i,
+    story: id,
+    execution: 100 + (i % 40),
+  }));
+  const { service, requests } = setup({ stories, tasks, executions });
+  const result = await service.getPlanProgress(memberQuery);
+  expect(result.data).toMatchObject({
+    view: "plan",
+    taskCompletionRate: { denominator: 80 },
+  });
+  expect(result.gaps).toEqual([]);
+  const paths = requests.mock.calls.map(
+    ([url]) => new URL(String(url)).pathname,
+  );
+  expect(paths.filter((p) => p.includes("/v1/stories/"))).toHaveLength(80);
+  expect(paths.filter((p) => p.endsWith("/tasks"))).toHaveLength(40);
+});

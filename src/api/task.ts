@@ -8,8 +8,13 @@ import {
 import { BztError } from "../core/errors.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { paginate } from "./internal/paginate.ts";
-import { getReadClient } from "./internal/read-client.ts";
+import { clientSchema, getReadClient } from "./internal/read-client.ts";
 import { pageSchema } from "./internal/read-page.ts";
+
+const taskPage = clientSchema((timezone) =>
+  pageSchema("tasks", taskDtoFor(timezone)),
+);
+const taskDetail = clientSchema(taskDetailDtoFor);
 
 const executionTaskFilter = z.enum([
   "all",
@@ -36,7 +41,8 @@ export async function listExecutionTasks(
   if (!executionTaskFilter.safeParse(status).success) {
     throw new BztError("INVALID_INPUT", "执行任务查询状态不合法。");
   }
-  const { http, timezone, collectorProductAllowed } = getReadClient(client);
+  const state = getReadClient(client);
+  const { http, timezone, collectorProductAllowed } = state;
   const result = await paginate(
     http,
     {
@@ -54,7 +60,9 @@ export async function listExecutionTasks(
     {
       mode: "v1",
       pageSize: 100,
-      schema: pageSchema("tasks", taskDtoFor(timezone), false, Boolean(scope)),
+      schema: scope
+        ? pageSchema("tasks", taskDtoFor(timezone), false, true)
+        : taskPage(state),
       ...(scope
         ? {
             stableScope: {
@@ -80,9 +88,9 @@ export async function getTaskDetail(
   taskId: number,
   boundary?: TaskReadBoundary,
 ): Promise<TaskDetail> {
-  const { http, timezone } = getReadClient(client);
-  const schema = taskDetailDtoFor(timezone);
-  return http.read(
+  const state = getReadClient(client);
+  const schema = taskDetail(state);
+  return state.http.read(
     {
       pathTemplate: "/api.php/v1/tasks/{id}",
       params: { id: taskId },

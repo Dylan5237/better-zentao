@@ -127,6 +127,7 @@ function setup({
   detailStatus = {},
   taskDetails = {},
   currentExecution = execution,
+  productPlans = [plan],
   queryClock = clock,
   contributeStatus = 200,
   myWorkStatus = 200,
@@ -164,6 +165,7 @@ function setup({
   detailStatus?: Record<number, number>;
   taskDetails?: Record<number, unknown>;
   currentExecution?: typeof execution;
+  productPlans?: (typeof plan)[];
   queryClock?: typeof clock;
   contributeStatus?: number;
   myWorkStatus?: number;
@@ -234,7 +236,7 @@ function setup({
         moduleOptionMenu: [{ id: 2, name: "/查询" }],
       },
       "/api.php/v1/products/29/bugs": { bugs },
-      "/api.php/v1/products/29/plans": { plans: [plan] },
+      "/api.php/v1/products/29/plans": { plans: productPlans },
       "/api.php/v2/product/browse": { stories: requirements },
       "/api.php/v2/requirement/view": {
         story: requirements.find(
@@ -2220,4 +2222,69 @@ it("CR-018 G2 两个产品均可见时也不接受与列表不符的详情", asy
   expect(result).toMatchObject({ completeness: "partial", data: { total: 0 } });
   expect(JSON.stringify(result)).not.toContain("异产品标题");
   expect(paths(fetch)).not.toContain("/api.php/v1/executions/7/tasks");
+});
+
+it("CR-020 AC-60c 设计主管完整页按编号读取交接详情与执行任务，各取一次", async () => {
+  const executions = Array.from({ length: 40 }, (_, i) => ({
+    ...execution,
+    id: 100 + i,
+  }));
+  const stories = Array.from({ length: 80 }, (_, i) => ({
+    ...story,
+    id: 200 + i,
+    assignedTo: "design",
+    executions: executions.slice(i % 40, (i % 40) + 1),
+  }));
+  const tasks = stories.map(({ id }, i) => ({
+    ...task,
+    id: 400 + i,
+    story: id,
+    execution: 100 + (i % 40),
+    assignedTo: "design",
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    stories,
+    tasks,
+    extraExecutions: executions.slice(1),
+    currentExecution: executions[0],
+  });
+  const result = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(result.data.maintained).toHaveLength(80);
+  expect(result.data.action.overdue).toHaveLength(80);
+  expect(result.gaps).toEqual([]);
+  const requests = paths(fetch);
+  expect(
+    requests.filter((p) => p.startsWith("/api.php/v1/stories/")),
+  ).toHaveLength(80);
+  expect(requests.filter((p) => p.endsWith("/tasks"))).toHaveLength(40);
+});
+
+it("CR-020 完整页按同产品 L3 计划纳入月外需求，保留原顺序", async () => {
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    tasks: [],
+    stories: ["22", "23", "23,22"].map((plan, i) => ({
+      ...story,
+      id: 200 + i,
+      openedDate: "2026-10-01 12:00:00",
+      plan,
+    })),
+    productPlans: [
+      { ...plan, parent: 20 },
+      { ...plan, id: 23, parent: 20, begin: "2026-10-01", end: "2026-10-31" },
+    ],
+  });
+  const result = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(result.data.maintained.map(({ id }) => id)).toEqual([200, 202]);
+  expect(paths(fetch).filter((p) => p.endsWith("/plans"))).toHaveLength(1);
+  expect(result.gaps).toEqual([]);
 });
