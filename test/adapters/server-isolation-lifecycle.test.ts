@@ -553,8 +553,16 @@ it.each([
     expect((await client.call(detail)).status).toBe(200);
 
     upstream.fail("instanceA", "alice", storyPath, 401);
-    upstream.fail("instanceA", "alice", viewerPath, fault);
+    // 先放行集中端的身份前置核验。对象返回 401 后的复核只发一次。
+    upstream.fail("instanceA", "alice", viewerPath, fault, 1);
+    const start = upstream.requests.length;
     const rejected = await client.call(detail);
+    expect(
+      upstream.requests
+        .slice(start)
+        .map(({ path }) => path)
+        .filter((path) => path === viewerPath || path === storyPath),
+    ).toEqual([viewerPath, storyPath, viewerPath]);
     expect(rejected.status).toBe(503);
     expect(rejected.body).toMatchObject({ code, retryable: true });
     expect(JSON.stringify(rejected.body)).not.toContain(initialTitle);
@@ -579,8 +587,15 @@ it("SRV-LIFE-02 复核 /user 也 401 时撤销受影响会话，不自动重登"
   const { initialTitle, story } = upstream.instances.instanceA;
   expectReport(await alice.call(report), initialTitle);
   upstream.fail("instanceA", "alice", reportPath, 401);
-  upstream.fail("instanceA", "alice", viewerPath, 401);
+  upstream.fail("instanceA", "alice", viewerPath, 401, 1);
+  const start = upstream.requests.length;
   const expired = await alice.call({ ...report, readMode: "sync" });
+  expect(
+    upstream.requests
+      .slice(start)
+      .map(({ path }) => path)
+      .filter((path) => path === viewerPath || path === reportPath),
+  ).toEqual([viewerPath, reportPath, viewerPath]);
   expect(expired.status).toBe(401);
   expect(expired.body).toMatchObject({ code: "AUTH_FAILED" });
   expect(JSON.stringify(expired.body)).not.toContain(initialTitle);
