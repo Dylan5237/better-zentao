@@ -49,6 +49,22 @@ try {
         allowInsecureWorkbenchHttp: true,
       },
     },
+    managerScopes: [
+      {
+        id: "demo-design",
+        instanceId: "demo",
+        managerAccount: "dm",
+        enabled: true,
+        scope: { type: "employees", accounts: ["ds"] },
+      },
+      {
+        id: "demo-dev",
+        instanceId: "demo",
+        managerAccount: "rm",
+        enabled: true,
+        scope: { type: "employees", accounts: ["rd", "qa"] },
+      },
+    ],
     taskDeadlineAdjust: {
       enabled: true,
       allowedInstances: ["demo"],

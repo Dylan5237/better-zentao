@@ -162,7 +162,7 @@ async function main() {
   if (info.sourceSha !== sha || info.production !== false || info.sql !== false)
     throw Error();
   // 只改临时解压的演示页面。交付的 Server 仍保留真实的登录提示。
-  for (const name of ["index.html", "app.js"]) {
+  for (const name of ["index.html", "app.js", "meridian-shell.js"]) {
     const file = join(project, "web", name);
     const before = readFileSync(file, "utf8");
     const after = before
@@ -171,9 +171,7 @@ async function main() {
         "当前为团队集中工作台，请使用本人禅道账号登录。",
         "仅供隔离体验，请勿输入真实账号。设计填 ds，研发主管填 rm，口令 demo123。",
       );
-    if (
-      !after.includes(name === "index.html" ? "隔离体验" : "请勿输入真实账号")
-    )
+    if (!after.includes(name === "app.js" ? "请勿输入真实账号" : "隔离体验"))
       throw Error();
     writeFileSync(file, after);
   }

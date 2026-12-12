@@ -105,6 +105,8 @@ try {
     assert.match(await loginPage.text(), /隔离体验/u);
     const loginScript = await fetch(base + "/app.js");
     assert.match(await loginScript.text(), /请勿输入真实账号/u);
+    const shell = await fetch(base + "/meridian-shell.js");
+    assert.match(await shell.text(), /隔离体验 · 合成数据/u);
   }
   const wrong = await post("login", {
     instanceId: "demo",
@@ -127,6 +129,7 @@ try {
   );
   const overdue = upcoming.items.find(({ id }) => id === 1182);
   assert.equal(overdue.timeState, "overdue");
+  assert.equal(overdue.managerAccount, "dm");
   assert.equal(
     overdue.previewMessage.url,
     base + "/?view=task-deadline&taskId=1182",
