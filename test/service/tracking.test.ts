@@ -1038,6 +1038,82 @@ it.each([200, 403])(
   },
 );
 
+it("AC-60c 本人任务为空时，首屏先核对评审与接收，完整页再查全部需求", async () => {
+  const review = { ...story, id: 42, status: "reviewing", assignedTo: "other" };
+  const { service, fetch } = setup({
+    fresh: true,
+    tasks: [],
+    stories: [story, review],
+    reviewStories: [review],
+  });
+  const first = await service.getMyWork(
+    { homeView: "priorities", markSeen: false },
+    "2026-11",
+  );
+  expect(first.scope.filters.homeView).toBe("priorities");
+  expect(first.data.action.toReview.map(({ id }) => id)).toEqual([42]);
+  expect(first.data.action.toReceive.map(({ id }) => id)).toEqual([31]);
+  expect(paths(fetch)).not.toContain("/api.php/v1/products/29/stories");
+  expect(paths(fetch)).not.toContain("/api.php/v2/my/contribute");
+  expect(first.hints?.join("")).toContain("完整");
+  expect(first.completeness).toBe("complete");
+  const full = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(full.data.action).toEqual(first.data.action);
+  expect(paths(fetch)).toContain("/api.php/v1/products/29/stories");
+  expect(store.seenCursor.get("my_work")?.lastSeenAt ?? 0).toBe(0);
+});
+
+it("AC-60c 有可见任务时首屏不等待需求，仍可单独只查任务", async () => {
+  const { service, fetch } = setup({ fresh: true });
+  const first = await service.getMyWork({
+    homeView: "priorities",
+    markSeen: false,
+  });
+  const tasks = await service.getMyWork({ homeView: "tasks", markSeen: false });
+  expect(first.data).toEqual(tasks.data);
+  expect(first.data.action.overdue).toHaveLength(1);
+  expect(paths(fetch).some((p) => p.includes("/stories"))).toBe(false);
+});
+
+it("AC-60c 首批评审按一屏核对，冲突、无权和超出首批均显式告知，完整页不截断", async () => {
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    ...story,
+    id: 100 + i,
+    title: "待审样例" + i,
+    status: "reviewing",
+    assignedTo: i === 0 ? "dev" : "other",
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    tasks: [],
+    stories: rows,
+    assignedStories: [{ ...rows[0]!, product: 30 }],
+    reviewStories: rows,
+    detailStatus: { 101: 403 },
+  });
+  const first = await service.getMyWork({
+    homeView: "priorities",
+    markSeen: false,
+  });
+  expect(first.completeness).toBe("partial");
+  expect(first.gaps.some(({ reason }) => reason.includes("首批"))).toBe(true);
+  expect(first.gaps.some(({ reason }) => reason.includes("归属"))).toBe(true);
+  expect(JSON.stringify(first.data)).not.toMatch(/待审样例[01]/u);
+  expect(paths(fetch)).not.toContain("/api.php/v1/stories/100");
+  expect(
+    paths(fetch).filter((p) => p.startsWith("/api.php/v1/stories/")).length,
+  ).toBeLessThanOrEqual(6);
+  expect(first.data.action.toReview.length).toBeGreaterThan(0);
+  expect(first.data.action.toReview.some(({ id }) => id === 107)).toBe(false);
+  const full = await service.getMyWork({ homeView: "full", markSeen: false });
+  expect(full.data.action.toReview.map(({ id }) => id)).toEqual([
+    102, 103, 104, 105, 106, 107,
+  ]);
+});
+
 it.each(["reviewStories", "myContributions"])(
   "AC-60c 其他来源 %s 与产品清单相互冲突时不沿用同号记录",
   async (source) => {
@@ -1084,6 +1160,8 @@ it.each([{ product: 30 }, { branch: 2 }])(
 
 it.each([
   { homeView: "tasks" },
+  { homeView: "priorities", markSeen: true },
+  { homeView: "priorities", markSeen: false, groups: ["new"] },
   { homeView: "full", markSeen: true },
   { homeView: "tasks", markSeen: false, groups: ["raised"] },
 ])("AC-60c 不能混用个人首页范围与分组或推进已读 %o", async (input) => {

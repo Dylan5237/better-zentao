@@ -654,10 +654,14 @@ export async function renderPersonalHome(container, ctx) {
   let risksExpanded = false;
   let runId = 0;
 
+  const inbox = () => [...data.action.toReceive, ...data.action.toReview];
   const isCurrent = () => (ctx.current ? ctx.current() : true);
   const read = (groups, mode) => {
     const input = staged
-      ? { homeView: groups === firstGroups ? "tasks" : "full", markSeen: false }
+      ? {
+          homeView: groups === firstGroups ? "priorities" : "full",
+          markSeen: false,
+        }
       : { groups: feedbackOnly ? ["raised"] : groups, markSeen: false };
     return mode
       ? ctx.call("get_my_work", input, mode)
@@ -710,7 +714,9 @@ export async function renderPersonalHome(container, ctx) {
           : staged
             ? stage1.status === "loading"
               ? "先核对本人任务与父任务风险。"
-              : "可先查看已核实的任务，其他事项仍在核对。"
+              : inbox().length
+                ? "可先打开已核实的评审或接收事项，其他需求仍在核对。"
+                : "可先查看已核实的任务，其他事项仍在核对。"
             : stage1.status === "loading"
               ? "首屏优先拉取本人任务、待接收/评审与父任务风险。"
               : "您可以直接处理上方任务，需求与测试稍后自动补齐。",
@@ -798,10 +804,7 @@ export async function renderPersonalHome(container, ctx) {
       ["error", "partial"].includes(stage2.status);
     const urgent = tasks.filter((t) => t.timeState === "overdue").length;
     const today = tasks.filter((t) => t.timeState === "due_today").length;
-    const incoming = uniqueById([
-      ...data.action.toReceive,
-      ...data.action.toReview,
-    ]).length;
+    const incoming = uniqueById(inbox()).length;
     const summary = [];
     if (urgent) summary.push("先跟进 " + urgent + " 项逾期任务");
     if (today) summary.push(today + " 项任务今天到期");
@@ -1150,7 +1153,7 @@ export async function renderPersonalHome(container, ctx) {
       add(toHandleCard, "p", "待接收与评审暂未能读取。", "empty-inline");
       return;
     }
-    if (staged && stage2.status === "loading") {
+    if (staged && stage2.status === "loading" && !inbox().length) {
       add(toHandleCard, "p", "正在核对交接与评审…", "panel-sub");
       pendingItems(toHandleCard, { tag: true, actions: 0 });
       return;
@@ -1542,7 +1545,7 @@ export async function renderPersonalHome(container, ctx) {
       designer && ["ready", "partial"].includes(stage2.status)
         ? designWork(data, ctx.account)
         : undefined;
-    if (jump) jump.disabled = !collaboration;
+    if (jump) jump.disabled = !collaboration && !inbox().length;
     renderPriority(tasks, collaboration);
     if (!feedbackOnly) {
       renderTasks(tasks, newTaskIds);
@@ -1563,13 +1566,18 @@ export async function renderPersonalHome(container, ctx) {
       // 两次查询间可能发生改派或撤权，第二次只交付当前能证明的集合。
       if (staged) {
         const previous = collectTasks(data);
+        const previousInbox = inbox();
         data = merge(emptyData(), rest?.data ?? {});
         followUps.clear();
         const current = new Set(collectTasks(data).map(({ id }) => id));
-        if (previous.some(({ id }) => !current.has(id))) {
+        const currentInbox = new Set(inbox().map(({ id }) => id));
+        if (
+          previous.some(({ id }) => !current.has(id)) ||
+          previousInbox.some(({ id }) => !currentInbox.has(id))
+        ) {
           gaps.push({
             reason:
-              "两次核对的任务范围有变化，已移除未能再次核实的记录。请重新读取。",
+              "两次核对的待办范围有变化，已移除未能再次核实的记录。请重新读取。",
           });
         }
       } else {
@@ -1599,7 +1607,7 @@ export async function renderPersonalHome(container, ctx) {
         stage1 = {
           status: "error",
           gaps: [],
-          errorMessage: "无法重新核实本人待办，已清除先前的任务。请重新读取。",
+          errorMessage: "无法重新核实本人待办，已清除先前的事项。请重新读取。",
         };
         stage2 = { status: "idle", gaps: [], errorMessage: "" };
         redrawAll();
@@ -1659,7 +1667,12 @@ export async function renderPersonalHome(container, ctx) {
       return;
     }
     // 空的首批结果不足以判断本人今天是否有事需要处理。
-    if (!staged || collectTasks(data).length || data.parentRisks.length)
+    if (
+      !staged ||
+      collectTasks(data).length ||
+      data.parentRisks.length ||
+      inbox().length
+    )
       root.setAttribute("data-home-ready", "true");
     await loadStage2(currentRun, mode);
   }

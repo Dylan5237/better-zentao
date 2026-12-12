@@ -286,7 +286,7 @@ describe("M2 集中模式个人待办", () => {
         status: "draft",
       };
       const call = vi.fn(async (_tool: string, input: { homeView: string }) =>
-        input.homeView === "tasks"
+        input.homeView === "priorities"
           ? data({})
           : data(
               {
@@ -374,7 +374,7 @@ describe("M2 集中模式个人待办", () => {
       account: person.account,
       openRoleTool,
       call: async (_tool: string, input: { homeView: string }) =>
-        input.homeView === "tasks"
+        input.homeView === "priorities"
           ? data({})
           : data(
               {},
@@ -434,7 +434,7 @@ describe("M2 集中模式个人待办", () => {
       account: person.account,
       navigation: [],
       call: async (_tool: string, input: { homeView: string }) =>
-        input.homeView === "tasks"
+        input.homeView === "priorities"
           ? data({ raised: [{ ...story, title: "已撤权" }] })
           : data(
               {
@@ -466,7 +466,7 @@ describe("M2 集中模式个人待办", () => {
       });
       const call = vi.fn(
         async (_tool: string, input: { homeView?: string }) => {
-          if (input.homeView === "tasks")
+          if (input.homeView === "priorities")
             return data({ action: { dueToday: [task] } });
           await gate;
           if (outcome === "撤权") throw new Error("没有权限");
@@ -495,7 +495,7 @@ describe("M2 集中模式个人待办", () => {
       expect(first).toContain("正在核对交接");
       expect(ready).toBe("true");
       expect(call.mock.calls.map(([, input]) => input)).toEqual([
-        { homeView: "tasks", markSeen: false },
+        { homeView: "priorities", markSeen: false },
         { homeView: "full", markSeen: false },
       ]);
       expect(root.textContent).not.toContain(task.name);
@@ -512,6 +512,54 @@ describe("M2 集中模式个人待办", () => {
         if (outcome === "部分")
           expect(root.textContent).toContain("未能核对来源");
       }
+    },
+  );
+
+  it.each(["DS", "PM"])(
+    "AC-60c %s 没有任务时可以直接打开已核实的待评审需求，复核失败立即移除",
+    async (id) => {
+      const root = new ElementStub("div");
+      const openStory = vi.fn();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const call = vi.fn(async (_tool: string, input: { homeView: string }) => {
+        if (input.homeView === "priorities")
+          return data({ action: { toReview: [story] } });
+        await gate;
+        throw new Error("没有权限");
+      });
+      const pending = renderPersonalHome(root, {
+        serverMode: true,
+        role: { id },
+        navigation: [],
+        openStory,
+        call,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      try {
+        shows(root, story.title, "待评审", "正在核对");
+        expect(root.children[0]?.attributes.get("data-home-ready")).toBe(
+          "true",
+        );
+        expect(
+          root.children[0]?.attributes.get("data-home-complete"),
+        ).toBeUndefined();
+        find(root, "button", story.title).click();
+        expect(openStory).toHaveBeenCalledWith(story.id);
+      } finally {
+        release();
+        await pending;
+      }
+      expect(root.textContent).not.toContain(story.title);
+      expect(
+        root.children[0]?.attributes.get("data-home-ready"),
+      ).toBeUndefined();
+      expect(call.mock.calls.map(([, i]) => i.homeView)).toEqual([
+        "priorities",
+        "full",
+      ]);
     },
   );
 

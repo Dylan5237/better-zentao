@@ -2289,10 +2289,11 @@ export class TrackingService {
 
   async getMyWork(raw: unknown, month?: string): Promise<GetMyWorkOutput> {
     const input = parseInput(getMyWorkInputSchema, raw);
-    const preview = input.homeView === "tasks";
+    const firstPage =
+      input.homeView === "tasks" || input.homeView === "priorities";
     const whole = input.homeView === "full";
     const {
-      groups = preview
+      groups = firstPage
         ? (["action", "new"] as const)
         : myWorkGroupSchema.options,
       horizonDays,
@@ -2399,6 +2400,14 @@ export class TrackingService {
     }
     const fastTasks = assigned !== undefined;
     const fastStories = fastTasks && tasksOnly;
+    // docs/07 §3.2 没有本人任务时，优先让员工看见需要自己评审或接收的需求。
+    const inbox =
+      input.homeView === "priorities" &&
+      assigned?.usable === 0 &&
+      !assigned.truncated &&
+      !assigned.unverified &&
+      !state.gaps.length;
+    const preview = firstPage && !inbox;
     const [pages, allStories, review, contributions, assignedStories] =
       await Promise.all([
         fastTasks ? [assigned] : needsTasks ? state.allTasks(range) : [],
@@ -2526,7 +2535,7 @@ export class TrackingService {
         )
         .map(({ id }) => id),
     );
-    const candidates = new Set<number>();
+    const candidates = new Set<number>(inbox ? reviewIds : []);
     for (const story of stories) {
       const raised =
         selected.has("raised") &&
@@ -2604,15 +2613,19 @@ export class TrackingService {
           expectedStories.set(row.id, row);
       }
     }
+    const ids = [...candidates];
+    if (inbox) {
+      hints.push("首批只核对本人评审与指派清单，全部事项请查看完整工作。");
+      if (ids.length > 6) {
+        ids.length = 6;
+        state.gap("myWork:inbox", "首批仅核对 6 条需求，其余请查看完整工作。");
+      }
+    }
     const [details] = await Promise.all([
-      mapWithConcurrency(
-        [...candidates],
-        detailReadConcurrency,
-        async (id) => ({
-          id,
-          story: await state.detail(id, expectedStories.get(id)),
-        }),
-      ),
+      mapWithConcurrency(ids, detailReadConcurrency, async (id) => ({
+        id,
+        story: await state.detail(id, expectedStories.get(id)),
+      })),
       // 指派清单跳过产品扫描，只补原生名称字典。
       fastStories && candidates.size > 0 ? state.products() : undefined,
     ]);
