@@ -6,6 +6,7 @@ import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { getCurrentUser } from "../api/org.ts";
 import { listProductPlans } from "../api/plan.ts";
 import { getStoryDetail } from "../api/story.ts";
+import { nativeStoryLinks } from "./story-relations.ts";
 import { getTaskDetail, listExecutionTasks } from "../api/task.ts";
 import {
   operationPlanSchema,
@@ -549,7 +550,15 @@ export async function verifyStoryCloseGate(options: {
     const inbound = store?.sourceLinks.listTo("story", String(story.id)) ?? [];
     const outbound =
       store?.sourceLinks.listFrom("story", String(story.id)) ?? [];
+    const native =
+      summary.stages.handoff?.status === "completed"
+        ? await nativeStoryLinks(client, story).catch((error: unknown) => {
+            if (!(error instanceof BztError)) throw error;
+            throw readGap("related", error.code);
+          })
+        : [];
     const relatedIds = numericStoryIds([
+      ...native,
       ...(story.linkStories ?? []),
       ...(story.fromStory ? [story.fromStory] : []),
       ...inbound

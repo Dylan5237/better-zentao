@@ -67,6 +67,7 @@ const full = z.strictObject({
     derivesFrom: id.optional(),
     requirements: z.array(id).optional(),
     pairs: z.array(id).optional(),
+    features: z.array(id).optional(),
     bugs: z.array(bugItem),
   }),
   risks: scanWorkflowRisksOutputSchema.shape.data.shape.hits,

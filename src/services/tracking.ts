@@ -56,6 +56,7 @@ import {
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { readGapReason } from "./read-gap.ts";
+import { nativeStoryLinks } from "./story-relations.ts";
 import type { LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { planOverlapDays } from "../domain/month.ts";
@@ -713,6 +714,21 @@ class TrackingRead {
       );
     this.storyDetails.set(id, pending);
     return pending;
+  }
+
+  linkedDetail(id: number) {
+    if (this.options.fresh) return this.detail(id);
+    // 本地 Agent 的常规详情可能命中缓存。关联对象单独核权，缺口不泄露目标编号。
+    return this.read("related", async () => {
+      const row = await getStoryDetail(this.options.client, id);
+      if (
+        row.id !== id ||
+        row.deleted ||
+        !(await this.products(row.product)).length
+      )
+        throw new BztError("PERMISSION_DENIED", "无法核实关联需求归属。");
+      return row;
+    });
   }
 
   private readonly requirementDetails = new Map<
@@ -1617,6 +1633,7 @@ async function visibleRelated(
   if (!state.options.fresh) return related;
   const ids = numericIds([
     ...(related.pairs ?? []),
+    ...(related.features ?? []),
     ...(related.derivesFrom ? [related.derivesFrom] : []),
   ]);
   const requirementIds = related.requirements ?? [];
@@ -1665,6 +1682,7 @@ async function visibleRelated(
     requirement: requirements[0],
     pairs,
     pair: pairs[0],
+    features: related.features?.filter((id) => visible.has(id)),
     derivesFrom:
       related.derivesFrom && visible.has(related.derivesFrom)
         ? related.derivesFrom
@@ -1722,6 +1740,7 @@ async function storyEvidence(
   story: StoryDetail,
   people: Awaited<ReturnType<TrackingRead["roles"]>>,
   plan?: ProductPlan,
+  detailView = false,
 ) {
   const [tasks, relations, bugPage] = await Promise.all([
     state.storyTasks(story),
@@ -1729,23 +1748,33 @@ async function storyEvidence(
     state.bugs(story.product),
   ]);
   const { config } = state.options;
+  const stageInputs = state.stageInputs(tasks.rows);
+  const stageSummary = summarizeStages(stageInputs);
+  // 只有阶段完成时关联才影响清单进展。打开设计详情则始终提供直接跟进的入口。
+  const needLinks =
+    story.category === "design" &&
+    (detailView || stageSummary.stages.handoff?.status === "completed");
+  const native = needLinks
+    ? await state.read("related", () =>
+        nativeStoryLinks(state.options.client, story),
+      )
+    : [];
   const linkedFeatures =
     story.category === "design"
       ? await Promise.all(
           numericIds([
+            ...(native ?? []),
             ...relations.pairs,
             ...relations.derived,
             ...(relations.derivesFrom ? [relations.derivesFrom] : []),
-          ]).map((id) => state.detail(id)),
+          ]).map((id) => state.linkedDetail(id)),
         )
       : [];
   const bugs = [...indexById(bugPage?.byStory.get(story.id) ?? []).values()];
-  const stageInputs = state.stageInputs(tasks.rows);
   const stageIndex = indexById(stageInputs);
   const taskItems = tasks.rows.map((task) =>
     state.taskItem(task, task.assignedTo, stageIndex),
   );
-  const stageSummary = summarizeStages(stageInputs);
   const metadata = await evidenceConfig(state, story, people.roles);
   const releaseDate = config.releaseCalendar.find(
     ({ product, version }) =>
@@ -1756,7 +1785,10 @@ async function storyEvidence(
       ? designProgress({
           ...story,
           ...stageSummary,
-          tasksComplete: tasks.complete && linkedFeatures.every(Boolean),
+          tasksComplete:
+            tasks.complete &&
+            native !== undefined &&
+            linkedFeatures.every(Boolean),
           hasRelatedFeature: linkedFeatures.some(
             (row) => row?.category === "feature",
           ),
@@ -1889,6 +1921,11 @@ async function storyEvidence(
       requirements: relations.requirements,
       pair: relations.pair,
       pairs: relations.pairs,
+      features: needLinks
+        ? linkedFeatures.flatMap((row) =>
+            row?.category === "feature" ? [row.id] : [],
+          )
+        : undefined,
       derivesFrom: relations.derivesFrom,
       bugs: bugs.map(
         ({ id, title, severity, status }) =>
@@ -3160,6 +3197,7 @@ export class TrackingService {
       story,
       people,
       selectedPlan(plans, story),
+      true,
     );
     const { item, progress, risks, stages, nextStage } = evidence;
     const related = await visibleRelated(

@@ -736,6 +736,18 @@ it("D-03 独立拦截缺失必需研发/接口阶段，并校验设计需求关�
         });
       case "/v1/products/29/bugs":
         return Response.json({ bugs: [], total: 0 });
+      case "/v2/story/view":
+        return Response.json({
+          story: {
+            id: 9,
+            type: "story",
+            product: 29,
+            title: "目标需求",
+            status: "active",
+            category: storyCategory,
+          },
+          relations: { story: [{ id: 90 }] },
+        });
       case "/v1/stories/9":
         return Response.json({
           id: 9,
@@ -860,6 +872,10 @@ it("D-03 独立拦截缺失必需研发/接口阶段，并校验设计需求关�
   linkedCategory = "feature";
   const okDesign = await service.closeStories({ mode: "story", storyIds: [9] });
   expect(okDesign.preview.steps[0]?.action).toBe("story.close");
+  // 22.6 在 v2 双向记录关联后，v1 的 linkStories 仍可为空。
+  linkStories = [];
+  const remote = await service.closeStories({ mode: "story", storyIds: [9] });
+  expect(remote.preview.steps[0]?.action).toBe("story.close");
 });
 
 it("D-03 确认与续跑前重检关闭门禁：预览后新增严重 Bug、未完成必需任务、阶段配置变更或读取不完整均阻止 story.close 写入", async () => {

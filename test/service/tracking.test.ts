@@ -125,6 +125,9 @@ function setup({
   useCache = false,
   fresh = false,
   detailStatus = {},
+  nativeLinks = [],
+  relationStatus = 200,
+  relationProduct,
   taskDetails = {},
   currentExecution = execution,
   productPlans = [plan],
@@ -163,6 +166,9 @@ function setup({
   useCache?: boolean;
   fresh?: boolean;
   detailStatus?: Record<number, number>;
+  nativeLinks?: number[];
+  relationStatus?: number;
+  relationProduct?: number;
   taskDetails?: Record<number, unknown>;
   currentExecution?: typeof execution;
   productPlans?: (typeof plan)[];
@@ -177,6 +183,23 @@ function setup({
   const { client, fetch } = mockReadClient((url) => {
     const path = url.pathname.replace("/zentao", "");
     const id = Number(path.split("/").at(-1));
+    if (path === "/api.php/v2/story/view") {
+      const row = stories.find(
+        (item) => item.id === Number(url.searchParams.get("storyID")),
+      );
+      return Response.json(
+        {
+          story: { ...row, product: relationProduct ?? row?.product },
+          relations: {
+            story: nativeLinks.map((link) => ({
+              id: link,
+              title: "不应回显的关联标题",
+            })),
+          },
+        },
+        { status: relationStatus },
+      );
+    }
     if (path.startsWith("/api.php/v1/stories/"))
       return Response.json(stories.find((row) => row.id === id) ?? {}, {
         status:
@@ -430,6 +453,71 @@ it("AC-28 设计、评审完成但传递未完成时显示待传递", async () =
     progress: { value: "待传递" },
   });
 });
+
+const handedDesign = {
+  stories: [
+    { ...story, category: "design" },
+    { ...story, id: 92 },
+    { ...story, id: 93, category: "design" },
+  ],
+  tasks: ["设计", "评审", "传递"].map((stage, index) => ({
+    ...task,
+    id: index + 11,
+    name: "【" + stage + "】查询",
+    status: "done",
+  })),
+};
+
+it.each([true, false])(
+  "CR-020 AC-28 换设备仍可跟进原生关联的研发需求，排除重复、自身和设计类，fresh=%s",
+  async (fresh) => {
+    const { service } = setup({
+      ...handedDesign,
+      fresh,
+      nativeLinks: [31, 92, 93, 92],
+    });
+    const result = getStoryProgressOutputSchema.parse(
+      await service.getStoryProgress({ storyId: 31 }),
+    );
+    expect(result).toMatchObject({
+      completeness: "complete",
+      data: { progress: { value: "已移交" }, related: { features: [92] } },
+    });
+    expect(JSON.stringify(result)).not.toContain("不应回显的关联标题");
+  },
+);
+
+it.each([true, false])(
+  "CR-020 AC-28 无权读取的下游编号既不披露，也不能作为移交依据，fresh=%s",
+  async (fresh) => {
+    const { service } = setup({
+      ...handedDesign,
+      fresh,
+      nativeLinks: [95175, 95176],
+      detailStatus: { 95175: 403 },
+      stories: [...handedDesign.stories, { ...story, id: 95176, product: 98 }],
+    });
+    const result = await service.getStoryProgress({ storyId: 31 });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      data: { progress: { value: "无法判断" }, related: { features: [] } },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/9517[56]|不应回显的关联标题/u);
+  },
+);
+
+it.each([{ relationStatus: 403 }, { relationProduct: 44 }])(
+  "CR-020 AC-28 原生关联未能核实时不误报待移交或 R07，%j",
+  async (fault) => {
+    const { service } = setup({ ...handedDesign, ...fault, nativeLinks: [92] });
+    const result = await service.getStoryProgress({ storyId: 31 });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      data: { progress: { value: "无法判断" }, related: { features: [] } },
+    });
+    expect(JSON.stringify(result)).not.toContain("R07");
+  },
+);
 
 it("CR-018 移交和适用阶段拆齐不代表已开始", async () => {
   const tasks = ["研发", "测试", "验收"].map((name, i) => ({
