@@ -402,7 +402,10 @@ function outcome(parent, message, retry) {
 }
 
 function accepted(result) {
-  if (!result?.ok) throw new Error(result?.message || "查询未返回可用结果。");
+  if (!result?.ok)
+    throw Object.assign(new Error(result?.message || "查询未返回可用结果。"), {
+      code: result?.code,
+    });
   return result;
 }
 
@@ -873,7 +876,12 @@ function storyActions(
   parent,
   ctx,
   item,
-  { board = false, drawer = false, designEmpty = false } = {},
+  {
+    board = false,
+    drawer = false,
+    designEmpty = false,
+    handoffReady = false,
+  } = {},
 ) {
   const { id, category, status, progress: stage } = item;
   const designPermission = ["DM", "DS"].includes(ctx.role.id);
@@ -889,10 +897,13 @@ function storyActions(
         `btn-${style} ${drawer ? "btn-sm" : "btn-xs"}`,
       );
   }
+  if (designPermission && category === "design" && status === "draft" && board)
+    put(parent, "span", "先在禅道激活", "page-sub");
   if (
     designPermission &&
     category === "design" &&
-    (designEmpty || (board && stage?.value === "未就绪"))
+    status === "active" &&
+    designEmpty
   )
     action(
       "decompose_stories",
@@ -902,12 +913,12 @@ function storyActions(
         template: "design",
       },
     );
-  if (category === "design" && status === "active" && stage?.value === "待移交")
+  if (handoffReady)
     action(
       "handoff_story",
-      drawer ? "评审通过 · 移交研发" : "移交研发",
+      "准备移交研发",
       { storyId: id, mode: "from_design" },
-      true,
+      false,
       "success",
     );
   if (category === "feature" && status === "draft")
@@ -1823,7 +1834,21 @@ function overview(parent, ctx, data, result) {
   const done = leaves.filter(
     ({ status }) => status === "done" || status === "closed",
   ).length;
-  const complete = result.completeness !== "partial" && !result.truncated;
+  const complete =
+    result.completeness === "complete" &&
+    !result.truncated &&
+    !result.snapshot?.retained &&
+    !result.gaps?.length;
+  const features = new Set(related.features ?? []);
+  const handoffReady =
+    complete &&
+    ["DS", "DM"].includes(ctx.role.id) &&
+    story.category === "design" &&
+    story.status === "active" &&
+    !features.size &&
+    ["待传递", "待移交"].includes(stage?.value) &&
+    stage.level === "recorded" &&
+    stages.some(({ stage, state }) => stage === "review" && state === "done");
   const hero = put(parent, "div", undefined, "drawer-progress-hero");
   const main = put(hero, "div", undefined, "drawer-progress-hero-main");
   ring(
@@ -1840,11 +1865,36 @@ function overview(parent, ctx, data, result) {
     "span",
     complete
       ? leaves.length
-        ? `已完成 ${done} / ${leaves.length} 项叶子任务`
-        : "尚未读到叶子任务"
-      : `当前已读取 ${leaves.length} 项叶子任务`,
+        ? `已完成 ${done} / ${leaves.length} 项任务`
+        : "尚未读到任务"
+      : `当前已读取 ${leaves.length} 项任务`,
   );
   if (stage?.basis) put(text, "div", stage.basis, "drawer-progress-sub");
+  if (handoffReady)
+    put(
+      text,
+      "div",
+      stage.value === "待传递"
+        ? "评审任务已完成。核对范围和接收人后可移交研发，传递任务请在实际交接后由本人完成。"
+        : "请核对本次实现范围和接收人，再移交研发。",
+      "drawer-progress-sub",
+    );
+  if (features.size)
+    put(
+      text,
+      "div",
+      stage?.value === "待传递"
+        ? "已有相关研发需求，请先核对下游进展。实际交接后记得完成传递任务。"
+        : "打开关联研发需求，查看研发、测试和验收进展。",
+      "drawer-progress-sub",
+    );
+  if (story.category === "design" && story.status === "draft")
+    put(
+      text,
+      "div",
+      "请先在禅道激活设计需求，再拆分设计、评审和传递任务。",
+      "drawer-progress-sub",
+    );
   if (story.version) pill(hero, story.version);
   const peopleRows = [
     [
@@ -1863,11 +1913,7 @@ function overview(parent, ctx, data, result) {
     ownerChip(put(cell, "div"), value, tone);
   }
   const phase = put(parent, "section", undefined, "drawer-section");
-  put(
-    phase,
-    "h4",
-    `阶段进度管线（${items.filter(({ isParent }) => !isParent).length} 条叶子任务）`,
-  );
+  put(phase, "h4", `阶段进度（${leaves.length} 项任务）`);
   if (stages.length) stagePipeline(phase, stages);
   if (items.length) tasks(phase, items);
   else put(phase, "p", "当前可读阶段内暂无关联任务。", "empty-inline");
@@ -1881,10 +1927,13 @@ function overview(parent, ctx, data, result) {
     ),
   ];
   const reqIds = referenceIds(related.requirements ?? [related.requirement]);
-  const pairIds = referenceIds(related.pairs ?? [related.pair]);
+  const pairIds = referenceIds(related.pairs ?? [related.pair]).filter(
+    (id) => !features.has(id),
+  );
   const derivesIds = referenceIds([related.derivesFrom]);
   if (
     reqIds.length ||
+    features.size ||
     pairIds.length ||
     derivesIds.length ||
     related.bugs.length ||
@@ -1894,6 +1943,7 @@ function overview(parent, ctx, data, result) {
     if (reqIds.length)
       put(more, "p", `关联用户需求 ${reqIds.map((id) => `#${id}`).join("、")}`);
     for (const [label, ids] of [
+      ["关联研发需求", referenceIds([...features])],
       ["配对需求", pairIds],
       ["派生来源", derivesIds],
     ]) {
@@ -1931,16 +1981,37 @@ function overview(parent, ctx, data, result) {
     }
   }
   const actions = put(parent, "div", undefined, "drawer-cta-bar");
-  storyActions(
-    actions,
-    ctx,
-    { ...story, progress: stage },
-    {
-      drawer: true,
-      designEmpty: complete && !items.length,
-    },
-  );
+  if (complete)
+    storyActions(
+      actions,
+      ctx,
+      { ...story, progress: stage },
+      {
+        drawer: true,
+        designEmpty: !items.length && stage?.value === "设计中",
+        handoffReady,
+      },
+    );
+  if (handoffReady && ctx.readOnly) {
+    const hint = put(actions, "span", "", "page-sub");
+    hint.setAttribute("role", "status");
+    const prompt = `请用 better-zentao 核查设计需求 #${story.id} 的评审记录、实现范围、已有研发关联和接收人。若可以移交，先给我预览，等我确认再执行。不要替我完成传递任务。`;
+    button(
+      actions,
+      "复制给本地 Agent",
+      async () => {
+        try {
+          await navigator.clipboard.writeText(prompt);
+          hint.textContent = "已复制移交提问，粘贴到本地 Agent 后核对预览。";
+        } catch {
+          hint.textContent = prompt;
+        }
+      },
+      "btn-secondary btn-sm",
+    );
+  }
   if (
+    complete &&
     ctx.role.id === "RM" &&
     story.category === "feature" &&
     story.status === "active" &&
@@ -1971,6 +2042,15 @@ function overview(parent, ctx, data, result) {
 
 function businessCard(parent, result, current, ctx) {
   const { story, card, people, progress: stage } = result.data;
+  if (
+    result.completeness !== "complete" ||
+    result.gaps?.length ||
+    result.truncated ||
+    result.snapshot?.retained
+  ) {
+    notice(parent, "进度未核实完整，请先同步详情再转发。", "warn");
+    return;
+  }
   if (!card) {
     notice(parent, "当前未读到可转发的进度卡片。", "warn");
     return;
@@ -2108,6 +2188,16 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
   let request = 0;
   let hasLoaded = false;
 
+  function clearDetails() {
+    requests.clear();
+    hasLoaded = false;
+    label.textContent = `需求 #${id}`;
+    meta.textContent = "";
+    marks.replaceChildren();
+    syncStatus.replaceChildren();
+    content.replaceChildren();
+  }
+
   function get(view, fresh) {
     if (fresh || !requests.has(view)) {
       const input =
@@ -2121,7 +2211,7 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
       )
         .then(accepted)
         .catch((error) => {
-          requests.delete(view);
+          if (requests.get(view) === job) requests.delete(view);
           throw error;
         });
       requests.set(view, job);
@@ -2135,16 +2225,21 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
     const current = () =>
       ctx.current() && content.isConnected && pending === request;
     if (!current()) return;
+    // 集中服务每次切换视图重新校验当前身份。同步时也先撤下旧内容和操作。
+    if (ctx.serverMode) clearDetails();
     if (!fresh) syncStatus.replaceChildren();
-    const finish = fresh
-      ? () => {}
-      : beginSkeleton(content, (doc) => drawerSkeleton(doc, panel), {
-          signal: ctx.signal,
-          current,
-        });
+    const finish =
+      fresh && !ctx.serverMode
+        ? () => {}
+        : beginSkeleton(content, (doc) => drawerSkeleton(doc, panel), {
+            signal: ctx.signal,
+            current,
+          });
     try {
       const result = await get(panel === "dev" ? "dev" : "full", fresh);
       if (!current()) return;
+      if (ctx.serverMode && result.snapshot?.retained)
+        throw new Error("未获取到当前详情，请重新读取。");
       syncStatus.replaceChildren();
       content.replaceChildren();
       if (result.snapshot?.retained)
@@ -2183,6 +2278,13 @@ export async function renderStoryDrawer(container, ctx, id, tab = "full") {
       hasLoaded = true;
     } catch (error) {
       if (current()) {
+        if (
+          ctx.serverMode ||
+          ["PERMISSION_DENIED", "AUTH_FAILED", "NOT_FOUND"].includes(
+            error?.code,
+          )
+        )
+          clearDetails();
         if (fresh && hasLoaded) {
           syncStatus.replaceChildren();
           const alert = put(
