@@ -680,6 +680,56 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     card: "已核实的进度卡",
   };
 
+  it.each(["可接收", "只读", "其他人", "数据不全", "已拆解"])(
+    "CR-020 主管从本人新接收的需求打开拆解表单，%s",
+    async (mode) => {
+      const incoming = {
+        ...designDetail,
+        story: {
+          ...designDetail.story,
+          category: "feature",
+          currentOwner: { account: mode === "其他人" ? "other" : "lead" },
+        },
+        progress: {
+          value: mode === "已拆解" ? "研发中" : "待接收",
+          level: "recorded",
+        },
+        stages: [
+          {
+            stage: "dev",
+            state: mode === "已拆解" ? "doing" : "missing",
+            required: true,
+            tasks: [],
+            evidence: [],
+          },
+        ],
+      };
+      const call = vi
+        .fn<Call>()
+        .mockResolvedValue(result(incoming, mode === "数据不全"));
+      const ctx = {
+        ...context(call),
+        account: "lead",
+        role: {
+          id: "RM",
+          label: "研发主管",
+          actions: ["get_story_progress", "decompose_stories"],
+        },
+        readOnly: mode === "只读",
+      };
+      const root = new ElementStub("main");
+      await renderStoryDrawer(root, ctx, 72);
+      if (mode === "可接收") {
+        await button(root, "拆解任务并接收").emit("click");
+        expect(ctx.openTool).toHaveBeenCalledWith(
+          "decompose_stories",
+          { storyIds: [72], template: "feature" },
+          { preview: false },
+        );
+      } else expect(root.textContent).not.toContain("拆解任务并接收");
+    },
+  );
+
   it("CR-020 集中详情权限失效，立即撤掉标题和操作，切换卡片不能复活旧数据", async () => {
     const denied = Object.assign(new Error("无法核实当前权限"), {
       code: "PERMISSION_DENIED",
@@ -720,15 +770,13 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
   });
 
   it("CR-020 激活后无任务才可预览三段拆解", async () => {
-    const call = vi
-      .fn<Call>()
-      .mockResolvedValue(
-        result({
-          ...designDetail,
-          progress: { value: "设计中", level: "recorded" },
-          stages: [],
-        }),
-      );
+    const call = vi.fn<Call>().mockResolvedValue(
+      result({
+        ...designDetail,
+        progress: { value: "设计中", level: "recorded" },
+        stages: [],
+      }),
+    );
     const ctx = context(call, ["get_story_progress", "decompose_stories"]);
     const root = new ElementStub("main");
     await renderStoryDrawer(root, ctx, 72);
@@ -740,19 +788,44 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     );
   });
 
-  it("CR-020 关联研发直接跟进，不能引导重复创建或从缺口生成进度卡", async () => {
-    const call = vi
-      .fn<Call>()
-      .mockResolvedValue(
-        result(
+  it("CR-020 研发中和测试中是需求业务阶段，不冒充任务已开工", async () => {
+    for (const [stage, value, label] of [
+      ["dev", "研发中", "研发"],
+      ["test", "测试中", "测试"],
+    ]) {
+      const payload = {
+        ...designDetail,
+        story: { ...designDetail.story, category: "feature" },
+        progress: { value, level: "recorded" },
+        stages: [
           {
-            ...designDetail,
-            related: { bugs: [], features: [88] },
-            progress: { value: "待移交", level: "recorded" },
+            stage,
+            state: "not_started",
+            required: true,
+            tasks: [
+              { id: 11, name: "核对需求", status: "wait", isParent: false },
+            ],
           },
-          true,
-        ),
-      );
+        ],
+      };
+      const call = vi.fn<Call>().mockResolvedValue(result(payload));
+      const root = new ElementStub("main");
+      await renderStoryDrawer(root, context(call, ["get_story_progress"]), 72);
+      expect(root.textContent).toContain(label + "任务已建，尚未开始");
+    }
+  });
+
+  it("CR-020 关联研发直接跟进，不能引导重复创建或从缺口生成进度卡", async () => {
+    const call = vi.fn<Call>().mockResolvedValue(
+      result(
+        {
+          ...designDetail,
+          related: { bugs: [], features: [88] },
+          progress: { value: "待移交", level: "recorded" },
+        },
+        true,
+      ),
+    );
     const ctx = context(call, ["get_story_progress", "handoff_story"]);
     const root = new ElementStub("main");
     await renderStoryDrawer(root, ctx, 72);

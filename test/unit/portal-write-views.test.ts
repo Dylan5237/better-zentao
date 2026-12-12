@@ -219,6 +219,94 @@ afterEach(() => {
 });
 
 describe("CR-002 WEB-04 门户写入", () => {
+  it("CR-020 研发拆解先显示三项常用分工，日期与可选阶段留在补充信息", () => {
+    const root = view("decompose_stories", vi.fn<Call>(), "RM", "rm", {
+      storyIds: [72],
+      template: "feature",
+    });
+    const details = root.find((n) => n.tagName === "details");
+    for (const stage of ["dev", "test", "acceptance"]) {
+      expect(control(root, "assignees." + stage).disabled).toBe(false);
+      expect(details.contains(control(root, "assignees." + stage))).toBe(false);
+      expect(
+        details.contains(control(root, "dates." + stage + ".deadline")),
+      ).toBe(true);
+    }
+    expect(details.contains(control(root, "assignees.interface"))).toBe(true);
+  });
+  it("CR-020 移交预览使用业务用语，原始标记只作文本核对，未开通的企微群提醒不承诺发送", async () => {
+    const plan = prepared("handoff_story", "W2");
+    const spec =
+      "<h3>本次实现范围</h3><ul><li>筛选 &amp; 导出</li></ul><img src=x>";
+    const call = vi.fn<Call>().mockResolvedValue({
+      ...plan,
+      preview: {
+        ...plan.preview,
+        steps: [
+          {
+            ...plan.preview.steps[0],
+            target: "产品 #29 的需求",
+            fields: {
+              spec: { value: spec, origin: "derived" },
+              category: { value: "feature", origin: "derived" },
+              assignedTo: { value: "rm", origin: "derived" },
+              verify: { value: "保留筛选条件", origin: "derived" },
+              notify: { value: false, origin: "user" },
+            },
+          },
+        ],
+      },
+    });
+    const root = view(
+      "handoff_story",
+      call,
+      "DS",
+      "ds",
+      { storyId: 72, mode: "from_design", notify: true },
+      { writeNotification: false },
+    );
+    expect(root.textContent).toContain("未开通企微群提醒");
+    expect(root.textContent).not.toContain("发送企微提醒");
+    await submit(root);
+    expect(call).toHaveBeenCalledWith(
+      "handoff_story",
+      expect.objectContaining({ notify: false, storyId: 72 }),
+    );
+    for (const label of [
+      "研发需求",
+      "指派给",
+      "验收条件",
+      "筛选 & 导出",
+      "核对写入原文",
+      spec,
+    ])
+      expect(root.textContent).toContain(label);
+    expect(root.findAll((node) => node.tagName === "img")).toHaveLength(0);
+    expect(root.textContent).not.toMatch(/assignedTo|\bfeature\b|\bverify\b/u);
+  });
+
+  it("CR-020 已开通的企微群提醒仍按既有默认值勾选，用户可以取消", async () => {
+    const call = vi
+      .fn<Call>()
+      .mockResolvedValue(prepared("handoff_story", "W2"));
+    const root = view(
+      "handoff_story",
+      call,
+      "DS",
+      "ds",
+      { storyId: 72, mode: "from_design" },
+      { writeNotification: true },
+    );
+    const notify = control(root, "notify");
+    expect(notify.checked).toBe(true);
+    expect(root.textContent).toContain("发送企微群提醒");
+    notify.checked = false;
+    await submit(root);
+    expect(call).toHaveBeenCalledWith(
+      "handoff_story",
+      expect.objectContaining({ notify: false }),
+    );
+  });
   it("预览和回执等待时只显示结果骨架，收到 W2 预览后才开始确认等待", async () => {
     const plan = Promise.withResolvers<unknown>();
     const receipt = Promise.withResolvers<unknown>();

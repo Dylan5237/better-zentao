@@ -2147,7 +2147,21 @@ function mountPortal(
           role.id,
           session.identity.account,
           initial,
-          { ...options, signal },
+          {
+            ...options,
+            signal,
+            writeNotification: session.identity.serverMode
+              ? Boolean(
+                  session.identity.writeNotificationEvents?.includes(
+                    {
+                      handoff_story: "handoff",
+                      decompose_stories: "decompose",
+                      assign_story: "assign_other",
+                    }[tool],
+                  ),
+                )
+              : undefined,
+          },
         ),
     };
   }

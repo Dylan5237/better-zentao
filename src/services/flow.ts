@@ -408,6 +408,7 @@ export async function designHandoffEvidence(
         story.verify,
         story.assignedTo,
         reviews.map(({ id, status }) => [id, status]).sort(),
+        handoff.map(({ id, status }) => [id, status]).sort(),
         links.sort((a, b) => a - b),
       ]),
     )
@@ -875,9 +876,15 @@ export class FlowService {
           message:
             "原设计已有相关需求。请核对目标产品、本次范围和已有移交，避免重复创建。",
         });
+      const pending = handoff.filter(
+        ({ status }) => status !== "done" && status !== "closed",
+      );
       warnings.push({
         code: "MANUAL_DESIGN_CLOSE",
-        message: `【移交后请人工收尾】请核对并完成【传递】任务${handoff.length ? ` ${handoff.map(({ id }) => this.link("task-view", id)).join("、")}` : "（未找到任务，请打开原需求核对）"}，再关闭原设计需求 ${storyUrl}。`,
+        message:
+          handoff.length && !pending.length
+            ? `传递任务已完成。移交后请核对接收情况，再人工关闭原设计需求 ${storyUrl}。`
+            : `【移交后请人工收尾】请核对并完成【传递】任务${pending.length ? ` ${pending.map(({ id }) => this.link("task-view", id)).join("、")}` : "（未找到任务，请打开原需求核对）"}，再关闭原设计需求 ${storyUrl}。`,
       });
       warnings.push({
         code: "UNTRUSTED_TEXT",

@@ -43,7 +43,7 @@ const storyIds = field("storyIds", "需求编号", "ids", {
   required: true,
   placeholder: "多个编号用逗号或顿号分隔",
 });
-const notify = field("notify", "发送企微提醒", "checkbox", { value: true });
+const notify = field("notify", "发送企微群提醒", "checkbox", { value: true });
 const months = { required: true, placeholder: "例如 2026-12 或 下月" };
 const fromDesign = ({ mode }) => mode === "from_design";
 const storyClose = ({ mode }) => mode === "story";
@@ -121,7 +121,11 @@ const stageFields = stages.flatMap(([stage, label], index) => {
     (template === "feature" && index >= 3);
   const options = { when, advanced: true };
   return [
-    field(`assignees.${stage}`, `${label}负责人`, "text", options),
+    field(`assignees.${stage}`, `${label}负责人`, "text", {
+      when,
+      advanced: ["interface", "delivery"].includes(stage),
+      placeholder: "姓名或账号，留空按协作规范匹配",
+    }),
     field(`dates.${stage}.estStarted`, `${label}预计开始`, "date", options),
     field(`dates.${stage}.deadline`, `${label}截止日期`, "date", options),
     field(`estimates.${stage}`, `${label}预计工时`, "hours", options),
@@ -265,6 +269,7 @@ const forms = {
     { ...storyIds, when: decomposeStories },
     field("execution", "所属执行名称或编号", "text", {
       when: decomposeStories,
+      placeholder: "留空按产品和月份匹配执行",
     }),
     field("taskId", "父任务编号", "id", { when: subtasks, required: true }),
     notify,
@@ -722,6 +727,16 @@ function buildForm(make, tool, role, initial, options) {
       });
   }
   for (const spec of specs) {
+    if (spec.name === "notify" && options.writeNotification === false) {
+      grid.append(
+        make(
+          "p",
+          "此操作未开通企微群提醒。员工个人通知仍按各自的接收设置处理。",
+          "form-footer-note",
+        ),
+      );
+      continue;
+    }
     if (alongsideCatalog && spec.name === "category") continue;
     if (intakePage && ["plan", "version"].includes(spec.name)) {
       appendOverride(spec);
@@ -936,6 +951,11 @@ function buildForm(make, tool, role, initial, options) {
 
   function payload() {
     const input = {};
+    if (
+      options.writeNotification === false &&
+      specs.some((s) => s.name === "notify")
+    )
+      input.notify = false;
     for (const { spec, control } of fields) {
       if (control.disabled) continue;
       const value = valueOf(spec, control);
@@ -1248,6 +1268,99 @@ function display(value) {
   return String(value ?? "空");
 }
 
+const fieldNames = {
+  product: "产品编号",
+  module: "模块编号",
+  modules: "涉及模块",
+  title: "标题",
+  category: "需求类别",
+  status: "状态",
+  reviewer: "评审人",
+  assignedTo: "指派给",
+  verify: "验收条件",
+  spec: "需求描述",
+  stories: "关联需求",
+  story: "所属需求",
+  notify: "企微群提醒",
+  comment: "备注",
+  pri: "优先级",
+  plan: "所属计划",
+  name: "任务名称",
+  type: "类型",
+  execution: "所属执行",
+  estimate: "预计工时",
+  estStarted: "预计开始",
+  deadline: "截止日期",
+  parent: "上级编号",
+  source: "来源",
+  keywords: "关键词",
+  branch: "分支",
+  version: "版本",
+  feedbackBy: "反馈人",
+  desc: "任务描述",
+};
+const fieldValues = {
+  category: { feature: "研发需求", design: "设计需求" },
+  type: {
+    devel: "开发",
+    test: "测试",
+    design: "设计",
+    discuss: "讨论",
+    affair: "事务",
+    story: "研发需求",
+  },
+  status: {
+    draft: "草稿",
+    active: "激活",
+    reviewing: "评审中",
+    closed: "关闭",
+    wait: "未开始",
+  },
+};
+
+function appendPreviewValue(make, pill, name, value) {
+  if (
+    ["spec", "desc"].includes(name) &&
+    typeof value === "string" &&
+    /<(?:h\d|p|ul|li)\b/iu.test(value)
+  ) {
+    // 仅转换应用生成的排版标记。保留完整写入原文可供核对，任何内容都不作为 DOM 解析。
+    const readable = value
+      .replace(/<\/?(?:h[1-6]|p|ul|ol|li|br)\b[^>]*>/giu, "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join("\n")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#39;", "'")
+      .replaceAll("&amp;", "&");
+    const raw = make("details");
+    raw.append(make("summary", "核对写入原文"), make("pre", value));
+    const block = make("div", "", "preview-spec");
+    const stage = stages.find(([code]) => readable === `[bzt:stage=${code}]`);
+    block.append(
+      make("span", stage ? `阶段标记 · ${stage[1]}` : readable),
+      raw,
+    );
+    pill.append(block);
+    return;
+  }
+  const label =
+    typeof value === "string" &&
+    Object.hasOwn(fieldValues, name) &&
+    Object.hasOwn(fieldValues[name], value)
+      ? fieldValues[name][value]
+      : undefined;
+  const text =
+    Array.isArray(value) &&
+    value.every((v) => ["string", "number"].includes(typeof v))
+      ? value.join("、") || "未指定"
+      : display(value);
+  pill.append(make("strong", label ?? text));
+}
+
 function list(make, tag, entries) {
   const node = make(tag);
   for (const entry of entries) node.append(make("li", entry));
@@ -1281,10 +1394,23 @@ function previewBody(make, output, plan, showHeading) {
     item.append(target);
     const fields = make("div", "", "preview-fields-wrap");
     for (const [name, { value, origin }] of Object.entries(step.fields)) {
+      if (
+        step.action === "task.create" &&
+        name === "title" &&
+        step.fields.name?.value === value &&
+        step.fields.name.origin === origin
+      )
+        continue;
       const pill = make("div", "", "preview-field-pill");
       pill.append(
-        make("span", name, "preview-field-k"),
-        make("strong", display(value)),
+        make(
+          "span",
+          Object.hasOwn(fieldNames, name) ? fieldNames[name] : name,
+          "preview-field-k",
+        ),
+      );
+      appendPreviewValue(make, pill, name, value);
+      pill.append(
         make(
           "span",
           origins[origin],
@@ -1305,7 +1431,9 @@ function previewBody(make, output, plan, showHeading) {
       list(
         make,
         "ul",
-        plan.warnings.map(({ code, message }) => `${code} ${message}`),
+        plan.warnings.map(({ code, message }) =>
+          /^R\d+$/u.test(code) ? `${code} ${message}` : message,
+        ),
       ),
     );
     warnings.append(body);

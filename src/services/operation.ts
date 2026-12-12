@@ -235,10 +235,12 @@ function changedFields(before: Fingerprint, after: Fingerprint): string[] {
 }
 
 function stepTarget(step: OperationStep): string {
-  if (step.id !== undefined) return `${step.type} #${step.id}`;
-  if (step.fromStep !== undefined)
-    return `步骤 ${step.fromStep} 的${step.type}`;
-  return `产品 #${step.product} 的${step.type}`;
+  const name = { story: "需求", task: "任务", comment: "备注", link: "关联" }[
+    step.type
+  ];
+  if (step.id !== undefined) return `${name} #${step.id}`;
+  if (step.fromStep !== undefined) return `步骤 ${step.fromStep} 的${name}`;
+  return `产品 #${step.product} 的${name}`;
 }
 
 function determineLevel(

@@ -1870,6 +1870,32 @@ function overview(parent, ctx, data, result) {
       : `当前已读取 ${leaves.length} 项任务`,
   );
   if (stage?.basis) put(text, "div", stage.basis, "drawer-progress-sub");
+  if (complete && story.category === "feature") {
+    const currentStage =
+      stage?.value === "研发中"
+        ? "dev"
+        : stage?.value === "测试中"
+          ? "test"
+          : undefined;
+    const currentTasks =
+      currentStage &&
+      stages
+        .find(
+          (entry) =>
+            entry.stage === currentStage && entry.state === "not_started",
+        )
+        ?.tasks.filter((task) => !task.isParent && task.status !== "cancel");
+    if (
+      currentTasks?.length &&
+      currentTasks.every((task) => task.status === "wait")
+    )
+      put(
+        text,
+        "div",
+        `当前是需求的业务阶段。${currentStage === "dev" ? "研发" : "测试"}任务已建，尚未开始。`,
+        "drawer-progress-sub",
+      );
+  }
   if (handoffReady)
     put(
       text,
@@ -2017,6 +2043,28 @@ function overview(parent, ctx, data, result) {
     story.status === "active" &&
     can(ctx, "decompose_stories")
   ) {
+    if (
+      stage?.value === "待接收" &&
+      stage.level === "recorded" &&
+      ctx.account &&
+      story.currentOwner?.account === ctx.account &&
+      !leaves.length &&
+      stages.some(
+        ({ stage, required, state }) =>
+          stage === "dev" && required && state === "missing",
+      )
+    )
+      button(
+        actions,
+        "拆解任务并接收",
+        () =>
+          ctx.openTool(
+            "decompose_stories",
+            { storyIds: [story.id], template: "feature" },
+            { preview: false },
+          ),
+        "btn-primary btn-sm",
+      );
     const next = stages.find(
       ({ stage, required, state }) =>
         ["test", "acceptance", "delivery"].includes(stage) &&

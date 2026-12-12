@@ -68,6 +68,7 @@ function setup(
     active?: boolean;
     closeReady?: boolean;
     review?: string;
+    handoff?: string;
     scope?: string;
     disabled?: boolean;
     version?: string;
@@ -112,7 +113,7 @@ function setup(
     ? [task(13, 0, "无归属", "wait")]
     : [
         task(11, 9, "【评审】核对", options.review ?? "done"),
-        task(12, 9, "【传递】移交", "wait"),
+        task(12, 9, "【传递】移交", options.handoff ?? "wait"),
         task(13, 0, "无归属", "wait"),
         task(14, 9, "【研发】父任务", "done", { isParent: true }),
         task(15, 0, "【研发】子任务", "done", { parent: 14 }),
@@ -308,6 +309,20 @@ function setup(
   };
   return { service, confirm, store, write, executor, readback, change, tasks };
 }
+
+it("AC-47 已传递的设计不提示重复完成传递任务", async () => {
+  const { service } = setup({ design: true, handoff: "done" });
+  const preview = await service.handoffStory({
+    storyId: 9,
+    mode: "from_design",
+  });
+  const note = preview.warnings.find(
+    (w) => w.code === "MANUAL_DESIGN_CLOSE",
+  )?.message;
+  expect(note).toContain("传递任务已完成");
+  expect(note).toContain("story-view-9.html");
+  expect(note).not.toContain("请核对并完成");
+});
 
 it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传递", async () => {
   const { service, confirm, store, write } = setup({ design: true });
@@ -537,8 +552,8 @@ it("AC-52 默认关 A 类、B 类需原因、C 类只列出", async () => {
     cleanup: { scope },
   });
   expect(defaults.preview.steps.map(({ target }) => target)).toEqual([
-    "task #11",
-    "task #15",
+    "任务 #11",
+    "任务 #15",
   ]);
   expect(
     defaults.warnings.some(({ message }) =>
@@ -556,7 +571,7 @@ it("AC-52 默认关 A 类、B 类需原因、C 类只列出", async () => {
     cleanup: { scope, classes: ["B", "C"], reason: "需求已终止" },
   });
   expect(explicit.preview.steps.map(({ target }) => target)).toEqual([
-    "task #12",
+    "任务 #12",
   ]);
   const empty = await setup({ onlyOrphan: true }).service.closeStories({
     mode: "cleanup",
@@ -2007,6 +2022,6 @@ it("D-03 R14 历史任务清理忽略未授权阶段缓存与评论，仅采信 
   });
   expect(allowed.level).toBe("W2");
   expect(allowed.preview.steps.map(({ target }) => target)).toEqual([
-    "task #11",
+    "任务 #11",
   ]);
 });

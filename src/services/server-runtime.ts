@@ -2367,6 +2367,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       serverMode: true,
       ...(peopleAdmins.includes(session.account) ? { peopleAdmin: true } : {}),
       readOnly: config.readOnly,
+      // 原有写后企微群提醒和 CR-015 应用消息的授权、接收渠道各自独立。
+      ...(baseEnv.BZT_WECOM_WEBHOOK?.trim() && !config.readOnly
+        ? { writeNotificationEvents: teamConfig.notify.events }
+        : {}),
       ...(config.notify.enabled ? { notificationPreview: true } : {}),
       ...(admins.includes(session.account) ? { notificationAdmin: true } : {}),
       ...(deadlineAllowed(session.instanceId, session.account)
