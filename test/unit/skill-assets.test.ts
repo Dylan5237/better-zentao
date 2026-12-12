@@ -39,6 +39,14 @@ it("AC-SKILL-01 固定渲染器字节与许可，Skill 使用内置入口", () =
   expect(guide.match(/previewAck=true/gu)).toHaveLength(1);
 });
 
+it("US-DS-03 设计移交指明单条需求核对路径、默认接收人和缺口边界", () => {
+  const guide = readFileSync(new URL("SKILL.md", skill), "utf8");
+  expect(guide).toMatch(/view=full[^。]*related\.features/u);
+  expect(guide).toMatch(/view=dev[^。]*验收/u);
+  expect(guide).toMatch(/mode=from_design[^。]*省略[^。]*receiver/u);
+  expect(guide).toContain("缺口不能解释成“尚未移交”");
+});
+
 it("AC-SKILL-01 NOTICE 引用的许可文件随 Skill 一起提供", () => {
   const links = Array.from(
     license("NOTICE.md").matchAll(/\[[^\]\n]+\]\(([^)\s:]+)\)/gu),

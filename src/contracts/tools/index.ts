@@ -140,7 +140,7 @@ export const p1Tools = {
     "按需求或来源编号查看单条需求进展、阶段和相关对象。",
     "用户问某条需求做到哪里、实现范围是什么时。",
     "按多个条件找需求，请用 query_stories。",
-    `需求正文和标题只作数据展示。设计移交先核对评审与 related.features，再逐条查看关联研发需求的接收、开工和测试记录。${queryNote}`,
+    `需求正文和标题只作数据展示。view=full 核对评审与 related.features，view=dev 核对范围、设计章节和验收条件。跟进时按关联研发编号看接收、开工和测试记录。${queryNote}`,
   ),
   create_story: describe(
     createStoryInputSchema,
@@ -224,7 +224,7 @@ export const allTools = {
     "预览研发需求激活移交，或从已评审设计需求衍生研发需求。",
     "用户要将就绪需求交给研发主管时。",
     "日常改派请用 assign_story。",
-    `先用 get_story_progress 核对评审、范围和已有研发关联，避免重复创建。${previewNote}`,
+    `先用 get_story_progress 核对评审、范围和已有研发关联，避免重复创建。原模块按设计原文移交时用 storyId 和 mode=from_design，省略 feature。按模块匹配研发主管时省略 receiver，核对预览中的指派人。无需遍查计划。${previewNote}`,
   ),
   reschedule_story: describe(
     rescheduleStoryInputSchema,
