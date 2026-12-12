@@ -1,8 +1,9 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { platform, tmpdir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
+import { openLocalPage } from "../web/open-local-page.ts";
 import { createCentralAgentClient } from "../mcp/central-client.ts";
 import {
   centralEnvironment,
@@ -64,42 +65,6 @@ function describe(plan: SetupPlan) {
     credentials[plan.credentialSource] +
     "。\n"
   );
-}
-
-async function openCredentialPage(url: string, env: ConfigEnv) {
-  const system = platform();
-  const root = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
-  if (system === "win32" && !win32.isAbsolute(root)) throw new Error();
-  const command =
-    system === "win32"
-      ? win32.join(root, "System32", "rundll32.exe")
-      : system === "darwin"
-        ? "/usr/bin/open"
-        : "xdg-open";
-  const args =
-    system === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  const child = spawn(command, args, {
-    windowsHide: true,
-    detached: true,
-    stdio: "ignore",
-    env: {
-      SystemRoot: root,
-      PATH: env.PATH ?? env.Path,
-      HOME: env.HOME,
-      USERPROFILE: env.USERPROFILE,
-      DISPLAY: env.DISPLAY,
-      WAYLAND_DISPLAY: env.WAYLAND_DISPLAY,
-      XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR,
-      DBUS_SESSION_BUS_ADDRESS: env.DBUS_SESSION_BUS_ADDRESS,
-    },
-  });
-  await new Promise<void>((accept, reject) => {
-    child.once("error", reject);
-    child.once("spawn", () => {
-      child.unref();
-      accept();
-    });
-  });
 }
 
 async function verifyRenderer(node: string, renderer: string) {
@@ -209,7 +174,7 @@ export async function runSetupCommand(
           {
             baseUrl,
             central,
-            open: (url) => openCredentialPage(url, runtime.env),
+            open: (url) => openLocalPage(url, runtime.env),
           },
           central
             ? async (input, signal) => {
