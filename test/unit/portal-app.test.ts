@@ -248,6 +248,32 @@ describe("CR-002 WEB-01 至 WEB-04 门户界面", () => {
     });
   });
 
+  it("CR-020 断网提供中文恢复路径，写入无回执时不能提示重复提交", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        json({ account: "demo", roles: [fb], taskDeadlineAdjust: true }),
+      )
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValueOnce(json({ ok: true }));
+    const portal = createPortalSession(request);
+    await portal.restore();
+    const scope = portal.scope();
+    await expect(scope.call("get_my_work", {})).rejects.toThrow(
+      "请检查网络连接",
+    );
+    await expect(
+      scope.call("confirm_operation", { opId: "demo" }),
+    ).rejects.toThrow("先按原操作编号查询回执");
+    await expect(
+      portal.deadlineScope(new AbortController().signal).submit({ taskId: 31 }),
+    ).rejects.toThrow("先核对原任务的截止日期");
+    await expect(scope.call("get_my_work", {})).resolves.toEqual({ ok: true });
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+
   it("切换、导航和退出会拒绝旧页面请求，并保留退出账号校验", async () => {
     let respond: (response: Response) => void = () => {};
     const delayed = new Promise<Response>((resolve) => {

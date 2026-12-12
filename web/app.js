@@ -462,24 +462,35 @@ async function requestJson(
   if (launch) headers["X-Bzt-Launch"] = launch;
   if (csrfToken) headers["X-Bzt-Csrf"] = csrfToken;
   if (body !== undefined || json) headers["Content-Type"] = "application/json";
-  const response = await send(url, {
+  // 确认和改期可能已经在禅道生效。断网或网关返回非 JSON 时不能建议再次提交。
+  const lostResponse =
+    body?.tool === "confirm_operation"
+      ? "未收到执行结果。请先按原操作编号查询回执，不要重复提交。"
+      : url === "/api/tasks/deadline-adjust"
+        ? "未收到改期结果。请先核对原任务的截止日期和调整记录，不要重复提交。"
+        : "未能连接工作台，请检查网络连接后重试。";
+  const options = {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     cache: "no-store",
     headers,
     signal,
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  };
+  let response;
+  try {
+    response = await send(url, options);
+  } catch (error) {
+    if (signal?.aborted || !(error instanceof TypeError)) throw error;
+    throw new Error(lostResponse);
+  }
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) {
-    throw Object.assign(
-      new Error(data?.message || "本地服务未返回可用结果，请重试。"),
-      {
-        status: response.status,
-        code: data?.code,
-        details: data?.details,
-      },
-    );
+    throw Object.assign(new Error(data?.message || lostResponse), {
+      status: response.status,
+      code: data?.code,
+      details: data?.details,
+    });
   }
   return data;
 }
