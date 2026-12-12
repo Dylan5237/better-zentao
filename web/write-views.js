@@ -233,7 +233,9 @@ const forms = {
         ["activate", "激活现有需求并移交"],
       ],
     }),
-    field("receiver", "研发接收人姓名或账号"),
+    field("receiver", "研发接收人姓名或账号", "text", {
+      placeholder: "留空按模块匹配研发主管，请在预览中核对",
+    }),
     field("comment", "移交说明", "textarea"),
     notify,
     field("feature.product", "目标产品", "text", {
@@ -1629,6 +1631,7 @@ export function renderWrite(
   });
 
   function show(message, error = false) {
+    output.removeAttribute?.("aria-label");
     output.hidden = !message;
     output.replaceChildren();
     foot.replaceChildren();
@@ -1640,6 +1643,18 @@ export function renderWrite(
     );
     notice.setAttribute("role", error ? "alert" : "status");
     output.append(notice);
+  }
+
+  // 长表单在窄屏中会把新结果挤到视口外。先展示影响与回执，不把焦点送到确认键。
+  function revealResult(label) {
+    if (output === detail) {
+      detail.scrollTop = 0;
+      return;
+    }
+    output.setAttribute("aria-label", label);
+    output.tabIndex = -1;
+    output.focus?.({ preventScroll: true });
+    output.scrollIntoView?.({ block: "start" });
   }
 
   function showError(error, fallback) {
@@ -1781,6 +1796,7 @@ export function renderWrite(
       show();
       output.hidden = false;
       previewBody(make, output, plan, output === inline);
+      revealResult("操作预览");
       if (
         !plan.opId ||
         plan.preview.steps.length === 0 ||
@@ -2045,6 +2061,7 @@ export function renderWrite(
     buttons.append(lookup);
     (output === detail ? foot : output).append(buttons);
 
+    revealResult("操作回执");
     if (entry.inaccessible) {
       output.append(
         make(

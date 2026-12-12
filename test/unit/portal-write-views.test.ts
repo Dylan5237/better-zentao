@@ -14,6 +14,7 @@ class ElementStub {
   };
   private readonly events = new Map<string, Listener[]>();
   private content = "";
+  readonly scrollIntoView = vi.fn();
   parent: ElementStub | undefined;
   value = "";
   name = "";
@@ -266,6 +267,9 @@ describe("CR-002 WEB-04 门户写入", () => {
       { writeNotification: false },
     );
     expect(root.textContent).toContain("未开通企微群提醒");
+    expect(control(root, "receiver")).toMatchObject({
+      placeholder: "留空按模块匹配研发主管，请在预览中核对",
+    });
     expect(root.textContent).not.toContain("发送企微提醒");
     await submit(root);
     expect(call).toHaveBeenCalledWith(
@@ -326,6 +330,9 @@ describe("CR-002 WEB-04 门户写入", () => {
 
     plan.resolve(prepared("assign_story", "W2"));
     await previewing;
+    const output = root.find((node) => node.className === "daily-write-inline");
+    expect(output.attributes.get("aria-label")).toBe("操作预览");
+    expect(output.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
     expect(() =>
       root.find((node) => node.className === "daily-preview-skeleton"),
     ).toThrow();
@@ -344,6 +351,8 @@ describe("CR-002 WEB-04 门户写入", () => {
 
     receipt.resolve(confirmed);
     await executing;
+    expect(output.attributes.get("aria-label")).toBe("操作回执");
+    expect(output.scrollIntoView).toHaveBeenCalledTimes(2);
     expect(root.textContent).toContain("已确认");
     expect(
       root.findAll((node) => node.attributes.has("aria-busy")),
