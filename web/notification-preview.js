@@ -317,12 +317,10 @@ function taskPreview(value, scope) {
                 muted,
                 "产品 " +
                   (task.productName ??
-                    (task.product != null
-                      ? "产品 #" + task.product
-                      : "未指定")) +
+                    (task.product != null ? "#" + task.product : "未指定")) +
                   " · 模块 " +
                   (task.moduleName ??
-                    (task.module != null ? "模块 #" + task.module : "未指定")) +
+                    (task.module != null ? "#" + task.module : "未指定")) +
                   " · 截止 " +
                   (task.deadline || "未设置"),
               ),
