@@ -190,6 +190,7 @@ function setup({
       return Response.json(
         {
           story: { ...row, product: relationProduct ?? row?.product },
+          actions: row && "actions" in row ? row.actions : [],
           relations: {
             story: nativeLinks.map((link) => ({
               id: link,

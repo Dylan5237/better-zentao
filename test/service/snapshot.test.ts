@@ -140,9 +140,14 @@ function fixtureClient({
               },
         );
       default: {
-        const detail = stories.find(({ id }) => path === `v1/stories/${id}`);
-        if (detail && !(detail.id === 31 && failDetail))
-          return Response.json(
+        const v2 = path === "v2/story/view";
+        const detail = stories.find(({ id }) =>
+          v2
+            ? id === Number(url.searchParams.get("storyID"))
+            : path === `v1/stories/${id}`,
+        );
+        if (detail && !(detail.id === 31 && failDetail)) {
+          const body =
             sharedRequirements && detail.id === 31
               ? {
                   ...detail,
@@ -157,8 +162,13 @@ function fixtureClient({
                     },
                   ],
                 }
-              : detail,
+              : detail;
+          return Response.json(
+            v2
+              ? { story: body, actions: "actions" in body ? body.actions : [] }
+              : body,
           );
+        }
         return Response.json({}, { status: 404 });
       }
     }

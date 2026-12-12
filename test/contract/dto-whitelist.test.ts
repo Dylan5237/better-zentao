@@ -35,7 +35,11 @@ import {
   getStoryDetailV2,
   listProductStories,
 } from "../../src/api/story.ts";
-import { getTaskDetail, listExecutionTasks } from "../../src/api/task.ts";
+import {
+  getTaskDetail,
+  getTaskActionAccounts,
+  listExecutionTasks,
+} from "../../src/api/task.ts";
 import { actionDtoFor } from "../../src/core/dto/action.ts";
 import {
   bugDetailDtoFor,
@@ -194,6 +198,13 @@ const endpoints: Readonly<Record<string, Endpoint>> = {
     call: (client) => listExecutionTasks(client, 189),
   },
   "task-detail": taskDetailEndpoint(4324),
+  "task-action-accounts": {
+    path: "/api.php/v2/task/view",
+    query: { taskID: 9 },
+    objectId: 9,
+    schemaField: "task",
+    call: (client) => getTaskActionAccounts(client, 9),
+  },
   "product-bugs": {
     path: "/api.php/v1/products/42/bugs",
     query: { status: "unclosed" },
@@ -380,10 +391,10 @@ describe("Q1/S01 WP-04 真实夹具门面白名单", () => {
     }
   });
 
-  it("登记 28 个端点并使用全部 42 份真实夹具", () => {
-    expect(Object.keys(endpoints)).toHaveLength(28);
-    expect(idEndpoints).toHaveLength(17);
-    expect(fixtureNames).toHaveLength(42);
+  it("登记 29 个端点，覆盖原有 42 份及任务作者的正常与空集合夹具", () => {
+    expect(Object.keys(endpoints)).toHaveLength(29);
+    expect(idEndpoints).toHaveLength(18);
+    expect(fixtureNames).toHaveLength(44);
     expect(
       new Set(fixtureNames.map((name) => readFixture(name).endpoint)),
     ).toEqual(new Set(Object.keys(endpoints)));

@@ -422,16 +422,16 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         case "story.comment": {
           const comment = step.fields.comment?.value;
           if (typeof comment !== "string") return { verified: false };
-          let actions = story.actions;
-          if (actions === undefined) {
-            const detail = await getStoryDetailV2(client, zentaoId);
-            if (
-              detail.story.id !== zentaoId ||
-              detail.story.product !== step.product
-            )
-              return { verified: false };
-            actions = detail.actions;
-          }
+          // v1 的 actor 是显示名。即使同名或与账号碰巧一致，也只采信 v2 的作者账号。
+          const detail = await getStoryDetailV2(client, zentaoId);
+          if (
+            detail.story.id !== zentaoId ||
+            detail.story.deleted ||
+            detail.story.product !== step.product ||
+            (story.branch !== undefined && detail.story.branch !== story.branch)
+          )
+            return { verified: false };
+          const { actions } = detail;
           const commentSince =
             attemptedAt === undefined
               ? undefined
@@ -439,6 +439,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           verified =
             actions.filter(
               (action) =>
+                action.action.toLowerCase() === "commented" &&
                 action.actor === account &&
                 (actionId === undefined
                   ? action.date !== null &&

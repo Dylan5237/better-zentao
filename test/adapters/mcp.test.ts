@@ -164,6 +164,8 @@ function fakeZentao(
     unknownCreate?: boolean;
     unknownComment?: boolean;
     hideComment?: boolean;
+    displayActor?: string;
+    commentAccount?: string;
     version?: string;
     hideCreated?: boolean;
     instanceError?: boolean;
@@ -201,6 +203,7 @@ function fakeZentao(
       category: "design",
       status: "active",
       title: "搜索设计",
+      verify: "按名称查找得到对应结果。",
       executions: [execution],
     });
     tasks.set(61, { ...baseTask, id: 61, story: 51, name: "【评审】搜索" });
@@ -333,7 +336,7 @@ function fakeZentao(
         const id = 115916;
         actions.set(target, {
           id,
-          actor: "alice",
+          actor: options.commentAccount ?? "alice",
           action: "commented",
           date: zentaoTimestamp(now + (options.serverClockSkewMs ?? 0)),
           comment: body.comment,
@@ -349,6 +352,12 @@ function fakeZentao(
       if (options.hideCreated && storyId !== 31)
         return Response.json({}, { status: 404 });
       const current = stories.get(storyId);
+      const action = actions.get(storyId);
+      if (current && action && options.displayActor)
+        return Response.json({
+          ...current,
+          actions: [{ ...action, actor: options.displayActor }],
+        });
       return Response.json(
         current && options.p2
           ? {
@@ -958,6 +967,29 @@ it("B-1 列表分页截断或创建人不匹配时反查保持 unknown", async (
     });
   }
 });
+
+it.each([
+  ["设计同事", "alice", "confirmed"],
+  ["alice", "other", "unknown"],
+] as const)(
+  "CR-020 备注回读使用账号，显示名 %s 与账号 %s 不同",
+  async (displayActor, commentAccount, status) => {
+    const { writes } = fakeZentao({ displayActor, commentAccount });
+    const { call } = await connect(configuredEnv());
+    const prepared = await call("create_story", {
+      ...create,
+      states: { activate: true },
+    });
+    now += 3001;
+    const opId = opIdOf(prepared.value);
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({ value: { status } });
+    expect(
+      writes.filter(({ route }) => route.includes("action/comment")),
+    ).toHaveLength(1);
+  },
+);
 
 it("B-1 评论回执丢失且时钟带毫秒偏差时可通过 resume 回读恢复", async () => {
   const options = {

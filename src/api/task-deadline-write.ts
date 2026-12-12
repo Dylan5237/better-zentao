@@ -9,7 +9,11 @@ import {
 import { assertCapabilityExecutable } from "./capabilities.ts";
 import type { ZentaoReadClient } from "./client.ts";
 import { getReadClient } from "./internal/read-client.ts";
-import { getTaskDetail, type TaskReadBoundary } from "./task.ts";
+import {
+  getTaskDetail,
+  verifiedTaskActions,
+  type TaskReadBoundary,
+} from "./task.ts";
 
 export function assertTaskDeadlineEditable(
   task: TaskDetail,
@@ -109,7 +113,13 @@ export async function commentTask(
       return { state: "failed" };
   }
   try {
-    const task = await getTaskDetail(client, taskId, options);
+    const task = await verifiedTaskActions(
+      client,
+      await getTaskDetail(client, taskId, options),
+      options,
+      0,
+      "comment",
+    );
     const matches = task.actions.filter(
       (action) =>
         !previousActionIds?.has(action.id) &&
@@ -251,7 +261,12 @@ export async function updateTaskDeadline(
       throw new BztError("PLAN_STALE", "禅道任务已变化，请刷新后重新提交。");
   }
   try {
-    const task = await getTaskDetail(client, taskId, options);
+    const task = await verifiedTaskActions(
+      client,
+      await getTaskDetail(client, taskId, options),
+      options,
+      before ? latestTaskActionId(before) : 0,
+    );
     const comparable = [
       "name",
       "assignedTo",

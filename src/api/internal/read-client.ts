@@ -188,7 +188,11 @@ export function registerScopedCollectorReadClient(
     if (revoked) throw new BztError("AUTH_FAILED", "采集会话已结束。");
     if (capture) denied();
     const { pathTemplate, params, query } = request;
-    const id = params?.id;
+    const id =
+      pathTemplate === "/api.php/v2/task/view" &&
+      typeof query?.taskID === "number"
+        ? query.taskID
+        : params?.id;
     const verify = (value: T): void => {
       switch (pathTemplate) {
         case "/api.php/v2/executions": {
@@ -219,6 +223,7 @@ export function registerScopedCollectorReadClient(
               tasks.set(row.id, row);
           break;
         }
+        case "/api.php/v2/task/view":
         case "/api.php/v1/tasks/{id}": {
           const row = taskOwner.safeParse(value).data;
           const previous = id === undefined ? undefined : tasks.get(id);
@@ -322,6 +327,14 @@ export function registerScopedCollectorReadClient(
         break;
       case "/api.php/v1/executions/{id}/tasks":
         if (id === undefined || !executions.has(id)) denied();
+        break;
+      case "/api.php/v2/task/view":
+        if (
+          typeof query?.taskID !== "number" ||
+          request.objectId !== query.taskID
+        )
+          denied();
+        if (id === undefined || !tasks.has(id)) denied();
         break;
       case "/api.php/v1/tasks/{id}":
         if (id === undefined || !tasks.has(id)) denied();

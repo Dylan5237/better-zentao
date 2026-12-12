@@ -1214,6 +1214,17 @@ it("D-03 未授权评论作者不得通过结构化评论放宽关闭门禁（�
         return Response.json({ tasks, total: tasks.length });
       if (path === "/v1/products/29/bugs")
         return Response.json({ bugs: [], total: 0 });
+      if (path === "/v2/story/view")
+        return Response.json({
+          story: {
+            id: 9,
+            type: "story",
+            product: 29,
+            title: "评论权限校验需求",
+            status: "active",
+          },
+          actions,
+        });
       if (path === "/v1/stories/9" && (!init?.method || init.method === "GET"))
         return Response.json({
           id: 9,
@@ -1609,6 +1620,17 @@ it("D-03 确认与续跑派发 set_story_meta 前重检 PM 与维护人写权限
       if (path === "/v1/user") return Response.json({ profile: alice });
       if (path === "/v2/users")
         return Response.json({ users: [alice, bob], total: 2 });
+      if (path === "/v2/story/view")
+        return Response.json({
+          story: {
+            id: 9,
+            type: "story",
+            product: 29,
+            title: "执行期权限校验需求",
+            status: "active",
+          },
+          actions: comments,
+        });
       if (path === "/v1/stories/9" && (!init?.method || init.method === "GET"))
         return Response.json({
           id: 9,
@@ -1891,6 +1913,17 @@ it("D-03 R14 历史任务清理忽略未授权阶段缓存与评论，仅采信 
         return Response.json(tasks[0]);
       case "/v1/products/29/bugs":
         return Response.json({ bugs: [], total: 0 });
+      case "/v2/story/view":
+        return Response.json({
+          story: {
+            id: 9,
+            type: "story",
+            product: 29,
+            title: "R14 口径对齐测试需求",
+            status: "active",
+          },
+          actions: comments,
+        });
       case "/v1/stories/9":
         return Response.json({
           id: 9,

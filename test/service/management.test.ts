@@ -120,6 +120,15 @@ function setup({
 } = {}) {
   const { client, fetch: requests } = mockReadClient((url) => {
     const path = url.pathname.replace("/zentao", "");
+    if (path === "/api.php/v2/story/view") {
+      const row = stories.find(
+        ({ id }) => id === Number(url.searchParams.get("storyID")),
+      );
+      return Response.json(
+        { story: row, actions: row && "actions" in row ? row.actions : [] },
+        { status: row ? 200 : 404 },
+      );
+    }
     if (path.startsWith("/api.php/v1/stories/")) {
       const row = stories.find(
         ({ id }) => id === Number(path.split("/").at(-1)),

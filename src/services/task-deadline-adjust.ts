@@ -3,6 +3,7 @@ import { listExecutions } from "../api/execution.ts";
 import { getInstanceConfig } from "../api/org.ts";
 import {
   getTaskDetail,
+  verifiedTaskActions,
   listExecutionTasks,
   type TaskReadBoundary,
 } from "../api/task.ts";
@@ -870,7 +871,15 @@ export function createTaskDeadlineAdjustService(options: Options) {
       if (
         options.authorizeAdjustmentNotice?.(receipt, detail) === false ||
         (receipt.source === "zentao_native"
-          ? !matchesDeadlineChange(detail, receipt)
+          ? !matchesDeadlineChange(
+              await verifiedTaskActions(
+                (reader ?? scope).client,
+                detail,
+                { signal, isAuthorized: (reader ?? scope).isAuthorized },
+                (receipt.zentaoActionId ?? 1) - 1,
+              ),
+              receipt,
+            )
           : hasLaterConfirmedChange(receipt) ||
             detail.id !== receipt.taskId ||
             detail.deleted !== false ||
@@ -1476,7 +1485,14 @@ export function createTaskDeadlineAdjustService(options: Options) {
                 task: TaskDetail;
               }
             >();
-            for (const { scope, task } of actionViews) {
+            for (const { scope, task: raw } of actionViews) {
+              // 只核实水位之后的改期，读不到原生账号就保留水位和缺口。
+              const task = await verifiedTaskActions(
+                scope.client,
+                raw,
+                { signal: scope.signal, isAuthorized: scope.isAuthorized },
+                watermark,
+              );
               for (const event of nativeDeadlineActions(task)) {
                 if (event.action.id > watermark && !events.has(event.action.id))
                   events.set(event.action.id, { ...event, scope, task });
@@ -1676,7 +1692,15 @@ export function createTaskDeadlineAdjustService(options: Options) {
           requireAdmin(scope);
           if (
             receipt.source === "zentao_native"
-              ? !matchesDeadlineChange(task, receipt) ||
+              ? !matchesDeadlineChange(
+                  await verifiedTaskActions(
+                    scope.client,
+                    task,
+                    boundary,
+                    (receipt.zentaoActionId ?? 1) - 1,
+                  ),
+                  receipt,
+                ) ||
                 options.authorizeAdjustmentNotice?.(receipt, task) === false
               : task.id !== receipt.taskId ||
                 task.deleted ||
@@ -1759,10 +1783,18 @@ export function createTaskDeadlineAdjustService(options: Options) {
         if (
           !allowed ||
           options.authorizeAdjustmentNotice?.(receipt, task) === false ||
-          !matchesDeadlineChange(task, {
-            ...receipt,
-            actionLinkState: "linked",
-          })
+          !matchesDeadlineChange(
+            await verifiedTaskActions(
+              scope.client,
+              task,
+              boundary,
+              (receipt.zentaoActionId ?? 1) - 1,
+            ),
+            {
+              ...receipt,
+              actionLinkState: "linked",
+            },
+          )
         )
           throw new BztError("PLAN_STALE", "无法核对当前任务的原生改期证据。");
         const resolved = hub.resolveDeadlineReview(
@@ -1804,6 +1836,12 @@ export function createTaskDeadlineAdjustService(options: Options) {
       task =
         knownTask ??
         (await getTaskDetail(scope.client, receipt.taskId, boundary));
+      task = await verifiedTaskActions(
+        scope.client,
+        task,
+        boundary,
+        receipt.previousMaxActionId ?? 0,
+      );
       if (
         task.id !== receipt.taskId ||
         task.deleted !== false ||

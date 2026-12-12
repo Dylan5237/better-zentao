@@ -205,6 +205,18 @@ function setup(
         },
       );
     }
+    if (path === "v2/story/view") {
+      return Response.json({
+        story: {
+          ...sampleStory,
+          id: Number(url.searchParams.get("storyID")),
+          product: 7,
+          deleted: false,
+          status,
+        },
+        actions: options.storyActions ?? [],
+      });
+    }
     if (path.startsWith("v1/stories/")) {
       const id = Number(path.split("/").at(-1));
       return Response.json({

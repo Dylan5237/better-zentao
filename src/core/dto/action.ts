@@ -51,3 +51,6 @@ export function actionDtoFor(timezone?: string) {
 }
 
 export type Action = z.output<ReturnType<typeof actionDtoFor>>;
+export function actionWithActor(action: Action, actor: string): Action {
+  return brandDto({ ...action, actor }, actionBrand);
+}

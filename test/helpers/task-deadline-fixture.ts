@@ -135,6 +135,12 @@ export function fakeDeadlineApi() {
         total: rows.length,
       });
     }
+    if (url.pathname === "/api.php/v2/task/view") {
+      const task = tasks.get(Number(url.searchParams.get("taskID")));
+      return task
+        ? Response.json({ task, actions: task.actions })
+        : new Response(null, { status: 404 });
+    }
     const match = /^\/api\.php\/v1\/tasks\/(\d+)$/u.exec(url.pathname);
     if (!match) throw new Error("blocked offline endpoint");
     const task = tasks.get(Number(match[1]));
