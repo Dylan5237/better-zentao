@@ -254,6 +254,31 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     expect(content.attributes.has("aria-busy")).toBe(false);
   });
 
+  it.each(["待接收", "已移交"])(
+    "CR-018 反馈记录 %s 保留交接含义，不推断研发测试已经开始",
+    async (value) => {
+      const call = vi.fn<Call>(async (_, input) =>
+        result({
+          items:
+            input.type === "requirement"
+              ? []
+              : [{ ...story, progress: { value, level: "inferred" } }],
+          countsByProgress: {},
+        }),
+      );
+      const ctx = {
+        ...context(call, ["query_stories", "get_story_progress"]),
+        readOnly: true,
+      };
+      ctx.role.id = "FB";
+      const root = new ElementStub("main");
+      await renderIntake(root, ctx);
+      expect(root.textContent).toContain(value);
+      expect(root.textContent).toContain("核对接收");
+      expect(root.textContent).not.toContain("研发测试");
+    },
+  );
+
   it("按 v11 呈现业务反馈专用提需与本人进度", async () => {
     const call = vi
       .fn<Call>()

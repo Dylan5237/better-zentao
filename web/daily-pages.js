@@ -1,4 +1,5 @@
 import { icon } from "./meridian-icons.js";
+import { transferHint } from "./meridian-home-controls.js";
 import {
   boardStackSkeleton,
   drawerSkeleton,
@@ -72,8 +73,6 @@ const bizStage = {
   待评审: 1,
   待传递: 1,
   待移交: 1,
-  已移交: 2,
-  待接收: 2,
   研发中: 2,
   待测试: 2,
   测试中: 2,
@@ -288,6 +287,13 @@ function ownerChip(parent, name, tone = "accent", role = "") {
 
 function bizProgress(item) {
   const key = item.progress?.value;
+  const handoff = transferHint(key);
+  if (handoff)
+    return {
+      title: item.progress?.level === "inferred" ? `${key} · 推测` : key,
+      tone: "warn",
+      handoff,
+    };
   const step = bizStage[key] ?? -1;
   const done = key === "已完成";
   const cancelled = key === "已取消";
@@ -318,7 +324,15 @@ function bizProgress(item) {
   };
 }
 
-function bizStepper(parent, { step, done, cancelled }, compact = false) {
+function bizStepper(
+  parent,
+  { step, done, cancelled, handoff },
+  compact = false,
+) {
+  if (handoff) {
+    put(parent, "p", handoff, "page-sub");
+    return;
+  }
   const cls = (index) =>
     done || index < step ? " is-done" : index === step ? " is-current" : "";
   if (compact) {

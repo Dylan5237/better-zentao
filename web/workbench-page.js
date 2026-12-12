@@ -15,11 +15,13 @@ import {
   pendingBlock,
   person,
   progressTitle,
+  stageLabels,
   storyAction,
   storyChoices,
   storySearch,
   taskSearch,
   toolAction,
+  transferHint,
   unique,
 } from "./meridian-home-controls.js";
 import { renderNativeWorkbench } from "./meridian-home-native.js";
@@ -315,12 +317,10 @@ function attentionTone(total) {
 const feedbackSteps = ["已受理", "设计方案", "研发测试中", "验收上线"];
 const stepIndexes = new Map([
   ["未就绪", 0],
-  ["待接收", 0],
   ["设计中", 1],
   ["待评审", 1],
   ["待传递", 1],
   ["待移交", 1],
-  ["已移交", 2],
   ["研发中", 2],
   ["待测试", 2],
   ["测试中", 2],
@@ -393,6 +393,8 @@ function renderFeedback(parent, ctx, { work, feedback }) {
       : work;
   const activeStep = (story) =>
     story.requirement ? 0 : stepIndexes.get(story.progress?.value);
+  const handoff = (story) =>
+    !story.requirement && transferHint(story.progress?.value);
   filteredList(panel, ctx, {
     rows,
     source,
@@ -400,8 +402,11 @@ function renderFeedback(parent, ctx, { work, feedback }) {
       choice(
         "全部阶段",
         rows,
-        activeStep,
-        (story) => feedbackSteps[Math.min(3, activeStep(story))],
+        (story) => (handoff(story) ? "handoff" : activeStep(story)),
+        (story) =>
+          handoff(story)
+            ? "交接待核对"
+            : feedbackSteps[Math.min(3, activeStep(story))],
       ),
       choice(
         "全部模块",
@@ -444,7 +449,8 @@ function renderFeedback(parent, ctx, { work, feedback }) {
         );
       }
       const stage = activeStep(story);
-      if (stage !== undefined) feedbackStepper(surface, stage);
+      if (handoff(story)) add(surface, "p", handoff(story), "page-sub");
+      else if (stage !== undefined) feedbackStepper(surface, stage);
       const meta = add(
         surface,
         "div",
@@ -460,7 +466,7 @@ function renderFeedback(parent, ctx, { work, feedback }) {
         add(
           meta,
           "span",
-          `下一步：${story.nextStage}${story.nextDeadline ? `（预计 ${story.nextDeadline}）` : ""}`,
+          `下一步：${stageLabels[story.nextStage] ?? "核对需求详情"}${story.nextDeadline ? `（预计 ${story.nextDeadline}）` : ""}`,
         );
     },
   });
@@ -843,8 +849,9 @@ function renderDesignMember(parent, ctx, { unlinked }) {
           add(
             tr,
             "td",
-            [story.nextStage, story.nextDeadline].filter(Boolean).join(" · ") ||
-              "—",
+            [stageLabels[story.nextStage], story.nextDeadline]
+              .filter(Boolean)
+              .join(" · ") || "—",
           );
           const tdAct = add(tr, "td");
           button(

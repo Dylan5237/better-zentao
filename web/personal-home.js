@@ -7,6 +7,7 @@ import {
   externalLink,
   person,
   progressTitle,
+  stageLabels,
 } from "./meridian-home-controls.js";
 import { pendingItems } from "./workbench-skeleton.js";
 
@@ -59,17 +60,6 @@ const timeStates = [
   },
 ];
 const timeStateMap = new Map(timeStates.map((entry) => [entry.key, entry]));
-
-const stageLabels = {
-  design: "方案设计",
-  review: "方案评审",
-  handoff: "传递设计方案",
-  dev: "功能研发",
-  interface: "接口联调",
-  test: "功能测试",
-  acceptance: "产品验收",
-  delivery: "交付使用",
-};
 
 const toolSummaries = {
   get_my_work: "按单一职责查看该职责下的个人待办与风险明细",

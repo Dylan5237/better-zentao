@@ -672,6 +672,11 @@ describe("v11 评审与说明抽屉", () => {
     );
     expect(() => scheduleRoot.button("一键建齐阶段任务")).toThrow();
     expect(() => scheduleRoot.button("挪至下月")).toThrow();
+    expect(scheduleRoot.textContent).toContain("核对接收人和缺少的阶段任务");
+    expect(scheduleRoot.textContent).toContain("月度排期与人选试算");
+    expect(scheduleRoot.textContent).not.toMatch(
+      /一站式建齐|一键建齐|仅研发主管|批量拆解|临时指派/u,
+    );
 
     const releaseCtx = {
       ...context("PM", ["get_plan_progress", "set_story_meta"], () =>

@@ -773,6 +773,30 @@ describe("WEB-03 原型角色工作台", () => {
     );
   });
 
+  it("CR-018 反馈者看得懂下一步，已移交不点亮研发测试", async () => {
+    const { root, ctx } = page(
+      "FB",
+      "业务反馈者",
+      ["get_my_work", "get_story_progress"],
+      {
+        get_my_work: data({
+          raised: [
+            {
+              ...story,
+              nextStage: "dev",
+              progress: { value: "已移交", level: "inferred" },
+            },
+          ],
+        }),
+      },
+      { readOnly: true },
+    );
+    await renderWorkbench(root, ctx);
+    shows(root, "已移交", "核对接收", "下一步：功能研发");
+    expect(root.textContent).not.toContain("下一步：dev");
+    expect(root.textContent).not.toContain("研发测试中");
+  });
+
   it("业务反馈显示本人诉求的四步进度，带着原话进入预览流程", async () => {
     const { root, ctx } = page(
       "FB",

@@ -19,7 +19,7 @@ import { permissionBanner } from "./review-page.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 
 const queueBuckets = [
-  ["toReceive", "① 待接收拆解", "勾选一键建齐五阶段"],
+  ["toReceive", "① 待接收拆解", "核对接收人和缺少的阶段任务"],
   ["inDev", "② 在研推进中", "研发至测试阶段"],
   ["carriedOver", "③ 上月遗留", "打标不重复计数"],
   ["planNoIteration", "④ 有计划未排迭代", "需拆解挂入迭代"],
@@ -649,7 +649,7 @@ function drawQueue(toolbar, output, ctx, report, query, mount) {
     const [id, label] = queueBuckets.find(([key]) => key === active);
     const { body, head } = card(area, label, "vp-card");
     const actions = add(head, "div", undefined, "row-actions");
-    if (!mayDecompose)
+    if (!mayDecompose && !ctx.readOnly)
       add(
         actions,
         "span",
@@ -788,7 +788,9 @@ function queue(parent, ctx, initial) {
   if (!canDecompose(ctx))
     permissionBanner(
       parent,
-      "当前角色为只读查看：批量拆解阶段任务、退回误指派草稿、月底挪月及历史任务清理仅研发主管（RM）可执行。",
+      ctx.readOnly
+        ? "此处只读。打开需求详情核对接收人和阶段任务，需要调整时请在禅道按本人权限办理。"
+        : "当前职责可查看队列。拆解研发任务、挪月和历史任务清理由获授权的研发主管办理。",
     );
   if (!allowed(ctx, "get_monthly_dev_queue")) {
     notice(parent, "当前职责没有读取月度研发队列的权限。");
@@ -1205,13 +1207,13 @@ export function renderSchedule(container, ctx, initial = {}) {
   const self = personalScope(ctx);
   const canWrite = canDecompose(ctx);
   const tabs = [
-    ["queue", "月度待研发与批量拆解", queue, "Layers"],
     [
-      "matrix",
-      self ? "我的月度排期" : "月度排期热力矩阵与临时指派",
-      matrix,
-      "Users",
+      "queue",
+      ctx.readOnly ? "月度研发队列" : "月度待研发与批量拆解",
+      queue,
+      "Layers",
     ],
+    ["matrix", self ? "我的月度排期" : "月度排期与人选试算", matrix, "Users"],
   ];
   mountTabs(
     container,
@@ -1220,7 +1222,9 @@ export function renderSchedule(container, ctx, initial = {}) {
       title: "拆解与排期",
       subtitle: self
         ? "查看所选月份的待研发队列、本人负荷与叶子任务"
-        : "一站式建齐【研发】【接口】【测试】【验收】【交付】任务，查看所选月份的成员可用容量",
+        : canWrite
+          ? "核对接收范围，按适用阶段拆解任务，再看成员当月负荷。"
+          : "先看哪些需求还在等人接收，再按团队排期判断谁有余量。",
       access: canWrite ? "可操作（研发主管）" : "只读查看",
       readOnly: !canWrite,
     },
@@ -2017,7 +2021,12 @@ function commitmentCard(parent, ctx, data, mount) {
       "seg-tab",
     ),
   );
-  add(head, "span", "仅研发主管可登记挪月", "readonly-muted-note");
+  add(
+    head,
+    "span",
+    ctx.readOnly ? "仅查看已登记的变更" : "仅研发主管可登记挪月",
+    "readonly-muted-note",
+  );
   if (mount) for (const control of controls.values()) control.disabled = true;
   render("baseline");
   return baseline;
