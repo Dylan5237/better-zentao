@@ -15,6 +15,8 @@ import { sampleMyActivity } from "../api/my.ts";
 import { createWecomApplicationChannel } from "../api/wecom-application.ts";
 import { getCurrentUser, getInstanceWebRoute, listUsers } from "../api/org.ts";
 import { getTaskDetail } from "../api/task.ts";
+import { assertTaskDeadlineEditable } from "../api/task-deadline-write.ts";
+import { getCapability } from "../api/capabilities.ts";
 import { listExecutions } from "../api/execution.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
 import { allTools } from "../contracts/tools/index.ts";
@@ -32,7 +34,10 @@ import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
-import { taskRiskGapSchema } from "../core/notification-contract.ts";
+import {
+  buildVerifiedWorkbenchLink,
+  taskRiskGapSchema,
+} from "../core/notification-contract.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 import { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
@@ -1032,6 +1037,41 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     );
   }
 
+  const cardBase = config.notify.wecomApp?.verifiedWorkbenchUrl;
+  const allowHttpCard =
+    config.notify.wecomApp?.allowInsecureWorkbenchHttp === true;
+  const notificationPreviewLink = buildVerifiedWorkbenchLink(
+    cardBase,
+    { view: "notifications-preview" },
+    allowHttpCard,
+  );
+
+  function withTaskCardLinks(scope: TaskDeadlineScope): TaskDeadlineScope {
+    return {
+      ...scope,
+      // 只决定卡片入口。打开后始终要登录，再按当前本人权限和任务状态核验。
+      deadlineLinkFor(task) {
+        if (
+          !notificationPreviewLink ||
+          getCapability("task.deadline.update").state !== "verified" ||
+          !deadlineTaskAllowed(scope.instanceId, scope.account, task.product)
+        )
+          return undefined;
+        try {
+          assertTaskDeadlineEditable(task, scope.account);
+        } catch (error) {
+          if (error instanceof BztError) return undefined;
+          throw error;
+        }
+        return buildVerifiedWorkbenchLink(
+          cardBase,
+          { view: "task-deadline", taskId: task.id },
+          allowHttpCard,
+        );
+      },
+    };
+  }
+
   function sessionReadScope(session: ServerSession) {
     const expires = Math.min(
       session.createdAt + absoluteTimeoutMs,
@@ -1661,9 +1701,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       if (closed) return;
       try {
         const result = await runTaskDeadlineNotifications(
-          scope,
+          withTaskCardLinks(scope),
           notification.hub,
-          config.notify.wecomApp?.verifiedWorkbenchUrl,
+          notificationPreviewLink,
         );
         if (!isManaged(scope.instanceId))
           legacyRoundGaps.set(
@@ -2250,7 +2290,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             readWecomDirectory: channel.configured()
               ? () => channel.readVisibleDirectory(scope.signal)
               : undefined,
-            workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+            workbenchUrl: notificationPreviewLink,
             readDirectory: async () => {
               const { directory, departments } =
                 await loadNotificationDirectory(adminScanScope(await reader()));
@@ -2750,7 +2790,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             : { ...scope, inventorySource: "assigned" as const }
           : { ...scope, inventorySource: "assigned" as const };
         const { personalPolicy, ...preview } = await buildNotificationPreview(
-          previewScope,
+          withTaskCardLinks(previewScope),
           {
             admin,
             grant: initialGrant,
@@ -2760,7 +2800,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             bug: bugSettings,
             identities,
             adjustEnabled: deadlineAllowed(session.instanceId, session.account),
-            workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+            workbenchUrl: notificationPreviewLink,
             managerScopes: managerRules(session.instanceId),
             onScan: (scan) =>
               previewScans.set(cacheKey, {

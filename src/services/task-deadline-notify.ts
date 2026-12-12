@@ -103,6 +103,7 @@ export interface TaskDeadlineScope {
   readonly revalidateInventory?: boolean;
   readonly includeParentTasks?: boolean;
   readonly includesProduct?: (product: TaskDetail["product"]) => boolean;
+  readonly deadlineLinkFor?: (task: TaskDetail) => string | undefined;
   readonly authorizeEmptyDigest?: (signal: AbortSignal) => Promise<boolean>;
   readonly filterRecipientTask?: (
     task: TaskDetail,
@@ -744,6 +745,23 @@ const riskReminder = {
   },
 } as const;
 
+function taskRiskMessage(
+  task: TaskDetail,
+  deadline: string,
+  risk: Risk,
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+) {
+  const direct = scope.deadlineLinkFor?.(task);
+  return buildTaskRiskReminderMessage(
+    { id: task.id, name: task.name, product: task.product, deadline },
+    risk,
+    scope,
+    direct ?? workbenchUrl,
+    !scope.deadlineLinkFor || !!direct,
+  );
+}
+
 export function buildTaskRiskReminderMessage(
   task: Pick<TaskDetail, "id" | "name" | "product"> & {
     readonly deadline: string;
@@ -751,8 +769,12 @@ export function buildTaskRiskReminderMessage(
   risk: Risk,
   scope: Pick<TaskDeadlineScope, "team" | "env">,
   workbenchUrl?: string,
+  suggestAdjust = true,
 ): NotificationMessage {
-  const { header, tag, mdColor, cardClass, hint } = riskReminder[risk];
+  const { header, tag, mdColor, cardClass } = riskReminder[risk];
+  const hint = suggestAdjust
+    ? riskReminder[risk].hint
+    : "请核对进度，预计无法按期完成时请及时联系负责人。";
   const product = taskNotificationProductLabel(task.product, scope, true);
   const safeName = safeTaskNotificationText(task.name, scope.env);
   const date = `${task.deadline}（${tag}）`;
@@ -1450,12 +1472,7 @@ async function runTaskPolicyRound(
             scenario: risk,
             objectId: task.id,
             eventVersion: deadline,
-            message: buildTaskRiskReminderMessage(
-              { ...task, deadline },
-              risk,
-              scope,
-              workbenchUrl,
-            ),
+            message: taskRiskMessage(task, deadline, risk, scope, workbenchUrl),
           });
           if (overdue) overdueNoticeDay = day;
           results.push(result);
@@ -1488,12 +1505,7 @@ export function previewTaskDeadlineMessage(
 ): NotificationMessage | null {
   const risk = riskOf(task, scope);
   return risk && task.deadline
-    ? buildTaskRiskReminderMessage(
-        { ...task, deadline: task.deadline },
-        risk,
-        scope,
-        workbenchUrl,
-      )
+    ? taskRiskMessage(task, task.deadline, risk, scope, workbenchUrl)
     : null;
 }
 
@@ -1594,13 +1606,9 @@ export async function runTaskDeadlineNotifications(
           objectType: "task",
           objectId: task.id,
           eventVersion: task.deadline,
-          message: buildTaskRiskReminderMessage(
-            {
-              id: task.id,
-              name: task.name,
-              product: task.product,
-              deadline: task.deadline,
-            },
+          message: taskRiskMessage(
+            task,
+            task.deadline,
             risk,
             scope,
             workbenchUrl,

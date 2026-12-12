@@ -60,6 +60,7 @@ async function setup({
   staticOnly = false,
   readOnly = false,
   adjustEnabled = true,
+  verifiedWorkbenchUrl,
   bugProducts = [29],
 }: {
   quiet?: boolean;
@@ -73,6 +74,7 @@ async function setup({
   staticOnly?: boolean;
   readOnly?: boolean;
   adjustEnabled?: boolean;
+  verifiedWorkbenchUrl?: string;
   bugProducts?: number[];
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
@@ -94,14 +96,26 @@ async function setup({
   const clock = () => now;
   const fake = fakeDeadlineApi();
   const base = "https://zentao-cr015.invalid";
-  const wire = z.object({
-    touser: z.string(),
-    markdown: z.object({ content: z.string() }),
-  });
+  const wire = z.discriminatedUnion("msgtype", [
+    z.object({
+      touser: z.string(),
+      msgtype: z.literal("markdown"),
+      markdown: z.object({ content: z.string() }),
+    }),
+    z.object({
+      touser: z.string(),
+      msgtype: z.literal("textcard"),
+      textcard: z.object({
+        title: z.string(),
+        description: z.string(),
+        url: z.string(),
+      }),
+    }),
+  ]);
   const calls: { path: string; method: string; account: string }[] = [];
   const unexpected: string[] = [];
   const logs: string[] = [];
-  const sent: { to: string; message: string }[] = [];
+  const sent: { to: string; message: string; url?: string }[] = [];
   let unknownAccount: string | undefined;
   let failingAccount: string | undefined;
   let replaceExecution = false;
@@ -158,19 +172,22 @@ async function setup({
             });
           }
           case "/cgi-bin/message/send": {
-            const { touser, markdown } = wire.parse(
-              JSON.parse(String(init?.body)),
-            );
-            sent.push({ to: touser, message: markdown.content });
-            if (
-              markdown.content.includes("任务改期") &&
-              touser === unknownAccount
-            )
+            const payload = wire.parse(JSON.parse(String(init?.body)));
+            const { touser } = payload;
+            const message =
+              payload.msgtype === "textcard"
+                ? payload.textcard.title + "\n" + payload.textcard.description
+                : payload.markdown.content;
+            sent.push({
+              to: touser,
+              message,
+              ...(payload.msgtype === "textcard" && {
+                url: payload.textcard.url,
+              }),
+            });
+            if (message.includes("任务改期") && touser === unknownAccount)
               return Response.json({ errcode: 0 });
-            if (
-              markdown.content.includes("任务改期") &&
-              touser === failingAccount
-            )
+            if (message.includes("任务改期") && touser === failingAccount)
               return Response.json({ errcode: 81013 });
             return Response.json({ errcode: 0, msgid: "mock-" + sent.length });
           }
@@ -323,7 +340,7 @@ async function setup({
           },
         ],
       }),
-      wecomApp: { corpId: "offline", agentId: 17 },
+      wecomApp: { corpId: "offline", agentId: 17, verifiedWorkbenchUrl },
       ...(managed
         ? {
             collectorAuth: {
@@ -421,7 +438,12 @@ async function setup({
         settings.close();
       }
     },
-    setGrant(account: string, patch: Partial<ReturnType<typeof recipient>>) {
+    setGrant(
+      account: string,
+      patch: Partial<ReturnType<typeof recipient>> & {
+        taskDeadlineAdjustAuthorized?: boolean;
+      },
+    ) {
       grants.confirm("primary", "admin", [{ ...recipient(account), ...patch }]);
     },
     registerExternal(
@@ -523,6 +545,61 @@ async function setup({
     logout: (session: string) => runtime.logout(session),
   };
 }
+
+it.each([
+  { readOnly: false, adjustEnabled: true, direct: true },
+  { readOnly: true, adjustEnabled: true, direct: false },
+  { readOnly: false, adjustEnabled: false, direct: false },
+])(
+  "CR-020 个人卡片与预览同入口，只对可改期任务直达（%j）",
+  async ({ readOnly, adjustEnabled, direct }) => {
+    const base = "https://workbench.invalid/team/";
+    const previewUrl = base + "?view=notifications-preview";
+    const f = await setup({
+      readOnly,
+      adjustEnabled,
+      verifiedWorkbenchUrl: base,
+    });
+    await f.tick();
+    expect(
+      f.sent.find(({ message }) => message.includes("个人任务时效汇总")),
+    ).toMatchObject({ to: "wx-alice", url: previewUrl });
+    f.fake.tasks.set(
+      33,
+      Object.assign(deadlineTask(33), { assignedDate: "2026-12-03 10:01:00" }),
+    );
+    await f.tick();
+    const target = direct ? base + "?view=task-deadline&taskId=33" : previewUrl;
+    const risks = f.sent.filter(
+      ({ message }) => message.includes("今日到期") && message.includes("#33"),
+    );
+    expect(risks).toEqual([
+      expect.objectContaining({ to: "wx-alice", url: target }),
+    ]);
+    expect(risks[0]?.message.includes("调整计划")).toBe(direct);
+    expect(f.sent.find(({ message }) => message.includes("新任务"))?.url).toBe(
+      previewUrl,
+    );
+    const session = await f.login("alice");
+    const preview = await f.preview(session);
+    expect(
+      preview.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
+    ).toMatchObject({ url: target });
+    f.setGrant("alice", {
+      taskNotifyAuthorized: true,
+      taskDeadlineAdjustAuthorized: false,
+      allowedProducts: [29],
+    });
+    const revoked = await f.preview(session);
+    expect(
+      revoked.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
+    ).toMatchObject({ url: previewUrl });
+    const count = f.sent.length;
+    f.restart();
+    await f.tick();
+    expect(f.sent).toHaveLength(count);
+  },
+);
 
 it("零员工会话执行跨产品汇总、新任务指派和多人 Bug 受理，旧 Bug 永久静默", async () => {
   const f = await setup({ oldBug: true });
