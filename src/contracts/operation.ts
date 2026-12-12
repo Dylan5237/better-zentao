@@ -21,6 +21,14 @@ export const operationStepSchema = z.strictObject({
   product: seq,
   id: seq.optional(),
   fromStep: seq.optional(),
+  // 用于设计移交的内部复核，不作为 Agent 输入或禅道写入字段。
+  designSource: z
+    .strictObject({
+      id: seq,
+      product: seq,
+      digest: z.string().regex(/^[0-9a-f]{64}$/u),
+    })
+    .optional(),
   fields,
   cacheKeys: z
     .array(

@@ -201,6 +201,7 @@ function assembleFromParts({
       config: activeConfig,
       gateway: createZentaoGateway({
         client,
+        config: activeConfig,
         account: store.location.account,
         instanceVersion,
         storyRoles: store.storyRoles,

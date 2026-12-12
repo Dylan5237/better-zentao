@@ -23,9 +23,13 @@ import { BztError } from "../core/errors.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { parseStoryRoleTag } from "../domain/story-html-spec.ts";
 import type { OperationGateway, OperationTargetSnapshot } from "./operation.ts";
+import type { TeamConfig } from "../core/config.ts";
+import { designHandoffEvidence } from "./flow.ts";
+import { assertStoryCreateFields } from "./story-create-fields.ts";
 
 interface GatewayOptions {
   client: ZentaoReadClient;
+  config?: Pick<TeamConfig, "naming">;
   account: string;
   instanceVersion: string | undefined;
   readStepId?: (opId: string, seq: number) => number | null | undefined;
@@ -197,6 +201,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       return storySnapshot(await readStory(id, product), type);
     },
     async assertStepReady({ step, id }) {
+      if (step.action === "story.create") {
+        const source = step.designSource;
+        if (source) {
+          const design = await readStory(source.id, source.product);
+          const current = await designHandoffEvidence(
+            client,
+            design,
+            options.config?.naming,
+          );
+          if (!current.reviewed || current.source.digest !== source.digest)
+            throw new BztError(
+              "PLAN_STALE",
+              "原设计、评审状态或关联需求已变化，请重新核对移交预览。",
+            );
+        }
+        await assertStoryCreateFields(client, step.product, step.fields);
+      }
       if (step.type !== "story" || id === undefined) return;
       if (
         step.action === "story.close" &&

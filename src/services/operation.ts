@@ -735,7 +735,7 @@ export class OperationExecutor {
     return this.finish(record, plan);
   }
 
-  /** 提取本次可能派发写请求的既有目标键（创建步骤无 ID，不参与锁定）。 */
+  /** 创建步骤没有目标 ID，设计移交按原设计串行核验，防止两份预览同时创建。 */
   private planWriteTargets(
     plan: OperationPlan,
     eligible: OperationStepRecord[],
@@ -746,6 +746,10 @@ export class OperationExecutor {
     for (const row of rows) {
       if (!resolved.has(row.seq)) continue;
       const step = plan.steps[row.seq - 1];
+      if (step?.designSource) {
+        const { id } = step.designSource;
+        targets.set(`story:${id}`, { type: "story", id });
+      }
       if (!step || step.action === "read" || step.id === undefined) continue;
       const id = step.id;
       const key = `${step.type}:${id}`;

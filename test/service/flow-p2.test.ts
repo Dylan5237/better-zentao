@@ -77,6 +77,8 @@ function setup(
     bugListTruncated?: boolean;
     bugs?: { id: number; story: number; severity: number; status: string }[];
     linkStories?: number[];
+    verify?: string;
+    reviewerRequired?: boolean;
     rollover?: boolean;
     localAccount?: string;
     disabledCapabilities?: string[];
@@ -122,6 +124,11 @@ function setup(
           : []),
       ];
   const plan = { product: 29, status: "wait", deleted: false };
+  const change = {
+    links: [] as number[],
+    spec: options.scope,
+    reviewerRequired: options.reviewerRequired ?? false,
+  };
   const { client } = mockReadClient((url) => {
     switch (url.pathname.split("api.php")[1]) {
       case "/v1/user":
@@ -202,6 +209,32 @@ function setup(
           total: bugs.length + Number(options.bugListTruncated ?? false),
         });
       }
+      case "/v2/story/view":
+        return Response.json({
+          story: {
+            id: 9,
+            type: "story",
+            product: 29,
+            title: "设计说明",
+            status,
+            category: options.design ? "design" : "feature",
+          },
+          relations: { story: change.links.map((id) => ({ id })) },
+        });
+      case "/v2/story/create":
+        return Response.json({
+          forceReview: false,
+          needReview: false,
+          needNotReview: true,
+          fields: {
+            source: { required: false, options: { user: "用户" } },
+            category: {
+              required: true,
+              options: { feature: "研发", design: "设计" },
+            },
+            reviewer: { required: change.reviewerRequired },
+          },
+        });
       case "/v1/stories/9":
         return Response.json({
           id: 9,
@@ -214,9 +247,9 @@ function setup(
           openedBy: "alice",
           assignedTo: "alice",
           spec:
-            options.scope ??
+            change.spec ??
             "<h3>本次实现范围</h3><ul><li>支持列表</li></ul><h3>设计文档</h3><p>章节：列表</p>",
-          verify: "核对列表",
+          verify: options.verify ?? "核对列表",
           plan: 20,
           linkStories: options.linkStories?.join(",") ?? "",
           executions: [{ id: 7, name: "研发执行" }],
@@ -238,6 +271,13 @@ function setup(
     config,
     instanceVersion: options.version,
     gateway: {
+      assertStepReady: createZentaoGateway({
+        client,
+        account: "alice",
+        instanceVersion: options.version,
+        storyRoles: store.storyRoles,
+        config,
+      }).assertStepReady,
       write,
       readTarget: async (target) => ({
         ...target,
@@ -266,7 +306,7 @@ function setup(
     service.recordConfirmed(opId, result);
     return result;
   };
-  return { service, confirm, store, write, executor, readback };
+  return { service, confirm, store, write, executor, readback, change, tasks };
 }
 
 it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传递", async () => {
@@ -305,6 +345,53 @@ it("AC-47 从设计需求移交，保留范围和章节并提醒人工完成传�
       expect.objectContaining({ relation: "derives", toId: "9" }),
     ]),
   );
+});
+
+it.each(["评审撤回", "范围变化", "他人已关联", "评审人改为必填"])(
+  "CR-020 AC-47 确认前复核来源和表单，%s 时不创建",
+  async (reason) => {
+    const { service, confirm, write, change, tasks } = setup({ design: true });
+    const preview = await service.handoffStory({
+      storyId: 9,
+      mode: "from_design",
+    });
+    if (reason === "评审撤回") tasks[0]!.status = "doing";
+    if (reason === "范围变化")
+      change.spec = "<h3>本次实现范围</h3><p>修改后</p>";
+    if (reason === "他人已关联") change.links.push(8175);
+    if (reason === "评审人改为必填") change.reviewerRequired = true;
+    await expect(confirm(preview.opId)).rejects.toMatchObject({
+      code: reason === "评审人改为必填" ? "MISSING_REQUIRED" : "PLAN_STALE",
+    });
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it("CR-020 AC-47 已有原生关联先提示核对，可以为其他产品准备移交", async () => {
+  const { service, change } = setup({ design: true });
+  change.links.push(8175);
+  const preview = await service.handoffStory({
+    storyId: 9,
+    mode: "from_design",
+  });
+  expect(preview.warnings).toContainEqual(
+    expect.objectContaining({ code: "CHECK_RELATED_STORIES" }),
+  );
+  expect(JSON.stringify(preview)).not.toContain("8175");
+});
+
+it.each([
+  { verify: "", field: "verify" },
+  { reviewerRequired: true, field: "reviewer" },
+])("CR-020 AC-47 不代写验收依据，不绕过原生必填 $field", async (item) => {
+  const { service, write } = setup({ ...item, design: true });
+  await expect(
+    service.handoffStory({ storyId: 9, mode: "from_design" }),
+  ).rejects.toMatchObject({
+    code: "MISSING_REQUIRED",
+    details: { missing: [item.field] },
+  });
+  expect(write).not.toHaveBeenCalled();
 });
 
 it("AC-47 评审未完成、AC-48 缺实现范围时拒绝", async () => {
