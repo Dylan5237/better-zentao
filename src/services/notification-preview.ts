@@ -5,6 +5,7 @@ import { listProductReleases } from "../api/release.ts";
 import { formatLocalDate } from "../core/calendar.ts";
 import type { BugPreviewRow } from "../core/dto/bug.ts";
 import type { ReleaseDetail } from "../core/dto/release.ts";
+import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { sanitizeNotificationInlineText } from "../core/notification-privacy.ts";
 import type { BugLifecycleNotifyConfig } from "../core/server-config.ts";
@@ -52,16 +53,32 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
   const cachedScan = scope.inventory !== undefined;
   const scan = await scanResponsibleTasks(scope);
   if (!cachedScan) options.onScan?.(scan);
-  const personalPolicy = summarizeTaskPreview(scope, scan.tasks);
+  // 预览与正式派发同一边界：无本人映射、撤权、未授权或产品越权时不展示提醒。
+  const grant = options.grant;
+  const identityApproved =
+    options.identities.resolve(scope.instanceId, scope.account).status ===
+    "approved";
+  const deliverableTask = (task: TaskDetail) =>
+    options.admin ||
+    (identityApproved &&
+      (!grant ||
+        (grant.mappingStatus === "approved" &&
+          grant.matchState === "matched" &&
+          grant.taskNotifyAuthorized &&
+          (grant.allowedProducts === "*" ||
+            (typeof task.product === "number" &&
+              grant.allowedProducts.includes(task.product))))));
+  const tasks = scan.tasks.filter(deliverableTask);
+  const personalPolicy = summarizeTaskPreview(scope, tasks);
   const summary = {
-    total: scan.tasks.length,
+    total: tasks.length,
     overdue: 0,
     dueToday: 0,
     dueSoon: 0,
     normal: 0,
     unscheduled: 0,
   };
-  const items = scan.tasks
+  const items = tasks
     .sort((a, b) => a.id - b.id)
     .map((task) => {
       const taskScope = taskPreviewScope(scope, task);
@@ -148,7 +165,7 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
     items,
     digest: personalPolicy?.conflicted
       ? undefined
-      : previewTaskDigest(scope, scan.tasks, options.workbenchUrl),
+      : previewTaskDigest(scope, tasks, options.workbenchUrl),
     personalPolicy,
   };
 }
@@ -263,7 +280,13 @@ function projectProduct(
 
 async function previewBugs(scope: TaskDeadlineScope, options: PreviewOptions) {
   const { bug, identities } = options;
-  const products = bug.mode === "off" ? [] : [...new Set(bug.products)];
+  // 预览与正式派发同一边界：试点启用时只读取试点产品。
+  const products =
+    bug.mode === "off"
+      ? []
+      : [...new Set(bug.products)].filter(
+          (id) => scope.includesProduct?.(id) !== false,
+        );
   const scannerAllowed =
     bug.mode !== "off" &&
     (bug.scannerAccounts?.includes(scope.account) ?? true);
@@ -350,7 +373,7 @@ async function previewPersonalBugs(
     status: string;
     previewMessage: ReturnType<typeof buildBugAcceptedMessage>;
   }[] = [];
-  const products =
+  const grantedProducts =
     bug.mode === "off"
       ? []
       : bug.products.filter(
@@ -358,6 +381,10 @@ async function previewPersonalBugs(
             grant?.allowedProducts === "*" ||
             grant?.allowedProducts.includes(id),
         );
+  // 预览与正式派发同一边界：试点启用时只读取试点产品。
+  const products = grantedProducts.filter(
+    (id) => scope.includesProduct?.(id) !== false,
+  );
   if (
     bug.mode === "off" ||
     mappingStatus !== "approved" ||
@@ -377,7 +404,9 @@ async function previewPersonalBugs(
           ? "当前未启用 Bug 受理通知。"
           : mappingStatus === "revoked"
             ? "你的接收授权已撤销。"
-            : "当前没有可用于个人预览的 Bug 通知授权。",
+            : grantedProducts.length > 0
+              ? "当前产品范围不在本轮通知试点内。"
+              : "当前没有可用于个人预览的 Bug 通知授权。",
     };
   const boundary = {
     signal: scope.signal,

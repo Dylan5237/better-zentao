@@ -60,6 +60,7 @@ async function setup({
   staticOnly = false,
   readOnly = false,
   adjustEnabled = true,
+  bugProducts = [29],
 }: {
   quiet?: boolean;
   taskMode?: boolean;
@@ -72,6 +73,7 @@ async function setup({
   staticOnly?: boolean;
   readOnly?: boolean;
   adjustEnabled?: boolean;
+  bugProducts?: number[];
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -229,8 +231,19 @@ async function setup({
           projects: [{ id: 107, name: "报表项目", status: "doing" }],
           total: 1,
         });
-      if (path === "/api.php/v1/products/29/bugs")
-        return Response.json({ bugs: [...bugs.values()], total: bugs.size });
+      if (/^\/api\.php\/v1\/products\/\d+\/releases$/u.test(path))
+        return Response.json({ releases: [], total: 0 });
+      const bugList = /^\/api\.php\/v1\/products\/(\d+)\/bugs$/u.exec(path);
+      if (bugList) {
+        expect(url.searchParams.get("status")).toBe("all");
+        const productBugs = [...bugs.values()].filter(
+          ({ product }) => product === Number(bugList[1]),
+        );
+        return Response.json({
+          bugs: productBugs,
+          total: productBugs.length,
+        });
+      }
       const bugPath = /^\/api\.php\/v1\/bugs\/(\d+)$/u.exec(path);
       if (bugPath) {
         const id = Number(bugPath[1]);
@@ -321,7 +334,7 @@ async function setup({
           }
         : {}),
       taskDeadlineNotify: { mode: "send" },
-      bugLifecycleNotify: { mode: "send", products: [29] },
+      bugLifecycleNotify: { mode: "send", products: bugProducts },
       ...(quiet && { quietHours: ["20:00", "08:30"] }),
     },
     taskDeadlineAdjust: { enabled: adjustEnabled },
@@ -626,6 +639,141 @@ it("试点产品限制任务发现，静默结束时按最新试点账号复核 
   ]);
   expect(f.sent.some(({ message }) => message.includes("#32"))).toBe(false);
   expect(f.outbox().cancelled).toBeGreaterThanOrEqual(1);
+});
+
+it("设计组试点只向试点账号与产品投递，重复轮次、重启和撤权不产生额外消息", async () => {
+  const f = await setup();
+  f.configurePolicy({
+    enabled: true,
+    global: {
+      digestRunAt: "09:00",
+      keyEvents: {
+        firstOverdue: false,
+        dueToday: false,
+        taskAssigned: false,
+      },
+      ongoingOverdueMode: "digest_only",
+      emptyDigestBehavior: "skip",
+    },
+  });
+  const pilot = {
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  };
+  f.configurePilot(pilot);
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  f.setGrant("bob", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  // 试点账号在非试点产品、名单外账号在试点产品上的任务都不得进入消息。
+  f.fake.tasks.set(34, { ...deadlineTask(34), assignedTo: "bob" });
+  f.fake.tasks.set(35, {
+    ...deadlineTask(35, 8),
+    assignedTo: "alice",
+  });
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-alice",
+      message: expect.stringContaining("个人任务时效汇总"),
+    },
+  ]);
+  expect(f.sent[0]?.message).toContain("#31");
+  expect(f.sent[0]?.message).not.toContain("#34");
+  expect(f.sent[0]?.message).not.toContain("#35");
+  expect(f.sent.some(({ to }) => to === "wx-bob")).toBe(false);
+
+  f.bugs.set(101, f.makeBug(101, "alice,bob"));
+  await f.tick();
+  expect(
+    f.sent.filter(({ message }) => message.includes("Bug 已受理")),
+  ).toEqual([
+    expect.objectContaining({
+      to: "wx-alice",
+      message: expect.stringContaining("#101"),
+    }),
+  ]);
+  expect(f.sent.some(({ to }) => to === "wx-bob")).toBe(false);
+
+  const before = f.sent.length;
+  await f.tick();
+  expect(f.sent).toHaveLength(before);
+  f.restart();
+  await f.tick();
+  expect(f.sent).toHaveLength(before);
+  f.bugs.set(102, f.makeBug(102, "alice"));
+  await f.tick();
+  expect(f.sent).toHaveLength(before + 1);
+  expect(f.sent.at(-1)).toMatchObject({
+    to: "wx-alice",
+    message: expect.stringContaining("#102"),
+  });
+
+  const admin = await f.login("admin");
+  await f.admin(admin, "recipients/revoke", { account: "alice" });
+  f.bugs.set(103, f.makeBug(103, "alice"));
+  await f.tick();
+  expect(f.sent).toHaveLength(before + 1);
+  expect(f.sent.some(({ message }) => message.includes("#103"))).toBe(false);
+});
+
+it("设计组试点预览只读取并展示试点范围内的产品 Bug", async () => {
+  const f = await setup({ taskMode: false, bugProducts: [29, 30] });
+  f.configurePilot({
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  });
+  f.setGrant("alice", {
+    taskNotifyAuthorized: true,
+    bugNotifyAuthorized: true,
+    bugMinimalDisclosureApproved: true,
+    allowedProducts: [29, 30],
+  });
+  f.bugs.set(101, f.makeBug(101, "alice"));
+  f.bugs.set(201, { ...f.makeBug(201, "alice"), product: 30 });
+  const preview = await f.preview(await f.login("alice"));
+  if (!("items" in preview.bugLifecycle))
+    throw new Error("missing personal bug preview");
+  expect(preview.bugLifecycle.items.map(({ bugId }) => bugId)).toEqual([101]);
+  expect(
+    f.calls.some(({ path }) => path === "/api.php/v1/products/30/bugs"),
+  ).toBe(false);
+
+  const adminPreview = await f.preview(await f.login("admin"));
+  if (!("productsPreview" in adminPreview.bugLifecycle))
+    throw new Error("missing admin bug preview");
+  expect(
+    adminPreview.bugLifecycle.productsPreview.map(({ productId }) => productId),
+  ).toEqual([29]);
+  expect(
+    f.calls.some(({ path }) => path === "/api.php/v1/products/30/bugs"),
+  ).toBe(false);
+});
+
+it("设计组试点个人任务预览与派发同按接收授权的产品范围", async () => {
+  const f = await setup();
+  f.configurePilot({
+    enabled: true,
+    accounts: ["alice"],
+    products: [29, 30],
+    includeParentTasks: false,
+  });
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  f.fake.tasks.set(35, { ...deadlineTask(35, 8), assignedTo: "alice" });
+  const preview = await f.preview(await f.login("alice"));
+  expect(preview.taskDeadline.items.map(({ id }) => id)).toEqual([31]);
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-alice",
+      message: expect.stringContaining("个人任务时效汇总"),
+    },
+  ]);
+  expect(f.sent[0]?.message).toContain("#31");
+  expect(f.sent[0]?.message).not.toContain("#32");
+  expect(f.sent[0]?.message).not.toContain("#35");
 });
 
 it("M1-B applies pilot membership, visibility and quota to WeCom-only delivery without resetting history", async () => {
