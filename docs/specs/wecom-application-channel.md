@@ -8,6 +8,8 @@
 
 `text` 和 `markdown` 可用纯文字，支持已有 HTTP 工作台配置。`textcard` 需明确配置并已现场验证 `verifiedWorkbenchUrl`，发送链接须同源且位于该路径下。带凭据、查询、片段、编码路径、OA 域 `erp.zoesoft.com.cn` 及其子域均拒绝。HTTP 仅允许显式开启 `allowInsecureWorkbenchHttp` 后的环回、私有 IPv4 或内部域名（`.internal`、`.lan`、`.local`）。不满足条件的卡片返回 `invalid_workbench_url`，便于调用者显式切换为纯文字。
 
+已验证的基准地址不带查询参数。任务卡片由服务端在其下生成 `?view=notifications-preview` 或 `?view=task-deadline&taskId=<正整数>`。后者限已开通且本人当前可改期的任务，进入后再核对本人和当前状态。不能把链接当作授权凭证。
+
 ## 发送与回执
 
 1. `gettoken` 的令牌只存在内存，按 `max(0, min(expires_in, 7200) - 60)` 秒计有效期。并发预检共享令牌请求。

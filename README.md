@@ -2,7 +2,7 @@
 
 **面向禅道 22.6 的团队协作工作台与 AI Agent 工具集。**
 
-> 当前分支为 [1.0 隔离推广候选 CR-018](docs/changes/CR-018-rollout-candidate.md)。[体验和运维指南](docs/rollout-candidate.md)说明怎样用合成角色验收个人跟进、计划成员及集中 Agent。集中包提供四个只读入口，实际范围由本人权限和当前职责共同决定。下文介绍的本地写入、通知和生产部署各有独立门禁。
+> **天宫设计组 1.0 隔离候选**　从[同事使用指引](docs/tiangong-quickstart.md)开始。浏览器可独立处理个人待办和设计移交。完整本地 Agent 随包提供 19 个工具与 Skill。参见[体验包、部署与回退](docs/tiangong-delivery.md)和[企微试点配置](docs/design-pilot-notifications.md)。[已有集中 Agent](docs/rollout-candidate.md)保留四个只读入口。生产发布、真实员工试用、写入与通知范围各自需要授权。
 
 better-zentao 在保留禅道作为业务数据事实源的基础上，把需求、任务、排期、发布与风险管理中的重复操作和分散信息，封装为面向不同职责的工作台及可复用业务工具。团队成员可以通过浏览器处理日常工作，也可以让支持 MCP 的 AI Agent 用自然语言查询和协作，无须改变现有禅道数据结构。
 
