@@ -1,0 +1,165 @@
+{
+  "head": "d6cfb0da3e96169dfd6a6ea228d8d3a8ed9c046f",
+  "zenTao": "22.6 synthetic loopback",
+  "source": "native APIs, no business writes, static PM grant; no SQL/provider",
+  "roles": [
+    {
+      "role": "E",
+      "calls": {
+        "/api.php/v1/user 200": 4,
+        "/api.php/v2/productplan/view 200": 6,
+        "/api.php/v1/products 200": 3,
+        "/api.php/v1/products/{id}/plans 200": 1,
+        "/api.php/v1/stories/{id} 200": 108,
+        "/api.php/v1/executions 200": 4,
+        "/api.php/v1/executions/{id}/tasks 200": 6,
+        "/api.php/v2/my/work 200": 7,
+        "/api.php/v2/users 200": 3,
+        "/api.php/v1/products/{id}/bugs 200": 4,
+        "/api.php/v2/my/contribute 200": 2,
+        "/api.php/v1/products/{id}/stories 201": 3
+      },
+      "native101": {
+        "count": 101,
+        "truncated": false,
+        "sameSet": true
+      },
+      "private": {
+        "count": 1,
+        "truncated": false
+      },
+      "wrongLink": {
+        "error": "ZENTAO_SCHEMA_MISMATCH"
+      },
+      "empty": {
+        "count": 0,
+        "truncated": false
+      },
+      "summary": {
+        "status": "complete",
+        "total": 1,
+        "members": 1,
+        "storyDen": 1,
+        "taskDen": 4,
+        "privateExecutionCalls": 1,
+        "containsPrivateReference": false,
+        "gapKinds": [],
+        "counts": {
+          "completed": 0,
+          "inProgress": 0,
+          "toReceive": 0,
+          "notReady": 0,
+          "cancelled": 0,
+          "unknown": 1
+        }
+      },
+      "personal": {
+        "status": "complete",
+        "overdue": 4,
+        "gaps": 0,
+        "unread": 0
+      },
+      "tasks": {
+        "status": "complete",
+        "scope": "tasks",
+        "taskCount": 4,
+        "overdue": 4,
+        "gapKinds": [],
+        "unread": 0,
+        "matchedTasks": true,
+        "privateExecutionCalls": 2
+      },
+      "full": {
+        "status": "complete",
+        "scope": "full",
+        "taskCount": 4,
+        "overdue": 4,
+        "gapKinds": [],
+        "unread": 0,
+        "matchedTasks": true,
+        "privateExecutionCalls": 3
+      }
+    },
+    {
+      "role": "R",
+      "calls": {
+        "/api.php/v1/user 200": 4,
+        "/api.php/v2/productplan/view 200": 6,
+        "/api.php/v1/products 200": 2,
+        "/api.php/v1/products/{id}/plans 200": 1,
+        "/api.php/v1/stories/{id} 200": 2,
+        "/api.php/v1/executions 200": 4,
+        "/api.php/v1/executions/{id}/tasks 200": 2,
+        "/api.php/v2/my/work 200": 7,
+        "/api.php/v2/users 200": 3,
+        "/api.php/v2/my/contribute 200": 1,
+        "/api.php/v1/products/{id}/stories 201": 2,
+        "/api.php/v1/products/{id}/bugs 200": 1
+      },
+      "native101": {
+        "count": 101,
+        "truncated": false,
+        "sameSet": true
+      },
+      "private": {
+        "error": "PERMISSION_DENIED"
+      },
+      "wrongLink": {
+        "error": "ZENTAO_SCHEMA_MISMATCH"
+      },
+      "empty": {
+        "count": 0,
+        "truncated": false
+      },
+      "summary": {
+        "status": "partial",
+        "total": 1,
+        "members": 1,
+        "storyDen": 1,
+        "taskDen": 2,
+        "privateExecutionCalls": 0,
+        "containsPrivateReference": false,
+        "gapKinds": [
+          "tasks"
+        ],
+        "counts": {
+          "completed": 0,
+          "inProgress": 0,
+          "toReceive": 0,
+          "notReady": 0,
+          "cancelled": 0,
+          "unknown": 1
+        }
+      },
+      "personal": {
+        "status": "complete",
+        "overdue": 1,
+        "gaps": 0,
+        "unread": 0
+      },
+      "tasks": {
+        "status": "complete",
+        "scope": "tasks",
+        "taskCount": 1,
+        "overdue": 1,
+        "gapKinds": [],
+        "unread": 0,
+        "matchedTasks": true,
+        "privateExecutionCalls": 0
+      },
+      "full": {
+        "status": "partial",
+        "scope": "full",
+        "taskCount": 1,
+        "overdue": 1,
+        "gapKinds": [
+          "executions",
+          "story"
+        ],
+        "unread": 0,
+        "matchedTasks": true,
+        "privateExecutionCalls": 0
+      }
+    }
+  ]
+}

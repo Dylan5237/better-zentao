@@ -1,0 +1,63 @@
+{
+  "candidate": "2499739e7b18711751e2c56a39b32ae5f8d90df3",
+  "zipSHA256": "b3f62d4b5462acae96b2a571a94f5c9897096a38ebc4e7ac74b3729f81f67d13",
+  "bytes": 33720801,
+  "entries": [
+    {
+      "path": "打开公司工作台.html",
+      "bytes": 14616
+    },
+    {
+      "path": "启动个人工作页.cmd",
+      "bytes": 1530
+    },
+    {
+      "path": "使用说明.txt",
+      "bytes": 2342
+    },
+    {
+      "path": "runtime/today.mjs",
+      "bytes": 434706
+    },
+    {
+      "path": "runtime/node.exe",
+      "bytes": 89872896
+    },
+    {
+      "path": "runtime/THIRD-PARTY.txt",
+      "bytes": 1077
+    },
+    {
+      "path": "runtime/node.LICENSE.txt",
+      "bytes": 145976
+    },
+    {
+      "path": "runtime/manifest.json",
+      "bytes": 868
+    }
+  ],
+  "zipCRC": true,
+  "bundledHTMLMatchesDetachedFile": true,
+  "runtimeEntry": "runtime/today.mjs",
+  "nodeModuleStrings": [
+    "node:child_process",
+    "node:crypto",
+    "node:fs/promises",
+    "node:http",
+    "node:os",
+    "node:path",
+    "node:url"
+  ],
+  "literalCount": {
+    "node:sqlite": 0,
+    "better-sqlite3": 0,
+    "server-runtime": 0,
+    "TrackingService": 0,
+    "ManagementService": 0,
+    "get_my_work": 3,
+    "/api.php/": 0,
+    "/api/agent/": 0,
+    "127.0.0.1": 2
+  },
+  "limit": "Literal checks corroborate the source and entry list. Minification can remove symbols. This is not a live test."
+}

@@ -1,0 +1,75 @@
+{
+  "dedicatedTrace": {
+    "sha256": "37525c651eef842bdecbe34e5c3b9b76977f590abea478c32c15d3f186002b0d",
+    "subset": "all structured HTTP records",
+    "startIndex": 0,
+    "count": 894,
+    "requests": {
+      "/api.php/v1/tokens": 1,
+      "/api.php/v1/products/{id}/plans": 4,
+      "/api.php/v2/productplan/view": 128,
+      "/api.php/v1/executions": 1,
+      "/api.php/v1/executions/{id}/tasks": 164,
+      "/api.php/v1/stories/{id}": 580,
+      "/api.php/v1/products/{id}/bugs": 16
+    },
+    "sumOfLoggedDurationMsByTemplate": {
+      "/api.php/v1/tokens": 94,
+      "/api.php/v1/products/{id}/plans": 271,
+      "/api.php/v2/productplan/view": 12653,
+      "/api.php/v1/executions": 186,
+      "/api.php/v1/executions/{id}/tasks": 15575,
+      "/api.php/v1/stories/{id}": 51473,
+      "/api.php/v1/products/{id}/bugs": 2120
+    },
+    "sumMs": 82372
+  },
+  "otherLogTail": {
+    "sha256": "475420b462dfc6dd859f4941947dfb3aaaa57e405569d2b74a197e3c7f978b6e",
+    "subset": "last login through end, structured HTTP records only",
+    "startIndex": 333,
+    "count": 894,
+    "requests": {
+      "/api.php/v1/tokens": 1,
+      "/api.php/v1/user": 1,
+      "/api.php/v1/products/{id}/plans": 4,
+      "/api.php/v2/productplan/view": 128,
+      "/api.php/v1/executions": 1,
+      "/api.php/v1/executions/{id}/tasks": 164,
+      "/api.php/v1/stories/{id}": 580,
+      "/api.php/v1/products/{id}/bugs": 15
+    },
+    "sumOfLoggedDurationMsByTemplate": {
+      "/api.php/v1/tokens": 34,
+      "/api.php/v1/user": 35,
+      "/api.php/v1/products/{id}/plans": 157,
+      "/api.php/v2/productplan/view": 11341,
+      "/api.php/v1/executions": 162,
+      "/api.php/v1/executions/{id}/tasks": 13782,
+      "/api.php/v1/stories/{id}": 38225,
+      "/api.php/v1/products/{id}/bugs": 2128
+    },
+    "sumMs": 65864
+  },
+  "logs/trace-plan.json": {
+    "sha256": "76b98f01e868786f268d905413e2fc7a9fa4ee1fdffafb52d0b0236c4267a1e8",
+    "completeness": "partial",
+    "elapsedMs": null,
+    "gaps": 7
+  },
+  "logs2/pm-final3.json": {
+    "sha256": "a47338108a641af584e4ae884e6fc120eb85dca121df2db09a8bde95fc937709",
+    "completeness": "partial",
+    "elapsedMs": 66372,
+    "gapCategories": {
+      "linkedTaskOrTree": 3,
+      "pagingIncomplete": 3,
+      "differentExecution": 3
+    },
+    "gaps": 9
+  },
+  "cautions": [
+    "Not matched runs. No operation ID in raw HTTP logs.",
+    "Counts do not establish browser latency, unique objects or correct scope."
+  ]
+}

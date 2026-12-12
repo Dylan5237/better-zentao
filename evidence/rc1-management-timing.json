@@ -1,0 +1,370 @@
+{
+  "head": "ac913424cffb634b2ae33efed5d98b3c62b3b3df",
+  "zenTao": "22.6 synthetic loopback",
+  "source": "native APIs, no business writes, static PM grant; no SQL/provider",
+  "roles": [
+    {
+      "role": "E",
+      "rows": [
+        {
+          "size": 1,
+          "requests": 8,
+          "privateExec": 1,
+          "parts": {
+            "grant": 0.2,
+            "identity": 18.68,
+            "parse": 1.38,
+            "productVisibility": 23.61,
+            "planSelection": 19.22,
+            "planRelations": 27.7,
+            "dedup": 0.01,
+            "verifiedDetails": 31.27,
+            "visibleExecutions": 17.9,
+            "taskPages": 56.13,
+            "groupTasks": 0.06,
+            "evidenceAndBugs": 1.93,
+            "aggregateAndMembers": 1.41,
+            "finish": 0.04,
+            "validateAndProject": 3.56
+          },
+          "elapsed": 203.09,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 18
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 21
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 17
+            },
+            "/api.php/v2/productplan/view 200": {
+              "n": 1,
+              "ms": 24
+            },
+            "/api.php/v1/stories/{id} 200": {
+              "n": 1,
+              "ms": 28
+            },
+            "/api.php/v1/executions 200": {
+              "n": 1,
+              "ms": 17
+            },
+            "/api.php/v1/executions/{id}/tasks 200": {
+              "n": 2,
+              "ms": 53
+            }
+          },
+          "result": {
+            "count": 1,
+            "status": "complete",
+            "storyDen": 1,
+            "taskDen": 4,
+            "containsPrivateReference": false,
+            "gaps": [],
+            "sameSet": null
+          }
+        },
+        {
+          "size": 101,
+          "error": "NOT_FOUND",
+          "parts": {
+            "grant": 0.02,
+            "identity": 13.89,
+            "parse": 0.18,
+            "productVisibility": 14.41
+          },
+          "requests": 3,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 15
+            }
+          }
+        },
+        {
+          "size": 1,
+          "requests": 8,
+          "privateExec": 1,
+          "parts": {
+            "grant": 0.03,
+            "identity": 11.69,
+            "parse": 0.13,
+            "productVisibility": 14.53,
+            "planSelection": 17.14,
+            "planRelations": 19.67,
+            "dedup": 0,
+            "verifiedDetails": 21.71,
+            "visibleExecutions": 13.86,
+            "taskPages": 65.93,
+            "groupTasks": 0.02,
+            "evidenceAndBugs": 0.44,
+            "aggregateAndMembers": 0.12,
+            "finish": 0.01,
+            "validateAndProject": 0.31
+          },
+          "elapsed": 165.58,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 12
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 16
+            },
+            "/api.php/v2/productplan/view 200": {
+              "n": 1,
+              "ms": 17
+            },
+            "/api.php/v1/stories/{id} 200": {
+              "n": 1,
+              "ms": 19
+            },
+            "/api.php/v1/executions 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/executions/{id}/tasks 200": {
+              "n": 2,
+              "ms": 64
+            }
+          },
+          "result": {
+            "count": 1,
+            "status": "complete",
+            "storyDen": 1,
+            "taskDen": 4,
+            "containsPrivateReference": false,
+            "gaps": [],
+            "sameSet": null
+          }
+        },
+        {
+          "size": 101,
+          "error": "NOT_FOUND",
+          "parts": {
+            "grant": 0.02,
+            "identity": 14.15,
+            "parse": 0.17,
+            "productVisibility": 14.82
+          },
+          "requests": 3,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 15
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 16
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "R",
+      "rows": [
+        {
+          "size": 1,
+          "requests": 7,
+          "privateExec": 0,
+          "parts": {
+            "grant": 0.2,
+            "identity": 15.25,
+            "parse": 1.27,
+            "productVisibility": 19.06,
+            "planSelection": 18.14,
+            "planRelations": 22.4,
+            "dedup": 0.01,
+            "verifiedDetails": 22.37,
+            "visibleExecutions": 16.28,
+            "taskPages": 23.44,
+            "groupTasks": 0.05,
+            "evidenceAndBugs": 1.84,
+            "aggregateAndMembers": 1.44,
+            "finish": 0.04,
+            "validateAndProject": 3.61
+          },
+          "elapsed": 145.42,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 15
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 18
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 16
+            },
+            "/api.php/v2/productplan/view 200": {
+              "n": 1,
+              "ms": 18
+            },
+            "/api.php/v1/stories/{id} 200": {
+              "n": 1,
+              "ms": 18
+            },
+            "/api.php/v1/executions 200": {
+              "n": 1,
+              "ms": 15
+            },
+            "/api.php/v1/executions/{id}/tasks 200": {
+              "n": 1,
+              "ms": 20
+            }
+          },
+          "result": {
+            "count": 1,
+            "status": "partial",
+            "storyDen": 1,
+            "taskDen": 2,
+            "containsPrivateReference": false,
+            "gaps": [
+              "tasks"
+            ],
+            "sameSet": null
+          }
+        },
+        {
+          "size": 101,
+          "error": "NOT_FOUND",
+          "parts": {
+            "grant": 0.03,
+            "identity": 11.31,
+            "parse": 0.18,
+            "productVisibility": 13.84
+          },
+          "requests": 3,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 11
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 15
+            }
+          }
+        },
+        {
+          "size": 1,
+          "requests": 7,
+          "privateExec": 0,
+          "parts": {
+            "grant": 0.03,
+            "identity": 10.63,
+            "parse": 0.14,
+            "productVisibility": 15.01,
+            "planSelection": 14.65,
+            "planRelations": 117.38,
+            "dedup": 0,
+            "verifiedDetails": 21.35,
+            "visibleExecutions": 14.76,
+            "taskPages": 22.08,
+            "groupTasks": 0.02,
+            "evidenceAndBugs": 0.39,
+            "aggregateAndMembers": 0.12,
+            "finish": 0.01,
+            "validateAndProject": 0.37
+          },
+          "elapsed": 216.94,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 10
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v2/productplan/view 200": {
+              "n": 1,
+              "ms": 115
+            },
+            "/api.php/v1/stories/{id} 200": {
+              "n": 1,
+              "ms": 19
+            },
+            "/api.php/v1/executions 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/executions/{id}/tasks 200": {
+              "n": 1,
+              "ms": 20
+            }
+          },
+          "result": {
+            "count": 1,
+            "status": "partial",
+            "storyDen": 1,
+            "taskDen": 2,
+            "containsPrivateReference": false,
+            "gaps": [
+              "tasks"
+            ],
+            "sameSet": null
+          }
+        },
+        {
+          "size": 101,
+          "error": "NOT_FOUND",
+          "parts": {
+            "grant": 0.02,
+            "identity": 11.87,
+            "parse": 0.14,
+            "productVisibility": 14.88
+          },
+          "requests": 3,
+          "charges": {
+            "/api.php/v1/user 200": {
+              "n": 1,
+              "ms": 11
+            },
+            "/api.php/v1/products 200": {
+              "n": 1,
+              "ms": 14
+            },
+            "/api.php/v1/products/{id}/plans 200": {
+              "n": 1,
+              "ms": 14
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "comparison": "Management source unchanged through d6cfb0da3e96169dfd6a6ea228d8d3a8ed9c046f. Timings from isolated instrumented copy, not production."
+}

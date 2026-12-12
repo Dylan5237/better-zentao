@@ -1,0 +1,3 @@
+intact windows cmd, private window, one-use ticket, clean exit OK
+missing rejected before sign-in
+changed rejected before sign-in

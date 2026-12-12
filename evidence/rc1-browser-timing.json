@@ -1,0 +1,3717 @@
+{
+  "condition": "Windows x64, 1280x800, T3 Chromium preview, synthetic 22.6 HTTP, loopback. Simulated upstream delay per request, no SQL. No real employee or data.",
+  "scope": "Unique leaf stories across two overlapping L3 plans. Large case first plan has 101 membership records incl. parent. Full aggregate 107 leaves, delivery 1/106, task 11/21.",
+  "methodology": "Task-appropriate DOM plus animation frame. Click feedback uses changed or disabled controls after frame turns. It is not hardware input delay. Samples <20 have no p95. Larger series use nearest rank. Median uses two middle values if even.",
+  "counters": "upstreamByCategory values = [requests, sum of durations in ms, errors]. Interval totals can include background checks. Summation is not wall-clock time. Concurrent service spans may overlap. Browser requests only count /api/call, excluding login.",
+  "perf": {
+    "base-rd-home": {
+      "source": "95ad3b6c",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 9.0,
+          "max": 17,
+          "p95": 12
+        },
+        "ready": {
+          "n": 20,
+          "median": 170.5,
+          "max": 206,
+          "p95": 180
+        },
+        "total": {
+          "n": 20,
+          "median": 384.5,
+          "max": 418,
+          "p95": 405
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_my_work": {
+          "n": 40,
+          "median": 185.5,
+          "max": 223,
+          "p95": 211
+        },
+        "first_call": {
+          "n": 20,
+          "median": 154.0,
+          "max": 189,
+          "p95": 163
+        },
+        "second_call": {
+          "n": 20,
+          "median": 209.5,
+          "max": 223,
+          "p95": 212
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          40,
+          561,
+          0
+        ],
+        "executions": [
+          40,
+          577,
+          0
+        ],
+        "work": [
+          80,
+          1134,
+          0
+        ],
+        "directory": [
+          40,
+          554,
+          0
+        ],
+        "storyDetail": [
+          80,
+          1000,
+          0
+        ],
+        "tasks": [
+          80,
+          1068,
+          0
+        ],
+        "bugs": [
+          40,
+          478,
+          0
+        ],
+        "products": [
+          20,
+          258,
+          0
+        ],
+        "contribute": [
+          20,
+          285,
+          0
+        ],
+        "stories": [
+          20,
+          280,
+          0
+        ]
+      },
+      "upstreamTotal": 460,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 8,
+          "ready": 180,
+          "total": 405,
+          "requests": [
+            166,
+            227
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 12,
+          "ready": 176,
+          "total": 385,
+          "requests": [
+            160,
+            209
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 11,
+          "ready": 171,
+          "total": 384,
+          "requests": [
+            160,
+            214
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 173,
+          "total": 373,
+          "requests": [
+            161,
+            201
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 170,
+          "total": 384,
+          "requests": [
+            160,
+            214
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 177,
+          "total": 397,
+          "requests": [
+            167,
+            217
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 172,
+          "total": 383,
+          "requests": [
+            161,
+            211
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 169,
+          "total": 388,
+          "requests": [
+            158,
+            217
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 169,
+          "total": 389,
+          "requests": [
+            159,
+            217
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 168,
+          "total": 358,
+          "requests": [
+            158,
+            188
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 170,
+          "total": 385,
+          "requests": [
+            159,
+            214
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 169,
+          "total": 370,
+          "requests": [
+            158,
+            203
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 168,
+          "total": 383,
+          "requests": [
+            159,
+            215
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 17,
+          "ready": 206,
+          "total": 418,
+          "requests": [
+            195,
+            212
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 173,
+          "total": 382,
+          "requests": [
+            160,
+            211
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 11,
+          "ready": 169,
+          "total": 369,
+          "requests": [
+            153,
+            204
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 175,
+          "total": 388,
+          "requests": [
+            161,
+            216
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 171,
+          "total": 385,
+          "requests": [
+            159,
+            214
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 168,
+          "total": 383,
+          "requests": [
+            159,
+            213
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 168,
+          "total": 388,
+          "requests": [
+            159,
+            217
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_my_work": [
+          158,
+          223,
+          153,
+          202,
+          154,
+          210,
+          155,
+          196,
+          155,
+          210,
+          163,
+          211,
+          156,
+          206,
+          154,
+          212,
+          153,
+          211,
+          154,
+          182,
+          153,
+          208,
+          154,
+          199,
+          153,
+          210,
+          189,
+          208,
+          154,
+          207,
+          148,
+          199,
+          157,
+          211,
+          154,
+          210,
+          153,
+          209,
+          154,
+          211
+        ]
+      }
+    },
+    "base-rd-detail": {
+      "source": "95ad3b6c",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 7.0,
+          "max": 10,
+          "p95": 10
+        },
+        "ready": {
+          "n": 20,
+          "median": 91.0,
+          "max": 107,
+          "p95": 97
+        },
+        "total": {
+          "n": 20,
+          "median": 91.0,
+          "max": 107,
+          "p95": 97
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_story_progress": {
+          "n": 20,
+          "median": 75.0,
+          "max": 89,
+          "p95": 84
+        }
+      },
+      "upstreamByCategory": {
+        "directory": [
+          20,
+          260,
+          0
+        ],
+        "storyDetail": [
+          20,
+          196,
+          0
+        ],
+        "tasks": [
+          20,
+          271,
+          0
+        ],
+        "bugs": [
+          20,
+          226,
+          0
+        ],
+        "plans": [
+          20,
+          277,
+          0
+        ]
+      },
+      "upstreamTotal": 100,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 10,
+          "ready": 107,
+          "total": 107,
+          "requests": [
+            93
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            80
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 93,
+          "total": 93,
+          "requests": [
+            81
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 91,
+          "total": 91,
+          "requests": [
+            81
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 95,
+          "total": 95,
+          "requests": [
+            82
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 89,
+          "total": 89,
+          "requests": [
+            76
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            79
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 87,
+          "total": 87,
+          "requests": [
+            76
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 89,
+          "total": 89,
+          "requests": [
+            78
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            81
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 97,
+          "total": 97,
+          "requests": [
+            88
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 91,
+          "total": 91,
+          "requests": [
+            79
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            79
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 93,
+          "total": 93,
+          "requests": [
+            82
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            80
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 92,
+          "total": 92,
+          "requests": [
+            84
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 90,
+          "total": 90,
+          "requests": [
+            78
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 91,
+          "total": 91,
+          "requests": [
+            81
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 92,
+          "total": 92,
+          "requests": [
+            82
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 95,
+          "total": 95,
+          "requests": [
+            84
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_story_progress": [
+          89,
+          76,
+          75,
+          76,
+          76,
+          70,
+          74,
+          74,
+          74,
+          74,
+          84,
+          74,
+          74,
+          76,
+          74,
+          79,
+          74,
+          75,
+          77,
+          78
+        ]
+      }
+    },
+    "base-pm-key": {
+      "source": "95ad3b6c",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 8.0,
+          "max": 9,
+          "p95": 8
+        },
+        "ready": {
+          "n": 20,
+          "median": 368.5,
+          "max": 381,
+          "p95": 379
+        },
+        "total": {
+          "n": 20,
+          "median": 368.5,
+          "max": 381,
+          "p95": 379
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_plan_progress": {
+          "n": 20,
+          "median": 356.5,
+          "max": 366,
+          "p95": 365
+        }
+      },
+      "upstreamByCategory": {
+        "executions": [
+          20,
+          252,
+          0
+        ],
+        "work": [
+          2,
+          24,
+          0
+        ],
+        "storyDetail": [
+          280,
+          3840,
+          0
+        ],
+        "tasks": [
+          60,
+          810,
+          0
+        ],
+        "bugs": [
+          20,
+          275,
+          0
+        ],
+        "plans": [
+          40,
+          514,
+          0
+        ],
+        "planDetail": [
+          40,
+          543,
+          0
+        ]
+      },
+      "upstreamTotal": 462,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 6,
+          "ready": 381,
+          "total": 381,
+          "requests": [
+            372
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 365,
+          "total": 365,
+          "requests": [
+            359
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 367,
+          "total": 367,
+          "requests": [
+            361
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 366,
+          "total": 366,
+          "requests": [
+            358
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 370,
+          "total": 370,
+          "requests": [
+            364
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 379,
+          "total": 379,
+          "requests": [
+            370
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 373,
+          "total": 373,
+          "requests": [
+            364
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 375,
+          "total": 375,
+          "requests": [
+            366
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 367,
+          "total": 367,
+          "requests": [
+            359
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 367,
+          "total": 367,
+          "requests": [
+            358
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 375,
+          "total": 375,
+          "requests": [
+            367
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 354,
+          "total": 354,
+          "requests": [
+            348
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 370,
+          "total": 370,
+          "requests": [
+            359
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 362,
+          "total": 362,
+          "requests": [
+            353
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 363,
+          "total": 363,
+          "requests": [
+            354
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 4,
+          "ready": 372,
+          "total": 372,
+          "requests": [
+            365
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 370,
+          "total": 370,
+          "requests": [
+            361
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 367,
+          "total": 367,
+          "requests": [
+            361
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 375,
+          "total": 375,
+          "requests": [
+            366
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 367,
+          "total": 367,
+          "requests": [
+            359
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_plan_progress": [
+          366,
+          356,
+          354,
+          355,
+          359,
+          365,
+          358,
+          361,
+          354,
+          353,
+          362,
+          343,
+          355,
+          349,
+          348,
+          359,
+          357,
+          357,
+          360,
+          355
+        ]
+      }
+    },
+    "latest-rd-home": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 10.0,
+          "max": 15,
+          "p95": 14
+        },
+        "ready": {
+          "n": 20,
+          "median": 79.0,
+          "max": 90,
+          "p95": 86
+        },
+        "total": {
+          "n": 20,
+          "median": 321.5,
+          "max": 368,
+          "p95": 335
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_my_work": {
+          "n": 40,
+          "median": 146.5,
+          "max": 275,
+          "p95": 244
+        },
+        "first_call": {
+          "n": 20,
+          "median": 62.0,
+          "max": 68,
+          "p95": 67
+        },
+        "second_call": {
+          "n": 20,
+          "median": 239.0,
+          "max": 275,
+          "p95": 249
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          40,
+          458,
+          0
+        ],
+        "executions": [
+          40,
+          537,
+          0
+        ],
+        "work": [
+          80,
+          1120,
+          0
+        ],
+        "directory": [
+          40,
+          490,
+          0
+        ],
+        "products": [
+          20,
+          216,
+          0
+        ],
+        "contribute": [
+          20,
+          272,
+          0
+        ],
+        "tasks": [
+          60,
+          772,
+          0
+        ],
+        "stories": [
+          20,
+          267,
+          0
+        ],
+        "storyDetail": [
+          40,
+          452,
+          0
+        ],
+        "bugs": [
+          20,
+          248,
+          0
+        ]
+      },
+      "upstreamTotal": 380,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 14,
+          "ready": 90,
+          "total": 368,
+          "requests": [
+            73,
+            279
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 74,
+          "total": 314,
+          "requests": [
+            65,
+            236
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 13,
+          "ready": 81,
+          "total": 323,
+          "requests": [
+            65,
+            247
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 13,
+          "ready": 80,
+          "total": 326,
+          "requests": [
+            68,
+            246
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 77,
+          "total": 334,
+          "requests": [
+            69,
+            251
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 74,
+          "total": 322,
+          "requests": [
+            65,
+            245
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 79,
+          "total": 335,
+          "requests": [
+            65,
+            248
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 15,
+          "ready": 82,
+          "total": 324,
+          "requests": [
+            64,
+            242
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 83,
+          "total": 325,
+          "requests": [
+            65,
+            244
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 77,
+          "total": 323,
+          "requests": [
+            61,
+            247
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 12,
+          "ready": 78,
+          "total": 324,
+          "requests": [
+            64,
+            243
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 13,
+          "ready": 82,
+          "total": 321,
+          "requests": [
+            64,
+            244
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 76,
+          "total": 303,
+          "requests": [
+            64,
+            227
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 73,
+          "total": 309,
+          "requests": [
+            64,
+            231
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 11,
+          "ready": 80,
+          "total": 313,
+          "requests": [
+            68,
+            233
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 77,
+          "total": 305,
+          "requests": [
+            65,
+            228
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 86,
+          "total": 308,
+          "requests": [
+            68,
+            230
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 80,
+          "total": 313,
+          "requests": [
+            70,
+            231
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 73,
+          "total": 302,
+          "requests": [
+            64,
+            228
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 79,
+          "total": 307,
+          "requests": [
+            67,
+            229
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_my_work": [
+          66,
+          275,
+          62,
+          233,
+          62,
+          244,
+          65,
+          244,
+          67,
+          249,
+          62,
+          241,
+          60,
+          244,
+          60,
+          238,
+          62,
+          241,
+          59,
+          244,
+          62,
+          240,
+          61,
+          242,
+          62,
+          225,
+          62,
+          230,
+          65,
+          231,
+          62,
+          226,
+          65,
+          228,
+          68,
+          230,
+          62,
+          226,
+          65,
+          226
+        ]
+      }
+    },
+    "latest-cold": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "first login",
+      "samples": 1,
+      "browserMs": {
+        "feedback": {
+          "n": 1,
+          "median": 8,
+          "max": 8
+        },
+        "ready": {
+          "n": 1,
+          "median": 262,
+          "max": 262
+        },
+        "total": {
+          "n": 1,
+          "median": 527,
+          "max": 527
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "login": {
+          "n": 1,
+          "median": 111,
+          "max": 111
+        },
+        "get_my_work": {
+          "n": 2,
+          "median": 189.0,
+          "max": 279
+        },
+        "get_monthly_dev_queue": {
+          "n": 1,
+          "median": 4,
+          "max": 4
+        },
+        "scan_workflow_risks": {
+          "n": 1,
+          "median": 3,
+          "max": 3
+        },
+        "query_stories": {
+          "n": 2,
+          "median": 3.0,
+          "max": 3
+        }
+      },
+      "upstreamByCategory": {
+        "authentication": [
+          1,
+          17,
+          0
+        ],
+        "profile": [
+          3,
+          43,
+          0
+        ],
+        "executions": [
+          2,
+          20,
+          0
+        ],
+        "work": [
+          4,
+          52,
+          0
+        ],
+        "directory": [
+          2,
+          22,
+          0
+        ],
+        "config": [
+          1,
+          14,
+          0
+        ],
+        "products": [
+          1,
+          7,
+          0
+        ],
+        "contribute": [
+          1,
+          14,
+          0
+        ],
+        "tasks": [
+          3,
+          46,
+          0
+        ],
+        "stories": [
+          1,
+          6,
+          0
+        ],
+        "storyDetail": [
+          2,
+          29,
+          0
+        ],
+        "bugs": [
+          1,
+          8,
+          0
+        ]
+      },
+      "upstreamTotal": 22,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 8,
+          "ready": 262,
+          "total": 527,
+          "requests": [
+            106,
+            282
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "login": [
+          111
+        ],
+        "get_my_work": [
+          99,
+          279
+        ],
+        "get_monthly_dev_queue": [
+          4
+        ],
+        "scan_workflow_risks": [
+          3
+        ],
+        "query_stories": [
+          3,
+          3
+        ]
+      }
+    },
+    "latest-rd-detail": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 7.5,
+          "max": 12,
+          "p95": 9
+        },
+        "ready": {
+          "n": 20,
+          "median": 138.0,
+          "max": 148,
+          "p95": 142
+        },
+        "total": {
+          "n": 20,
+          "median": 138.0,
+          "max": 148,
+          "p95": 142
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_story_progress": {
+          "n": 20,
+          "median": 124.0,
+          "max": 135,
+          "p95": 127
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          20,
+          194,
+          0
+        ],
+        "executions": [
+          20,
+          273,
+          0
+        ],
+        "directory": [
+          20,
+          282,
+          0
+        ],
+        "products": [
+          20,
+          257,
+          0
+        ],
+        "tasks": [
+          20,
+          283,
+          0
+        ],
+        "storyDetail": [
+          20,
+          256,
+          0
+        ],
+        "bugs": [
+          20,
+          280,
+          0
+        ],
+        "plans": [
+          20,
+          275,
+          0
+        ]
+      },
+      "upstreamTotal": 160,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 9,
+          "ready": 140,
+          "total": 140,
+          "requests": [
+            128
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 142,
+          "total": 142,
+          "requests": [
+            129
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 132,
+          "total": 132,
+          "requests": [
+            116
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 140,
+          "total": 140,
+          "requests": [
+            125
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 138,
+          "total": 138,
+          "requests": [
+            128
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 12,
+          "ready": 133,
+          "total": 133,
+          "requests": [
+            125
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 135,
+          "total": 135,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 134,
+          "total": 134,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 141,
+          "total": 141,
+          "requests": [
+            130
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 136,
+          "total": 136,
+          "requests": [
+            127
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 148,
+          "total": 148,
+          "requests": [
+            138
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 135,
+          "total": 135,
+          "requests": [
+            128
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 137,
+          "total": 137,
+          "requests": [
+            127
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 138,
+          "total": 138,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 138,
+          "total": 138,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 140,
+          "total": 140,
+          "requests": [
+            130
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 140,
+          "total": 140,
+          "requests": [
+            127
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 137,
+          "total": 137,
+          "requests": [
+            125
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 139,
+          "total": 139,
+          "requests": [
+            128
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 135,
+          "total": 135,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_story_progress": [
+          125,
+          127,
+          113,
+          123,
+          125,
+          123,
+          124,
+          123,
+          127,
+          124,
+          135,
+          126,
+          124,
+          124,
+          124,
+          127,
+          125,
+          123,
+          125,
+          123
+        ]
+      }
+    },
+    "latest-pm-key": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 8.0,
+          "max": 9,
+          "p95": 9
+        },
+        "ready": {
+          "n": 20,
+          "median": 415.0,
+          "max": 433,
+          "p95": 429
+        },
+        "total": {
+          "n": 20,
+          "median": 415.0,
+          "max": 433,
+          "p95": 429
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_plan_progress": {
+          "n": 20,
+          "median": 402.5,
+          "max": 418,
+          "p95": 409
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          20,
+          236,
+          0
+        ],
+        "executions": [
+          20,
+          276,
+          0
+        ],
+        "work": [
+          2,
+          27,
+          0
+        ],
+        "products": [
+          20,
+          279,
+          0
+        ],
+        "tasks": [
+          60,
+          789,
+          0
+        ],
+        "storyDetail": [
+          300,
+          4088,
+          0
+        ],
+        "bugs": [
+          20,
+          255,
+          0
+        ],
+        "plans": [
+          40,
+          578,
+          0
+        ],
+        "planDetail": [
+          40,
+          528,
+          0
+        ]
+      },
+      "upstreamTotal": 522,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 7,
+          "ready": 425,
+          "total": 425,
+          "requests": [
+            412
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 409,
+          "total": 409,
+          "requests": [
+            398
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 409,
+          "total": 409,
+          "requests": [
+            400
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 413,
+          "total": 413,
+          "requests": [
+            404
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 413,
+          "total": 413,
+          "requests": [
+            404
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 410,
+          "total": 410,
+          "requests": [
+            401
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 421,
+          "total": 421,
+          "requests": [
+            407
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 413,
+          "total": 413,
+          "requests": [
+            404
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 420,
+          "total": 420,
+          "requests": [
+            411
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 418,
+          "total": 418,
+          "requests": [
+            408
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 413,
+          "total": 413,
+          "requests": [
+            403
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 412,
+          "total": 412,
+          "requests": [
+            403
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 401,
+          "total": 401,
+          "requests": [
+            392
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 423,
+          "total": 423,
+          "requests": [
+            404
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 416,
+          "total": 416,
+          "requests": [
+            406
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 433,
+          "total": 433,
+          "requests": [
+            421
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 429,
+          "total": 429,
+          "requests": [
+            407
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 416,
+          "total": 416,
+          "requests": [
+            407
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 414,
+          "total": 414,
+          "requests": [
+            406
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 420,
+          "total": 420,
+          "requests": [
+            412
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_plan_progress": [
+          409,
+          395,
+          398,
+          402,
+          402,
+          400,
+          404,
+          402,
+          409,
+          406,
+          400,
+          401,
+          389,
+          402,
+          403,
+          418,
+          405,
+          405,
+          404,
+          409
+        ]
+      }
+    },
+    "latest-pm-report": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 6.5,
+          "max": 12,
+          "p95": 10
+        },
+        "ready": {
+          "n": 20,
+          "median": 417.5,
+          "max": 428,
+          "p95": 423
+        },
+        "total": {
+          "n": 20,
+          "median": 900.0,
+          "max": 918,
+          "p95": 910
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_plan_progress": {
+          "n": 60,
+          "median": 402.0,
+          "max": 474,
+          "p95": 471
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          60,
+          729,
+          0
+        ],
+        "executions": [
+          40,
+          538,
+          0
+        ],
+        "directory": [
+          20,
+          226,
+          0
+        ],
+        "products": [
+          20,
+          278,
+          0
+        ],
+        "tasks": [
+          140,
+          1844,
+          0
+        ],
+        "stories": [
+          40,
+          487,
+          0
+        ],
+        "storyDetail": [
+          640,
+          8673,
+          0
+        ],
+        "bugs": [
+          40,
+          501,
+          0
+        ],
+        "plans": [
+          80,
+          1151,
+          0
+        ],
+        "planDetail": [
+          40,
+          533,
+          0
+        ]
+      },
+      "upstreamTotal": 1120,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 6,
+          "ready": 412,
+          "total": 902,
+          "requests": [
+            397,
+            32,
+            483
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 419,
+          "total": 904,
+          "requests": [
+            402,
+            21,
+            474
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 414,
+          "total": 892,
+          "requests": [
+            403,
+            19,
+            469
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 423,
+          "total": 904,
+          "requests": [
+            405,
+            26,
+            474
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 417,
+          "total": 893,
+          "requests": [
+            405,
+            18,
+            468
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 421,
+          "total": 910,
+          "requests": [
+            407,
+            33,
+            480
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 412,
+          "total": 900,
+          "requests": [
+            401,
+            19,
+            477
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 419,
+          "total": 901,
+          "requests": [
+            401,
+            27,
+            474
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 422,
+          "total": 908,
+          "requests": [
+            404,
+            27,
+            475
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 415,
+          "total": 891,
+          "requests": [
+            405,
+            36,
+            469
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 422,
+          "total": 902,
+          "requests": [
+            411,
+            20,
+            471
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 428,
+          "total": 918,
+          "requests": [
+            412,
+            31,
+            483
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 418,
+          "total": 891,
+          "requests": [
+            406,
+            18,
+            463
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 412,
+          "total": 900,
+          "requests": [
+            399,
+            33,
+            481
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 414,
+          "total": 896,
+          "requests": [
+            403,
+            21,
+            474
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 12,
+          "ready": 421,
+          "total": 900,
+          "requests": [
+            408,
+            19,
+            470
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 5,
+          "ready": 414,
+          "total": 892,
+          "requests": [
+            402,
+            35,
+            469
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 418,
+          "total": 900,
+          "requests": [
+            405,
+            17,
+            472
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 4,
+          "ready": 415,
+          "total": 891,
+          "requests": [
+            405,
+            20,
+            465
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 405,
+          "total": 893,
+          "requests": [
+            388,
+            28,
+            480
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_plan_progress": [
+          392,
+          23,
+          471,
+          400,
+          12,
+          465,
+          401,
+          13,
+          463,
+          402,
+          18,
+          464,
+          402,
+          10,
+          461,
+          404,
+          25,
+          470,
+          398,
+          10,
+          465,
+          398,
+          17,
+          464,
+          402,
+          21,
+          469,
+          403,
+          28,
+          462,
+          409,
+          14,
+          463,
+          409,
+          23,
+          474,
+          403,
+          10,
+          455,
+          397,
+          25,
+          471,
+          401,
+          14,
+          466,
+          406,
+          10,
+          462,
+          399,
+          28,
+          462,
+          402,
+          10,
+          464,
+          403,
+          12,
+          457,
+          384,
+          19,
+          472
+        ]
+      }
+    },
+    "latest-rm-team": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 8.0,
+          "max": 9,
+          "p95": 9
+        },
+        "ready": {
+          "n": 20,
+          "median": 832.0,
+          "max": 858,
+          "p95": 842
+        },
+        "total": {
+          "n": 20,
+          "median": 832.0,
+          "max": 858,
+          "p95": 842
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_team_work": {
+          "n": 20,
+          "median": 325.5,
+          "max": 413,
+          "p95": 408
+        },
+        "get_my_work": {
+          "n": 20,
+          "median": 796.5,
+          "max": 819,
+          "p95": 808
+        },
+        "get_monthly_dev_queue": {
+          "n": 20,
+          "median": 821.0,
+          "max": 850,
+          "p95": 831
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          60,
+          809,
+          0
+        ],
+        "executions": [
+          60,
+          842,
+          0
+        ],
+        "work": [
+          42,
+          599,
+          0
+        ],
+        "directory": [
+          60,
+          853,
+          0
+        ],
+        "products": [
+          20,
+          273,
+          0
+        ],
+        "tasks": [
+          240,
+          3234,
+          0
+        ],
+        "stories": [
+          80,
+          1015,
+          0
+        ],
+        "storyDetail": [
+          360,
+          5002,
+          0
+        ],
+        "bugs": [
+          60,
+          789,
+          0
+        ],
+        "plans": [
+          40,
+          564,
+          0
+        ],
+        "planDetail": [
+          40,
+          510,
+          0
+        ]
+      },
+      "upstreamTotal": 1062,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 6,
+          "ready": 826,
+          "total": 826,
+          "requests": [
+            786,
+            328,
+            816
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 858,
+          "total": 858,
+          "requests": [
+            821,
+            329,
+            852
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 842,
+          "total": 842,
+          "requests": [
+            802,
+            333,
+            832
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 818,
+          "total": 818,
+          "requests": [
+            780,
+            326,
+            811
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 833,
+          "total": 833,
+          "requests": [
+            798,
+            408,
+            826
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 842,
+          "total": 842,
+          "requests": [
+            804,
+            416,
+            832
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 822,
+          "total": 822,
+          "requests": [
+            800,
+            220,
+            815
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 829,
+          "total": 829,
+          "requests": [
+            792,
+            325,
+            822
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 833,
+          "total": 833,
+          "requests": [
+            809,
+            219,
+            824
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 833,
+          "total": 833,
+          "requests": [
+            795,
+            329,
+            825
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 842,
+          "total": 842,
+          "requests": [
+            802,
+            410,
+            833
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 831,
+          "total": 831,
+          "requests": [
+            809,
+            221,
+            823
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 829,
+          "total": 829,
+          "requests": [
+            789,
+            405,
+            821
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 833,
+          "total": 833,
+          "requests": [
+            795,
+            329,
+            826
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 834,
+          "total": 834,
+          "requests": [
+            799,
+            333,
+            828
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 829,
+          "total": 829,
+          "requests": [
+            794,
+            219,
+            823
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 829,
+          "total": 829,
+          "requests": [
+            794,
+            330,
+            822
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 840,
+          "total": 840,
+          "requests": [
+            803,
+            332,
+            833
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 830,
+          "total": 830,
+          "requests": [
+            809,
+            227,
+            823
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 825,
+          "total": 825,
+          "requests": [
+            789,
+            327,
+            818
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_team_work": [
+          324,
+          325,
+          330,
+          324,
+          404,
+          413,
+          217,
+          322,
+          217,
+          327,
+          408,
+          219,
+          403,
+          326,
+          331,
+          216,
+          327,
+          330,
+          225,
+          323
+        ],
+        "get_my_work": [
+          783,
+          819,
+          801,
+          778,
+          796,
+          801,
+          797,
+          790,
+          808,
+          793,
+          800,
+          806,
+          786,
+          792,
+          797,
+          791,
+          792,
+          800,
+          807,
+          787
+        ],
+        "get_monthly_dev_queue": [
+          812,
+          850,
+          829,
+          809,
+          823,
+          830,
+          812,
+          819,
+          821,
+          823,
+          830,
+          820,
+          818,
+          824,
+          826,
+          820,
+          815,
+          831,
+          821,
+          816
+        ]
+      }
+    },
+    "latest-rm-schedule": {
+      "source": "d6cfb0da",
+      "scope": 14,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 20,
+      "browserMs": {
+        "feedback": {
+          "n": 20,
+          "median": 8.0,
+          "max": 17,
+          "p95": 9
+        },
+        "ready": {
+          "n": 20,
+          "median": 142.0,
+          "max": 151,
+          "p95": 149
+        },
+        "total": {
+          "n": 20,
+          "median": 142.0,
+          "max": 151,
+          "p95": 149
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_member_schedule": {
+          "n": 20,
+          "median": 125.0,
+          "max": 133,
+          "p95": 133
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          40,
+          541,
+          0
+        ],
+        "executions": [
+          20,
+          286,
+          0
+        ],
+        "directory": [
+          20,
+          287,
+          0
+        ],
+        "tasks": [
+          80,
+          1075,
+          0
+        ]
+      },
+      "upstreamTotal": 160,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 7,
+          "ready": 141,
+          "total": 141,
+          "requests": [
+            128
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 17,
+          "ready": 151,
+          "total": 151,
+          "requests": [
+            136
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 144,
+          "total": 144,
+          "requests": [
+            134
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 144,
+          "total": 144,
+          "requests": [
+            123
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 142,
+          "total": 142,
+          "requests": [
+            129
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 149,
+          "total": 149,
+          "requests": [
+            135
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 146,
+          "total": 146,
+          "requests": [
+            125
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 142,
+          "total": 142,
+          "requests": [
+            131
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 141,
+          "total": 141,
+          "requests": [
+            124
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 145,
+          "total": 145,
+          "requests": [
+            132
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 149,
+          "total": 149,
+          "requests": [
+            133
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 132,
+          "total": 132,
+          "requests": [
+            123
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 142,
+          "total": 142,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 146,
+          "total": 146,
+          "requests": [
+            134
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 136,
+          "total": 136,
+          "requests": [
+            125
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 134,
+          "total": 134,
+          "requests": [
+            122
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 132,
+          "total": 132,
+          "requests": [
+            123
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 132,
+          "total": 132,
+          "requests": [
+            122
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 140,
+          "total": 140,
+          "requests": [
+            126
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 132,
+          "total": 132,
+          "requests": [
+            123
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_member_schedule": [
+          126,
+          133,
+          132,
+          121,
+          127,
+          133,
+          123,
+          129,
+          122,
+          129,
+          131,
+          121,
+          125,
+          131,
+          123,
+          119,
+          121,
+          120,
+          125,
+          121
+        ]
+      }
+    },
+    "old-101-home": {
+      "source": "4b23bc1a",
+      "scope": 107,
+      "fixedDelayMs": 50,
+      "condition": "logged in, explicit reload or open",
+      "samples": 3,
+      "browserMs": {
+        "feedback": {
+          "n": 3,
+          "median": 9,
+          "max": 13
+        },
+        "ready": {
+          "n": 3,
+          "median": 6697,
+          "max": 6700
+        },
+        "total": {
+          "n": 3,
+          "median": 14343,
+          "max": 14380
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_my_work": {
+          "n": 6,
+          "median": 7149.5,
+          "max": 7670
+        },
+        "first_call": {
+          "n": 3,
+          "median": 6670,
+          "max": 6681
+        },
+        "second_call": {
+          "n": 3,
+          "median": 7632,
+          "max": 7670
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          6,
+          328,
+          0
+        ],
+        "executions": [
+          6,
+          355,
+          0
+        ],
+        "work": [
+          12,
+          720,
+          0
+        ],
+        "directory": [
+          6,
+          347,
+          0
+        ],
+        "storyDetail": [
+          612,
+          36795,
+          0
+        ],
+        "products": [
+          6,
+          355,
+          0
+        ],
+        "bugs": [
+          9,
+          524,
+          0
+        ],
+        "tasks": [
+          15,
+          903,
+          0
+        ],
+        "contribute": [
+          6,
+          365,
+          0
+        ],
+        "stories": [
+          9,
+          539,
+          0
+        ]
+      },
+      "upstreamTotal": 687,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 13,
+          "ready": 6697,
+          "total": 14343,
+          "requests": [
+            6687,
+            7644
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 6700,
+          "total": 14380,
+          "requests": [
+            6690,
+            7678
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 7,
+          "ready": 6686,
+          "total": 14338,
+          "requests": [
+            6677,
+            7650
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_my_work": [
+          6681,
+          7632,
+          6669,
+          7670,
+          6670,
+          7618
+        ]
+      }
+    },
+    "latest-101-home": {
+      "source": "d6cfb0da",
+      "scope": 107,
+      "fixedDelayMs": 50,
+      "condition": "logged in, explicit reload or open",
+      "samples": 3,
+      "browserMs": {
+        "feedback": {
+          "n": 3,
+          "median": 9,
+          "max": 10
+        },
+        "ready": {
+          "n": 3,
+          "median": 263,
+          "max": 270
+        },
+        "total": {
+          "n": 3,
+          "median": 8098,
+          "max": 8103
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_my_work": {
+          "n": 6,
+          "median": 4029.5,
+          "max": 7825
+        },
+        "first_call": {
+          "n": 3,
+          "median": 250,
+          "max": 254
+        },
+        "second_call": {
+          "n": 3,
+          "median": 7817,
+          "max": 7825
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          6,
+          335,
+          0
+        ],
+        "executions": [
+          6,
+          361,
+          0
+        ],
+        "work": [
+          12,
+          720,
+          0
+        ],
+        "directory": [
+          6,
+          359,
+          0
+        ],
+        "products": [
+          3,
+          177,
+          0
+        ],
+        "contribute": [
+          6,
+          362,
+          0
+        ],
+        "tasks": [
+          12,
+          719,
+          0
+        ],
+        "stories": [
+          9,
+          557,
+          0
+        ],
+        "storyDetail": [
+          321,
+          19278,
+          0
+        ],
+        "bugs": [
+          6,
+          340,
+          0
+        ]
+      },
+      "upstreamTotal": 387,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 9,
+          "ready": 260,
+          "total": 8103,
+          "requests": [
+            249,
+            7841
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 10,
+          "ready": 270,
+          "total": 8083,
+          "requests": [
+            258,
+            7811
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 6,
+          "ready": 263,
+          "total": 8098,
+          "requests": [
+            256,
+            7831
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_my_work": [
+          245,
+          7817,
+          254,
+          7805,
+          250,
+          7825
+        ]
+      }
+    },
+    "latest-101-pm": {
+      "source": "d6cfb0da",
+      "scope": 107,
+      "fixedDelayMs": 50,
+      "condition": "logged in, explicit reload or open",
+      "samples": 3,
+      "browserMs": {
+        "feedback": {
+          "n": 3,
+          "median": 8,
+          "max": 8
+        },
+        "ready": {
+          "n": 3,
+          "median": 7482,
+          "max": 7596
+        },
+        "total": {
+          "n": 3,
+          "median": 7482,
+          "max": 7596
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_plan_progress": {
+          "n": 3,
+          "median": 7466,
+          "max": 7580
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          3,
+          171,
+          0
+        ],
+        "executions": [
+          3,
+          180,
+          0
+        ],
+        "work": [
+          2,
+          121,
+          0
+        ],
+        "products": [
+          3,
+          182,
+          0
+        ],
+        "tasks": [
+          9,
+          531,
+          0
+        ],
+        "storyDetail": [
+          324,
+          19555,
+          0
+        ],
+        "bugs": [
+          3,
+          174,
+          0
+        ],
+        "plans": [
+          6,
+          365,
+          0
+        ],
+        "planDetail": [
+          9,
+          537,
+          0
+        ]
+      },
+      "upstreamTotal": 362,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 8,
+          "ready": 7596,
+          "total": 7596,
+          "requests": [
+            7585
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 7482,
+          "total": 7482,
+          "requests": [
+            7470
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 7470,
+          "total": 7470,
+          "requests": [
+            7457
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_plan_progress": [
+          7580,
+          7466,
+          7452
+        ]
+      }
+    },
+    "demo-101-5ms": {
+      "source": "4b23bc1a",
+      "scope": 107,
+      "fixedDelayMs": 5,
+      "condition": "logged in, explicit reload or open",
+      "samples": 3,
+      "browserMs": {
+        "feedback": {
+          "n": 3,
+          "median": 8,
+          "max": 9
+        },
+        "ready": {
+          "n": 3,
+          "median": 1910,
+          "max": 1913
+        },
+        "total": {
+          "n": 3,
+          "median": 1910,
+          "max": 1913
+        }
+      },
+      "bad": 0,
+      "serverMs": {
+        "get_plan_progress": {
+          "n": 3,
+          "median": 1889,
+          "max": 1896
+        }
+      },
+      "upstreamByCategory": {
+        "profile": [
+          3,
+          41,
+          0
+        ],
+        "executions": [
+          3,
+          40,
+          0
+        ],
+        "storyDetail": [
+          324,
+          4363,
+          0
+        ],
+        "products": [
+          3,
+          40,
+          0
+        ],
+        "bugs": [
+          3,
+          36,
+          0
+        ],
+        "tasks": [
+          9,
+          119,
+          0
+        ],
+        "plans": [
+          6,
+          82,
+          0
+        ],
+        "planDetail": [
+          9,
+          111,
+          0
+        ]
+      },
+      "upstreamTotal": 360,
+      "non200": 0,
+      "observations": [
+        {
+          "feedback": 7,
+          "ready": 1893,
+          "total": 1893,
+          "requests": [
+            1882
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 8,
+          "ready": 1910,
+          "total": 1910,
+          "requests": [
+            1896
+          ],
+          "errors": false,
+          "overflow": false
+        },
+        {
+          "feedback": 9,
+          "ready": 1913,
+          "total": 1913,
+          "requests": [
+            1903
+          ],
+          "errors": false,
+          "overflow": false
+        }
+      ],
+      "serverDurations": {
+        "get_plan_progress": [
+          1875,
+          1889,
+          1896
+        ]
+      }
+    }
+  }
+}

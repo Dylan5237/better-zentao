@@ -1,0 +1,360 @@
+{
+    "commit":  "2b6075e365d23670dd81513e8e6b90b4a7a51b55",
+    "mode":  "fake",
+    "generated":  "2026-12-12T01:42:37.074Z",
+    "samples":  2,
+    "performanceEvidence":  false,
+    "candidateInjection":  [
+                               "not-attempted"
+                           ],
+    "scenarios":  [
+                      {
+                          "id":  "normal",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "overdue-leaves",
+                                             "ac":  "AC-20/AC-24",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "parent-risk",
+                                             "ac":  "AC-23",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "unscheduled",
+                                             "ac":  "AC-25",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "due-today",
+                                             "ac":  "AC-20",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "due-soon",
+                                             "ac":  "AC-20",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "waiting",
+                                             "ac":  "AC-22",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "review",
+                                             "ac":  "AC-20",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "raised",
+                                             "ac":  "AC-20",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "mywork-complete",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "plan-total",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "plan-counts",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "story-rate",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "task-rate",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "plan-complete",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "groups-sum",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "history",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "my-work-fast",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "fast-vs-scan",
+                                             "ac":  "AC-20/26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "fast-requests",
+                                             "ac":  "AC-20",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "qa-can-start",
+                          "role":  "qa",
+                          "checks":  [
+                                         {
+                                             "id":  "can-start-test",
+                                             "ac":  "AC-30",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "restricted",
+                          "role":  "peer",
+                          "checks":  [
+                                         {
+                                             "id":  "restricted-visible",
+                                             "ac":  "AC-20/26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "restricted-complete",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "restricted-overdue",
+                                             "ac":  "AC-24",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "denied",
+                          "role":  "outsider",
+                          "checks":  [
+                                         {
+                                             "id":  "denied-mywork",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "denied-plan",
+                                             "ac":  "AC-26/60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "private",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "private-gap",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "private-partial",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "cross-product",
+                          "role":  "peer",
+                          "checks":  [
+                                         {
+                                             "id":  "cross-included",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "cross-excluded",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "zero-complete",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "zero-complete",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "no-tasks",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "no-tasks-counts",
+                                             "ac":  "AC-61",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "no-tasks-story-rate",
+                                             "ac":  "AC-61",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "no-tasks-task-rate",
+                                             "ac":  "AC-61",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "pagination-100",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "page-100",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "pagination-101",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "page-101",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "plan-101",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "plan-101",
+                                             "ac":  "AC-60",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "plan-101-partial",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "plan-partial",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "revocation-query",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "revoked-partial",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         },
+                                         {
+                                             "id":  "revoked-no-unauthorized",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "queue-revocation",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "queued-read-blocked",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "verify-rejection",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "verify-blocks",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      },
+                      {
+                          "id":  "revocation-late",
+                          "role":  "dev",
+                          "checks":  [
+                                         {
+                                             "id":  "late-discarded",
+                                             "ac":  "AC-26",
+                                             "status":  "pass",
+                                             "assertion":  "synthetic-fake"
+                                         }
+                                     ]
+                      }
+                  ]
+}

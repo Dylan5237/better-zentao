@@ -1,0 +1,114 @@
+{
+  "commit": "2b6075e365d23670dd81513e8e6b90b4a7a51b55",
+  "context": "synthetic shared single story, one page per plan. Request structure only.",
+  "requestCounts": [
+    {
+      "route": "native",
+      "number": 1,
+      "size": 1,
+      "stats": {
+        "plans": 1,
+        "relation": 1,
+        "proof": 0,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    },
+    {
+      "route": "A",
+      "number": 1,
+      "size": 1,
+      "stats": {
+        "plans": 1,
+        "relation": 0,
+        "proof": 2,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    },
+    {
+      "route": "native",
+      "number": 12,
+      "size": 1,
+      "stats": {
+        "plans": 1,
+        "relation": 12,
+        "proof": 0,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    },
+    {
+      "route": "A",
+      "number": 12,
+      "size": 1,
+      "stats": {
+        "plans": 1,
+        "relation": 0,
+        "proof": 24,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    },
+    {
+      "route": "native",
+      "number": 128,
+      "size": 1,
+      "stats": {
+        "plans": 2,
+        "relation": 128,
+        "proof": 0,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    },
+    {
+      "route": "A",
+      "number": 128,
+      "size": 1,
+      "stats": {
+        "plans": 2,
+        "relation": 0,
+        "proof": 256,
+        "exec": 1,
+        "taskList": 1,
+        "detail": 1,
+        "unexpected": 0
+      },
+      "result": "complete",
+      "gaps": 0,
+      "total": 1,
+      "den": 1
+    }
+  ]
+}

@@ -1,0 +1,229 @@
+{
+  "context": "Separate synthetic 22.6 lab differential. Not the 30-round timing sample.",
+  "roles": [
+    {
+      "role": "employee",
+      "pmRole": "static in-memory only",
+      "identityChecked": true,
+      "equalNativeA": true,
+      "plan": [
+        {
+          "route": "M2",
+          "complete": "partial",
+          "total": 0,
+          "storyDen": 0,
+          "taskDen": 0,
+          "gapKinds": [
+            "plan"
+          ],
+          "gapTypes": [
+            "ZENTAO_SCHEMA_MISMATCH"
+          ],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/view 200": 1
+          }
+        },
+        {
+          "route": "native",
+          "complete": "complete",
+          "total": 1,
+          "storyDen": 1,
+          "taskDen": 4,
+          "gapKinds": [],
+          "gapTypes": [],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/view 200": 1,
+            "/api.php/v1/executions 200": 1,
+            "/api.php/v1/executions/{id}/tasks 200": 2,
+            "/api.php/v1/stories/{id} 200": 1
+          }
+        },
+        {
+          "route": "A",
+          "complete": "complete",
+          "total": 1,
+          "storyDen": 1,
+          "taskDen": 4,
+          "gapKinds": [],
+          "gapTypes": [],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/bztcr017 200": 2,
+            "/api.php/v1/executions 200": 1,
+            "/api.php/v1/executions/{id}/tasks 200": 2,
+            "/api.php/v1/stories/{id} 200": 1
+          }
+        }
+      ],
+      "story": {
+        "api": {
+          "http": 200,
+          "businessFailure": false,
+          "count": 3
+        },
+        "publicExtension": {
+          "http": 200,
+          "count": 2,
+          "complete": true
+        },
+        "privateExtension": {
+          "http": 200,
+          "count": 1,
+          "complete": true
+        },
+        "onlyNativeIsUnlinkedTask": null,
+        "onlyNative": 0,
+        "onlyExtension": 0,
+        "crossProductDuplicate": 0,
+        "extensionDuplicateRows": 0,
+        "keysWithinWhitelist": true
+      },
+      "task": {
+        "api": {
+          "http": 200,
+          "businessFailure": false,
+          "count": 4
+        },
+        "publicExtension": {
+          "http": 200,
+          "count": 2,
+          "complete": true
+        },
+        "privateExtension": {
+          "http": 200,
+          "count": 1,
+          "complete": true
+        },
+        "onlyNativeIsUnlinkedTask": true,
+        "onlyNative": 1,
+        "onlyExtension": 0,
+        "crossProductDuplicate": 0,
+        "extensionDuplicateRows": 0,
+        "keysWithinWhitelist": true
+      },
+      "privatePlan": {
+        "nativeBusinessFailure": false,
+        "nativeHTTP": 200,
+        "extensionHTTP": 200
+      }
+    },
+    {
+      "role": "restricted",
+      "pmRole": "static in-memory only",
+      "identityChecked": true,
+      "equalNativeA": true,
+      "plan": [
+        {
+          "route": "M2",
+          "complete": "partial",
+          "total": 0,
+          "storyDen": 0,
+          "taskDen": 0,
+          "gapKinds": [
+            "plan"
+          ],
+          "gapTypes": [
+            "ZENTAO_SCHEMA_MISMATCH"
+          ],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/view 200": 1
+          }
+        },
+        {
+          "route": "native",
+          "complete": "partial",
+          "total": 1,
+          "storyDen": 1,
+          "taskDen": 2,
+          "gapKinds": [
+            "tasks"
+          ],
+          "gapTypes": [
+            "ZENTAO_SCHEMA_MISMATCH"
+          ],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/view 200": 1,
+            "/api.php/v1/executions 200": 1,
+            "/api.php/v1/executions/{id}/tasks 200": 2,
+            "/api.php/v1/stories/{id} 200": 1
+          }
+        },
+        {
+          "route": "A",
+          "complete": "partial",
+          "total": 1,
+          "storyDen": 1,
+          "taskDen": 2,
+          "gapKinds": [
+            "tasks"
+          ],
+          "gapTypes": [
+            "ZENTAO_SCHEMA_MISMATCH"
+          ],
+          "calls": {
+            "/api.php/v1/products/{id}/plans 200": 1,
+            "/api.php/v2/productplan/bztcr017 200": 2,
+            "/api.php/v1/executions 200": 1,
+            "/api.php/v1/executions/{id}/tasks 200": 2,
+            "/api.php/v1/stories/{id} 200": 1
+          }
+        }
+      ],
+      "story": {
+        "api": {
+          "http": 200,
+          "businessFailure": false,
+          "count": 0
+        },
+        "publicExtension": {
+          "http": 200,
+          "count": 0,
+          "complete": true
+        },
+        "privateExtension": {
+          "http": 403,
+          "count": 0,
+          "complete": false
+        },
+        "onlyNativeIsUnlinkedTask": null,
+        "onlyNative": 0,
+        "onlyExtension": 0,
+        "crossProductDuplicate": 0,
+        "extensionDuplicateRows": 0,
+        "keysWithinWhitelist": true
+      },
+      "task": {
+        "api": {
+          "http": 200,
+          "businessFailure": false,
+          "count": 1
+        },
+        "publicExtension": {
+          "http": 200,
+          "count": 1,
+          "complete": true
+        },
+        "privateExtension": {
+          "http": 403,
+          "count": 0,
+          "complete": false
+        },
+        "onlyNativeIsUnlinkedTask": false,
+        "onlyNative": 0,
+        "onlyExtension": 0,
+        "crossProductDuplicate": 0,
+        "extensionDuplicateRows": 0,
+        "keysWithinWhitelist": true
+      },
+      "privatePlan": {
+        "nativeBusinessFailure": true,
+        "nativeHTTP": 200,
+        "extensionHTTP": 403
+      }
+    }
+  ]
+}

@@ -1,0 +1,229 @@
+{
+  "rounds": [
+    {
+      "native": {
+        "ms": 354.93,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "M2": {
+        "ms": 370.03,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    },
+    {
+      "M2": {
+        "ms": 411.19,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "native": {
+        "ms": 380.69,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    },
+    {
+      "native": {
+        "ms": 413.73,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "M2": {
+        "ms": 676.05,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    },
+    {
+      "M2": {
+        "ms": 501.41,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "native": {
+        "ms": 409.2,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    },
+    {
+      "native": {
+        "ms": 440.97,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "M2": {
+        "ms": 443.47,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    },
+    {
+      "M2": {
+        "ms": 547.69,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 2,
+          "/api.php/v1/products": 1,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/stories": 3,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 16,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      },
+      "native": {
+        "ms": 339.75,
+        "calls": {
+          "/api.php/v1/user": 1,
+          "/api.php/v1/executions": 1,
+          "/api.php/v2/my/work": 3,
+          "/api.php/v2/users": 1,
+          "/api.php/v1/stories/{id}": 3,
+          "/api.php/v1/products": 1,
+          "/api.php/v1/executions/{id}/tasks": 2,
+          "/api.php/v1/products/{id}/bugs": 2
+        },
+        "total": 14,
+        "completeness": "complete",
+        "gaps": 0,
+        "overdue": 4
+      }
+    }
+  ],
+  "equal": 6,
+  "markSeen": false,
+  "scope": "paired M2 and corrected native, synthetic employee, action and new"
+}
