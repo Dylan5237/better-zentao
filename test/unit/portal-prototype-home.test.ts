@@ -302,6 +302,13 @@ describe("M2 集中模式个人待办", () => {
                     title: "他人负责的交接",
                     currentOwner: follow.currentOwner,
                   },
+                  {
+                    ...story,
+                    id: 42,
+                    title: "等研发接收",
+                    currentOwner: follow.currentOwner,
+                    progress: { value: "待接收", level: "recorded" },
+                  },
                 ],
                 maintained: [transfer, follow],
                 waiting_ready: [waiting],
@@ -348,6 +355,9 @@ describe("M2 集中模式个人待办", () => {
       );
       expect(mine!.textContent).not.toContain("他人负责的交接");
       expect(theirs!.textContent).toContain("他人负责的交接");
+      expect(theirs!.textContent).toMatch(
+        /同事在跟进.*等研发接收.*他人负责的交接/su,
+      );
       expect(theirs!.textContent).not.toContain("准备移交研发");
       find(side, "button", transfer.title).click();
       expect(openStory).toHaveBeenCalledWith(37);

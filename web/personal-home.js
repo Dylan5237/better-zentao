@@ -390,10 +390,14 @@ function designWork(data, account) {
       });
     }
   }
+  // 刚移交的需求通常还没有任务日期。不让它排到所有按期推进的事项后面。
+  function followRank(story) {
+    const rank = timeStateMap.get(story.nextTimeState)?.rank ?? 5;
+    return story.progress?.value === "待接收" ? Math.min(rank, 3) : rank;
+  }
   following.sort(
     ({ story: a }, { story: b }) =>
-      (timeStateMap.get(a.nextTimeState)?.rank ?? 5) -
-        (timeStateMap.get(b.nextTimeState)?.rank ?? 5) ||
+      followRank(a) - followRank(b) ||
       (a.nextDeadline ?? "9999-12-31").localeCompare(
         b.nextDeadline ?? "9999-12-31",
       ) ||
