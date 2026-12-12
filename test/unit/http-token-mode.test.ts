@@ -383,6 +383,55 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(writeFetches()).toBe(0);
   });
 
+  it.each([true, false])(
+    "CR-020 同一个 Token 的排队请求不占住其他读取通道的实例额度（合并=%s）",
+    async (shared) => {
+      const readPool = createPartitionedReadPool({
+        perInstanceLimit: 2,
+        perUserLimit: 2,
+        authReserve: 1,
+      });
+      const pending = Promise.withResolvers<void>();
+      const started: number[] = [];
+      const send = vi.fn<typeof fetch>(async (input) => {
+        const id = Number(new URL(String(input)).pathname.split("/").at(-1));
+        started.push(id);
+        if (id === 101) await pending.promise;
+        return Response.json({ id });
+      });
+      const client = (token: string) =>
+        createZentaoHttp({
+          pooledReads: true,
+          baseUrl,
+          clock,
+          account,
+          token,
+          readPool,
+          instanceHash: "one",
+          fetch: send,
+          logSink: () => {},
+        });
+      const first = client(token),
+        same = client(token),
+        other = client(token + "-2");
+      async function run() {
+        const active = first.read(story, storyDto);
+        await vi.waitFor(() => expect(started).toEqual([101]));
+        const queued = same.read({ ...story, params: { id: 102 } }, storyDto);
+        const free = other.read({ ...story, params: { id: 103 } }, storyDto);
+        try {
+          await vi.waitFor(() => expect(started).toEqual([101, 103]));
+        } finally {
+          pending.resolve();
+          await Promise.all([active, queued, free]);
+        }
+        expect(started).toEqual([101, 103, 102]);
+      }
+      if (shared) await withReadCache(run);
+      else await run();
+    },
+  );
+
   it("不同客户端使用同一 Token 时也串行发送", async () => {
     const gate = Promise.withResolvers<Response>();
     const sendA = vi.fn<typeof fetch>(() => gate.promise);

@@ -61,6 +61,8 @@ export interface ZentaoHttpOptions {
   readonly isRevoked?: () => boolean;
   /** 可选分区读取并发池（Server 1.0）。 */
   readonly readPool?: PartitionedReadPool;
+  /** 仅多通道客户端在分区池中按令牌分流。单通道保留原有的认证复核排队顺序。 */
+  readonly pooledReads?: boolean;
   /** 分区并发池所需的实例哈希键。 */
   readonly instanceHash?: string;
   /** 服务端生成的审计关联标识，独立于凭据与浏览器会话 ID。 */
@@ -516,6 +518,16 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
   }
 
   const inflightReads = new Map<string, SharedRead>();
+  // 同一令牌只能串行发送。让实例池跳过仍在等待它的读取，给其他通道保留额度。
+  // 写入、探查和跨读取池互斥仍以 withSharedTokenSlot 为准。
+  const tokenKey = tokenOnly
+    ? createHash("sha256")
+        .update(baseUrl)
+        .update("\n")
+        .update(options.token)
+        .digest("hex")
+    : undefined;
+  const serialKey = options.pooledReads ? tokenKey : undefined;
 
   /**
    * M2 性能治理：同一 Token 的上游请求串行发送。
@@ -528,13 +540,8 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     token: string | undefined,
     run: () => Promise<T>,
   ): Promise<T> {
-    if (!tokenOnly || token === undefined) return run();
-    const key = createHash("sha256")
-      .update(baseUrl)
-      .update("\n")
-      .update(token)
-      .digest("hex");
-    return withSharedTokenSlot(key, run);
+    if (!tokenKey || token === undefined) return run();
+    return withSharedTokenSlot(tokenKey, run);
   }
 
   async function sendDirect(
@@ -856,6 +863,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
                   {
                     instanceHash,
                     account,
+                    serialKey,
                     signal: sharedSignal,
                   },
                   runRead,
@@ -913,7 +921,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
         result =
           readPool && instanceHash
             ? await readPool.withReadSlot(
-                { instanceHash, account, signal },
+                { instanceHash, account, serialKey, signal },
                 runRead,
               )
             : await withReadSlot(runRead, signal);

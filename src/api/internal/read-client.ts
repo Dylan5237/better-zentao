@@ -60,14 +60,18 @@ export function registerReadClient(
   if (!baseUrl || !isIanaTimezone(timezone)) {
     throw new BztError("INVALID_INPUT", "禅道读取地址或时区不合法。");
   }
-  const shared = { ...config, baseUrl: baseUrl.href };
-  const primary = createZentaoHttp(shared);
   const primaryToken = "token" in config ? config.token : undefined;
   // ADR-27（提议）：同一账号的多个登录 Token 组成读取池。每个 Token 仍各自串行发送，
   // 相同请求固定路由到同一 Token，以保留单 Token 内的合并与 401 复核语义。
   const extra = [...new Set(config.tokens ?? [])].filter(
     (token) => token && token !== primaryToken,
   );
+  const shared = {
+    ...config,
+    baseUrl: baseUrl.href,
+    pooledReads: extra.length > 0,
+  };
+  const primary = createZentaoHttp(shared);
   const members = [
     primary,
     ...extra.map((token) => createZentaoHttp({ ...shared, token })),
