@@ -673,6 +673,74 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
   expect(fetcher).not.toHaveBeenCalled();
 });
 
+it("AC-82 本地 MCP 每次按原生可见产品和最新详情展示，撤权后不复用旧对象", async () => {
+  const { fetcher } = fakeZentao();
+  const run = fetcher.getMockImplementation()!;
+  let denied = false;
+  let name = "原生产品名";
+  fetcher.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api.php/v1/products")
+      return Response.json({ products: [{ ...product, name }] });
+    if (denied && path === "/api.php/v1/stories/31")
+      return Response.json({}, { status: 403 });
+    return run(input, init);
+  });
+  const { call } = await connect(configuredEnv());
+  const detail = () => call("get_story_progress", { storyId: 31 });
+  expect(await detail()).toMatchObject({
+    value: { data: { story: { product: { id: 29, name } } } },
+  });
+  name = "产品已更名";
+  expect(await detail()).toMatchObject({
+    value: { data: { story: { product: { id: 29, name } } } },
+  });
+  denied = true;
+  const blocked = await detail();
+  expect(blocked).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(JSON.stringify(blocked)).not.toContain(story.title);
+});
+
+it("AC-82 本地 MCP 未核实本人时不取数，已连接宿主的身份变化同样阻断", async () => {
+  const { fetcher, writes } = fakeZentao();
+  const run = fetcher.getMockImplementation()!;
+  let viewer = bob;
+  let reads = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api.php/v1/user") return Response.json({ profile: viewer });
+    if (path === "/api.php/v1/stories/31") reads++;
+    return run(input, init);
+  });
+  const { call } = await connect(configuredEnv());
+  const detail = () => call("get_story_progress", { storyId: 31 });
+  expect(await detail()).toMatchObject({
+    isError: true,
+    value: { code: "AUTH_FAILED" },
+  });
+  expect(reads).toBe(0);
+  viewer = alice;
+  expect(await detail()).toMatchObject({ value: { ok: true } });
+  expect(reads).toBe(1);
+  const opId = opIdOf((await call("create_story", create)).value);
+  viewer = { ...alice, id: alice.id + 100 };
+  expect(await detail()).toMatchObject({
+    isError: true,
+    value: { code: "AUTH_FAILED" },
+  });
+  expect(reads).toBe(1);
+  for (const name of ["get_operation", "confirm_operation"]) {
+    expect(await call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "AUTH_FAILED" },
+    });
+  }
+  expect(writes).toHaveLength(0);
+});
+
 it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async () => {
   const { writes } = fakeZentao();
   const { call, logs } = await connect(configuredEnv());

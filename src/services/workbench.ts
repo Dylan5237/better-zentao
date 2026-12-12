@@ -69,7 +69,7 @@ const utcTimestamp = new Intl.DateTimeFormat("sv-SE", {
 
 async function assemble(
   runtime: WorkbenchRuntime | undefined,
-  verifyIdentity = false,
+  freshReads: boolean,
   optionalTeamConfig = false,
 ) {
   const missing = findMissingEnv(runtime?.env ?? {});
@@ -90,9 +90,9 @@ async function assemble(
     env,
     timezone: config.timezone,
   });
-  // Web 登录必须回读本人身份，不能用已有目录缓存接受新提交的密码。
-  const viewer = verifyIdentity ? await getCurrentUser(client) : undefined;
-  if (viewer && viewer.account !== account.trim())
+  // 本地 MCP 和 Web 都要先核对原生身份，再打开对应账号的状态库。
+  const viewer = await getCurrentUser(client);
+  if (viewer.account !== account.trim())
     throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
   const store = openLocalStore({
     baseUrl,
@@ -108,6 +108,11 @@ async function assemble(
   return assembleFromParts({
     client,
     viewer,
+    freshReads,
+    assertViewer(current) {
+      if (current.account !== viewer.account || current.id !== viewer.id)
+        throw new BztError("AUTH_FAILED", "禅道登录身份已变化，请重新登录。");
+    },
     config,
     reloadConfig: async () =>
       (await loadFileConfig({ ...runtime, optionalTeamConfig })).config,
@@ -343,6 +348,9 @@ function assembleFromParts({
 
   return {
     viewer,
+    async revalidateViewer() {
+      if (assertViewer) assertViewer(await getCurrentUser(client));
+    },
     portalReadSources: {
       cache: store.cache,
       currentMonth: () => formatLocalDate(clock(), config.timezone).slice(0, 7),
@@ -495,14 +503,20 @@ export function openAuthenticatedWorkbench(
   runtime: WorkbenchRuntime,
   optionalTeamConfig = false,
 ) {
-  return assemble(runtime, true, optionalTeamConfig);
+  return assemble(runtime, false, optionalTeamConfig);
 }
 
 export function createWorkbench(runtime?: WorkbenchRuntime) {
   let pending: Promise<Workbench> | undefined;
   return {
-    get() {
-      pending ??= assemble(runtime).catch((error: unknown) => {
+    async get() {
+      // stdio 可能跨多轮操作。每次使用已连接的宿主前确认还是同一本人。
+      if (pending) {
+        const existing = await pending;
+        await existing.revalidateViewer();
+        return existing;
+      }
+      pending = assemble(runtime, true).catch((error: unknown) => {
         pending = undefined;
         throw error;
       });
