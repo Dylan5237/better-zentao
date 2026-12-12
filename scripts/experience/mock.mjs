@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { applyFixtureWrite } from "./writes.mjs";
 
-export function mock(data, port, latency) {
+export function mock(data, port, latency, run) {
   const sessions = new Map(),
-    stats = { count: 0, totalMs: 0, categories: {} };
+    stats = { run, count: 0, totalMs: 0, categories: {} };
   const { users, plans } = data;
   return createServer(async (req, res) => {
     const send = (body, status = 200) =>

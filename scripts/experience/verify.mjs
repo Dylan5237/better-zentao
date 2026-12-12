@@ -12,23 +12,35 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { dataset, designAgentTeam } from "./data.mjs";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const [web = "18591", up = "18592"] = process.argv.slice(2);
+const kit = process.argv[2] === "--kit" ? resolve(process.argv[3]) : undefined;
+const [web = "18591", up = "18592"] = kit
+  ? ["18481", "18482"]
+  : process.argv.slice(2);
 ports(web, up);
 const directory = fileURLToPath(new URL(".", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "bzt-verify-"));
 const base = origin(web);
+const node = kit ? join(kit, "node", "node.exe") : process.execPath;
+const starter = kit && join(kit, "experience", "start.mjs");
 const app = spawn(
-  process.execPath,
-  [
-    join(directory, "demo.mjs"),
-    resolve(directory, "../.."),
-    web,
-    up,
-    "1",
-    join(root, "server"),
-  ],
+  node,
+  kit
+    ? [starter, "--serve"]
+    : [
+        join(directory, "demo.mjs"),
+        resolve(directory, "../.."),
+        web,
+        up,
+        "1",
+        join(root, "server"),
+      ],
   {
-    env: { SystemRoot: process.env.SystemRoot, NODE_USE_ENV_PROXY: "0" },
+    env: {
+      SystemRoot: process.env.SystemRoot,
+      NODE_USE_ENV_PROXY: "0",
+      TEMP: root,
+      TMP: root,
+    },
     stdio: ["pipe", "pipe", "inherit"],
   },
 );
@@ -88,6 +100,12 @@ try {
   assert.equal(ready.ready, base);
   assert.equal(ready.notify, "dry-run");
   assert.equal(ready.readOnly, false);
+  if (kit) {
+    const loginPage = await fetch(base + "/");
+    assert.match(await loginPage.text(), /隔离体验/u);
+    const loginScript = await fetch(base + "/app.js");
+    assert.match(await loginScript.text(), /请勿输入真实账号/u);
+  }
   const wrong = await post("login", {
     instanceId: "demo",
     account: "ds",
@@ -222,10 +240,21 @@ try {
   };
   await agent.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [resolve(directory, "../../dist/adapters/cli/bzt.js"), "mcp"],
+      command: node,
+      args: kit
+        ? [starter, "--mcp", "ds"]
+        : [resolve(directory, "../../dist/adapters/cli/bzt.js"), "mcp"],
       cwd: root,
-      env,
+      env: kit
+        ? {
+            SystemRoot: process.env.SystemRoot,
+            TEMP: root,
+            TMP: root,
+            NODE_USE_ENV_PROXY: "0",
+            ZENTAO_ACCOUNT: "qa",
+            ZENTAO_BASE_URL: "http://127.0.0.1:1/",
+          }
+        : env,
       stderr: "pipe",
     }),
   );

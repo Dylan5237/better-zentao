@@ -13,6 +13,7 @@ try {
   stage = "构建路径或全新状态目录";
   const measure = process.env.BZT_DEMO_TIMING === "1";
   const launched = process.env.BZT_DEMO_LAUNCHER === "1";
+  const run = process.env.BZT_DEMO_RUN;
   const { home, load } = await isolate(project, upstream, state);
   stage = "加载候选构建";
   const { loadServerConfig } = await load("services/server-runtime.js");
@@ -85,7 +86,7 @@ try {
   )
     throw Error();
   stage = "模拟端口";
-  const api = mock(data, +upstream, +delay);
+  const api = mock(data, +upstream, +delay, run);
   api.listen(+upstream, host);
   await once(api, "listening");
   stage = "Server 启动";
