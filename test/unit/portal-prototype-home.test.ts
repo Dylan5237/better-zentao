@@ -206,6 +206,58 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
+  it("CR-020 详情发现 Agent 移交、改派或本人任务改期才要求补读首页", async () => {
+    const root = new ElementStub("div");
+    const source = {
+      ...story,
+      category: "design",
+      progress: { value: "待移交", level: "recorded" },
+    };
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      onSync: vi.fn(),
+      call: async () =>
+        data({ raised: [source], action: { dueToday: [task] } }),
+    };
+    await renderPersonalHome(root, ctx);
+    const check = ctx.onSync.mock.calls[0]![1] as (
+      id: number,
+      detail: unknown,
+    ) => boolean;
+    const detail = {
+      story: source,
+      progress: source.progress,
+      stages: [{ tasks: [task] }],
+    };
+    expect(check(37, data(detail))).toBe(false);
+    expect(check(37, data({ ...detail, progress: { value: "已移交" } }))).toBe(
+      true,
+    );
+    expect(
+      check(
+        37,
+        data({
+          ...detail,
+          story: { ...source, currentOwner: story.maintainer },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      check(
+        37,
+        data({
+          ...detail,
+          stages: [{ tasks: [{ ...task, deadline: "2026-11-28" }] }],
+        }),
+      ),
+    ).toBe(true);
+    expect(check(37, data(detail, { completeness: "partial" }))).toBe(true);
+    expect(check(37, undefined)).toBe(true);
+  });
+
   it.each(["DS", "DM"])(
     "CR-020 %s 首屏按已核实的交接、等待与跟进展示，避免重复计数",
     async (id) => {

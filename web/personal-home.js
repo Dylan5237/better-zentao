@@ -1629,6 +1629,51 @@ export async function renderPersonalHome(container, ctx) {
     await loadStage2(currentRun, mode);
   }
 
-  ctx.onSync?.(() => loadAll("sync"));
+  // 另一台设备或本地 Agent 可能已经移交、改派或改期。仅用详情判断是否失效，
+  // 不把详情合进个人列表，返回时仍由服务端按本人最新的权限重新分组。
+  function changedSinceHome(id, result) {
+    if (
+      !result?.ok ||
+      result.completeness !== "complete" ||
+      result.gaps?.length ||
+      result.truncated ||
+      result.snapshot?.retained
+    )
+      return true;
+    const { story, progress, stages } = result.data;
+    if (story?.id !== id) return false;
+    const previous = [
+      ...data.maintained,
+      ...data.raised,
+      ...data.action.toReceive,
+      ...data.action.toReview,
+      ...data.waiting_ready,
+      ...data.new.filter(storyOf),
+    ].find((item) => item.id === id);
+    if (
+      previous &&
+      (previous.status !== story.status ||
+        previous.title !== story.title ||
+        previous.currentOwner?.account !== story.currentOwner?.account ||
+        previous.progress?.value !== (progress ?? story.progress)?.value ||
+        previous.nextDeadline !== story.nextDeadline)
+    )
+      return true;
+    if (!stages) return false;
+    const byId = new Map(
+      stages.flatMap(({ tasks }) => tasks.map((t) => [t.id, t])),
+    );
+    return collectTasks(data).some((task) => {
+      if (task.story?.id !== id) return false;
+      const updated = byId.get(task.id);
+      return (
+        !updated ||
+        updated.status !== task.status ||
+        updated.deadline !== task.deadline ||
+        updated.assignedTo?.account !== task.assignedTo?.account
+      );
+    });
+  }
+  ctx.onSync?.(() => loadAll("sync"), changedSinceHome);
   await loadAll();
 }

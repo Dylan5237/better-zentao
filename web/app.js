@@ -2013,6 +2013,7 @@ function mountPortal(
     }
     let reload;
     let syncing;
+    let storyChanged;
     const call = async (name, input, mode) => {
       const revision = ++readRevision;
       const batch = Object.hasOwn(reads, name) ? syncing : undefined;
@@ -2024,6 +2025,14 @@ function mountPortal(
           Object.hasOwn(reads, name) ? month : undefined,
         );
         if (scope.current()) {
+          if (
+            !pageView &&
+            name === "get_story_progress" &&
+            currentSection === "home" &&
+            (mode === "sync" ||
+              currentView?.changedSinceHome?.(input.storyId, result))
+          )
+            needsSectionRefresh = true;
           if (pageView && result.snapshot?.savedAt !== undefined) {
             viewSavedAt = Math.min(
               viewSavedAt ?? Infinity,
@@ -2043,6 +2052,13 @@ function mountPortal(
         return result;
       } catch (error) {
         if (batch) batch.failed = true;
+        if (
+          !pageView &&
+          scope.current() &&
+          name === "get_story_progress" &&
+          currentSection === "home"
+        )
+          needsSectionRefresh = true;
         if (scope.current() && error.status === 403) {
           try {
             if (await scope.refreshIfRevoked())
@@ -2098,10 +2114,13 @@ function mountPortal(
       current: scope.current,
       signal,
       call,
-      onSync(callback) {
+      onSync(callback, compareStory) {
         reload = callback;
+        storyChanged = compareStory;
         if (pageView) showDataStatus();
       },
+      changedSinceHome: (id, result) =>
+        scope.current() && storyChanged?.(id, result),
       canSync: () => Boolean(reload),
       isSyncing: () => Boolean(syncing),
       async sync() {
