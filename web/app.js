@@ -1059,7 +1059,6 @@ function mountPortal(
   const toolbarDataGroup = byId("toolbar-data-group");
   const notificationPreview = byId("notification-preview-button");
   const notificationAdmin = byId("notification-admin-button");
-  if (notificationPreview) notificationPreview.textContent = "我的通知预览";
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");

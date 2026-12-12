@@ -10,6 +10,7 @@ import {
   deadlineManagerHint,
   deadlineReceiptMessage,
   deadlineTiming,
+  taskLocationLabel,
 } from "./task-deadline.js";
 
 const policyFields = {
@@ -315,12 +316,7 @@ function taskPreview(value, scope) {
               el(
                 "p",
                 muted,
-                "产品 " +
-                  (task.productName ??
-                    (task.product != null ? "#" + task.product : "未指定")) +
-                  " · 模块 " +
-                  (task.moduleName ??
-                    (task.module != null ? "#" + task.module : "未指定")) +
+                taskLocationLabel(task) +
                   " · 截止 " +
                   (task.deadline || "未设置"),
               ),

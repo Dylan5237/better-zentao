@@ -21,6 +21,16 @@ const managerWarnings = {
   invalid_user: "主管的企微成员状态不可用。",
 };
 
+export function taskLocationLabel(task) {
+  return (
+    "产品 " +
+    (task.productName ??
+      (task.product != null ? "#" + task.product : "未指定")) +
+    " · 模块 " +
+    (task.moduleName ?? (task.module != null ? "#" + task.module : "未指定"))
+  );
+}
+
 export function deadlineManagerHint(task) {
   const names =
     task.managers
@@ -404,11 +414,7 @@ export async function renderTaskDeadline(
       taskName.textContent = "#" + task.id + " " + task.name;
       timeBadge.textContent = deadlineTiming[task.timeState] ?? task.status;
       timeBadge.dataset.tone = task.timeState;
-      meta.textContent =
-        "产品 " +
-        (task.product ?? "未指定") +
-        " · 模块 " +
-        (task.module ?? "未指定");
+      meta.textContent = taskLocationLabel(task);
       dates.textContent =
         (task.estStarted ? "预计开始 " + task.estStarted + " · " : "") +
         "当前截止 " +

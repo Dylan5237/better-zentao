@@ -630,6 +630,25 @@ export function safeTaskNotificationText(
   return sanitizeNotificationInlineText(text, 120, env) ?? "详情请在工作台查看";
 }
 
+// 只使用已通过本人范围校验的任务编号，确保预览和改期显示相同的归属。
+export function taskLocationNames(
+  task: Pick<TaskDetail, "product" | "module">,
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
+) {
+  const product =
+    task.product != null
+      ? scope.team.products[String(task.product)]?.name
+      : undefined;
+  const module =
+    task.product != null && task.module != null
+      ? scope.team.modules[`${task.product}:${task.module}`]?.name
+      : undefined;
+  return {
+    productName: product ? safeTaskNotificationText(product, scope.env) : null,
+    moduleName: module ? safeTaskNotificationText(module, scope.env) : null,
+  };
+}
+
 export function taskNotificationProductLabel(
   product: TaskDetail["product"],
   scope: Pick<TaskDeadlineScope, "team" | "env">,

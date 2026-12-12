@@ -526,6 +526,12 @@ select {
   }
 }
 @media (max-width: 480px) {
+  .bzt-topbar .notification-owner {
+    display: none;
+  }
+  .bzt-topbar-actions .btn-sm {
+    padding-inline: 6px;
+  }
   .bzt-topbar .bzt-brand {
     min-width: 0;
     flex: 1 1 125px;

@@ -771,6 +771,34 @@ it("候选和改期都需登录，改期缺少 CSRF 或 Origin 时拒绝", async
   expect((await client.send("/task-deadline.js")).status).toBe(200);
 });
 
+it("CR-020 从通知进入改期时仍显示同一授权任务的产品、模块名称", async () => {
+  const { client } = await setup();
+  await login(client);
+  const result = await client.send(candidates);
+  expect(result.body).toMatchObject({
+    tasks: expect.arrayContaining([
+      expect.objectContaining({
+        id: 31,
+        product: 29,
+        module: 4,
+        productName: "离线产品",
+        moduleName: "模块",
+      }),
+    ]),
+  });
+  const root = deadlineDocument();
+  await renderTaskDeadline(
+    root,
+    {
+      current: () => true,
+      candidates: async () => result.body,
+      submit: async () => ({}),
+    },
+    31,
+  );
+  expect(root.text).toContain("产品 离线产品 · 模块 模块");
+});
+
 it("其他账号不能操作或查询本人的改期", async () => {
   const fx = await setup();
   await login(fx.client);
