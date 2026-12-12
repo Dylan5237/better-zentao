@@ -100,6 +100,19 @@ async function main() {
     return;
   }
   if (mode === "--mcp") {
+    // Node 在进入脚本前就可能读取代理。首次探测演示端口前检查，避免本机请求走出回环。
+    if (
+      !process.execArgv.includes("--no-use-env-proxy") &&
+      (process.env.NODE_USE_ENV_PROXY === "1" ||
+        process.execArgv.includes("--use-env-proxy") ||
+        process.env.NODE_OPTIONS?.includes("--use-env-proxy"))
+    ) {
+      console.error(
+        "请在隔离 MCP 的 Node 启动参数首位加入 --no-use-env-proxy。",
+      );
+      process.exitCode = 1;
+      return;
+    }
     if (
       !["ds", "rm", "qa", "dm", "rd"].includes(account) ||
       process.argv.length !== 4

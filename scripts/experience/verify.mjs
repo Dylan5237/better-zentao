@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -245,7 +245,7 @@ try {
     new StdioClientTransport({
       command: node,
       args: kit
-        ? [starter, "--mcp", "ds"]
+        ? ["--no-use-env-proxy", starter, "--mcp", "ds"]
         : [resolve(directory, "../../dist/adapters/cli/bzt.js"), "mcp"],
       cwd: root,
       env: kit
@@ -253,7 +253,11 @@ try {
             SystemRoot: process.env.SystemRoot,
             TEMP: root,
             TMP: root,
-            NODE_USE_ENV_PROXY: "0",
+            // 企业宿主可能开启系统代理，隔离 MCP 必须始终直连本机。
+            NODE_USE_ENV_PROXY: "1",
+            HTTP_PROXY: "http://127.0.0.1:1/",
+            HTTPS_PROXY: "http://127.0.0.1:1/",
+            NO_PROXY: "",
             ZENTAO_ACCOUNT: "qa",
             ZENTAO_BASE_URL: "http://127.0.0.1:1/",
           }
@@ -261,6 +265,12 @@ try {
       stderr: "pipe",
     }),
   );
+  if (kit) {
+    const { version } = JSON.parse(
+      await readFile(join(kit, "integrity.json"), "utf8"),
+    );
+    assert.equal(agent.getServerVersion()?.version, version);
+  }
   const catalog = (await agent.listTools()).tools;
   assert.equal(catalog.length, 19);
   for (const name of [

@@ -298,7 +298,10 @@ async function main() {
       entryPoints: [
         central ? "src/adapters/cli/bzt.ts" : "dist/adapters/cli/bzt.js",
       ],
-      define: { __BZT_CENTRAL__: JSON.stringify(central ?? null) },
+      define: {
+        __BZT_CENTRAL__: JSON.stringify(central ?? null),
+        __BZT_BUNDLE_VERSION__: JSON.stringify(version),
+      },
       outfile: bundleName,
       bundle: true,
       platform: "node",

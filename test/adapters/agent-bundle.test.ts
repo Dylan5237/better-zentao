@@ -351,7 +351,9 @@ it("FX2-G6 single-file install-agent previews the bundled Skill", () => {
 }, 60_000);
 
 it("FX1-F9 plain bundle completes stdio initialize and tools/list offline", async () => {
-  expectSuccess(runBundle("--out", out, "--skill-dir", skillDir));
+  expectSuccess(
+    runBundle("--out", out, "--skill-dir", skillDir, "--version", "1.0.4-rc.4"),
+  );
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["--import", blockNetwork, join(out, "bzt.mjs"), "mcp"],
@@ -371,7 +373,10 @@ it("FX1-F9 plain bundle completes stdio initialize and tools/list offline", asyn
   const client = new Client({ name: "bzt-agent-test", version: "1.0.0" });
   try {
     await client.connect(transport, { timeout: 40_000 });
-    expect(client.getServerVersion()?.name).toBe("better-zentao");
+    expect(client.getServerVersion()).toMatchObject({
+      name: "better-zentao",
+      version: "1.0.4-rc.4",
+    });
     const { tools } = await client.listTools({}, { timeout: 40_000 });
     expect(tools).toHaveLength(19);
   } finally {
@@ -603,6 +608,9 @@ it("CR-018 verifies through central login and launches both registered and bare 
     });
     try {
       await client.connect(transport);
+      expect(client.getServerVersion()?.version).toBe(
+        JSON.parse(readFileSync(join(out, "MANIFEST.json"), "utf8")).version,
+      );
       const listed = await client.listTools();
       expect(listed.tools.map((t) => t.name)).not.toContain("create_story");
       const result = await client.callTool({
