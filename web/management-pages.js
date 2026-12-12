@@ -14,6 +14,7 @@ import {
   scheduleMatrix,
 } from "./management-skeleton.js";
 import { icon } from "./meridian-icons.js";
+import { renderPlanMembers } from "./plan-members.js";
 import { permissionBanner } from "./review-page.js";
 import { beginSkeleton, skeletonBlock } from "./skeleton.js";
 
@@ -2187,12 +2188,12 @@ function iterationPanels(left, right, ctx, iteration, mount) {
   });
 }
 
-function drawPlans(output, ctx, reports, mount) {
+function drawPlans(output, ctx, reports, mount, expand) {
   const [planReport, commitmentReport, iterationReport] = reports ?? [];
   if (reports) {
     resultGap(output, planReport, "L3 计划");
-    resultGap(output, commitmentReport, "月度承诺");
-    resultGap(output, iterationReport, "迭代过程指标");
+    if (commitmentReport) resultGap(output, commitmentReport, "月度承诺");
+    if (iterationReport) resultGap(output, iterationReport, "迭代过程指标");
   }
   const plan = planReport?.value?.data;
   const commitments = commitmentReport?.value?.data;
@@ -2223,6 +2224,33 @@ function drawPlans(output, ctx, reports, mount) {
   );
   const commitment = add(grid, "div", undefined, "kpi-card");
   add(commitment, "div", `${month ?? "月度"} 承诺基线与挪月`, "kpi-label");
+  if (expand) {
+    const more = button(
+      commitment,
+      "查看月度承诺与迭代",
+      () => expand(more),
+      "btn-secondary btn-sm",
+    );
+    add(
+      commitment,
+      "p",
+      "按产品和月份核对，单个 L3 筛选只适用于计划。",
+      "kpi-foot",
+    );
+    if (plan?.members) {
+      const card = add(
+        output,
+        "section",
+        undefined,
+        "panel-card pm-plan-detail",
+      );
+      add(card, "h2", "计划内需求", "panel-title");
+      renderPlanMembers(card, ctx, planReport.value);
+    }
+    l3Panel(output, plan, month);
+    showEvidence(output, planReport.value, "L3 计划统计口径与数据依据");
+    return;
+  }
   const total = add(commitment, "div", undefined, "kpi-num tabular");
   const ratioBar = add(commitment, "div", undefined, "kpi-ratio-bar");
   ratioBar.setAttribute("aria-hidden", "true");
@@ -2294,17 +2322,44 @@ function plans(parent, ctx, initial) {
     output,
     ctx,
     ({ plan, ...filters }) =>
-      Promise.allSettled([
-        read({
-          view: "plan",
-          groupBy: "module",
-          ...filters,
-          ...(plan && { plan }),
-        }),
-        read({ view: "commitment", ...filters }),
-        read({ view: "iteration", ...filters }),
-      ]),
-    (result) => drawPlans(output, ctx, result),
+      read({
+        view: "plan",
+        groupBy: "module",
+        includeMembers: true,
+        ...filters,
+        ...(plan && { plan }),
+      }),
+    (result, selection) => {
+      const slot = add(output, "div", undefined, "management-section");
+      const first = { status: "fulfilled", value: result };
+      // 二级查询只更新本次绘制的节点。重新筛选或切页后，迟到结果不会替换新内容。
+      drawPlans(slot, ctx, [first], undefined, async (control) => {
+        if (control.disabled || !ctx.current()) return;
+        control.disabled = true;
+        control.textContent = "正在核对月度承诺与迭代…";
+        const filters = selection.product ? { product: selection.product } : {};
+        const extra = await Promise.allSettled(
+          ["commitment", "iteration"].map((view) => read({ view, ...filters })),
+        );
+        if (!ctx.current()) return;
+        slot.replaceChildren();
+        if (
+          extra.some(
+            (r) =>
+              r.status === "rejected" &&
+              ([401, 403, 404].includes(r.reason?.status) ||
+                ["AUTH_FAILED", "PERMISSION_DENIED", "NOT_FOUND"].includes(
+                  r.reason?.code,
+                )),
+          )
+        ) {
+          notice(slot, "当前访问权限无法确认，请重新查询计划。", "danger");
+          return;
+        }
+        drawPlans(slot, ctx, [first, ...extra]);
+        button(slot, "返回计划内需求", () => run(selection));
+      });
+    },
     (mount) => drawPlans(output, ctx, undefined, mount),
   );
   const refresh = () => run(pick({ product, plan }));
@@ -2349,7 +2404,7 @@ export function renderReleaseRisks(container, ctx, initial = {}) {
       banner:
         readOnly &&
         (ctx.readOnly
-          ? "当前为集中只读工作台，仅保留查看与核对能力；登记例外或拆解收尾请在本地 Agent 或禅道执行。"
+          ? "当前为集中只读工作台。登记例外或拆解收尾请按权限联系相应负责人办理。"
           : "当前角色以只读核验为主，版本发布例外由产品管理审批并留痕。"),
     },
     tabs,

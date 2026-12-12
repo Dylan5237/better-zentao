@@ -1,4 +1,196 @@
 /* Native inputs and data states used alongside the v11 page layouts. */
+.pm-plan-detail {
+  min-height: 330px;
+  flex: 1 0 360px;
+}
+.pm-follow,
+.pm-follow-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pm-follow {
+  min-height: 0;
+  flex: 1;
+  font-size: 13px;
+}
+.pm-follow-toolbar,
+.pm-follow-search,
+.pm-follow-tabs,
+.pm-follow-footer,
+.pm-follow-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pm-follow-toolbar,
+.pm-follow-footer {
+  justify-content: space-between;
+}
+.pm-follow-toolbar {
+  gap: 8px;
+  padding-bottom: 10px;
+}
+.pm-follow-filter,
+.pm-module,
+.pm-follow-input {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+  background: var(--bg-surface);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pm-follow-filter {
+  border-color: transparent;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.pm-follow-filter:hover,
+.pm-follow-row:hover {
+  background: var(--bg-surface-hover);
+}
+.pm-follow-filter[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.pm-follow-input {
+  width: 180px;
+  max-width: 100%;
+}
+.pm-follow-head,
+.pm-follow-row {
+  display: grid;
+  grid-template-columns:
+    minmax(160px, 1.7fr) minmax(110px, 0.84fr) minmax(168px, 1.55fr)
+    58px;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 12px;
+}
+.pm-follow-head {
+  border-radius: 6px;
+  background: var(--bg-subtle);
+}
+.pm-follow-list {
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  list-style: none;
+  flex: 1;
+  min-height: 0;
+}
+.pm-follow-row + .pm-follow-row {
+  border-top: 1px solid var(--border-hairline);
+}
+.pm-follow-main {
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.pm-follow-title {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  font: inherit;
+  color: var(--ink-primary);
+  background: none;
+  text-align: left;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+button.pm-follow-title:hover,
+.pm-original:hover {
+  cursor: pointer;
+  text-decoration: underline;
+  color: var(--accent);
+}
+.pm-original {
+  color: var(--accent);
+  font-size: 12px;
+}
+.pm-follow-head,
+.pm-follow-meta,
+.pm-follow-footer,
+.pm-follow-empty {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+.pm-follow-meta {
+  color: var(--ink-muted);
+}
+.pm-follow-late,
+.pm-follow-check {
+  font-size: 12px;
+  font-weight: 600;
+}
+.pm-follow-late {
+  color: var(--danger);
+}
+.pm-follow-check,
+.pm-follow-warning {
+  color: var(--warn);
+}
+.pm-follow-warning {
+  margin: 0 0 10px;
+}
+.pm-follow-empty {
+  padding: 22px;
+  text-align: center;
+}
+.pm-follow-footer {
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.pm-follow-nav[hidden] {
+  display: none;
+}
+@media (max-width: 980px), (max-height: 720px) {
+  .workbench-home .vp-card:has(.pm-follow) {
+    min-height: 410px;
+    overflow: auto;
+  }
+  .workbench-body:has(.pm-follow) {
+    overflow: auto;
+  }
+}
+@media (max-width: 780px) {
+  .pm-follow-head {
+    display: none;
+  }
+  .pm-follow-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding: 12px 0;
+    gap: 8px;
+  }
+  .pm-follow-row > :first-child {
+    grid-column: 1 / -1;
+  }
+  .pm-follow-list {
+    flex: 1 0 180px;
+    max-height: 55vh;
+  }
+  .pm-follow-input {
+    min-width: 0;
+    flex: 1;
+  }
+  .pm-follow-search {
+    width: 100%;
+  }
+  .pm-plan-detail {
+    flex-basis: auto;
+  }
+}
 .management-tab-body {
   display: flex;
   flex: 1 1 auto;
@@ -437,4 +629,41 @@
   .management-review .flow-grid.is-compact {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+.pm-follow-row {
+  padding-block: 13px;
+  position: relative;
+  font-size: 13.5px;
+}
+.pm-follow-row[data-priority="late"]::before,
+.pm-follow-row[data-priority="check"]::before {
+  content: "";
+  position: absolute;
+  inset: 14px auto 14px 0;
+  width: 3px;
+  border-radius: 4px;
+  background: var(--warn);
+}
+.pm-follow-row[data-priority="late"]::before {
+  background: var(--danger);
+}
+.pm-follow-row .pm-follow-title {
+  font-size: 14.5px;
+  font-weight: 650;
+}
+.pm-follow-owner {
+  font-weight: 550;
+}
+.pm-follow-row .pm-follow-meta {
+  color: var(--ink-secondary);
+}
+.pm-follow-row .pm-follow-late,
+.pm-follow-row .pm-follow-check {
+  line-height: 1.65;
+  font-size: 12.5px;
+}
+.pm-follow-filter {
+  font-size: 13px;
+  font-weight: 500;
 }

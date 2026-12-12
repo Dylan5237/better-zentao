@@ -548,9 +548,18 @@ describe("WEB-03 / WEB-04 原型管理页面", () => {
       ),
     );
     renderReleaseRisks(root, ctx, { tab: "plans" });
+    await vi.waitFor(() => expect(root.textContent).toContain("50%（2 / 4）"));
+    expect(ctx.call).toHaveBeenCalledOnce();
+    expect(ctx.call).toHaveBeenCalledWith("get_plan_progress", {
+      view: "plan",
+      groupBy: "module",
+      includeMembers: true,
+    });
+    root.button("查看月度承诺与迭代").emit("click");
     await vi.waitFor(() =>
       expect(root.textContent).toContain("缺少月初承诺快照"),
     );
+    expect(ctx.call).toHaveBeenCalledTimes(3);
     expect(root.textContent).toContain("50%（2 / 4）");
     expect(root.textContent).toContain("75%（3 / 4）");
     expect(root.textContent).toContain("#29");

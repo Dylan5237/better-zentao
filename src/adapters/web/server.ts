@@ -108,6 +108,7 @@ const assets = new Map<string, readonly [string, string]>([
     "management-skeleton",
     "meridian-home-native",
     "meridian-home-controls",
+    "plan-members",
     "personal-home",
     "daily-pages",
     "management-pages",

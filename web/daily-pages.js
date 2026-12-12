@@ -392,6 +392,98 @@ function accepted(result) {
   return result;
 }
 
+// 集中只读的输入始终留在此页。查重、创建与确认沿用各自独立的授权流程。
+function renderLocalDraft(editor, ctx) {
+  panelHeading(
+    editor,
+    "先说说遇到了什么",
+    "集中只读模式 · 草稿仅留在当前页面，离开或刷新前请先复制。",
+  );
+  const box = put(editor, "div", undefined, "local-draft");
+  const field = (tag, label, example, max) => {
+    const wrapper = put(box, "label", undefined, "local-draft-field");
+    put(wrapper, "span", label);
+    const control = put(wrapper, tag, undefined, "bzt-input");
+    control.maxLength = max;
+    control.placeholder = example;
+    control.autocomplete = "off";
+    control.spellcheck = false;
+    return control;
+  };
+  const problem = field(
+    "textarea",
+    "发生了什么，希望有什么变化？",
+    "比如，查看另一条需求再返回，筛选条件会清空。希望返回时能继续处理原来的列表。",
+    6000,
+  );
+  const product = field(
+    "input",
+    "涉及产品或页面（选填）",
+    "例如，移动端的需求列表",
+    160,
+  );
+  const acceptance = field(
+    "input",
+    "怎样才算解决（选填）",
+    "例如，重新打开列表后，筛选条件和页码仍然保留",
+    600,
+  );
+  const preview = put(box, "pre", undefined, "local-draft-preview");
+  const actions = put(box, "div", undefined, "row-actions");
+  const message = put(box, "p", undefined, "local-draft-status");
+  message.setAttribute("role", "status");
+  const update = () => {
+    message.textContent = "";
+    preview.hidden = !problem.value.trim();
+    preview.textContent = preview.hidden
+      ? ""
+      : [
+          "需求草稿 · 未查重，未提交",
+          "涉及范围：" + (product.value.trim() || "待确认"),
+          "原始诉求：" + problem.value.trim(),
+          "验收条件：" + (acceptance.value.trim() || "待确认"),
+        ].join("\n");
+  };
+  for (const field of [problem, product, acceptance])
+    field.addEventListener("input", update);
+  update();
+  button(
+    actions,
+    "复制草稿",
+    async () => {
+      if (!ctx.current() || !editor.isConnected) return;
+      update();
+      const text = preview.textContent;
+      if (!text) {
+        message.textContent = "先写下你遇到的问题。";
+        problem.focus?.();
+        return;
+      }
+      const current = () =>
+        ctx.current() && editor.isConnected && preview.textContent === text;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (current())
+          message.textContent =
+            "已复制草稿，未提交。可以交给获授权的 Agent 整理，或带到禅道办理。";
+      } catch {
+        if (current())
+          message.textContent = "浏览器未能复制。请选中上方草稿，手动复制。";
+      }
+    },
+    "btn-primary",
+    "Copy",
+  );
+  if (can(ctx, "query_stories"))
+    button(actions, "查看已有需求", () => ctx.navigate("stories"));
+  put(
+    box,
+    "p",
+    "正式提报前，请在目标产品内查重并核对验收条件。草稿不会生成受理回执。",
+    "panel-sub",
+  );
+}
+
 export async function renderIntake(container, ctx, initial = {}) {
   container.replaceChildren();
   const page = put(container, "div", undefined, "bzt-page daily-page");
@@ -401,16 +493,20 @@ export async function renderIntake(container, ctx, initial = {}) {
   const head = pageHeading(
     page,
     fb ? "极简提诉求" : "提需求",
-    fb
-      ? "用自然语言说清业务诉求，提交前核对补充内容。"
-      : "系统按规范匹配本月 L3 计划并在预览中列出状态维护人。",
-    fb
-      ? "业务反馈入口"
-      : design
-        ? "可提需 + 带入用户需求"
-        : mayCreate
-          ? "可提需求"
-          : "只读查看",
+    ctx.readOnly
+      ? "先记录问题和期望，再交给负责的同事跟进。"
+      : fb
+        ? "用自然语言说清业务诉求，提交前核对补充内容。"
+        : "系统按规范匹配本月 L3 计划并在预览中列出状态维护人。",
+    ctx.readOnly
+      ? "只读 · 本页草稿"
+      : fb
+        ? "业务反馈入口"
+        : design
+          ? "可提需 + 带入用户需求"
+          : mayCreate
+            ? "可提需求"
+            : "只读查看",
     mayCreate,
   );
   const routeStrip =
@@ -422,7 +518,7 @@ export async function renderIntake(container, ctx, initial = {}) {
     undefined,
     "panel-card vp-card daily-intake-editor",
   );
-  if (fb)
+  if (fb && !ctx.readOnly)
     panelHeading(
       editor,
       "填写我的新诉求",
@@ -432,7 +528,11 @@ export async function renderIntake(container, ctx, initial = {}) {
   const sideHeading = panelHeading(
     side,
     fb ? "我反馈的诉求与进展" : "待关联的用户需求",
-    fb ? "可打开业务进度卡片并复制转发。" : "带入后根据预览建立追溯关系。",
+    ctx.readOnly
+      ? "这里仅列出当前职责可查看的记录，不能代替产品内完整查重。"
+      : fb
+        ? "可打开业务进度卡片并复制转发。"
+        : "带入后根据预览建立追溯关系。",
   );
   const count = put(sideHeading, "span", undefined, "daily-count");
   const list = put(side, "div", undefined, "item-list intake-req-list");
@@ -482,19 +582,24 @@ export async function renderIntake(container, ctx, initial = {}) {
     if (routeStrip) routeStrip.hidden = show;
   }
   // The editor itself owns the scroll area. The FB heading stays visible above it.
-  const form = fb
-    ? put(editor, "div", undefined, "daily-intake-form-host")
-    : editor;
+  const form =
+    fb && !ctx.readOnly
+      ? put(editor, "div", undefined, "daily-intake-form-host")
+      : editor;
   const writer =
     mayCreate && ctx.renderWrite(form, "create_story", fields, options);
-  if (!mayCreate) {
+  if (ctx.readOnly) {
+    renderLocalDraft(editor, ctx);
+    if (!can(ctx, "query_stories")) {
+      side.hidden = true;
+      columns.className += " is-draft-only";
+    }
+  } else if (!mayCreate) {
     const box = put(editor, "div", undefined, "empty-state-action");
     put(
       box,
       "p",
-      ctx.readOnly
-        ? "当前工作台为集中只读模式，提需求与草稿落库请通过本地 Agent（Skill + MCP）或禅道原生页面完成。"
-        : "当前职责没有提需求权限，可前往「需求流转」查看需求进度或联系设计侧登记。",
+      "当前职责没有提需求权限，可前往「需求流转」查看需求进度或联系设计侧登记。",
       "empty-inline",
     );
     button(
@@ -1203,7 +1308,7 @@ export async function renderStories(container, ctx, initial = {}) {
       message,
       "span",
       ctx.readOnly
-        ? "当前为集中只读模式，可以查看需求进度、研发范围及业务进度卡；流转与拆解请在本地 Agent 或禅道执行。"
+        ? "集中只读模式下可以核对进度和研发范围。流转与拆解请在禅道按本人权限办理。"
         : "当前职责可以查看需求进度、研发范围及业务进度卡。",
     );
     put(banner, "span", "只读查看", "perm-badge-ro");

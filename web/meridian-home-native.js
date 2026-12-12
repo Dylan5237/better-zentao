@@ -382,7 +382,10 @@ function leadTabs(ctx, { work, team, queue }) {
     "",
     true,
   ]);
-  stories.action = ["去任务拆解", go(ctx, "schedule", "queue")];
+  stories.action = [
+    allowed(ctx, "decompose_stories") ? "去任务拆解" : "查看研发队列",
+    go(ctx, "schedule", "queue"),
+  ];
   return [
     stories,
     taskTable(ctx, team, tasks, "团队叶子任务台账", {
@@ -506,7 +509,7 @@ function testingTabs(ctx, { work, gate }) {
   ];
 }
 
-function productTabs(ctx, { plan, releaseStories }) {
+function productTabs(ctx, { plan }) {
   const rows = plan.data?.groups ?? [];
   return [
     {
@@ -531,9 +534,32 @@ function productTabs(ctx, { plan, releaseStories }) {
         `需求交付率 ${valueRate(plan.data.storyDeliveryRate)} · 叶子任务完成率 ${valueRate(plan.data.taskCompletionRate)}`,
       action: ["查看门禁明细", go(ctx, "release-risks", "gate")],
     },
-    storyTable(ctx, releaseStories, unique(releaseStories?.data?.items), {
-      title: "版本需求台账",
-    }),
+    {
+      label: "计划内需求",
+      source: plan,
+      rows: plan.data?.members ?? [],
+      search: (row) =>
+        `#${row.id} ${row.title} ${row.owner ?? ""} ${row.progress}`,
+      columns: [
+        idColumn(),
+        ["需求标题", storyTitle(ctx), "workbench-native-title", true],
+        ["当前处理人", (row) => row.owner ?? "待指派"],
+        ["进展（推断）", (row) => row.progress],
+        [
+          "任务完成",
+          (row) => (row.leafTasks ? `${row.doneTasks}/${row.leafTasks}` : "—"),
+        ],
+        ["逾期", (row) => row.overdue],
+        ["任务待指派", (row) => row.unassigned],
+      ],
+      action: [
+        "查看全部需求",
+        allowed(ctx, "query_stories")
+          ? () =>
+              ctx.openTool("query_stories", { type: "story", status: ["all"] })
+          : undefined,
+      ],
+    },
   ];
 }
 

@@ -744,7 +744,7 @@ describe("本机门户首次登录与职责设置", () => {
         false,
       ),
     ).toBe(
-      "当前为团队集中只读工作台；提需、拆解与流转请在本地 Agent 或禅道完成。",
+      "查看个人待办和协作进度，也可以在本页起草需求。工作台只读，正式操作请在禅道按本人权限办理。",
     );
     expect(aboutModeText({ account: "alice" })).toContain("已冻结新功能");
     expect(aboutModeText({ account: "alice", readOnly: true })).toBe(

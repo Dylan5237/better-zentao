@@ -672,6 +672,29 @@ describe("CR-002 WEB-03 原型需求工作流", () => {
     expect(root.textContent).toContain("#88");
   });
 
+  it("CR-018 只读提需允许一句话起草、回看与手动复制，不调用写入、不保存原文", async () => {
+    const call = vi.fn<Call>();
+    const ctx = { ...context(call), readOnly: true };
+    const root = new ElementStub("main");
+    await renderIntake(root, ctx);
+    const draft = root.find((n) => n.tagName === "textarea");
+    const copy = button(root, "复制草稿");
+    await copy.emit("click");
+    expect(root.textContent).toContain("先写下");
+    draft.value = "<b>列表筛选</b> 切换后希望保留";
+    await draft.emit("input");
+    await copy.emit("click");
+    expect(root.textContent).toContain("<b>列表筛选</b>");
+    expect(root.textContent).toContain("待确认");
+    expect(root.textContent).toContain("未提交");
+    expect(root.textContent).not.toContain("已受理");
+    expect(ctx.renderWrite).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
+    await renderIntake(root, ctx);
+    expect(root.find((n) => n.tagName === "textarea").value).toBe("");
+    expect(root.textContent).not.toContain("列表筛选");
+  });
+
   it("CR-013 集中只读模式下禁用提需求写入并隐藏流转写操作按钮", async () => {
     const call = vi.fn<Call>().mockResolvedValue(
       result({
