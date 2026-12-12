@@ -45,7 +45,7 @@ corepack pnpm lint
 corepack pnpm typecheck
 corepack pnpm test
 node scripts/experience/verify.mjs
-python -B scripts/experience/build.py --version 1.0.4-rc.5 --out D:\BztCandidate
+python -B scripts/experience/build.py --version 1.0.4-rc.6 --out D:\BztCandidate
 node scripts/experience/verify.mjs --kit D:\BztCandidate\experience-kit
 ```
 

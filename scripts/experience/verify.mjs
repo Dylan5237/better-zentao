@@ -107,6 +107,12 @@ try {
     assert.match(await loginScript.text(), /请勿输入真实账号/u);
     const shell = await fetch(base + "/meridian-shell.js");
     assert.match(await shell.text(), /隔离体验 · 合成数据/u);
+    // 同一标签页重启体验包时，上一轮的回执不能锁住这次的表单。
+    const { run } = await (await fetch(origin(up) + "/stats")).json();
+    assert.match(run, /^bzt-tg-[a-zA-Z0-9]{6}$/u);
+    const writes = await (await fetch(base + "/write-views.js")).text();
+    assert.ok(writes.includes(`bzt.demo.${run}.operation.`));
+    assert.ok(!writes.includes("bzt.portal.operation."));
   }
   const wrong = await post("login", {
     instanceId: "demo",

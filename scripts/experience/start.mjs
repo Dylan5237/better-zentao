@@ -188,8 +188,19 @@ async function main() {
       throw Error();
     writeFileSync(file, after);
   }
+  // 重开时端口和演示账号不变，但账本已换新。只隔离临时页面的回执键，
+  // 同一轮刷新仍按原编号恢复，不清除浏览器或真实工作台里的任何记录。
+  const run = basename(dir);
+  if (!/^bzt-tg-[a-zA-Z0-9]{6}$/u.test(run)) throw Error();
+  const writes = join(project, "web", "write-views.js");
+  const script = readFileSync(writes, "utf8");
+  if (!script.includes("bzt.portal.operation.")) throw Error();
+  writeFileSync(
+    writes,
+    script.replaceAll("bzt.portal.operation.", `bzt.demo.${run}.operation.`),
+  );
   writeFileSync(join(dir, "source"), sha, { flag: "wx" });
-  process.env.BZT_DEMO_RUN = basename(dir);
+  process.env.BZT_DEMO_RUN = run;
   process.env.BZT_DEMO_LAUNCHER = mode ? "0" : "1";
   process.argv = [
     process.execPath,
