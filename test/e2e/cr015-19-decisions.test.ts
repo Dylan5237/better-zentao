@@ -283,6 +283,7 @@ async function setup({
         });
       if (
         path === "/api.php/v2/executions" ||
+        path === "/api.php/v2/task/view" ||
         path === "/api.php/v2/action/comment" ||
         /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(path)
       ) {

@@ -47,6 +47,7 @@ function taskDirectory(departmentStatus = 200, userStatus = 200) {
       return Promise.resolve(Response.json({}, { status: userStatus }));
     if (
       pathname === "/api.php/v2/executions" ||
+      pathname === "/api.php/v2/task/view" ||
       /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(pathname)
     )
       return tasks.handler(url, init);

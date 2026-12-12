@@ -288,6 +288,7 @@ function installDeadlineFetch(fake: ReturnType<typeof fakeDeadlineApi>) {
       return path.startsWith("/api.php/v1/tasks/") ||
         path.startsWith("/api.php/v1/executions/") ||
         path === "/api.php/v2/executions" ||
+        path === "/api.php/v2/task/view" ||
         path === "/api.php/v2/action/comment"
         ? fake.handler(url, init)
         : standard(url, init);
