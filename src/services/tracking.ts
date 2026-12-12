@@ -1424,6 +1424,7 @@ class TrackingRead {
       ),
       nextStage: next?.stage,
       nextDeadline: next?.deadline,
+      nextTimeState: next?.timeState,
       riskCodes,
     };
   }

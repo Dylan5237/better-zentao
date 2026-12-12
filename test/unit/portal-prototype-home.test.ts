@@ -206,6 +206,133 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
+  it.each(["DS", "DM"])(
+    "CR-020 %s 首屏按已核实的交接、等待与跟进展示，避免重复计数",
+    async (id) => {
+      const root = new ElementStub("div");
+      const openStory = vi.fn();
+      const transfer = {
+        ...story,
+        category: "design",
+        title: "待移交的方案",
+        progress: { value: "待移交", level: "recorded" },
+      };
+      const follow = {
+        ...story,
+        id: 38,
+        title: "同事在跟进",
+        currentOwner: { account: "qa", realname: "测试同事" },
+        nextStage: "test",
+        nextTimeState: "overdue",
+        nextDeadline: "2026-11-25",
+      };
+      const waiting = {
+        ...story,
+        id: 39,
+        title: "等补充材料",
+        waitingFor: story.maintainer,
+        status: "draft",
+      };
+      const call = vi.fn(async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "tasks"
+          ? data({})
+          : data(
+              {
+                new: [transfer, follow],
+                raised: [
+                  transfer,
+                  follow,
+                  waiting,
+                  { ...follow, id: 40, title: "已关闭事项", status: "closed" },
+                  {
+                    ...transfer,
+                    id: 41,
+                    title: "他人负责的交接",
+                    currentOwner: follow.currentOwner,
+                  },
+                ],
+                maintained: [transfer, follow],
+                waiting_ready: [waiting],
+              },
+              {
+                inferences: [
+                  {
+                    field: "story:38:followUp",
+                    level: "recorded",
+                    basis: "测试任务已建，待开测",
+                  },
+                ],
+              },
+            ),
+      );
+      await renderPersonalHome(root, {
+        serverMode: true,
+        readOnly: true,
+        role: { id },
+        account: person.account,
+        navigation: [],
+        call,
+        openStory,
+      });
+      const side = root.descendants((n) => n.className === "ph-side-stack")[0]!;
+      shows(
+        side,
+        "设计交接",
+        "待移交的方案",
+        "等补充材料",
+        "等待 状态维护人",
+        "我在跟进",
+        "同事在跟进",
+        "当前处理人 测试同事",
+        "测试任务已建，待开测",
+        "已逾期",
+        "2026-11-25",
+      );
+      expect(side.textContent).not.toMatch(/已关闭事项|确认移交|测试中/u);
+      expect(side.textContent.match(/同事在跟进/gu)).toHaveLength(1);
+      expect(side.textContent.match(/待移交的方案/gu)).toHaveLength(1);
+      const [mine, theirs] = side.descendants(
+        (n) => n.className === "ph-collaboration",
+      );
+      expect(mine!.textContent).not.toContain("他人负责的交接");
+      expect(theirs!.textContent).toContain("他人负责的交接");
+      expect(theirs!.textContent).not.toContain("准备移交研发");
+      find(side, "button", transfer.title).click();
+      expect(openStory).toHaveBeenCalledWith(37);
+      expect(call).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("CR-020 设计跟进仅使用本轮结果，不把部分数据或无证据阶段说成已移交", async () => {
+    const root = new ElementStub("div");
+    await renderPersonalHome(root, {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      call: async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "tasks"
+          ? data({ raised: [{ ...story, title: "已撤权" }] })
+          : data(
+              {
+                raised: [
+                  {
+                    ...story,
+                    category: "design",
+                    progress: { value: "无法判断", level: "inferred" },
+                  },
+                ],
+              },
+              {
+                completeness: "partial",
+                gaps: [{ source: "story", reason: "无法核实原生关联" }],
+              },
+            ),
+    });
+    expect(root.textContent).not.toMatch(/已撤权|已移交|待移交|确认移交/u);
+    shows(root, "无法核实原生关联", "仅显示已核实的事项");
+  });
+
   it.each(["替换", "撤权", "部分"])(
     "AC-60c 集中首页先出已核实任务，完整查询%s后不残留旧内容",
     async (outcome) => {

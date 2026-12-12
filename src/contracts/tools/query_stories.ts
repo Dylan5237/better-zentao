@@ -10,6 +10,14 @@ export const personSchema = z.strictObject({
   untrusted: z.literal(true),
 });
 export const progressLevelSchema = z.enum(["recorded", "inferred"]);
+export const taskTimeStateSchema = z.enum([
+  "overdue",
+  "due_today",
+  "due_soon",
+  "on_track",
+  "unscheduled",
+  "done",
+]);
 
 export const storyItemSchema = z.strictObject({
   id,
@@ -38,6 +46,7 @@ export const storyItemSchema = z.strictObject({
   feedbackBy: z.string().optional(),
   nextStage: z.string().optional(),
   nextDeadline: z.iso.date().optional(),
+  nextTimeState: taskTimeStateSchema.optional(),
   riskCodes: z.array(text),
 });
 

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { queryResultSchema } from "../result.ts";
-import { personSchema } from "./query_stories.ts";
+import { personSchema, taskTimeStateSchema } from "./query_stories.ts";
 
 const text = z.string().trim().min(1);
 const id = z.int().positive();
@@ -22,14 +22,7 @@ export const taskItemSchema = z.strictObject({
   estStarted: z.iso.date().optional(),
   deadline: z.iso.date().optional(),
   left: z.number().optional(),
-  timeState: z.enum([
-    "overdue",
-    "due_today",
-    "due_soon",
-    "on_track",
-    "unscheduled",
-    "done",
-  ]),
+  timeState: taskTimeStateSchema,
   overdueDays: z.int().nonnegative().optional(),
   story: z
     .strictObject({ id, title: z.string(), untrusted: z.literal(true) })

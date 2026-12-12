@@ -539,6 +539,11 @@ it("CR-018 移交和适用阶段拆齐不代表已开始", async () => {
   expect(basis).toContain("已接收");
   expect(basis).toContain("研发待开始");
   expect(basis).not.toContain("进行中");
+  expect(result.data.maintained[0]).toMatchObject({
+    nextStage: "dev",
+    nextDeadline: task.deadline,
+    nextTimeState: "overdue",
+  });
 });
 
 it("CR-018 阶段不明不判未建测试或已接收", async () => {
