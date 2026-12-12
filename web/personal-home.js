@@ -631,8 +631,14 @@ export async function renderPersonalHome(container, ctx) {
 
   let data = emptyData();
   const followUps = new Map();
+  let maintenanceHint;
   function rememberEvidence(result) {
+    maintenanceHint = undefined;
     for (const { field, level, basis } of result?.inferences ?? []) {
+      if (field === "maintained" && !feedbackOnly)
+        maintenanceHint =
+          result.hints?.find((hint) => hint.startsWith("所选月有")) ??
+          "部分未关闭需求的正文角色标签尚未核对，仅在正文指定你维护的需求可能漏列。";
       if (typeof field === "string" && field.endsWith(":followUp"))
         followUps.set(field, (level === "inferred" ? "推测：" : "") + basis);
     }
@@ -1416,9 +1422,33 @@ export async function renderPersonalHome(container, ctx) {
     );
     const s2Source = {
       data,
-      completeness: stage2.status === "partial" ? "partial" : "complete",
+      completeness:
+        stage2.status === "partial" || maintenanceHint ? "partial" : "complete",
     };
     badge(titleRow, count(s2Source, rows.length, " 条"), "primary");
+    if (maintenanceHint) {
+      const note = add(storiesCard, "div", undefined, "empty-state-action");
+      add(note, "p", maintenanceHint, "panel-sub");
+      if (
+        ctx.openRoleTool &&
+        ctx.role?.id &&
+        ctx.navigation?.some(
+          (entry) =>
+            entry.tool === "query_stories" &&
+            entry.kind === "read" &&
+            (!entry.roleId || entry.roleId === ctx.role.id),
+        )
+      )
+        button(
+          note,
+          "核对我维护的需求",
+          () =>
+            ctx.openRoleTool(ctx.role.id, "query_stories", {
+              role: "maintainer",
+            }),
+          "btn-secondary btn-sm",
+        );
+    }
 
     if (!rows.length) {
       add(
@@ -1588,6 +1618,7 @@ export async function renderPersonalHome(container, ctx) {
     const currentRun = ++runId;
     root.removeAttribute?.("data-home-ready");
     root.removeAttribute?.("data-home-complete");
+    maintenanceHint = undefined;
     data = emptyData();
     followUps.clear();
     stage1 = { status: "loading", gaps: [], errorMessage: "" };

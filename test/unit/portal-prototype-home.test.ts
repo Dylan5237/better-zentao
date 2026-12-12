@@ -365,6 +365,67 @@ describe("M2 集中模式个人待办", () => {
     },
   );
 
+  it("CR-020 首页明确提示正文维护人覆盖范围，只提供本职责已授权的核对入口", async () => {
+    const root = new ElementStub("div");
+    const openRoleTool = vi.fn();
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      openRoleTool,
+      call: async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "tasks"
+          ? data({})
+          : data(
+              {},
+              {
+                hints: ["所选月有 12 条未关闭需求尚未核对正文角色标签。"],
+                inferences: [
+                  {
+                    field: "maintained",
+                    level: "inferred",
+                    basis: "未核实正文标签",
+                  },
+                ],
+              },
+            ),
+    };
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [
+        {
+          tool: "query_stories",
+          kind: "read",
+          roleId: "DS",
+          label: "需求查询",
+        },
+      ],
+    });
+    expect(root.textContent).toContain("12 条未关闭需求尚未核对正文角色标签");
+    find(root, "button", "核对我维护的需求").click();
+    expect(openRoleTool).toHaveBeenCalledWith("DS", "query_stories", {
+      role: "maintainer",
+    });
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [
+        {
+          tool: "query_stories",
+          kind: "read",
+          roleId: "FB",
+          label: "需求查询",
+        },
+      ],
+    });
+    expect(root.textContent).not.toContain("核对我维护的需求");
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [],
+      call: async () => data({}),
+    });
+    expect(root.textContent).not.toContain("正文角色标签");
+  });
+
   it("CR-020 设计跟进仅使用本轮结果，不把部分数据或无证据阶段说成已移交", async () => {
     const root = new ElementStub("div");
     await renderPersonalHome(root, {
