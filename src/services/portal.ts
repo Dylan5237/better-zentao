@@ -286,7 +286,10 @@ export function runPortalAction(
     const data = fields.data;
     if (name === "get_my_work") {
       data.markSeen = false;
-      if (role === "FB") data.groups = ["raised"];
+      if (role === "FB") {
+        delete data.homeView;
+        data.groups = ["raised"];
+      }
     }
     if (name === "get_team_work" && role === "RD") {
       if (data.view !== "all_open") return denied();

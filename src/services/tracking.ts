@@ -2242,12 +2242,22 @@ export class TrackingService {
   }
 
   async getMyWork(raw: unknown, month?: string): Promise<GetMyWorkOutput> {
+    const input = parseInput(getMyWorkInputSchema, raw);
+    const preview = input.homeView === "tasks";
+    const whole = input.homeView === "full";
     const {
-      groups = myWorkGroupSchema.options,
+      groups = preview
+        ? (["action", "new"] as const)
+        : myWorkGroupSchema.options,
       horizonDays,
       since = "last_seen",
       markSeen = true,
-    } = parseInput(getMyWorkInputSchema, raw);
+    } = input;
+    if (input.homeView && (markSeen || input.groups !== undefined))
+      throw new BztError(
+        "INVALID_INPUT",
+        "个人首页视图不能指定分组或推进已读。",
+      );
     const state = new TrackingRead(this.options, horizonDays);
     const range = month ? monthDateRange(month) : undefined;
     const { client, store } = this.options;
@@ -2270,6 +2280,7 @@ export class TrackingService {
     };
     const filters: Record<string, unknown> = {
       groups: [...selected],
+      ...(input.homeView && { homeView: input.homeView }),
       horizonDays: state.time.dueSoonWorkdays,
       since,
       markSeen,
@@ -2328,8 +2339,10 @@ export class TrackingService {
         if (error instanceof BztError) return undefined;
         throw error;
       });
+    let canReadAssignments = false;
     if (needsTasks) {
       const found = await probeAssigned();
+      canReadAssignments = found !== undefined;
       // 有可用任务且包含需求证据分组时保持逐执行扫描，避免探测结果先写入
       // 任务表而改变后续证据。只有清单完整时才能确认没有可用任务。
       if (
@@ -2344,10 +2357,10 @@ export class TrackingService {
       await Promise.all([
         fastTasks ? [assigned] : needsTasks ? state.allTasks(range) : [],
         // 游标不能越过来源列表的观察时间。
-        fastStories
+        fastStories || preview
           ? []
           : state.stories(undefined, "story", selected.has("new") && markSeen),
-        selected.has("action")
+        selected.has("action") && !preview
           ? state.page("myWork:reviewBy", () =>
               listMyWork(client, { mode: "story", browseType: "reviewBy" }),
             )
@@ -2360,23 +2373,26 @@ export class TrackingService {
               }),
             )
           : undefined,
-        fastStories
+        !preview && (fastStories || (whole && canReadAssignments))
           ? state.page("myWork:assignedTo:story", () =>
               listMyWork(client, { mode: "story", browseType: "assignedTo" }),
             )
           : undefined,
         state.directory(),
       ]);
-    const storyIds = (page: typeof review) =>
-      new Set(
-        page?.items
-          .filter(
-            (item) => "type" in item && item.type === "story" && !item.deleted,
-          )
-          .map(({ id }) => id),
+    const storyRows = (page: typeof review) =>
+      (page?.items ?? []).filter(
+        (item): item is StorySummary =>
+          "title" in item &&
+          "type" in item &&
+          item.type === "story" &&
+          !item.deleted,
       );
-    const reviewIds = storyIds(review);
-    const contributionIds = storyIds(contributions);
+    const reviewRows = storyRows(review);
+    const contributionRows = storyRows(contributions);
+    const assignedStoryRows = storyRows(assignedStories);
+    const reviewIds = new Set(reviewRows.map(({ id }) => id));
+    const contributionIds = new Set(contributionRows.map(({ id }) => id));
     if (needsTasks) await state.hydrateWorkTasks();
     const candidateTasks = [...state.tasks.values()].sort(
       (a, b) => a.id - b.id,
@@ -2389,7 +2405,7 @@ export class TrackingService {
       range,
     );
     // docs/07 §3.2 新增用分配列表判定。此后补取的详情、角色或 Bug 均是辅助证据。
-    const newInputsComplete = !state.gaps.some(({ source }) =>
+    let newInputsComplete = !state.gaps.some(({ source }) =>
       /^(?:me$|products$|executions$|stories:|tasks:|task:|my_contribute$|myWork:|seenCursor:)/u.test(
         source,
       ),
@@ -2402,6 +2418,13 @@ export class TrackingService {
       if (item.timeState === "due_today") data.action.dueToday.push(item);
       if (item.timeState === "due_soon") data.action.dueSoon.push(item);
       if (item.timeState === "unscheduled") data.action.unscheduled.push(item);
+    }
+    // docs/07 §3.2 只交付本人任务，本次不读取需求，也不推进已读。
+    if (preview) {
+      hints.push(
+        "仅核对本人任务与父任务风险。交接、评审和需求请查看完整工作。",
+      );
+      return finish();
     }
     const ownStoryIds = new Set(
       work.leaves.flatMap(({ item }) => (item.story ? [item.story.id] : [])),
@@ -2437,14 +2460,6 @@ export class TrackingService {
         ? state.feedbackStoryIds(me.account, me.realname)
         : new Set<number>(),
     ]);
-    // 首屏快路径：指派给本人的需求进入新增与待接收判定，行数据统一取详情。
-    const assignedStoryRows = (assignedStories?.items ?? []).filter(
-      (item): item is StorySummary =>
-        "title" in item &&
-        "type" in item &&
-        item.type === "story" &&
-        !item.deleted,
-    );
     const freshStories = indexById(
       stories.filter(
         (story) => story.assignedTo === me.account && isNew(story.assignedDate),
@@ -2486,7 +2501,8 @@ export class TrackingService {
       for (const id of ownStoryIds) candidates.add(id);
     if (selected.has("action"))
       for (const id of reviewIds)
-        if (!storyIdsInMonth || storyIdsInMonth.has(id)) candidates.add(id);
+        if (whole || !storyIdsInMonth || storyIdsInMonth.has(id))
+          candidates.add(id);
     for (const story of assignedStoryRows) candidates.add(story.id);
     for (const id of contributionIds)
       if (!storyIdsInMonth || storyIdsInMonth.has(id)) candidates.add(id);
@@ -2507,7 +2523,34 @@ export class TrackingService {
       );
     }
 
-    const expectedStories = indexById([...stories, ...assignedStoryRows]);
+    // 完整页重新取证。交接清单可能包含未出现在产品页的需求，不能凭同号覆盖已知归属。
+    const expectedStories = indexById<StoryScope & { id: number }>(
+      whole ? allStories : stories,
+    );
+    for (const [source, rows] of [
+      ["myWork:assignedTo:story", assignedStoryRows],
+      ["myWork:reviewBy", reviewRows],
+      ["my_contribute", contributionRows],
+    ] as const) {
+      for (const row of rows) {
+        if (!candidates.has(row.id)) continue;
+        const existing = expectedStories.get(row.id);
+        if (
+          existing &&
+          (row.product !== existing.product ||
+            (row.branch !== undefined &&
+              existing.branch !== undefined &&
+              row.branch !== existing.branch))
+        ) {
+          candidates.delete(row.id);
+          newInputsComplete = false;
+          state.gap(source, "部分个人需求归属无法核实。");
+          continue;
+        }
+        if (!existing || existing.branch === undefined)
+          expectedStories.set(row.id, row);
+      }
+    }
     const [details] = await Promise.all([
       Promise.all(
         [...candidates].map(async (id) => ({
@@ -2540,7 +2583,8 @@ export class TrackingService {
         continue;
       }
       if (
-        fastStories &&
+        (fastStories ||
+          (whole && storyIdsInMonth && !storyIdsInMonth.has(id))) &&
         month &&
         !activeStoryMonth(story, month, this.options.config.timezone)
       )

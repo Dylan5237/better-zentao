@@ -487,6 +487,8 @@ function renderNavigationCard(root, ctx) {
 
 export async function renderPersonalHome(container, ctx) {
   container.replaceChildren();
+  const feedbackOnly = ctx.serverMode && ctx.role?.id === "FB";
+  const staged = ctx.serverMode && !feedbackOnly;
   const root = add(
     container,
     "div",
@@ -512,7 +514,12 @@ export async function renderPersonalHome(container, ctx) {
   );
 
   const statusHost = add(root, "div", undefined, "ph-status-host");
-  const mainGrid = add(root, "div", undefined, "ph-main-grid");
+  const mainGrid = add(
+    root,
+    "div",
+    undefined,
+    feedbackOnly ? "ph-feedback-grid" : "ph-main-grid",
+  );
   const primaryStack = add(mainGrid, "div", undefined, "ph-primary-stack");
   const tasksCard = add(
     primaryStack,
@@ -534,6 +541,10 @@ export async function renderPersonalHome(container, ctx) {
     "panel-card ph-handoff",
   );
   const risksCard = add(sideStack, "section", undefined, "panel-card ph-risks");
+  if (feedbackOnly) {
+    primaryStack.replaceChildren(storiesCard);
+    mainGrid.replaceChildren(primaryStack);
+  }
   renderNavigationCard(root, ctx);
 
   let data = emptyData();
@@ -555,10 +566,14 @@ export async function renderPersonalHome(container, ctx) {
   let runId = 0;
 
   const isCurrent = () => (ctx.current ? ctx.current() : true);
-  const read = (groups, mode) =>
-    mode
-      ? ctx.call("get_my_work", { groups, markSeen: false }, mode)
-      : ctx.call("get_my_work", { groups, markSeen: false });
+  const read = (groups, mode) => {
+    const input = staged
+      ? { homeView: groups === firstGroups ? "tasks" : "full", markSeen: false }
+      : { groups: feedbackOnly ? ["raised"] : groups, markSeen: false };
+    return mode
+      ? ctx.call("get_my_work", input, mode)
+      : ctx.call("get_my_work", input);
+  };
 
   function renderStatusBanner() {
     statusHost.replaceChildren();
@@ -590,16 +605,26 @@ export async function renderPersonalHome(container, ctx) {
       add(
         copy,
         "strong",
-        stage1.status === "loading"
-          ? "正在读取个人任务与待处理事项…"
-          : "任务与风险已就绪，正在补充需求与测试区块…",
+        feedbackOnly
+          ? "正在读取我提出的需求…"
+          : staged && stage2.status === "loading"
+            ? "正在核对交接、评审、测试和需求进展…"
+            : stage1.status === "loading"
+              ? "正在读取个人任务与待处理事项…"
+              : "任务与风险已就绪，正在补充需求与测试区块…",
       );
       add(
         copy,
         "div",
-        stage1.status === "loading"
-          ? "首屏优先拉取本人任务、待接收/评审与父任务风险。"
-          : "您可以直接处理上方任务，需求与测试稍后自动补齐。",
+        feedbackOnly
+          ? "只显示本人提出且当前可见的需求。"
+          : staged
+            ? stage1.status === "loading"
+              ? "先核对本人任务与父任务风险。"
+              : "可先查看已核实的任务，其他事项仍在核对。"
+            : stage1.status === "loading"
+              ? "首屏优先拉取本人任务、待接收/评审与父任务风险。"
+              : "您可以直接处理上方任务，需求与测试稍后自动补齐。",
         "alert-sub",
       );
     }
@@ -667,6 +692,10 @@ export async function renderPersonalHome(container, ctx) {
   }
 
   function renderPriority(tasks) {
+    if (feedbackOnly) {
+      priorityNote.textContent = "跟进你提出的需求，查看当前处理人和下一步。";
+      return;
+    }
     if (stage1.status === "loading") {
       priorityNote.textContent = "正在核对本人任务与交接…";
       return;
@@ -835,10 +864,12 @@ export async function renderPersonalHome(container, ctx) {
       add(
         box,
         "p",
-        emptyLabel(
-          s1Source,
-          activeFilter === "all" ? "待处理任务" : "匹配任务",
-        ),
+        staged && stage2.status === "loading"
+          ? "正在核对完整任务与阶段信息…"
+          : emptyLabel(
+              s1Source,
+              activeFilter === "all" ? "待处理任务" : "匹配任务",
+            ),
         "empty-inline",
       );
       if (activeFilter !== "all") {
@@ -941,6 +972,11 @@ export async function renderPersonalHome(container, ctx) {
     }
     if (stage1.status === "error") {
       add(toHandleCard, "p", "待接收与评审暂未能读取。", "empty-inline");
+      return;
+    }
+    if (staged && stage2.status === "loading") {
+      add(toHandleCard, "p", "正在核对交接与评审…", "panel-sub");
+      pendingItems(toHandleCard, { tag: true, actions: 0 });
       return;
     }
 
@@ -1129,8 +1165,17 @@ export async function renderPersonalHome(container, ctx) {
     storiesCard.replaceChildren();
     const head = add(storiesCard, "div", undefined, "panel-head");
     const titleRow = add(head, "div", undefined, "page-title-row");
-    add(titleRow, "h2", "我的需求", "panel-title");
+    add(
+      titleRow,
+      "h2",
+      feedbackOnly ? "我提出的需求" : "我的需求",
+      "panel-title",
+    );
 
+    if (stage1.status === "error") {
+      add(storiesCard, "p", "请先重试读取个人待办。", "empty-inline");
+      return;
+    }
     if (
       stage1.status === "loading" ||
       stage2.status === "idle" ||
@@ -1138,10 +1183,6 @@ export async function renderPersonalHome(container, ctx) {
     ) {
       add(storiesCard, "p", "正在读取需求…", "panel-sub");
       pendingItems(storiesCard, { tag: true, actions: 0 });
-      return;
-    }
-    if (stage1.status === "error") {
-      add(storiesCard, "p", "请先重试读取个人任务与待办。", "empty-inline");
       return;
     }
     if (stage2.status === "error") {
@@ -1206,7 +1247,10 @@ export async function renderPersonalHome(container, ctx) {
       add(
         storiesCard,
         "p",
-        emptyLabel(s2Source, "维护或提出的需求"),
+        emptyLabel(
+          s2Source,
+          feedbackOnly ? "我提出的需求" : "维护或提出的需求",
+        ),
         "empty-inline",
       );
       return;
@@ -1285,9 +1329,11 @@ export async function renderPersonalHome(container, ctx) {
     );
     renderStatusBanner();
     renderPriority(tasks);
-    renderTasks(tasks, newTaskIds);
-    renderToHandle();
-    renderParentRisks();
+    if (!feedbackOnly) {
+      renderTasks(tasks, newTaskIds);
+      renderToHandle();
+      renderParentRisks();
+    }
     renderStories(tasks);
   }
 
@@ -1298,9 +1344,23 @@ export async function renderPersonalHome(container, ctx) {
     try {
       const rest = await read(restGroups, mode);
       if (!isCurrent() || currentRun !== runId) return;
-      merge(data, rest?.data ?? {});
+      const gaps = Array.isArray(rest?.gaps) ? [...rest.gaps] : [];
+      // 两次查询间可能发生改派或撤权，第二次只交付当前能证明的集合。
+      if (staged) {
+        const previous = collectTasks(data);
+        data = merge(emptyData(), rest?.data ?? {});
+        followUps.clear();
+        const current = new Set(collectTasks(data).map(({ id }) => id));
+        if (previous.some(({ id }) => !current.has(id))) {
+          gaps.push({
+            reason:
+              "两次核对的任务范围有变化，已移除未能再次核实的记录。请重新读取。",
+          });
+        }
+      } else {
+        merge(data, rest?.data ?? {});
+      }
       rememberEvidence(rest);
-      const gaps = Array.isArray(rest?.gaps) ? rest.gaps : [];
       stage2 = {
         status:
           rest?.completeness === "partial" || gaps.length > 0
@@ -1309,10 +1369,27 @@ export async function renderPersonalHome(container, ctx) {
         gaps,
         errorMessage: "",
       };
+      if (staged) {
+        stage1 = { ...stage2, gaps: [] };
+        root.setAttribute("data-home-ready", "true");
+      }
       root.setAttribute("data-home-complete", "true");
       redrawAll();
     } catch (error) {
       if (!isCurrent() || currentRun !== runId) return;
+      if (staged) {
+        data = emptyData();
+        followUps.clear();
+        root.removeAttribute("data-home-ready");
+        stage1 = {
+          status: "error",
+          gaps: [],
+          errorMessage: "无法重新核实本人待办，已清除先前的任务。请重新读取。",
+        };
+        stage2 = { status: "idle", gaps: [], errorMessage: "" };
+        redrawAll();
+        return;
+      }
       stage2 = {
         status: "error",
         gaps: [],
@@ -1358,8 +1435,16 @@ export async function renderPersonalHome(container, ctx) {
       gaps,
       errorMessage: "",
     };
-    // 首屏核心业务数据（本人任务、待接收与评审、父任务风险）已完整可用。
-    root.setAttribute("data-home-ready", "true");
+    if (feedbackOnly) {
+      stage2 = { ...stage1, gaps: [] };
+      root.setAttribute("data-home-ready", "true");
+      root.setAttribute("data-home-complete", "true");
+      redrawAll();
+      return;
+    }
+    // 空的首批结果不足以判断本人今天是否有事需要处理。
+    if (!staged || collectTasks(data).length || data.parentRisks.length)
+      root.setAttribute("data-home-ready", "true");
     await loadStage2(currentRun, mode);
   }
 

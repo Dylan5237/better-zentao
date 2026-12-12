@@ -2071,6 +2071,7 @@ function mountPortal(
         openTool(tool, initial, { role: target });
       },
       month,
+      serverMode: session.identity?.serverMode === true,
       readOnly: Boolean(session.identity?.readOnly),
       account: session.identity.account,
       displayName: session.identity.displayName || session.identity.account,

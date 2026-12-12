@@ -56,6 +56,10 @@ class ElementStub {
     this.attributes.set(name, value);
   }
 
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+
   addEventListener(event: string, listener: (event: unknown) => void) {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
   }
@@ -202,6 +206,102 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
+  it.each(["替换", "撤权", "部分"])(
+    "AC-60c 集中首页先出已核实任务，完整查询%s后不残留旧内容",
+    async (outcome) => {
+      const root = new ElementStub("div");
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const call = vi.fn(
+        async (_tool: string, input: { homeView?: string }) => {
+          if (input.homeView === "tasks")
+            return data({ action: { dueToday: [task] } });
+          await gate;
+          if (outcome === "撤权") throw new Error("没有权限");
+          return data(
+            { raised: [story] },
+            outcome === "部分"
+              ? {
+                  completeness: "partial",
+                  gaps: [{ source: "me", reason: "未能核对来源" }],
+                }
+              : {},
+          );
+        },
+      );
+      const pending = renderPersonalHome(root, {
+        serverMode: true,
+        navigation: [],
+        call,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const first = root.textContent;
+      const ready = root.children[0]?.attributes.get("data-home-ready");
+      finish();
+      await pending;
+      expect(first).toContain(task.name);
+      expect(first).toContain("正在核对交接");
+      expect(ready).toBe("true");
+      expect(call.mock.calls.map(([, input]) => input)).toEqual([
+        { homeView: "tasks", markSeen: false },
+        { homeView: "full", markSeen: false },
+      ]);
+      expect(root.textContent).not.toContain(task.name);
+      if (outcome === "撤权") {
+        expect(
+          root.children[0]?.attributes.get("data-home-ready"),
+        ).toBeUndefined();
+        expect(root.textContent).toContain("已清除");
+      } else {
+        expect(root.textContent).toContain(story.title);
+        expect(root.children[0]?.attributes.get("data-home-complete")).toBe(
+          "true",
+        );
+        if (outcome === "部分")
+          expect(root.textContent).toContain("未能核对来源");
+      }
+    },
+  );
+
+  it("AC-60c 首批没有任务不能把加载提示计为可行动结果", async () => {
+    const root = new ElementStub("div");
+    let early: string | undefined;
+    let reads = 0;
+    await renderPersonalHome(root, {
+      serverMode: true,
+      navigation: [],
+      call: async () => {
+        if (++reads === 1) return data({});
+        early = root.children[0]?.attributes.get("data-home-ready");
+        return data({ action: { toReview: [story] } });
+      },
+    });
+    expect(early).toBeUndefined();
+    expect(root.children[0]?.attributes.get("data-home-ready")).toBe("true");
+    expect(root.textContent).toContain(story.title);
+  });
+
+  it("AC-60c 反馈职责只读本人提出，省去无意义的任务区和第二次读取", async () => {
+    const root = new ElementStub("div");
+    const call = vi.fn(async () => data({ raised: [story] }));
+    await renderPersonalHome(root, {
+      serverMode: true,
+      role: { id: "FB" },
+      navigation: [],
+      call,
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith("get_my_work", {
+      groups: ["raised"],
+      markSeen: false,
+    });
+    expect(root.textContent).toContain(story.title);
+    expect(root.textContent).not.toContain("待接收与评审");
+    expect(root.children[0]?.attributes.get("data-home-complete")).toBe("true");
+  });
+
   it("CR-018 同一任务只展示一次，同时保留时间与开测证据，可就地筛选和展开余下需求", async () => {
     const root = new ElementStub("div");
     const check = {
