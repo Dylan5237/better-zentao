@@ -24,6 +24,9 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      - run: node scripts/experience/verify.mjs
+        env:
+          NODE_USE_ENV_PROXY: "0"
 
   linux-release-archive:
     runs-on: ubuntu-latest
