@@ -45,6 +45,21 @@ it("Q2 当前用户兼容字符串角色以及值为 0 的部门", async () => {
   });
 });
 
+it.each([1, "1", true, "unknown"])(
+  "CR-018 显式失效或无法解释的本人删除标记 %s 拒绝投影",
+  async (deleted) => {
+    const { client } = mockReadFixture("current-user", {
+      transform: (body) => {
+        const base = z.looseObject({ profile: z.looseObject({}) }).parse(body);
+        return { ...base, profile: { ...base.profile, deleted } };
+      },
+    });
+    await expect(getCurrentUser(client)).rejects.toMatchObject({
+      code: "ZENTAO_SCHEMA_MISMATCH",
+    });
+  },
+);
+
 it("Q2 部门树按 items 递归解码并清除各层的附带字段", async () => {
   const { client } = mockReadFixture("departments", {
     path: "/api.php/v1/departments",

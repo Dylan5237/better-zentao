@@ -8,6 +8,7 @@ import { teamConfigSchema } from "../../src/core/config.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { DirectoryService } from "../../src/services/directory.ts";
 import { ManagementService } from "../../src/services/management.ts";
+import { portalLinkProjector } from "../../src/services/portal-links.ts";
 import { mockReadClient } from "../contract/read-fixture.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -91,6 +92,7 @@ const bug = {
 
 function setup({
   teamConfig = config,
+  visibleProducts = [29, 30],
   stories = [story],
   planned = stories.filter(({ plan }) => plan === "22"),
   tasks = [testTask],
@@ -101,6 +103,7 @@ function setup({
   useDirectory = false,
 }: {
   teamConfig?: typeof config;
+  visibleProducts?: number[];
   stories?: (typeof story & {
     actions?: unknown[];
     closedReason?: string;
@@ -126,6 +129,14 @@ function setup({
     if (failure === "tasks" && path.endsWith("/tasks"))
       return Response.json({}, { status: 403 });
     const rows: Record<string, unknown> = {
+      "/api.php/v1/products": {
+        products: visibleProducts.map((id) => ({
+          id,
+          name: "产品" + id,
+          status: "normal",
+          deleted: false,
+        })),
+      },
       "/api.php/v1/user": {
         profile: {
           id: 1,
@@ -246,6 +257,282 @@ it("AC-60/61 按负责人汇总，父任务和重复需求不进入分母，零�
   }
 });
 
+const memberQuery = {
+  view: "plan",
+  month: "本月",
+  product: "29",
+  includeMembers: true,
+};
+
+it("CR-018 AC-60a 配置不能给当前用户授予产品或计划访问权", async () => {
+  const { service, requests } = setup({ visibleProducts: [30] });
+  await expect(service.getPlanProgress(memberQuery)).rejects.toMatchObject({
+    code: "NOT_FOUND",
+  });
+  expect(
+    requests.mock.calls.some(([url]) => String(url).includes("/plans")),
+  ).toBe(false);
+});
+
+it.each([
+  { product: 30, module: 84321 },
+  { branch: 84321 },
+  { type: "requirement" },
+  { category: "design" },
+  { deleted: true },
+])("CR-018 AC-60a 详情归属或状态变化时不混用旧计划行 %j", async (patch) => {
+  const planned = { ...story, branch: 0 };
+  const drift = {
+    ...planned,
+    ...patch,
+    assignedTo: "other-candidate",
+    title: "不应渲染",
+    executions: [{ ...execution, id: 84321 }],
+  };
+  const { service, requests } = setup({ stories: [drift], planned: [planned] });
+  const result = await service.getPlanProgress({
+    ...memberQuery,
+    groupBy: "module",
+  });
+  expect(result.completeness).toBe("partial");
+  expect(result.data).toMatchObject({
+    total: 0,
+    groups: [],
+    members: [],
+    storyDeliveryRate: { denominator: 0 },
+    taskCompletionRate: { denominator: 0 },
+  });
+  expect(JSON.stringify(result)).not.toMatch(
+    /84321|other-candidate|不应渲染|story:31/u,
+  );
+  expect(
+    requests.mock.calls.some(([url]) => String(url).includes("84321")),
+  ).toBe(false);
+});
+
+it("CR-018 AC-60a 需求引用不能授权读取隐藏执行或未证任务，缺口和原生链接不泄露编号", async () => {
+  const linked = {
+    ...story,
+    executions: [execution, { ...execution, id: 84632 }],
+    tasks: [
+      {
+        id: 88831,
+        name: "不可见任务",
+        type: "test",
+        status: "wait",
+        assignedTo: "hidden",
+      },
+    ],
+  };
+  const { service, requests } = setup({ stories: [linked] });
+  const result = getPlanProgressOutputSchema.parse(
+    await service.getPlanProgress(memberQuery),
+  );
+  expect(result.completeness).toBe("partial");
+  expect(result.data).toMatchObject({
+    total: 1,
+    counts: { unknown: 1 },
+    taskCompletionRate: { denominator: 1 },
+    members: [{ id: 31, progress: "无法判断" }],
+  });
+  expect(
+    requests.mock.calls.some(([url]) => /84632|88831/u.test(String(url))),
+  ).toBe(false);
+  for (const mode of ["PATH_INFO", "GET"]) {
+    const report = JSON.stringify(portalLinkProjector(baseUrl, mode)(result));
+    expect(report).not.toMatch(
+      /84632|88831|不可见任务|hidden|正文私有示例|password/u,
+    );
+    expect(report).toContain(
+      mode === "GET" ? "storyID=31" : "story-view-31.html",
+    );
+  }
+});
+
+it("CR-018 AC-60a 保留可见已关闭执行，过滤产品或项目归属错位的任务", async () => {
+  const historical = { ...execution, status: "closed" };
+  const mixed = [
+    { ...testTask, product: 29, project: 8 },
+    { ...testTask, id: 99888, product: 30, project: 8 },
+    { ...testTask, id: 88888, product: 29, project: 900 },
+  ];
+  const { service } = setup({ executions: [historical], tasks: mixed });
+  const result = await service.getPlanProgress(memberQuery);
+  expect(result.completeness).toBe("partial");
+  expect(result.data).toMatchObject({
+    taskCompletionRate: { denominator: 1 },
+    members: [{ id: 31, leafTasks: 1 }],
+  });
+  expect(JSON.stringify(result)).not.toMatch(/99888|88888/u);
+});
+
+it.each(["parent", "duplicate"])(
+  "CR-018 AC-60a 不采信跨执行父子或重号的任务 %s",
+  async (mode) => {
+    const second = { ...execution, id: 8 };
+    const linked = { ...story, executions: [execution, second] };
+    const parent = { ...testTask, id: 12, isParent: true };
+    const conflict =
+      mode === "parent"
+        ? [
+            {
+              ...testTask,
+              id: 13,
+              execution: 8,
+              parent: 12,
+              story: 0,
+              status: "done",
+            },
+          ]
+        : [
+            { ...testTask, id: 13, execution: 7 },
+            { ...testTask, id: 13, execution: 8, status: "done" },
+          ];
+    const { service } = setup({
+      stories: [linked],
+      executions: [execution, second],
+      tasks: [
+        ...(mode === "parent"
+          ? [parent, { ...testTask, parent: 12 }]
+          : [testTask]),
+        ...conflict,
+      ],
+    });
+    const result = await service.getPlanProgress(memberQuery);
+    expect(result.completeness).toBe("partial");
+    expect(result.data).toMatchObject({
+      taskCompletionRate: { denominator: 1 },
+      members: [{ id: 31, leafTasks: 1 }],
+    });
+  },
+);
+
+it("CR-018 PM 展示已核实产品名和待开始的测试证据，不把阶段标签当作已开工", async () => {
+  const { service } = setup({
+    tasks: [
+      { ...testTask, id: 78, name: "【研发】查询", status: "done" },
+      { ...testTask, id: 79, name: "【测试】查询", status: "wait" },
+    ],
+  });
+  const result = getPlanProgressOutputSchema.parse(
+    await service.getPlanProgress(memberQuery),
+  );
+  expect(result.data).toMatchObject({
+    members: [
+      {
+        id: 31,
+        productName: expect.any(String),
+        phaseNote: "测试任务已建，待开测",
+      },
+    ],
+  });
+});
+
+it("CR-018 PM 指出最早逾期的未完成叶子任务处理人，不能用需求处理人代替", async () => {
+  const { service } = setup({
+    tasks: [
+      {
+        ...testTask,
+        id: 61,
+        status: "done",
+        assignedTo: "dev",
+        deadline: "2026-11-01",
+      },
+      { ...testTask, id: 62, assignedTo: "qa-lead", deadline: "2026-11-03" },
+      { ...testTask, id: 63, assignedTo: "second", deadline: "2026-11-05" },
+    ],
+  });
+  const result = getPlanProgressOutputSchema.parse(
+    await service.getPlanProgress(memberQuery),
+  );
+  expect(result.data).toMatchObject({
+    members: [
+      {
+        id: 31,
+        owner: "dev",
+        overdue: 2,
+        earliestOverdue: { owner: "qa-lead", deadline: "2026-11-03" },
+      },
+    ],
+  });
+});
+
+it("CR-018 AC-60a 明确拒权时不交付旧数据或半份汇总", async () => {
+  const { service } = setup({ failure: "tasks" });
+  await expect(service.getPlanProgress(memberQuery)).rejects.toMatchObject({
+    code: "PERMISSION_DENIED",
+  });
+});
+
+it("CR-018 AC-60b 同批叶子去重，取消、逾期、未指派及历史执行在汇总与明细一致", async () => {
+  const historical = { ...execution, status: "closed" };
+  const parent = { ...story, id: 41, isParent: true };
+  const second = { ...story, id: 42, assignedTo: "", parent: 41 };
+  const cancelled = {
+    ...story,
+    id: 43,
+    status: "closed",
+    closedReason: "cancel",
+  };
+  const rows = [parent, story, second, cancelled];
+  const tasks = [
+    { ...testTask, status: "done" },
+    { ...testTask, id: 12, story: 42, assignedTo: "", deadline: "2026-11-25" },
+    { ...testTask, id: 13, story: 42, status: "cancel" },
+    { ...testTask, id: 14, story: 41 },
+  ];
+  const { service, requests } = setup({
+    stories: rows,
+    planned: [...rows, second],
+    executions: [historical],
+    tasks,
+  });
+  const result = getPlanProgressOutputSchema.parse(
+    await service.getPlanProgress(memberQuery),
+  );
+  expect(result.completeness).toBe("complete");
+  expect(result.data).toMatchObject({
+    total: 3,
+    counts: { cancelled: 1 },
+    storyDeliveryRate: { denominator: 2 },
+    taskCompletionRate: { numerator: 1, denominator: 2 },
+    members: [
+      {
+        id: 31,
+        owner: "dev",
+        leafTasks: 1,
+        doneTasks: 1,
+        overdue: 0,
+        unassigned: 0,
+        untrusted: true,
+      },
+      {
+        id: 42,
+        owner: null,
+        leafTasks: 1,
+        doneTasks: 0,
+        overdue: 1,
+        unassigned: 1,
+      },
+      { id: 43, bucket: "cancelled", leafTasks: 0 },
+    ],
+  });
+  expect(
+    requests.mock.calls.filter(([url]) => String(url).includes("/stories/42")),
+  ).toHaveLength(1);
+  expect(
+    requests.mock.calls.some(([url]) =>
+      String(url).includes("/products/29/stories"),
+    ),
+  ).toBe(false);
+  expect(
+    (await service.getPlanProgress({ view: "plan", product: "29" })).data,
+  ).not.toHaveProperty("members");
+  await expect(
+    service.getPlanProgress({ ...memberQuery, view: "release" }),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+});
+
 it("M2 计划页需求与任务读取按批有界，不会一次打满上游读队列", async () => {
   const storyCount = 40;
   const executionCount = 20;
@@ -274,6 +561,12 @@ it("M2 计划页需求与任务读取按批有界，不会一次打满上游读�
     if (path === "/api.php/v1/tokens")
       return Response.json({ token: "bounded-read-token" }, { status: 201 });
     if (path === "/api.php/v1/executions") return Response.json({ executions });
+    if (path === "/api.php/v1/products")
+      return Response.json({
+        products: [
+          { id: 29, name: "产品甲", status: "normal", deleted: false },
+        ],
+      });
     if (path === "/api.php/v1/products/29/plans")
       return Response.json({ plans: [plan] });
     if (path === "/api.php/v2/productplan/view")
@@ -291,7 +584,7 @@ it("M2 计划页需求与任务读取按批有界，不会一次打满上游读�
           )
           .map(({ id }, index) => ({
             ...testTask,
-            id: 5000 + index,
+            id: 5000 + executionId * 100 + index,
             story: id,
             execution: executionId,
           })),
@@ -515,22 +808,23 @@ it("AC-54 五桶互斥、未就绪单列，月底提示未开始的需求", asyn
   ]);
 });
 
-it.each(["tasks", "truncated"])(
-  "执行任务读取 %s 时保留缺口与部分结果",
-  async (failure) => {
-    if (failure !== "tasks" && failure !== "truncated")
-      throw new Error("测试参数无效");
-    const { service } = setup({ failure });
-    expect(
-      await service.getPlanProgress({ view: "plan", product: "29" }),
-    ).toMatchObject({
-      completeness: "partial",
-      gaps: expect.arrayContaining([
-        expect.objectContaining({ source: "tasks:7" }),
-      ]),
-    });
-  },
-);
+it("CR-018 旧调用方同样拒绝被拒权的汇总，分页不完整只提示数据源", async () => {
+  const query = { view: "plan", product: "29" };
+  await expect(
+    setup({ failure: "tasks" }).service.getPlanProgress(query),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  const output = await setup({ failure: "truncated" }).service.getPlanProgress(
+    query,
+  );
+  expect(output).toMatchObject({
+    completeness: "partial",
+    truncated: true,
+    gaps: expect.arrayContaining([
+      expect.objectContaining({ source: "tasks" }),
+    ]),
+  });
+  expect(JSON.stringify(output)).not.toContain("tasks:7");
+});
 
 it("AC-62 完成测试且无严重 Bug 可以发布，执行证据缺失时门禁未知", async () => {
   const tasks = [{ ...testTask, status: "done" }];

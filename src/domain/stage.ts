@@ -154,7 +154,7 @@ function summarizeStage(tasks: readonly StageLeaf[]): StageState {
 }
 
 // docs/04 §3.3 以叶子汇总阶段。未观察到的阶段在结果中省略，等同缺失。
-export function summarizeStages(tasks: readonly StageLeaf[]): StageSummary {
+export function groupStageLeaves(tasks: readonly StageLeaf[]) {
   const activeTasks = tasks.filter((task) => !task.deleted);
   const tasksById = new Map<number, StageLeaf>();
   for (const task of activeTasks) {
@@ -198,6 +198,11 @@ export function summarizeStages(tasks: readonly StageLeaf[]): StageSummary {
       (task.id === undefined || !ancestorsWithLeaves.has(task.id)),
   );
 
+  return { groups, hasUnknownTasks };
+}
+
+export function summarizeStages(tasks: readonly StageLeaf[]): StageSummary {
+  const { groups, hasUnknownTasks } = groupStageLeaves(tasks);
   const summary: Partial<Record<Stage, StageState>> = {};
   for (const [stage, leaves] of groups) summary[stage] = summarizeStage(leaves);
   return { stages: summary, hasUnknownTasks };

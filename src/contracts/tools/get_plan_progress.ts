@@ -15,8 +15,14 @@ export const getPlanProgressInputSchema = z
     version: text.optional(),
     execution: text.optional(),
     groupBy: z.enum(["owner", "module", "progress"]).optional(),
+    includeMembers: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({ view, includeMembers }) =>
+      view === "plan" || includeMembers === undefined,
+    { path: ["includeMembers"] },
+  );
 
 const rate = z.strictObject({
   numerator: count,
@@ -77,6 +83,34 @@ const plan = z.strictObject({
     z.strictObject({ key: z.union([z.string(), id, z.null()]), ...planTotals }),
   ),
   planIds: ids,
+  members: z
+    .array(
+      z.strictObject({
+        id,
+        product: id,
+        module: id.nullable(),
+        productName: text.optional(),
+        moduleName: text.optional(),
+        phaseNote: text.optional(),
+        title: z.string(),
+        url: z.url(),
+        untrusted: z.literal(true),
+        owner: z.string().nullable(),
+        progress: text,
+        bucket: planCounts.keyof(),
+        leafTasks: count,
+        doneTasks: count,
+        overdue: count,
+        earliestOverdue: z
+          .strictObject({
+            owner: z.string().nullable(),
+            deadline: z.iso.date(),
+          })
+          .optional(),
+        unassigned: count,
+      }),
+    )
+    .optional(),
 });
 const release = z.strictObject({
   view: z.literal("release"),

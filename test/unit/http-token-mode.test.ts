@@ -9,6 +9,8 @@ import {
   createPartitionedReadPool,
   type PartitionedReadPool,
 } from "../../src/core/http-policy.ts";
+import * as tokenQueue from "../../src/core/token-queue.ts";
+import { withZentaoWriteAuthorization } from "../../src/api/internal/write-authorization.ts";
 import { withReadCache } from "../../src/core/read-cache.ts";
 import { assertNoSensitiveData } from "../helpers/assert-no-sensitive-data.ts";
 
@@ -189,18 +191,133 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it("单次调用内重复 GET 复用成功响应", async () => {
+  it("P1-04 同一调用内不保留已完成的响应或未投影字段", async () => {
     const send = vi
       .fn<typeof fetch>()
-      .mockImplementation(() => Promise.resolve(Response.json({ id: 101 })));
+      .mockResolvedValueOnce(Response.json({ id: 101, extra: "fixture" }))
+      .mockResolvedValueOnce(Response.json({ id: 102 }));
     const http = tokenClient(send);
     await withReadCache(async () => {
-      await http.read(story, storyDto);
-      await http.read(story, storyDto);
+      await expect(http.read(story, storyDto)).resolves.toEqual({ id: 101 });
+      await expect(
+        http.read(story, storyDto.extend({ extra: z.string().optional() })),
+      ).resolves.toEqual({ id: 102 });
     });
-    expect(send).toHaveBeenCalledTimes(1);
-    await http.read(story, storyDto);
     expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("P1-04 HTTP 200 业务失败不污染下一次读取", async () => {
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ result: "fail", extra: "fixture" }),
+      )
+      .mockResolvedValueOnce(Response.json({ id: 102 }));
+    const http = tokenClient(send);
+    await withReadCache(async () => {
+      await expect(http.read(story, storyDto)).rejects.toMatchObject({
+        code: "ZENTAO_BUSINESS_ERROR",
+      });
+      await expect(http.read(story, storyDto)).resolves.toEqual({ id: 102 });
+    });
+  });
+
+  it("P1-04 同名账号的不同实例、新旧会话和不同客户端各自发送", async () => {
+    let id = 0;
+    const send = vi.fn<typeof fetch>(async () => Response.json({ id: ++id }));
+    await withReadCache(async () => {
+      for (const [index, client] of [
+        tokenClient(send),
+        createZentaoHttp({
+          baseUrl: "https://instance-b.example.test",
+          account,
+          token,
+          clock,
+          fetch: send,
+        }),
+        createZentaoHttp({
+          baseUrl,
+          account,
+          token: "new-fixture",
+          clock,
+          fetch: send,
+        }),
+        tokenClient(send),
+      ].entries()) {
+        await expect(client.read(story, storyDto)).resolves.toEqual({
+          id: index + 1,
+        });
+      }
+    });
+  });
+
+  it("P1-04 发送槽位键不含明文凭据", async () => {
+    const slots = vi.spyOn(tokenQueue, "withSharedTokenSlot");
+    try {
+      await tokenClient(async () => row()).read(story, storyDto);
+      expect(slots).toHaveBeenCalledTimes(1);
+      expect(slots.mock.calls[0]?.[0]).not.toContain(token);
+    } finally {
+      slots.mockRestore();
+    }
+  });
+
+  it.each(["viewer", "write", "separate"] as const)(
+    "P1-04 %s 不加入旧的在途读取",
+    async (mode) => {
+      let id = 0;
+      const send = vi.fn<typeof fetch>(async () => Response.json({ id: ++id }));
+      const http = tokenClient(send);
+      const read = () =>
+        http.read(
+          mode === "viewer" ? { pathTemplate: "/api.php/v1/user" } : story,
+          storyDto,
+        );
+      const first = mode === "separate" ? withReadCache(read) : read();
+      const next =
+        mode === "write"
+          ? withZentaoWriteAuthorization(() => {}, read)
+          : mode === "separate"
+            ? withReadCache(read)
+            : read();
+      await expect(Promise.all([first, next])).resolves.toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
+    },
+  );
+
+  it("P1-04 同一业务调用内仅合并在途读取", async () => {
+    let id = 0;
+    const http = tokenClient(async () => Response.json({ id: ++id }));
+    const read = () => http.read(story, storyDto);
+    await withReadCache(async () => {
+      await expect(Promise.all([read(), read()])).resolves.toEqual([
+        { id: 1 },
+        { id: 1 },
+      ]);
+      await expect(read()).resolves.toEqual({ id: 2 });
+    });
+  });
+
+  it("P1-04 写前回调嵌套普通读取仍逐次发送", async () => {
+    let id = 0;
+    const http = tokenClient(async () => Response.json({ id: ++id }));
+    const read = () => http.read(story, storyDto);
+    const result = await http.write(
+      {
+        ...writeStory,
+        beforeSend: () =>
+          withReadCache(async () => {
+            await expect(Promise.all([read(), read()])).resolves.toEqual([
+              { id: 1 },
+              { id: 2 },
+            ]);
+          }),
+      },
+      storyDto,
+    );
+    expect(result).toEqual({ status: "accepted", data: { id: 3 } });
   });
 
   it("写入通过初始校验并在 Token 队列等待期间撤权，不再发出上游写请求", async () => {
@@ -545,7 +662,7 @@ describe("SRV-LIFE-02 / SRV-OP-04 Token-only HTTP", () => {
     await expect(fresh).resolves.toEqual({ id: 101 });
   });
 
-  it("读取缓存不绕过撤销检查", async () => {
+  it("同一业务调用内重复读取不绕过撤销检查", async () => {
     let revoked = false;
     const send = vi
       .fn<typeof fetch>()

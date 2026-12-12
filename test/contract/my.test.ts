@@ -148,3 +148,36 @@ it("个人列表拒绝传入其他人的账号且不会发请求", async () => {
   ).rejects.toHaveProperty("code", "INVALID_INPUT");
   expect(fetch).not.toHaveBeenCalled();
 });
+
+function personalTask(hours: unknown) {
+  const task = z
+    .object({ tasks: z.array(z.looseObject({})).nonempty() })
+    .parse(readFixture("execution-tasks").body).tasks[0];
+  return mockReadClient(() =>
+    Response.json({
+      tasks: [{ ...task, estimate: hours, consumed: "0h", left: "1.25h" }],
+      pager: { recTotal: 1 },
+      todoCount: zeroCounts,
+    }),
+  );
+}
+it("CR-018 AC-20 仅本人待办任务接受原生小时后缀", async () => {
+  const { client } = personalTask("2h");
+  await expect(listMyWork(client, myWork)).resolves.toMatchObject({
+    items: [{ id: 4836, estimate: 2, consumed: 0, left: 1.25 }],
+    truncated: false,
+  });
+  await expect(
+    listMyContributions(client, { mode: "task", browseType: "openedBy" }),
+  ).rejects.toHaveProperty("code", "ZENTAO_SCHEMA_MISMATCH");
+});
+it.each(["-1h", "h", "1.h", "1H", "1h ", "1e2h", "0.5d"])(
+  "CR-018 AC-20 拒绝非法工时 %s",
+  async (value) => {
+    const { client } = personalTask(value);
+    await expect(listMyWork(client, myWork)).rejects.toHaveProperty(
+      "code",
+      "ZENTAO_SCHEMA_MISMATCH",
+    );
+  },
+);

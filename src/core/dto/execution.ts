@@ -64,6 +64,7 @@ export type Project = z.infer<typeof projectDto>;
 export const executionDto = z
   .object({
     id: zId,
+    deleted: zBool.optional(),
     project: zId,
     parent: zNullableId.optional(),
     name: z.string().min(1),

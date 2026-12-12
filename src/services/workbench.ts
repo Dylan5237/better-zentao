@@ -133,6 +133,9 @@ export interface ServerWorkbenchOptions {
   readonly logSink?: (line: string) => void;
   readonly writeCoordinator?: TargetWriteCoordinator;
   readonly assertBeforeDispatch?: () => void;
+  readonly assertViewer?: (
+    viewer: Awaited<ReturnType<typeof getCurrentUser>>,
+  ) => void;
   readonly assertAuthorizedPlan?: (plan: OperationPlan) => void;
   readonly assertAuthorizedStep?: (step: OperationStep) => Promise<void>;
   readonly freshReads?: boolean;
@@ -158,6 +161,7 @@ function assembleFromParts({
   logSink,
   writeCoordinator,
   assertBeforeDispatch,
+  assertViewer,
   assertAuthorizedPlan,
   assertAuthorizedStep,
   freshReads = false,
@@ -177,8 +181,16 @@ function assembleFromParts({
         store.cache.set(key, JSON.stringify(value), ttlMs),
     },
   });
-  const tracking = new TrackingService({ ...common, fresh: freshReads });
-  const freshTracking = new TrackingService({ ...common, fresh: true });
+  const tracking = new TrackingService({
+    ...common,
+    assertViewer,
+    fresh: freshReads,
+  });
+  const freshTracking = new TrackingService({
+    ...common,
+    assertViewer,
+    fresh: true,
+  });
   const risk = new RiskService(common);
   const schedule = new ScheduleService(common);
   const management = new ManagementService({ ...common, directory });

@@ -420,6 +420,92 @@ it("AC-28 设计、评审完成但传递未完成时显示待传递", async () =
   });
 });
 
+it("CR-018 移交和适用阶段拆齐不代表已开始", async () => {
+  const tasks = ["研发", "测试", "验收"].map((name, i) => ({
+    ...task,
+    id: i + 11,
+    name: "【" + name + "】查询",
+    status: "wait",
+  }));
+  const result = await setup({
+    account: "design",
+    stories: [{ ...story, assignedDate: "2026-11-24 10:00:00" }],
+    tasks,
+  }).service.getMyWork({ groups: ["maintained"] });
+  const basis = result.inferences.find(
+    (row) => row.field === "story:31:followUp",
+  )?.basis;
+  expect(basis).toContain("已移交");
+  expect(basis).toContain("已接收");
+  expect(basis).toContain("研发待开始");
+  expect(basis).not.toContain("进行中");
+});
+
+it("CR-018 阶段不明不判未建测试或已接收", async () => {
+  const result = await setup({
+    account: "design",
+    stories: [story],
+    tasks: [{ ...task, type: "misc", name: "查询" }],
+    currentExecution: { ...execution, name: "迭代" },
+  }).service.getMyWork({ groups: ["maintained"] });
+  const basis = result.inferences.find(
+    (row) => row.field === "story:31:followUp",
+  )?.basis;
+  expect(basis).toContain("核对需求详情");
+  expect(basis).not.toMatch(/已接收|未建测试/u);
+});
+
+it("CR-018 仅作为待接收候选，未进入可见结果时不输出跟进信息", async () => {
+  const result = await setup().service.getMyWork({ groups: ["action"] });
+  expect(result.data.action.toReceive).toEqual([]);
+  expect(result.inferences.some((row) => row.field.endsWith(":followUp"))).toBe(
+    false,
+  );
+});
+
+it("CR-018 快路径待接收使用原生产品名，不扫描产品需求", async () => {
+  const { service, fetch } = setup({
+    tasks: [],
+    stories: [story],
+    teamConfig: { ...config, products: {} },
+  });
+  const result = await service.getMyWork({ groups: ["action"] });
+  expect(result.data.action.toReceive[0]?.product.name).toBe("示例产品");
+  expect(paths(fetch)).not.toContain("/api.php/v1/products/29/stories");
+});
+
+it.each([
+  ["missing", "待测试", "未建测试任务"],
+  ["wait", "测试中", "测试任务已建，待开测"],
+  ["doing", "测试中", "测试进行中"],
+  ["pause", "测试中", "测试已暂停"],
+  ["done", "测试中", "测试任务已完成"],
+])(
+  "CR-018 跟进按测试叶子区分 %s，保留原进展",
+  async (status, progress, label) => {
+    const tasks = [
+      { ...task, status: "done" },
+      ...(status === "missing"
+        ? []
+        : [{ ...task, id: 12, name: "【测试】查询", status }]),
+    ];
+    const result = getMyWorkOutputSchema.parse(
+      await setup({
+        account: "design",
+        tasks,
+        stories: [story],
+      }).service.getMyWork({ groups: ["maintained"] }),
+    );
+    expect(result.data.maintained[0]?.progress.value).toBe(progress);
+    expect(result.inferences).toContainEqual(
+      expect.objectContaining({
+        field: "story:31:followUp",
+        basis: expect.stringContaining(label),
+      }),
+    );
+  },
+);
+
 it("AC-30/31 有上游完成证据后才展示可开始的测试、验收及交付", async () => {
   const tasks = [
     { ...task, status: "done" },
@@ -1760,4 +1846,273 @@ it("WP-38 新工作区的需求进度消费共享阶段要求和规则豁免", a
       }),
     ]),
   });
+});
+
+function guardedTracking(
+  overrides: Record<string, unknown>,
+  stories = [story],
+) {
+  const result = setup({ fresh: true, stories });
+  const respond = result.fetch.getMockImplementation()!;
+  result.fetch.mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace("/zentao/api.php/v1/", "");
+    const data =
+      overrides[path + "?" + url.searchParams.get("page")] ?? overrides[path];
+    return data ? Response.json(data) : respond(input, init);
+  });
+  return result;
+}
+
+it("CR-018 G2 仅交付经本人核实的关联需求，隐藏产品、已撤权配对和缺失对象均不回显", async () => {
+  const localStore = openLocalStore({
+    dbPath: ":memory:",
+    baseUrl,
+    account: "dev",
+    clock,
+  });
+  try {
+    for (const toId of ["32", "95172", "95173"]) {
+      localStore.sourceLinks.upsert({
+        origin: "local",
+        verifiedAt: null,
+        fromType: "story",
+        fromId: "31",
+        toType: "story",
+        toId,
+        relation: "pairs",
+      });
+    }
+    const visible = {
+      ...story,
+      linkRequirements: "41,95174",
+      fromStory: 95175,
+    };
+    const hidden = {
+      ...story,
+      id: 95172,
+      product: 98,
+      title: "不可见关联标题",
+    };
+    const { service } = setup({
+      fresh: true,
+      localStore,
+      stories: [visible, draft, hidden],
+      requirements: [req, { ...req, id: 95174, product: 98 }],
+    });
+    const result = await service.getStoryProgress({ storyId: 31 });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      data: { related: { requirements: [41], pairs: [32] } },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/9517[2345]|不可见关联标题/u);
+  } finally {
+    localStore.close();
+  }
+});
+
+it("CR-018 G2 本人指派探测仅有归属冲突时，不能把待办判为完整空列表", async () => {
+  const { service, fetch } = setup({ fresh: true });
+  const respond = fetch.getMockImplementation()!;
+  fetch.mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    if (
+      url.pathname.endsWith("/my/work") &&
+      url.searchParams.get("mode") === "task"
+    ) {
+      return Response.json({
+        tasks: [{ ...task, id: 97243, project: 9999 }],
+        pager: { recTotal: 1 },
+        todoCount: {},
+      });
+    }
+    return respond(input, init);
+  });
+  const result = await service.getMyWork({
+    groups: ["action", "can_start"],
+    markSeen: false,
+  });
+  expect(paths(fetch)).toContain("/api.php/v1/executions/7/tasks");
+  expect(result.data.action.overdue.map(({ id }) => id)).toContain(11);
+  expect(result.completeness).toBe("partial");
+  expect(JSON.stringify(result)).not.toMatch(/97243|9999/u);
+});
+
+it("CR-018 G2 未证执行与任务索引不补读、不暴露，合法关闭执行跨页可用", async () => {
+  const hidden = { ...execution, id: 98271, name: "不可见迭代" };
+  const { service, fetch } = guardedTracking({
+    "stories/31": {
+      ...story,
+      executions: [hidden, execution],
+      tasks: [{ ...task, id: 98272 }],
+    },
+    "executions?1": {
+      total: 201,
+      executions: Array.from({ length: 200 }, (_, i) => ({
+        ...execution,
+        id: 100 + i,
+      })),
+    },
+    "executions?2": {
+      total: 201,
+      executions: [{ ...execution, status: "closed" }],
+    },
+    "tasks/98272": { ...task, id: 98272, execution: hidden.id },
+  });
+  const result = await service.getStoryProgress({ storyId: 31, view: "dev" });
+  expect(paths(fetch)).not.toContain("/api.php/v1/executions/98271/tasks");
+  expect(paths(fetch)).not.toContain("/api.php/v1/tasks/98272");
+  expect(paths(fetch).filter((p) => p.endsWith("/executions"))).toHaveLength(2);
+  expect(result).toMatchObject({
+    completeness: "partial",
+    data: { tasks: [{ id: 11 }] },
+  });
+  expect(JSON.stringify(result)).not.toMatch(/98271|98272|不可见迭代/u);
+});
+
+it("CR-018 G2 月份不从未证或项目错配的执行推断，清单只取一次", async () => {
+  const { service, fetch } = guardedTracking(
+    {
+      "stories/31": {
+        ...story,
+        executions: [
+          { ...execution, id: 98271 },
+          { ...execution, project: 9 },
+        ],
+      },
+    },
+    [story, { ...story, id: 32 }, { ...story, id: 33 }],
+  );
+  const result = await service.queryStories({
+    month: "2026-11",
+    page: 2,
+    limit: 1,
+  });
+  expect(JSON.stringify(result)).not.toContain("98271");
+  expect(result).toMatchObject({
+    completeness: "partial",
+    data: { total: 2, items: [{ id: 33 }] },
+  });
+  expect(
+    paths(fetch).filter((p) => p.endsWith("/executions/7/tasks")),
+  ).toHaveLength(1);
+  expect(paths(fetch).filter((p) => p.endsWith("/executions"))).toHaveLength(1);
+});
+
+it("CR-018 G2 拒绝异产品详情及错误项目、产品的任务", async () => {
+  const wrong = guardedTracking({
+    "stories/31": { ...story, product: 98, title: "异产品标题" },
+  });
+  const query = await wrong.service.queryStories({});
+  expect(query.data.total).toBe(0);
+  expect(JSON.stringify(query)).not.toContain("异产品标题");
+  await expect(
+    wrong.service.getStoryProgress({ storyId: 31 }),
+  ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  expect(paths(wrong.fetch)).not.toContain("/api.php/v1/executions/7/tasks");
+  const { service } = guardedTracking({
+    "executions/7/tasks": {
+      tasks: [
+        task,
+        { ...task, id: 98272, product: 98 },
+        { ...task, id: 98273, project: 9 },
+      ],
+    },
+  });
+  const result = await service.getStoryProgress({
+    storyId: 31,
+    format: "card",
+  });
+  expect(result.completeness).toBe("partial");
+  expect(JSON.stringify(result)).not.toMatch(/98272|98273/u);
+});
+
+it("CR-018 G2 未列执行的本人指派需求及独立任务仍可见", async () => {
+  const { service, fetch } = setup({
+    fresh: true,
+    stories: [{ ...story, executions: [], assignedDate: task.assignedDate }],
+    tasks: [{ ...task, story: 0 }],
+  });
+  const result = await service.getMyWork({ groups: ["new"], markSeen: false });
+  expect(result.completeness).toBe("complete");
+  expect(result.data.new.map(({ id }) => id)).toEqual(
+    expect.arrayContaining([11, 31]),
+  );
+  expect(paths(fetch)).not.toContain("/api.php/v1/products/29/stories");
+});
+
+it.each([
+  { ...execution, deleted: true },
+  { ...execution, project: 9 },
+])("CR-018 G2 已删除或异项目执行不作为任务授权", async (row) => {
+  const { service, fetch } = guardedTracking({
+    executions: { executions: [row] },
+    "stories/31": { ...story, executions: [row] },
+  });
+  const result = await service.getStoryProgress({ storyId: 31, view: "dev" });
+  expect(result).toMatchObject({
+    completeness: "partial",
+    data: { tasks: [] },
+  });
+  expect(paths(fetch)).not.toContain("/api.php/v1/executions/7/tasks");
+});
+
+it("CR-018 G2 执行翻页异常时不凭需求引用回退读取", async () => {
+  const { service, fetch } = guardedTracking({
+    "executions?1": {
+      total: 201,
+      executions: Array.from({ length: 200 }, (_, i) => ({
+        ...execution,
+        id: 100 + i,
+      })),
+    },
+    "executions?2": { executions: [{}] },
+  });
+  const result = await service.getStoryProgress({ storyId: 31, view: "dev" });
+  expect(result).toMatchObject({
+    completeness: "partial",
+    data: { tasks: [] },
+  });
+  expect(paths(fetch)).not.toContain("/api.php/v1/executions/7/tasks");
+});
+
+it("CR-018 G2 任务详情只补已证父任务，子项须归属同一父任务与执行", async () => {
+  const parent = { ...task, isParent: true };
+  const child = { ...task, id: 12, parent: task.id, story: 0 };
+  const { service } = guardedTracking({
+    "executions/7/tasks": { tasks: [parent] },
+    "tasks/11": {
+      ...parent,
+      children: [
+        child,
+        { ...child, id: 98272, parent: 999 },
+        { ...child, id: 98273, execution: 9 },
+      ],
+    },
+  });
+  const result = await service.getStoryProgress({ storyId: 31, view: "dev" });
+  expect(result).toMatchObject({
+    completeness: "partial",
+    data: { tasks: [{ id: 11 }, { id: 12 }] },
+  });
+  expect(JSON.stringify(result)).not.toMatch(/98272|98273/u);
+});
+
+it("CR-018 G2 两个产品均可见时也不接受与列表不符的详情", async () => {
+  const { service, fetch } = guardedTracking({
+    products: {
+      products: [29, 98].map((id) => ({
+        id,
+        name: "示例产品" + id,
+        status: "normal",
+        deleted: false,
+      })),
+    },
+    "products/98/stories": { stories: [] },
+    "stories/31": { ...story, product: 98, title: "异产品标题" },
+  });
+  const result = await service.queryStories({});
+  expect(result).toMatchObject({ completeness: "partial", data: { total: 0 } });
+  expect(JSON.stringify(result)).not.toContain("异产品标题");
+  expect(paths(fetch)).not.toContain("/api.php/v1/executions/7/tasks");
 });

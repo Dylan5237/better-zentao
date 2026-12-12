@@ -2,7 +2,7 @@ import { z } from "zod";
 import { bugDtoFor, type Bug } from "./bug.ts";
 import { brandDto, zCollection, zCount } from "./common.ts";
 import { storySummaryDtoFor, type StorySummary } from "./story.ts";
-import { taskDtoFor, type Task } from "./task.ts";
+import { myTaskDtoFor, taskDtoFor, type Task } from "./task.ts";
 
 const myWorkPageBrand: unique symbol = Symbol("MyWorkPage");
 const myContributePageBrand: unique symbol = Symbol("MyContributePage");
@@ -42,13 +42,18 @@ type MyMode = MyWorkQuery["mode"];
 function myCollectionFor(
   mode: MyMode,
   timezone: string,
+  endpoint: "work" | "contribute",
 ): {
   key: "tasks" | "bugs" | "stories";
   item: z.ZodType<MyItem>;
 } {
   switch (mode) {
     case "task":
-      return { key: "tasks", item: taskDtoFor(timezone) };
+      return {
+        key: "tasks",
+        item:
+          endpoint === "work" ? myTaskDtoFor(timezone) : taskDtoFor(timezone),
+      };
     case "bug":
       return { key: "bugs", item: bugDtoFor(timezone) };
     default:
@@ -56,8 +61,12 @@ function myCollectionFor(
   }
 }
 
-export function myPageDtoFor(mode: MyMode, timezone: string) {
-  const { key, item } = myCollectionFor(mode, timezone);
+export function myPageDtoFor(
+  mode: MyMode,
+  timezone: string,
+  endpoint: "work" | "contribute" = "work",
+) {
+  const { key, item } = myCollectionFor(mode, timezone, endpoint);
   const rows = zCollection(item);
   return z
     .looseObject({

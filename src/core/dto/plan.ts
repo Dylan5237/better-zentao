@@ -4,6 +4,7 @@ import {
   zBool,
   zCollection,
   zDate,
+  zCount,
   zId,
   zParentPlanId,
 } from "./common.ts";
@@ -59,6 +60,22 @@ export function planDetailDtoFor(timezone: string) {
       childrenPlans: zCollection(productPlanDto).default([]),
     })
     .transform((detail) => brandDto(detail, planDetailBrand));
+}
+
+// CR-018 Q11 计划关系不依赖模块菜单、子计划或其他展示数据。
+export function planStoryPageDtoFor(timezone: string) {
+  return z.object({
+    product: z.object({ id: zId, deleted: zBool.optional() }).optional(),
+    plan: z.object({ id: zId, product: zId, deleted: zBool }),
+    planStories: zCollection(storyDtoFor(timezone)),
+    storyPager: z
+      .object({
+        recTotal: zCount,
+        pageID: zId.optional(),
+        recPerPage: zId.optional(),
+      })
+      .optional(),
+  });
 }
 
 export type PlanDetail = z.output<ReturnType<typeof planDetailDtoFor>>;

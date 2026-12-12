@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { currentZentaoWriteAuthorization } from "./write-authorization.ts";
 import { untilAbort } from "../../core/abort.ts";
@@ -22,7 +23,7 @@ import type { HttpLogIds } from "../../core/logger.ts";
 import { authFailed, createZentaoAuth } from "./auth.ts";
 import { normalizeZentaoBaseUrl } from "./base-url.ts";
 import { assertNoBusinessError } from "./business-error.ts";
-import { getCachedRead, setCachedRead } from "../../core/read-cache.ts";
+import { currentReadScope, withFreshReads } from "../../core/read-cache.ts";
 import { withSharedTokenSlot } from "../../core/token-queue.ts";
 
 const tokenPath = "/api.php/v1/tokens";
@@ -528,7 +529,12 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
     run: () => Promise<T>,
   ): Promise<T> {
     if (!tokenOnly || token === undefined) return run();
-    return withSharedTokenSlot(baseUrl + "\n" + token, run);
+    const key = createHash("sha256")
+      .update(baseUrl)
+      .update("\n")
+      .update(token)
+      .digest("hex");
+    return withSharedTokenSlot(key, run);
   }
 
   async function sendDirect(
@@ -811,24 +817,16 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       // M2 性能治理：同一 Token 的重复 GET 合并为一次上游读取。
       // 共享发送使用独立的取消控制器：单个调用方取消只释放自己的等待；
       // 最后一个等待方取消时才中止实际发送，避免取消耦合与无谓请求。
+      // 客户端私有的在途表已隔离实例与静态会话。复核、探查和写入不加入旧读取。
+      const scope = currentReadScope();
       const dedupeKey =
-        tokenOnly && prepared.method === "GET"
-          ? session.token + "\n" + prepared.url
+        tokenOnly &&
+        scope !== null &&
+        !capture &&
+        prepared.pathTemplate !== viewerPath &&
+        !currentZentaoWriteAuthorization()
+          ? scope + "\n" + prepared.url
           : undefined;
-      if (dedupeKey) {
-        const cached = getCachedRead(dedupeKey);
-        if (cached) {
-          ensureReadable();
-          const body = decodeJson(
-            cached.text,
-            schema,
-            request.schemaFields,
-            false,
-            request.pathTemplate === "/api.php/v1/executions/{id}/tasks",
-          );
-          return capture ? { status: cached.status, body } : body;
-        }
-      }
       let result: Attempt;
       if (dedupeKey) {
         let entry = inflightReads.get(dedupeKey);
@@ -923,11 +921,6 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
       // 迟到响应：等待期间会话撤销、授权失效、调用方取消或轮次超时，都不交付。
       ensureReadable();
       if (result.kind === "success") {
-        if (dedupeKey)
-          setCachedRead(dedupeKey, {
-            status: result.status,
-            text: result.text,
-          });
         const body = decodeJson(
           result.text,
           schema,
@@ -1003,7 +996,7 @@ export function createZentaoHttp(options: ZentaoHttpOptions) {
           throw preSendAuthFailure(error);
         throw error;
       }
-      if (request.beforeSend) await request.beforeSend();
+      if (request.beforeSend) await withFreshReads(request.beforeSend);
       if (
         isRevoked?.() ||
         request.isAuthorized?.() === false ||
