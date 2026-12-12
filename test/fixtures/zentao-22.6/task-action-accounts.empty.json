@@ -1,0 +1,14 @@
+{
+  "endpoint": "task-action-accounts",
+  "status": 200,
+  "body": {
+    "task": {
+      "id": 9,
+      "project": 5,
+      "execution": 6,
+      "story": 8,
+      "deleted": 0
+    },
+    "actions": []
+  }
+}

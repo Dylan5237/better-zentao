@@ -49,6 +49,33 @@ async function writeConfig(json: string) {
   return path;
 }
 
+it("CR-020 文件只接受 http.tokensPerSession 的合规整数，仍拒绝相似凭据字段和错层配置", async () => {
+  const { loadServerConfig } = await import("../../src/core/server-config.ts");
+  const load = async (patch: Record<string, unknown>) =>
+    loadServerConfig(
+      await writeConfig(JSON.stringify({ ...source(), ...patch })),
+    );
+  for (const n of [1, 2, 4]) {
+    expect(
+      (await load({ http: { tokensPerSession: n } })).http.tokensPerSession,
+    ).toBe(n);
+  }
+  for (const n of [5, 0, 1.5, "1", null, { key: "sensitive" }]) {
+    await expect(load({ http: { tokensPerSession: n } })).rejects.toMatchObject(
+      { code: "INVALID_INPUT" },
+    );
+  }
+  for (const patch of [
+    { http: { tokensPerSession: 2, token: "no" } },
+    { http: { tokensPerSession: 2, accessToken: 1 } },
+    { http: { tokensPerSession: 2 }, tokensPerSession: 2 },
+    { http: { tokensPerSession: 2 }, session: { tokensPerSession: 2 } },
+    { http: { tokensPerSession: 2 }, "http.tokensPerSession": 2 },
+  ]) {
+    await expect(load(patch)).rejects.toThrow(/疑似凭据/u);
+  }
+});
+
 it("配置 schema 和文件加载器都应用安全默认值", async () => {
   const { serverConfigSchema, loadServerConfig } =
     await import("../../src/core/server-config.ts");

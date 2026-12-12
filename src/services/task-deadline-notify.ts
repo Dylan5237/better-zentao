@@ -103,6 +103,7 @@ export interface TaskDeadlineScope {
   readonly revalidateInventory?: boolean;
   readonly includeParentTasks?: boolean;
   readonly includesProduct?: (product: TaskDetail["product"]) => boolean;
+  readonly deadlineLinkFor?: (task: TaskDetail) => string | undefined;
   readonly authorizeEmptyDigest?: (signal: AbortSignal) => Promise<boolean>;
   readonly filterRecipientTask?: (
     task: TaskDetail,
@@ -629,6 +630,25 @@ export function safeTaskNotificationText(
   return sanitizeNotificationInlineText(text, 120, env) ?? "详情请在工作台查看";
 }
 
+// 只使用已通过本人范围校验的任务编号，确保预览和改期显示相同的归属。
+export function taskLocationNames(
+  task: Pick<TaskDetail, "product" | "module">,
+  scope: Pick<TaskDeadlineScope, "team" | "env">,
+) {
+  const product =
+    task.product != null
+      ? scope.team.products[String(task.product)]?.name
+      : undefined;
+  const module =
+    task.product != null && task.module != null
+      ? scope.team.modules[`${task.product}:${task.module}`]?.name
+      : undefined;
+  return {
+    productName: product ? safeTaskNotificationText(product, scope.env) : null,
+    moduleName: module ? safeTaskNotificationText(module, scope.env) : null,
+  };
+}
+
 export function taskNotificationProductLabel(
   product: TaskDetail["product"],
   scope: Pick<TaskDeadlineScope, "team" | "env">,
@@ -744,6 +764,23 @@ const riskReminder = {
   },
 } as const;
 
+function taskRiskMessage(
+  task: TaskDetail,
+  deadline: string,
+  risk: Risk,
+  scope: TaskDeadlineScope,
+  workbenchUrl?: string,
+) {
+  const direct = scope.deadlineLinkFor?.(task);
+  return buildTaskRiskReminderMessage(
+    { id: task.id, name: task.name, product: task.product, deadline },
+    risk,
+    scope,
+    direct ?? workbenchUrl,
+    !scope.deadlineLinkFor || !!direct,
+  );
+}
+
 export function buildTaskRiskReminderMessage(
   task: Pick<TaskDetail, "id" | "name" | "product"> & {
     readonly deadline: string;
@@ -751,8 +788,12 @@ export function buildTaskRiskReminderMessage(
   risk: Risk,
   scope: Pick<TaskDeadlineScope, "team" | "env">,
   workbenchUrl?: string,
+  suggestAdjust = true,
 ): NotificationMessage {
-  const { header, tag, mdColor, cardClass, hint } = riskReminder[risk];
+  const { header, tag, mdColor, cardClass } = riskReminder[risk];
+  const hint = suggestAdjust
+    ? riskReminder[risk].hint
+    : "请核对进度，预计无法按期完成时请及时联系负责人。";
   const product = taskNotificationProductLabel(task.product, scope, true);
   const safeName = safeTaskNotificationText(task.name, scope.env);
   const date = `${task.deadline}（${tag}）`;
@@ -1450,12 +1491,7 @@ async function runTaskPolicyRound(
             scenario: risk,
             objectId: task.id,
             eventVersion: deadline,
-            message: buildTaskRiskReminderMessage(
-              { ...task, deadline },
-              risk,
-              scope,
-              workbenchUrl,
-            ),
+            message: taskRiskMessage(task, deadline, risk, scope, workbenchUrl),
           });
           if (overdue) overdueNoticeDay = day;
           results.push(result);
@@ -1488,12 +1524,7 @@ export function previewTaskDeadlineMessage(
 ): NotificationMessage | null {
   const risk = riskOf(task, scope);
   return risk && task.deadline
-    ? buildTaskRiskReminderMessage(
-        { ...task, deadline: task.deadline },
-        risk,
-        scope,
-        workbenchUrl,
-      )
+    ? taskRiskMessage(task, task.deadline, risk, scope, workbenchUrl)
     : null;
 }
 
@@ -1594,13 +1625,9 @@ export async function runTaskDeadlineNotifications(
           objectType: "task",
           objectId: task.id,
           eventVersion: task.deadline,
-          message: buildTaskRiskReminderMessage(
-            {
-              id: task.id,
-              name: task.name,
-              product: task.product,
-              deadline: task.deadline,
-            },
+          message: taskRiskMessage(
+            task,
+            task.deadline,
             risk,
             scope,
             workbenchUrl,

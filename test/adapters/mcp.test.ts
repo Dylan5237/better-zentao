@@ -164,6 +164,8 @@ function fakeZentao(
     unknownCreate?: boolean;
     unknownComment?: boolean;
     hideComment?: boolean;
+    displayActor?: string;
+    commentAccount?: string;
     version?: string;
     hideCreated?: boolean;
     instanceError?: boolean;
@@ -201,6 +203,7 @@ function fakeZentao(
       category: "design",
       status: "active",
       title: "搜索设计",
+      verify: "按名称查找得到对应结果。",
       executions: [execution],
     });
     tasks.set(61, { ...baseTask, id: 61, story: 51, name: "【评审】搜索" });
@@ -333,7 +336,7 @@ function fakeZentao(
         const id = 115916;
         actions.set(target, {
           id,
-          actor: "alice",
+          actor: options.commentAccount ?? "alice",
           action: "commented",
           date: zentaoTimestamp(now + (options.serverClockSkewMs ?? 0)),
           comment: body.comment,
@@ -349,6 +352,12 @@ function fakeZentao(
       if (options.hideCreated && storyId !== 31)
         return Response.json({}, { status: 404 });
       const current = stories.get(storyId);
+      const action = actions.get(storyId);
+      if (current && action && options.displayActor)
+        return Response.json({
+          ...current,
+          actions: [{ ...action, actor: options.displayActor }],
+        });
       return Response.json(
         current && options.p2
           ? {
@@ -539,6 +548,36 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
   const { client, call } = await connect();
   const listed = (await client.listTools()).tools;
   expect(listed.map(({ name }) => name).sort()).toEqual([...tools].sort());
+  for (const item of listed) {
+    const businessRead = [
+      "get_story_progress",
+      "get_team_work",
+      "query_stories",
+      "get_operation",
+      "resolve_context",
+      "get_plan_progress",
+      "get_monthly_dev_queue",
+      "scan_workflow_risks",
+    ].includes(item.name);
+    expect(item.annotations?.readOnlyHint === true, item.name).toBe(
+      businessRead,
+    );
+  }
+  expect(listed.find((t) => t.name === "get_my_work")?.description).toContain(
+    "markSeen=false",
+  );
+  const progress = listed.find((t) => t.name === "get_story_progress");
+  for (const term of ["view=full", "related.features", "view=dev", "验收"])
+    expect(progress?.description).toContain(term);
+  const handoff = listed.find((t) => t.name === "handoff_story");
+  for (const term of [
+    "已有",
+    "mode=from_design",
+    "receiver",
+    "feature",
+    "省略",
+  ])
+    expect(handoff?.description).toContain(term);
   for (const tool of listed) {
     expect(
       tool.description?.split("\n").map((line) => line.split("：")[0]),
@@ -641,6 +680,74 @@ it("WP-38 精确列出 19 个工具，初始化及缺配置调用无需网络", 
     value: { code: "CONFIG_MISSING", retryable: false },
   });
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("AC-82 本地 MCP 每次按原生可见产品和最新详情展示，撤权后不复用旧对象", async () => {
+  const { fetcher } = fakeZentao();
+  const run = fetcher.getMockImplementation()!;
+  let denied = false;
+  let name = "原生产品名";
+  fetcher.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api.php/v1/products")
+      return Response.json({ products: [{ ...product, name }] });
+    if (denied && path === "/api.php/v1/stories/31")
+      return Response.json({}, { status: 403 });
+    return run(input, init);
+  });
+  const { call } = await connect(configuredEnv());
+  const detail = () => call("get_story_progress", { storyId: 31 });
+  expect(await detail()).toMatchObject({
+    value: { data: { story: { product: { id: 29, name } } } },
+  });
+  name = "产品已更名";
+  expect(await detail()).toMatchObject({
+    value: { data: { story: { product: { id: 29, name } } } },
+  });
+  denied = true;
+  const blocked = await detail();
+  expect(blocked).toMatchObject({
+    isError: true,
+    value: { code: "PERMISSION_DENIED" },
+  });
+  expect(JSON.stringify(blocked)).not.toContain(story.title);
+});
+
+it("AC-82 本地 MCP 未核实本人时不取数，已连接宿主的身份变化同样阻断", async () => {
+  const { fetcher, writes } = fakeZentao();
+  const run = fetcher.getMockImplementation()!;
+  let viewer = bob;
+  let reads = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api.php/v1/user") return Response.json({ profile: viewer });
+    if (path === "/api.php/v1/stories/31") reads++;
+    return run(input, init);
+  });
+  const { call } = await connect(configuredEnv());
+  const detail = () => call("get_story_progress", { storyId: 31 });
+  expect(await detail()).toMatchObject({
+    isError: true,
+    value: { code: "AUTH_FAILED" },
+  });
+  expect(reads).toBe(0);
+  viewer = alice;
+  expect(await detail()).toMatchObject({ value: { ok: true } });
+  expect(reads).toBe(1);
+  const opId = opIdOf((await call("create_story", create)).value);
+  viewer = { ...alice, id: alice.id + 100 };
+  expect(await detail()).toMatchObject({
+    isError: true,
+    value: { code: "AUTH_FAILED" },
+  });
+  expect(reads).toBe(1);
+  for (const name of ["get_operation", "confirm_operation"]) {
+    expect(await call(name, { opId })).toMatchObject({
+      isError: true,
+      value: { code: "AUTH_FAILED" },
+    });
+  }
+  expect(writes).toHaveLength(0);
 });
 
 it("WP-20 / AC-82–83 通过 MCP 调用全部 P1 工具并回读落库", async () => {
@@ -958,6 +1065,29 @@ it("B-1 列表分页截断或创建人不匹配时反查保持 unknown", async (
     });
   }
 });
+
+it.each([
+  ["设计同事", "alice", "confirmed"],
+  ["alice", "other", "unknown"],
+] as const)(
+  "CR-020 备注回读使用账号，显示名 %s 与账号 %s 不同",
+  async (displayActor, commentAccount, status) => {
+    const { writes } = fakeZentao({ displayActor, commentAccount });
+    const { call } = await connect(configuredEnv());
+    const prepared = await call("create_story", {
+      ...create,
+      states: { activate: true },
+    });
+    now += 3001;
+    const opId = opIdOf(prepared.value);
+    expect(
+      await call("confirm_operation", { opId, previewAck: true }),
+    ).toMatchObject({ value: { status } });
+    expect(
+      writes.filter(({ route }) => route.includes("action/comment")),
+    ).toHaveLength(1);
+  },
+);
 
 it("B-1 评论回执丢失且时钟带毫秒偏差时可通过 resume 回读恢复", async () => {
   const options = {

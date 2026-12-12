@@ -60,6 +60,8 @@ async function setup({
   staticOnly = false,
   readOnly = false,
   adjustEnabled = true,
+  verifiedWorkbenchUrl,
+  bugProducts = [29],
 }: {
   quiet?: boolean;
   taskMode?: boolean;
@@ -72,6 +74,8 @@ async function setup({
   staticOnly?: boolean;
   readOnly?: boolean;
   adjustEnabled?: boolean;
+  verifiedWorkbenchUrl?: string;
+  bugProducts?: number[];
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bzt-cr015-wave2-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -92,14 +96,26 @@ async function setup({
   const clock = () => now;
   const fake = fakeDeadlineApi();
   const base = "https://zentao-cr015.invalid";
-  const wire = z.object({
-    touser: z.string(),
-    markdown: z.object({ content: z.string() }),
-  });
+  const wire = z.discriminatedUnion("msgtype", [
+    z.object({
+      touser: z.string(),
+      msgtype: z.literal("markdown"),
+      markdown: z.object({ content: z.string() }),
+    }),
+    z.object({
+      touser: z.string(),
+      msgtype: z.literal("textcard"),
+      textcard: z.object({
+        title: z.string(),
+        description: z.string(),
+        url: z.string(),
+      }),
+    }),
+  ]);
   const calls: { path: string; method: string; account: string }[] = [];
   const unexpected: string[] = [];
   const logs: string[] = [];
-  const sent: { to: string; message: string }[] = [];
+  const sent: { to: string; message: string; url?: string }[] = [];
   let unknownAccount: string | undefined;
   let failingAccount: string | undefined;
   let replaceExecution = false;
@@ -156,19 +172,22 @@ async function setup({
             });
           }
           case "/cgi-bin/message/send": {
-            const { touser, markdown } = wire.parse(
-              JSON.parse(String(init?.body)),
-            );
-            sent.push({ to: touser, message: markdown.content });
-            if (
-              markdown.content.includes("任务改期") &&
-              touser === unknownAccount
-            )
+            const payload = wire.parse(JSON.parse(String(init?.body)));
+            const { touser } = payload;
+            const message =
+              payload.msgtype === "textcard"
+                ? payload.textcard.title + "\n" + payload.textcard.description
+                : payload.markdown.content;
+            sent.push({
+              to: touser,
+              message,
+              ...(payload.msgtype === "textcard" && {
+                url: payload.textcard.url,
+              }),
+            });
+            if (message.includes("任务改期") && touser === unknownAccount)
               return Response.json({ errcode: 0 });
-            if (
-              markdown.content.includes("任务改期") &&
-              touser === failingAccount
-            )
+            if (message.includes("任务改期") && touser === failingAccount)
               return Response.json({ errcode: 81013 });
             return Response.json({ errcode: 0, msgid: "mock-" + sent.length });
           }
@@ -229,8 +248,19 @@ async function setup({
           projects: [{ id: 107, name: "报表项目", status: "doing" }],
           total: 1,
         });
-      if (path === "/api.php/v1/products/29/bugs")
-        return Response.json({ bugs: [...bugs.values()], total: bugs.size });
+      if (/^\/api\.php\/v1\/products\/\d+\/releases$/u.test(path))
+        return Response.json({ releases: [], total: 0 });
+      const bugList = /^\/api\.php\/v1\/products\/(\d+)\/bugs$/u.exec(path);
+      if (bugList) {
+        expect(url.searchParams.get("status")).toBe("all");
+        const productBugs = [...bugs.values()].filter(
+          ({ product }) => product === Number(bugList[1]),
+        );
+        return Response.json({
+          bugs: productBugs,
+          total: productBugs.length,
+        });
+      }
       const bugPath = /^\/api\.php\/v1\/bugs\/(\d+)$/u.exec(path);
       if (bugPath) {
         const id = Number(bugPath[1]);
@@ -270,6 +300,7 @@ async function setup({
         });
       if (
         path === "/api.php/v2/executions" ||
+        path === "/api.php/v2/task/view" ||
         path === "/api.php/v2/action/comment" ||
         /^\/api\.php\/v1\/(?:tasks|executions)\//u.test(path)
       ) {
@@ -309,7 +340,7 @@ async function setup({
           },
         ],
       }),
-      wecomApp: { corpId: "offline", agentId: 17 },
+      wecomApp: { corpId: "offline", agentId: 17, verifiedWorkbenchUrl },
       ...(managed
         ? {
             collectorAuth: {
@@ -321,7 +352,7 @@ async function setup({
           }
         : {}),
       taskDeadlineNotify: { mode: "send" },
-      bugLifecycleNotify: { mode: "send", products: [29] },
+      bugLifecycleNotify: { mode: "send", products: bugProducts },
       ...(quiet && { quietHours: ["20:00", "08:30"] }),
     },
     taskDeadlineAdjust: { enabled: adjustEnabled },
@@ -407,7 +438,12 @@ async function setup({
         settings.close();
       }
     },
-    setGrant(account: string, patch: Partial<ReturnType<typeof recipient>>) {
+    setGrant(
+      account: string,
+      patch: Partial<ReturnType<typeof recipient>> & {
+        taskDeadlineAdjustAuthorized?: boolean;
+      },
+    ) {
       grants.confirm("primary", "admin", [{ ...recipient(account), ...patch }]);
     },
     registerExternal(
@@ -509,6 +545,67 @@ async function setup({
     logout: (session: string) => runtime.logout(session),
   };
 }
+
+it.each([
+  { readOnly: false, adjustEnabled: true, direct: true },
+  { readOnly: true, adjustEnabled: true, direct: false },
+  { readOnly: false, adjustEnabled: false, direct: false },
+])(
+  "CR-020 个人卡片与预览同入口，只对可改期任务直达（%j）",
+  async ({ readOnly, adjustEnabled, direct }) => {
+    const base = "https://workbench.invalid/team/";
+    const previewUrl = base + "?view=notifications-preview";
+    const f = await setup({
+      readOnly,
+      adjustEnabled,
+      verifiedWorkbenchUrl: base,
+    });
+    await f.tick();
+    expect(
+      f.sent.find(({ message }) => message.includes("个人任务时效汇总")),
+    ).toMatchObject({ to: "wx-alice", url: previewUrl });
+    f.fake.tasks.set(
+      33,
+      Object.assign(deadlineTask(33), { assignedDate: "2026-12-03 10:01:00" }),
+    );
+    await f.tick();
+    const target = direct ? base + "?view=task-deadline&taskId=33" : previewUrl;
+    const risks = f.sent.filter(
+      ({ message }) => message.includes("今日到期") && message.includes("#33"),
+    );
+    expect(risks).toEqual([
+      expect.objectContaining({ to: "wx-alice", url: target }),
+    ]);
+    expect(risks[0]?.message.includes("调整计划")).toBe(direct);
+    expect(f.sent.find(({ message }) => message.includes("新任务"))?.url).toBe(
+      previewUrl,
+    );
+    const session = await f.login("alice");
+    const preview = await f.preview(session);
+    expect(
+      preview.taskDeadline.items.find(({ id }) => id === 33)?.canAdjust,
+    ).toBe(direct);
+    expect(
+      preview.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
+    ).toMatchObject({ url: target });
+    f.setGrant("alice", {
+      taskNotifyAuthorized: true,
+      taskDeadlineAdjustAuthorized: false,
+      allowedProducts: [29],
+    });
+    const revoked = await f.preview(session);
+    expect(revoked.taskDeadline.items.some((task) => task.canAdjust)).toBe(
+      false,
+    );
+    expect(
+      revoked.taskDeadline.items.find(({ id }) => id === 33)?.previewMessage,
+    ).toMatchObject({ url: previewUrl });
+    const count = f.sent.length;
+    f.restart();
+    await f.tick();
+    expect(f.sent).toHaveLength(count);
+  },
+);
 
 it("零员工会话执行跨产品汇总、新任务指派和多人 Bug 受理，旧 Bug 永久静默", async () => {
   const f = await setup({ oldBug: true });
@@ -626,6 +723,190 @@ it("试点产品限制任务发现，静默结束时按最新试点账号复核 
   ]);
   expect(f.sent.some(({ message }) => message.includes("#32"))).toBe(false);
   expect(f.outbox().cancelled).toBeGreaterThanOrEqual(1);
+});
+
+it("设计组试点只向试点账号与产品投递，重复轮次、重启和撤权不产生额外消息", async () => {
+  const f = await setup();
+  f.configurePolicy({
+    enabled: true,
+    global: {
+      digestRunAt: "09:00",
+      keyEvents: {
+        firstOverdue: false,
+        dueToday: false,
+        taskAssigned: false,
+      },
+      ongoingOverdueMode: "digest_only",
+      emptyDigestBehavior: "skip",
+    },
+  });
+  const pilot = {
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  };
+  f.configurePilot(pilot);
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  f.setGrant("bob", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  // 试点账号在非试点产品、名单外账号在试点产品上的任务都不得进入消息。
+  f.fake.tasks.set(34, { ...deadlineTask(34), assignedTo: "bob" });
+  f.fake.tasks.set(35, {
+    ...deadlineTask(35, 8),
+    assignedTo: "alice",
+  });
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-alice",
+      message: expect.stringContaining("个人任务时效汇总"),
+    },
+  ]);
+  expect(f.sent[0]?.message).toContain("#31");
+  expect(f.sent[0]?.message).not.toContain("#34");
+  expect(f.sent[0]?.message).not.toContain("#35");
+  expect(f.sent.some(({ to }) => to === "wx-bob")).toBe(false);
+
+  f.bugs.set(101, f.makeBug(101, "alice,bob"));
+  await f.tick();
+  expect(
+    f.sent.filter(({ message }) => message.includes("Bug 已受理")),
+  ).toEqual([
+    expect.objectContaining({
+      to: "wx-alice",
+      message: expect.stringContaining("#101"),
+    }),
+  ]);
+  expect(f.sent.some(({ to }) => to === "wx-bob")).toBe(false);
+
+  const before = f.sent.length;
+  await f.tick();
+  expect(f.sent).toHaveLength(before);
+  f.restart();
+  await f.tick();
+  expect(f.sent).toHaveLength(before);
+  f.bugs.set(102, f.makeBug(102, "alice"));
+  await f.tick();
+  expect(f.sent).toHaveLength(before + 1);
+  expect(f.sent.at(-1)).toMatchObject({
+    to: "wx-alice",
+    message: expect.stringContaining("#102"),
+  });
+
+  const admin = await f.login("admin");
+  await f.admin(admin, "recipients/revoke", { account: "alice" });
+  f.bugs.set(103, f.makeBug(103, "alice"));
+  await f.tick();
+  expect(f.sent).toHaveLength(before + 1);
+  expect(f.sent.some(({ message }) => message.includes("#103"))).toBe(false);
+});
+
+it("设计组试点预览只读取并展示试点范围内的产品 Bug", async () => {
+  const f = await setup({ taskMode: false, bugProducts: [29, 30] });
+  f.configurePilot({
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  });
+  f.setGrant("alice", {
+    taskNotifyAuthorized: true,
+    bugNotifyAuthorized: true,
+    bugMinimalDisclosureApproved: true,
+    allowedProducts: [29, 30],
+  });
+  f.bugs.set(101, f.makeBug(101, "alice"));
+  f.bugs.set(201, { ...f.makeBug(201, "alice"), product: 30 });
+  const preview = await f.preview(await f.login("alice"));
+  if (!("items" in preview.bugLifecycle))
+    throw new Error("missing personal bug preview");
+  expect(preview.bugLifecycle.items.map(({ bugId }) => bugId)).toEqual([101]);
+  expect(
+    f.calls.some(({ path }) => path === "/api.php/v1/products/30/bugs"),
+  ).toBe(false);
+
+  const adminPreview = await f.preview(await f.login("admin"));
+  if (!("productsPreview" in adminPreview.bugLifecycle))
+    throw new Error("missing admin bug preview");
+  expect(
+    adminPreview.bugLifecycle.productsPreview.map(({ productId }) => productId),
+  ).toEqual([29]);
+  expect(
+    f.calls.some(({ path }) => path === "/api.php/v1/products/30/bugs"),
+  ).toBe(false);
+});
+
+it("CR-020 移出试点的员工不再看到任务或 Bug 卡片，重新入选后仍按场景授权", async () => {
+  const f = await setup();
+  const pilot = {
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  };
+  f.configurePilot(pilot);
+  f.bugs.set(101, f.makeBug(101, "alice"));
+  const session = await f.login("alice");
+  expect((await f.preview(session)).taskDeadline.items.length).toBeGreaterThan(
+    0,
+  );
+  f.configurePilot({ ...pilot, accounts: ["bob"] });
+  const start = f.calls.length;
+  const excluded = await f.preview(session);
+  expect(excluded.taskDeadline.items).toEqual([]);
+  expect(excluded.taskDeadline.digest).toBeUndefined();
+  expect(excluded.taskDeadline.statusNote).toContain("不在本轮通知试点");
+  expect(excluded.bugLifecycle).toMatchObject({
+    items: [],
+    statusNote: expect.stringContaining("不在本轮通知试点"),
+  });
+  expect(
+    f.calls
+      .slice(start)
+      .filter(({ path }) => /\/(tasks|bugs)(\/|$)/u.test(path)),
+  ).toEqual([]);
+  f.configurePilot(pilot);
+  f.setGrant("alice", {
+    taskNotifyAuthorized: false,
+    bugNotifyAuthorized: false,
+  });
+  const revoked = await f.preview(session);
+  expect(revoked.taskDeadline.items).toEqual([]);
+  expect(revoked.taskDeadline.statusNote).toContain("授权");
+  expect(revoked.bugLifecycle).toMatchObject({
+    items: [],
+    statusNote: expect.stringContaining("授权"),
+  });
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  const restored = await f.preview(session);
+  expect(restored.taskDeadline.items.map(({ id }) => id)).toEqual([31]);
+  expect(restored.bugLifecycle).toMatchObject({
+    items: [expect.objectContaining({ bugId: 101 })],
+  });
+});
+
+it("设计组试点个人任务预览与派发同按接收授权的产品范围", async () => {
+  const f = await setup();
+  f.configurePilot({
+    enabled: true,
+    accounts: ["alice"],
+    products: [29, 30],
+    includeParentTasks: false,
+  });
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  f.fake.tasks.set(35, { ...deadlineTask(35, 8), assignedTo: "alice" });
+  const preview = await f.preview(await f.login("alice"));
+  expect(preview.taskDeadline.items.map(({ id }) => id)).toEqual([31]);
+  await f.tick();
+  expect(f.sent).toEqual([
+    {
+      to: "wx-alice",
+      message: expect.stringContaining("个人任务时效汇总"),
+    },
+  ]);
+  expect(f.sent[0]?.message).toContain("#31");
+  expect(f.sent[0]?.message).not.toContain("#32");
+  expect(f.sent[0]?.message).not.toContain("#35");
 });
 
 it("M1-B applies pilot membership, visibility and quota to WeCom-only delivery without resetting history", async () => {

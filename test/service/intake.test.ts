@@ -223,6 +223,13 @@ it("AC-01/04/05 精确列出规范缺项，校验严格输入及服务端必填"
     code: "MISSING_REQUIRED",
     details: { missing: ["keywords"] },
   });
+  const required = setup({ required: "reviewer" });
+  await expect(required.service.createStory(input)).rejects.toMatchObject({
+    code: "MISSING_REQUIRED",
+    details: { missing: ["reviewer"] },
+    message: expect.stringContaining("评审人"),
+  });
+  expect(required.write).not.toHaveBeenCalled();
 });
 
 it("AC-01/10 自领草稿为 W1，自动追加 L3 计划挂接，生成业务回执并回读落库", async () => {

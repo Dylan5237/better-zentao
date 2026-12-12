@@ -11,6 +11,8 @@ import {
 } from "../../src/contracts/tools/get_story_progress.ts";
 import { scanWorkflowRisksOutputSchema } from "../../src/contracts/tools/scan_workflow_risks.ts";
 import { teamConfigSchema } from "../../src/core/config.ts";
+import { createPartitionedReadPool } from "../../src/core/http-policy.ts";
+import { createZentaoReadClient } from "../../src/api/client.ts";
 import { openLocalStore } from "../../src/core/store/index.ts";
 import { buildIntakeSpec } from "../../src/domain/templates.ts";
 import { createPortalSnapshots } from "../../src/services/portal-snapshots.ts";
@@ -125,13 +127,18 @@ function setup({
   useCache = false,
   fresh = false,
   detailStatus = {},
+  nativeLinks = [],
+  relationStatus = 200,
+  relationProduct,
   taskDetails = {},
   currentExecution = execution,
+  productPlans = [plan],
   queryClock = clock,
   contributeStatus = 200,
   myWorkStatus = 200,
   myWorkTaskTruncated = false,
   extraExecutions = [],
+  limitedQueue = false,
   bugs = [
     {
       id: 81,
@@ -162,19 +169,42 @@ function setup({
   useCache?: boolean;
   fresh?: boolean;
   detailStatus?: Record<number, number>;
+  nativeLinks?: number[];
+  relationStatus?: number;
+  relationProduct?: number;
   taskDetails?: Record<number, unknown>;
   currentExecution?: typeof execution;
+  productPlans?: (typeof plan)[];
   queryClock?: typeof clock;
   contributeStatus?: number;
   myWorkStatus?: number;
   myWorkTaskTruncated?: boolean;
   extraExecutions?: (typeof execution)[];
+  limitedQueue?: boolean;
   bugs?: unknown[];
 } = {}) {
   const allUsers = [...users, ...extraUsers];
   const { client, fetch } = mockReadClient((url) => {
     const path = url.pathname.replace("/zentao", "");
     const id = Number(path.split("/").at(-1));
+    if (path === "/api.php/v2/story/view") {
+      const row = stories.find(
+        (item) => item.id === Number(url.searchParams.get("storyID")),
+      );
+      return Response.json(
+        {
+          story: { ...row, product: relationProduct ?? row?.product },
+          actions: row && "actions" in row ? row.actions : [],
+          relations: {
+            story: nativeLinks.map((link) => ({
+              id: link,
+              title: "不应回显的关联标题",
+            })),
+          },
+        },
+        { status: relationStatus },
+      );
+    }
     if (path.startsWith("/api.php/v1/stories/"))
       return Response.json(stories.find((row) => row.id === id) ?? {}, {
         status:
@@ -234,7 +264,7 @@ function setup({
         moduleOptionMenu: [{ id: 2, name: "/查询" }],
       },
       "/api.php/v1/products/29/bugs": { bugs },
-      "/api.php/v1/products/29/plans": { plans: [plan] },
+      "/api.php/v1/products/29/plans": { plans: productPlans },
       "/api.php/v2/product/browse": { stories: requirements },
       "/api.php/v2/requirement/view": {
         story: requirements.find(
@@ -271,7 +301,22 @@ function setup({
   });
   return {
     service: new TrackingService({
-      client,
+      client: limitedQueue
+        ? createZentaoReadClient({
+            account,
+            baseUrl,
+            clock,
+            token: "offline-contract-token",
+            logSink: () => undefined,
+            instanceHash: "isolated",
+            readPool: createPartitionedReadPool({
+              perInstanceLimit: 4,
+              perUserLimit: 2,
+              authReserve: 1,
+              maxQueueSize: 16,
+            }),
+          })
+        : client,
       fresh,
       clock: queryClock,
       config: teamConfig,
@@ -287,6 +332,90 @@ function setup({
     fetch,
   };
 }
+
+it("CR-020 设计人员无本人任务时只并行补查相关执行，保留隐藏执行缺口", async () => {
+  const extraExecutions = [8, 9, 10].map((id) => ({ ...execution, id }));
+  const stories = [execution, ...extraExecutions].map((item, i) => ({
+    ...story,
+    id: 31 + i,
+    executions: [item],
+    ...(item.id === 10 && { openedBy: "other" }),
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    extraExecutions,
+    stories,
+    tasks: [],
+    bugs: [],
+    myContributions: stories.slice(0, 3),
+  });
+  const respond = fetch.getMockImplementation()!;
+  const started: number[] = [];
+  let beforeFirstFinished = 0;
+  fetch.mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (/\/executions\/\d+\/tasks$/u.test(path)) {
+      started.push(Number(path.split("/").at(-2)));
+      if (started.length === 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        beforeFirstFinished = started.length;
+      }
+    }
+    return respond(input, init);
+  });
+  const full = await service.getMyWork(
+    { groups: ["raised", "action"], markSeen: false },
+    "2026-11",
+  );
+  expect(full.completeness).toBe("partial");
+  expect(full.gaps).toContainEqual(
+    expect.objectContaining({ source: "tasks:9" }),
+  );
+  expect(full.data.raised.map((row) => row.id).sort()).toEqual([31, 32, 33]);
+  expect(started.sort((a, b) => a - b)).toEqual([7, 8, 9]);
+  expect(beforeFirstFinished).toBe(3);
+});
+
+it.each([false, true])(
+  "CR-020 大清单不挤满集中读取队列，保留末项和真实权限缺口（拒绝=%s）",
+  async (denied) => {
+    const extraExecutions = Array.from({ length: 35 }, (_, i) => ({
+      ...execution,
+      id: 500 + i,
+    }));
+    const stories = Array.from({ length: 58 }, (_, i) => ({
+      ...story,
+      id: i + 31,
+      openedBy: "dev",
+      executions: [
+        i === 0 ? execution : extraExecutions[i % extraExecutions.length]!,
+      ],
+    }));
+    const { service, fetch } = setup({
+      fresh: true,
+      limitedQueue: true,
+      extraExecutions,
+      stories,
+      detailStatus: denied ? { 59: 403 } : {},
+    });
+    const full = await service.getMyWork(
+      { homeView: "full", markSeen: false },
+      "2026-11",
+    );
+    const calls = paths(fetch);
+    expect(
+      calls.filter((p) => /\/executions\/\d+\/tasks$/u.test(p)),
+    ).toHaveLength(36);
+    expect(calls.filter((p) => /\/stories\/\d+$/u.test(p))).toHaveLength(58);
+    expect(full.completeness).toBe(denied ? "partial" : "complete");
+    expect(full.data.raised.map(({ id }) => id).sort((a, b) => a - b)).toEqual(
+      stories.map(({ id }) => id).filter((id) => !denied || id !== 59),
+    );
+    expect(full.data.action.overdue.map(({ id }) => id)).toEqual([11]);
+    expect(full.gaps.length > 0).toBe(denied);
+  },
+);
 
 function paths(fetch: ReturnType<typeof setup>["fetch"]) {
   return fetch.mock.calls.map(([input]) =>
@@ -429,6 +558,71 @@ it("AC-28 设计、评审完成但传递未完成时显示待传递", async () =
   });
 });
 
+const handedDesign = {
+  stories: [
+    { ...story, category: "design" },
+    { ...story, id: 92 },
+    { ...story, id: 93, category: "design" },
+  ],
+  tasks: ["设计", "评审", "传递"].map((stage, index) => ({
+    ...task,
+    id: index + 11,
+    name: "【" + stage + "】查询",
+    status: "done",
+  })),
+};
+
+it.each([true, false])(
+  "CR-020 AC-28 换设备仍可跟进原生关联的研发需求，排除重复、自身和设计类，fresh=%s",
+  async (fresh) => {
+    const { service } = setup({
+      ...handedDesign,
+      fresh,
+      nativeLinks: [31, 92, 93, 92],
+    });
+    const result = getStoryProgressOutputSchema.parse(
+      await service.getStoryProgress({ storyId: 31 }),
+    );
+    expect(result).toMatchObject({
+      completeness: "complete",
+      data: { progress: { value: "已移交" }, related: { features: [92] } },
+    });
+    expect(JSON.stringify(result)).not.toContain("不应回显的关联标题");
+  },
+);
+
+it.each([true, false])(
+  "CR-020 AC-28 无权读取的下游编号既不披露，也不能作为移交依据，fresh=%s",
+  async (fresh) => {
+    const { service } = setup({
+      ...handedDesign,
+      fresh,
+      nativeLinks: [95175, 95176],
+      detailStatus: { 95175: 403 },
+      stories: [...handedDesign.stories, { ...story, id: 95176, product: 98 }],
+    });
+    const result = await service.getStoryProgress({ storyId: 31 });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      data: { progress: { value: "无法判断" }, related: { features: [] } },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/9517[56]|不应回显的关联标题/u);
+  },
+);
+
+it.each([{ relationStatus: 403 }, { relationProduct: 44 }])(
+  "CR-020 AC-28 原生关联未能核实时不误报待移交或 R07，%j",
+  async (fault) => {
+    const { service } = setup({ ...handedDesign, ...fault, nativeLinks: [92] });
+    const result = await service.getStoryProgress({ storyId: 31 });
+    expect(result).toMatchObject({
+      completeness: "partial",
+      data: { progress: { value: "无法判断" }, related: { features: [] } },
+    });
+    expect(JSON.stringify(result)).not.toContain("R07");
+  },
+);
+
 it("CR-018 移交和适用阶段拆齐不代表已开始", async () => {
   const tasks = ["研发", "测试", "验收"].map((name, i) => ({
     ...task,
@@ -448,6 +642,11 @@ it("CR-018 移交和适用阶段拆齐不代表已开始", async () => {
   expect(basis).toContain("已接收");
   expect(basis).toContain("研发待开始");
   expect(basis).not.toContain("进行中");
+  expect(result.data.maintained[0]).toMatchObject({
+    nextStage: "dev",
+    nextDeadline: task.deadline,
+    nextTimeState: "overdue",
+  });
 });
 
 it("CR-018 阶段不明不判未建测试或已接收", async () => {
@@ -839,6 +1038,82 @@ it.each([200, 403])(
   },
 );
 
+it("AC-60c 本人任务为空时，首屏先核对评审与接收，完整页再查全部需求", async () => {
+  const review = { ...story, id: 42, status: "reviewing", assignedTo: "other" };
+  const { service, fetch } = setup({
+    fresh: true,
+    tasks: [],
+    stories: [story, review],
+    reviewStories: [review],
+  });
+  const first = await service.getMyWork(
+    { homeView: "priorities", markSeen: false },
+    "2026-11",
+  );
+  expect(first.scope.filters.homeView).toBe("priorities");
+  expect(first.data.action.toReview.map(({ id }) => id)).toEqual([42]);
+  expect(first.data.action.toReceive.map(({ id }) => id)).toEqual([31]);
+  expect(paths(fetch)).not.toContain("/api.php/v1/products/29/stories");
+  expect(paths(fetch)).not.toContain("/api.php/v2/my/contribute");
+  expect(first.hints?.join("")).toContain("完整");
+  expect(first.completeness).toBe("complete");
+  const full = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(full.data.action).toEqual(first.data.action);
+  expect(paths(fetch)).toContain("/api.php/v1/products/29/stories");
+  expect(store.seenCursor.get("my_work")?.lastSeenAt ?? 0).toBe(0);
+});
+
+it("AC-60c 有可见任务时首屏不等待需求，仍可单独只查任务", async () => {
+  const { service, fetch } = setup({ fresh: true });
+  const first = await service.getMyWork({
+    homeView: "priorities",
+    markSeen: false,
+  });
+  const tasks = await service.getMyWork({ homeView: "tasks", markSeen: false });
+  expect(first.data).toEqual(tasks.data);
+  expect(first.data.action.overdue).toHaveLength(1);
+  expect(paths(fetch).some((p) => p.includes("/stories"))).toBe(false);
+});
+
+it("AC-60c 首批评审按一屏核对，冲突、无权和超出首批均显式告知，完整页不截断", async () => {
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    ...story,
+    id: 100 + i,
+    title: "待审样例" + i,
+    status: "reviewing",
+    assignedTo: i === 0 ? "dev" : "other",
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    tasks: [],
+    stories: rows,
+    assignedStories: [{ ...rows[0]!, product: 30 }],
+    reviewStories: rows,
+    detailStatus: { 101: 403 },
+  });
+  const first = await service.getMyWork({
+    homeView: "priorities",
+    markSeen: false,
+  });
+  expect(first.completeness).toBe("partial");
+  expect(first.gaps.some(({ reason }) => reason.includes("首批"))).toBe(true);
+  expect(first.gaps.some(({ reason }) => reason.includes("归属"))).toBe(true);
+  expect(JSON.stringify(first.data)).not.toMatch(/待审样例[01]/u);
+  expect(paths(fetch)).not.toContain("/api.php/v1/stories/100");
+  expect(
+    paths(fetch).filter((p) => p.startsWith("/api.php/v1/stories/")).length,
+  ).toBeLessThanOrEqual(6);
+  expect(first.data.action.toReview.length).toBeGreaterThan(0);
+  expect(first.data.action.toReview.some(({ id }) => id === 107)).toBe(false);
+  const full = await service.getMyWork({ homeView: "full", markSeen: false });
+  expect(full.data.action.toReview.map(({ id }) => id)).toEqual([
+    102, 103, 104, 105, 106, 107,
+  ]);
+});
+
 it.each(["reviewStories", "myContributions"])(
   "AC-60c 其他来源 %s 与产品清单相互冲突时不沿用同号记录",
   async (source) => {
@@ -885,6 +1160,8 @@ it.each([{ product: 30 }, { branch: 2 }])(
 
 it.each([
   { homeView: "tasks" },
+  { homeView: "priorities", markSeen: true },
+  { homeView: "priorities", markSeen: false, groups: ["new"] },
   { homeView: "full", markSeen: true },
   { homeView: "tasks", markSeen: false, groups: ["raised"] },
 ])("AC-60c 不能混用个人首页范围与分组或推进已读 %o", async (input) => {
@@ -2220,4 +2497,69 @@ it("CR-018 G2 两个产品均可见时也不接受与列表不符的详情", asy
   expect(result).toMatchObject({ completeness: "partial", data: { total: 0 } });
   expect(JSON.stringify(result)).not.toContain("异产品标题");
   expect(paths(fetch)).not.toContain("/api.php/v1/executions/7/tasks");
+});
+
+it("CR-020 AC-60c 设计主管完整页按编号读取交接详情与执行任务，各取一次", async () => {
+  const executions = Array.from({ length: 40 }, (_, i) => ({
+    ...execution,
+    id: 100 + i,
+  }));
+  const stories = Array.from({ length: 80 }, (_, i) => ({
+    ...story,
+    id: 200 + i,
+    assignedTo: "design",
+    executions: executions.slice(i % 40, (i % 40) + 1),
+  }));
+  const tasks = stories.map(({ id }, i) => ({
+    ...task,
+    id: 400 + i,
+    story: id,
+    execution: 100 + (i % 40),
+    assignedTo: "design",
+  }));
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    stories,
+    tasks,
+    extraExecutions: executions.slice(1),
+    currentExecution: executions[0],
+  });
+  const result = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(result.data.maintained).toHaveLength(80);
+  expect(result.data.action.overdue).toHaveLength(80);
+  expect(result.gaps).toEqual([]);
+  const requests = paths(fetch);
+  expect(
+    requests.filter((p) => p.startsWith("/api.php/v1/stories/")),
+  ).toHaveLength(80);
+  expect(requests.filter((p) => p.endsWith("/tasks"))).toHaveLength(40);
+});
+
+it("CR-020 完整页按同产品 L3 计划纳入月外需求，保留原顺序", async () => {
+  const { service, fetch } = setup({
+    fresh: true,
+    account: "design",
+    tasks: [],
+    stories: ["22", "23", "23,22"].map((plan, i) => ({
+      ...story,
+      id: 200 + i,
+      openedDate: "2026-10-01 12:00:00",
+      plan,
+    })),
+    productPlans: [
+      { ...plan, parent: 20 },
+      { ...plan, id: 23, parent: 20, begin: "2026-10-01", end: "2026-10-31" },
+    ],
+  });
+  const result = await service.getMyWork(
+    { homeView: "full", markSeen: false },
+    "2026-11",
+  );
+  expect(result.data.maintained.map(({ id }) => id)).toEqual([200, 202]);
+  expect(paths(fetch).filter((p) => p.endsWith("/plans"))).toHaveLength(1);
+  expect(result.gaps).toEqual([]);
 });

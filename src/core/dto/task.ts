@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actionDtoFor } from "./action.ts";
+import { actionDtoFor, actionWithActor } from "./action.ts";
 import {
   brandDto,
   dateTimeSchema,
@@ -15,6 +15,25 @@ import {
 
 const taskBrand: unique symbol = Symbol("Task");
 const taskDetailBrand: unique symbol = Symbol("TaskDetail");
+const taskAccountsBrand: unique symbol = Symbol("TaskActionAccounts");
+export const taskActionAccountsDto = z
+  .object({
+    task: z.object({
+      id: zId,
+      execution: zId,
+      project: zNullableId.optional(),
+      product: zNullableId.optional(),
+      story: zNullableId,
+      deleted: zBool,
+    }),
+    actions: zCollection(
+      z.object({ id: zId, action: z.string(), actor: zAccount }),
+      true,
+    ),
+  })
+  .transform(({ task, actions }) =>
+    brandDto({ ...task, actions }, taskAccountsBrand),
+  );
 const taskTeamMemberBrand: unique symbol = Symbol("TaskTeamMember");
 
 const taskStatus = z.enum([
@@ -126,6 +145,22 @@ export function taskDetailDtoFor(timezone: string) {
 }
 
 export type TaskDetail = z.output<ReturnType<typeof taskDetailDtoFor>>;
+
+export function taskDetailWithActors(
+  task: TaskDetail,
+  actors: ReadonlyMap<number, string>,
+): TaskDetail {
+  return brandDto(
+    {
+      ...task,
+      actions: task.actions.map((action) => {
+        const actor = actors.get(action.id);
+        return actor ? actionWithActor(action, actor) : action;
+      }),
+    },
+    taskDetailBrand,
+  );
+}
 
 export function taskDetailWithProduct(
   task: TaskDetail,

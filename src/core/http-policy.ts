@@ -15,6 +15,8 @@ export interface PartitionedReadPoolOptions {
 export interface ReadSlotRequest {
   readonly instanceHash: string;
   readonly account: string;
+  /** 仅用实例与不可并发凭据的摘要，绝不传凭据原文。 */
+  readonly serialKey?: string | undefined;
   readonly priority?: "auth" | undefined;
   readonly signal?: AbortSignal;
 }
@@ -45,6 +47,7 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
     setting.data;
   const instanceInFlight = new Map<string, number>();
   const userInFlight = new Map<string, number>();
+  const activeChannels = new Set<string>();
   const authInFlight = new Map<string, number>();
   const waiting: PoolSlot[] = [];
   const userKeyOf = (request: Readonly<ReadSlotRequest>) =>
@@ -54,6 +57,7 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
     if (request.priority === "auth")
       return (authInFlight.get(request.instanceHash) ?? 0) < authReserve;
     return (
+      (!request.serialKey || !activeChannels.has(request.serialKey)) &&
       (instanceInFlight.get(request.instanceHash) ?? 0) < perInstanceLimit &&
       (userInFlight.get(userKeyOf(request)) ?? 0) < perUserLimit
     );
@@ -71,6 +75,7 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
       request.instanceHash,
       (instanceInFlight.get(request.instanceHash) ?? 0) + 1,
     );
+    if (request.serialKey) activeChannels.add(request.serialKey);
     const userKey = userKeyOf(request);
     userInFlight.set(userKey, (userInFlight.get(userKey) ?? 0) + 1);
   }
@@ -82,6 +87,7 @@ export function createPartitionedReadPool(options: PartitionedReadPoolOptions) {
         Math.max(0, (authInFlight.get(request.instanceHash) ?? 0) - 1),
       );
     } else {
+      if (request.serialKey) activeChannels.delete(request.serialKey);
       instanceInFlight.set(
         request.instanceHash,
         Math.max(0, (instanceInFlight.get(request.instanceHash) ?? 0) - 1),

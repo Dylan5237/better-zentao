@@ -7,7 +7,9 @@ import type { StoryDetail } from "../../core/dto/story.ts";
 import type { ZentaoReadClient } from "../client.ts";
 import type { TaskReadBoundary } from "../task.ts";
 import { decodeReadResponse } from "./http.ts";
-import { getReadClient } from "./read-client.ts";
+import { clientSchema, getReadClient } from "./read-client.ts";
+
+const storySchema = clientSchema((timezone) => storyDetailDtoFor(timezone));
 
 export function decodeStoryResponse(response: Response): Promise<StoryDetail> {
   return decodeReadResponse(response, storyDetailDto, storyDetailFields);
@@ -18,8 +20,8 @@ export function readStoryDetail(
   storyId: number,
   boundary?: TaskReadBoundary,
 ): Promise<StoryDetail> {
-  const { http, timezone } = getReadClient(client);
-  return http.read(
+  const state = getReadClient(client);
+  return state.http.read(
     {
       pathTemplate: "/api.php/v1/stories/{id}",
       params: { id: storyId },
@@ -27,6 +29,6 @@ export function readStoryDetail(
       ...boundary,
       schemaFields: storyDetailFields,
     },
-    storyDetailDtoFor(timezone),
+    storySchema(state),
   );
 }

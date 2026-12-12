@@ -313,6 +313,21 @@ function isToolName(name: string): name is keyof typeof tools {
   return Object.hasOwn(tools, name);
 }
 
+// docs/07 §1。get_my_work 可推进已读，成员排期可导出文件，预览会落操作计划。
+const readOnlyTools: ReadonlySet<string> = new Set([
+  "resolve_context",
+  "get_team_work",
+  "query_stories",
+  "get_story_progress",
+  "scan_workflow_risks",
+  "get_operation",
+  "get_plan_progress",
+  "get_monthly_dev_queue",
+] satisfies Array<keyof typeof tools>);
+
+// 与分发清单使用同一构建参数，避免升级后宿主仍把所有版本显示成 0.0.0。
+declare const __BZT_BUNDLE_VERSION__: string;
+
 export function createMcpServer(
   runtime?: WorkbenchRuntime,
   central?: CentralBackend,
@@ -321,7 +336,13 @@ export function createMcpServer(
     ? { central }
     : { local: createWorkbench(runtime) };
   const server = new Server(
-    { name: "better-zentao", version: "0.0.0" },
+    {
+      name: "better-zentao",
+      version:
+        typeof __BZT_BUNDLE_VERSION__ === "undefined"
+          ? "0.0.0-dev"
+          : __BZT_BUNDLE_VERSION__,
+    },
     { capabilities: { tools: {} } },
   );
   server.onclose = () => {
@@ -335,6 +356,9 @@ export function createMcpServer(
         name,
         description,
         inputSchema,
+        ...(readOnlyTools.has(name)
+          ? { annotations: { readOnlyHint: true } }
+          : {}),
       })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {

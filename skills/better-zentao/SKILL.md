@@ -11,7 +11,7 @@ description: 通过 better-zentao MCP 查询禅道 22.6 的我的待办与进度
 
 材料欠缺时可以先整理草稿，再追问影响下一步的内容。正式提报需要在目标产品内查重，覆盖已关闭、正文和所有分页。查询条件或权限不足就明确写「尚未完成查重，未提交」。集中模式止于草稿和跟进。只有具备相应工具及授权的入口才可继续受控操作，W2 必须展示预览并等待本人下一轮确认。批注只用于改稿。
 
-## 传统本地模式工具（19 个）
+## 本地模式工具（19 个）
 
 | 工具 | 什么时候用 | 参数 |
 | --- | --- | --- |
@@ -89,7 +89,9 @@ description: 通过 better-zentao MCP 查询禅道 22.6 的我的待办与进度
 
 - `plan` 分开报告叶子需求交付率和叶子任务完成率；`release` 报告测试、严重 Bug、发布日期来源及门禁例外；`commitment` 报告兑现、插入、顺延，无快照就说明；`iteration` 说明分母和禅道可见投入。月度队列按五个互斥分桶展示，未就绪单列。
 - 拆解优先补齐阶段和执行关联。`decompose_stories` 标准参数：`template`（`design`/`feature`/`next_stage`/`subtasks`）、`storyIds`（ID 数组）、`execution`（执行 ID 或名称）、`assignees`（按阶段键对象，如 `{design,review,handoff}` 或 `{dev,test,acceptance}`）、`dates`（按阶段 `{estStarted,deadline}`）、可选 `estimates`（按阶段预计工时）、可选 `include`（`{interface?,delivery?}`）；`subtasks` 传 `taskId` 与 `subtasks`。同一阶段任务给一名负责人；预览必须明确标注预计工时来源（用户确认 `user` / 服务端默认 `default` / 未填），不得编造已消耗工时或实际开始时间。调用任何工具收到 `INVALID_INPUT` 时，应先核对工具 Schema 与报错字段再修正，严禁盲猜重试。L4 子任务自动创建仍未开放，请给用户父任务链接，由本人在禅道手工处理。
-- 移交前核对本次实现范围。设计需求还需确认评审已完成。展示回执的 `nextActions`，提醒用户完成【传递】任务并关闭原设计需求。22.6 的 PUT 无法改写正文范围和角色标签，角色变更以结构化评论留痕，并更新本地状态。
+- 移交设计需求时，对同一 `storyId` 用 `get_story_progress` 的 `view=full` 看评审任务、接收人与 `related.features`，用 `view=dev` 看范围、设计章节和验收条件。已有研发关联时先核对编号与范围，不要重复创建。缺口不能解释成“尚未移交”。只补查影响本次判断的缺口，无需遍查计划或从相似需求猜接收人。
+- 沿用原设计和模块规则时，核实上述信息后直接用 `handoff_story`，传 `storyId` 和 `mode=from_design`，省略 `feature` 和 `receiver`。系统继承正文并匹配研发主管，在预览中核对实际指派人，匹配不出时再向用户补问。用户要求不通知时传 `notify=false`。确认执行后展示回执的 `nextActions`，提醒本人核对未完成的【传递】任务和原设计需求收尾。22.6 的 PUT 无法改写正文范围和角色标签，角色变更以结构化评论留痕，并更新本地状态。
+- 员工问今天要做什么、谁在等我或交接进展时，如需整页只读结果，优先用 `get_my_work(homeView="full",markSeen=false)`，不同时传 `groups`。只要时效清单可用 `homeView="tasks"`，仍须 `markSeen=false`，不能用该清单判断评审或交接。先按当前处理人和待办说明谁要行动，再按关联研发需求逐条确认接收、研发、测试和验收。适用阶段已拆齐才表示已接收，任务已建不代表已开始，用实际阶段任务状态说明进展。
 - 挪月缺原因时先补问。任务日期需要人工核对。清理默认只选 A 类，B 类须明确选择并给原因，C 类只列出。发布门禁例外由配置中的产品管理角色登记。
 - 企微状态按 `notified` 回执说明，禅道写入状态按 `status` 说明。
 
@@ -99,12 +101,13 @@ description: 通过 better-zentao MCP 查询禅道 22.6 的我的待办与进度
 - **诚实边界必报**：必报 `scope` 与数据时间 `asOf`；`completeness="partial"` 时说明 `gaps`，严禁声称「没有逾期」「全部完成」等全量结论。分页结果中的 `total` 仅代表当前实际可读且匹配的数量。
 - 区分禅道原生状态（`draft` 草稿、`reviewing` 待审核、`active` 激活、`changing` 变更中、`closed` 已关闭）与业务阶段（`未就绪`、`待评审`、`设计中`、`待移交` 等），不混为一谈。
 - 区分 `role="created"`（仅按 `openedBy` 精确匹配我创建的）与 `role="raised"`（同时匹配提出人和反馈方）。
-- `level="inferred"` 标注「推测」或「预计」并说明依据。风险建议用返回的 `suggestion`。
+- `level="inferred"` 标注「推测」或「预计」并说明依据。风险建议用返回的 `suggestion`。本人负责的任务直接写「你需要做什么」，不要让用户联系自己。按账号核对分工，仅凭姓名不判断身份。数据时间保留时区，转换时间时按团队时区计算。
+- 只读核对一天的工作时，使用 `get_my_work(homeView="full", markSeen=false)`，不传 `groups`。首批 `priorities` 只能用于提前提示，继续核对完整工作。任务未开始时写明「已建任务，尚未开始」。同一设计关联多条研发需求时逐条核实接收、研发、测试与验收，不能拿一条的进展代表全部。
 - `get_my_work` 的 `maintained` 如提示部分正文角色标签未读，使用 `query_stories(role="maintainer")` 核对，并说明初次查询的缺口。
 
 ## 常见异常与自助恢复
 
-- **`AUTH_FAILED` / `VERIFICATION_FAILED`（如修改禅道密码后）**：引导用户在终端运行 `bzt setup --agent <宿主名> --relogin`（或在旧版本中删除本机 `~/.better-zentao/credentials.env` 后重新接入）通过本机登录页更新凭据，**严禁让用户在对话中发送密码**（S01）。
+- **`AUTH_FAILED` / `VERIFICATION_FAILED`** 时核对实例、本人账号和授权产品。需要更新凭据时使用 `bzt setup --agent <宿主名> --relogin` 的本机登录页，**严禁让用户在对话中发送密码**（S01）。恢复后按原操作编号核对回执，避免重复执行。
 - **`PLAN_EXPIRED`（操作预览超 10 分钟失效）**：无需重新整理材料，沿用本轮已收敛的参数直接重新发起提需/拆解生成新 `opId` 与预览即可。
 - **`PERMISSION_DENIED` 或只读拒绝**：如实说明缺少对应权限或当前处于只读模式，列出可核对的数据并引导在禅道手工处理。
 - **旧版 `zentao-mcp` 共存提示**：若发现宿主同时启用了旧版 `zentao-mcp` 与新版 `better-zentao`，提醒用户在宿主 MCP 配置中确认并移除旧版 `zentao-mcp` 条目，避免重名工具误调或绕过确认门禁。

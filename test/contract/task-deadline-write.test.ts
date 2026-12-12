@@ -99,12 +99,15 @@ it.each([true, false])(
         // 禅道可能已应用写入，但响应缺少动作编号。
         return Response.json({ status: "success" });
       }
+      const actions =
+        dispatched && applied
+          ? [previous, { ...previous, id: 121 }]
+          : [previous];
+      if (new URL(String(url)).pathname === "/api.php/v2/task/view")
+        return Response.json({ task, actions });
       return Response.json({
         ...task,
-        actions:
-          dispatched && applied
-            ? [previous, { ...previous, id: 121 }]
-            : [previous],
+        actions: actions.map((action) => ({ ...action, actor: "显示名" })),
       });
     });
     await expect(

@@ -206,6 +206,297 @@ afterEach(() => {
 });
 
 describe("M2 集中模式个人待办", () => {
+  it("CR-020 详情发现 Agent 移交、改派或本人任务改期才要求补读首页", async () => {
+    const root = new ElementStub("div");
+    const source = {
+      ...story,
+      category: "design",
+      progress: { value: "待移交", level: "recorded" },
+    };
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      onSync: vi.fn(),
+      call: async () =>
+        data({ raised: [source], action: { dueToday: [task] } }),
+    };
+    await renderPersonalHome(root, ctx);
+    const check = ctx.onSync.mock.calls[0]![1] as (
+      id: number,
+      detail: unknown,
+    ) => boolean;
+    const detail = {
+      story: source,
+      progress: source.progress,
+      stages: [{ tasks: [task] }],
+    };
+    expect(check(37, data(detail))).toBe(false);
+    for (const update of [
+      { maintainer: person },
+      { receiver: story.maintainer },
+      { nextStage: "acceptance" },
+    ])
+      expect(
+        check(37, data({ ...detail, story: { ...source, ...update } })),
+      ).toBe(true);
+    expect(check(37, data({ ...detail, progress: { value: "已移交" } }))).toBe(
+      true,
+    );
+    expect(
+      check(
+        37,
+        data({
+          ...detail,
+          story: { ...source, currentOwner: story.maintainer },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      check(
+        37,
+        data({
+          ...detail,
+          stages: [{ tasks: [{ ...task, deadline: "2026-11-28" }] }],
+        }),
+      ),
+    ).toBe(true);
+    expect(check(37, data(detail, { completeness: "partial" }))).toBe(true);
+    expect(check(37, undefined)).toBe(true);
+  });
+
+  it("CR-020 直接搜索 Agent 新建的研发需求后重取本人待办，其他人的无关详情不触发", async () => {
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      onSync: vi.fn(),
+      call: async () => data({ raised: [{ ...story, category: "design" }] }),
+    };
+    await renderPersonalHome(new ElementStub("div"), ctx);
+    const check = ctx.onSync.mock.calls[0]![1] as (
+      id: number,
+      detail: unknown,
+    ) => boolean;
+    const feature = {
+      ...story,
+      id: 202,
+      currentOwner: story.maintainer,
+      receiver: story.maintainer,
+    };
+    const changed = (detail: object) =>
+      check(202, data({ story: feature, stages: [], ...detail }));
+    expect(changed({ related: { derivesFrom: 37 } })).toBe(true);
+    expect(changed({ story: { ...feature, maintainer: person } })).toBe(true);
+    expect(changed({ story: { ...feature, currentOwner: person } })).toBe(true);
+    expect(changed({ people: { raisedBy: person.account } })).toBe(true);
+    expect(
+      changed({ stages: [{ tasks: [{ ...task, assignedTo: person }] }] }),
+    ).toBe(true);
+    expect(changed({ related: { derivesFrom: 55 } })).toBe(false);
+    expect(changed({})).toBe(false);
+  });
+
+  it.each(["DS", "DM"])(
+    "CR-020 %s 首屏按已核实的交接、等待与跟进展示，避免重复计数",
+    async (id) => {
+      const root = new ElementStub("div");
+      const openStory = vi.fn();
+      const transfer = {
+        ...story,
+        category: "design",
+        title: "待移交的方案",
+        progress: { value: "待移交", level: "recorded" },
+      };
+      const follow = {
+        ...story,
+        id: 38,
+        title: "同事在跟进",
+        currentOwner: { account: "qa", realname: "测试同事" },
+        nextStage: "test",
+        nextTimeState: "overdue",
+        nextDeadline: "2026-11-25",
+      };
+      const waiting = {
+        ...story,
+        id: 39,
+        title: "等补充材料",
+        waitingFor: story.maintainer,
+        status: "draft",
+      };
+      const call = vi.fn(async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "priorities"
+          ? data({})
+          : data(
+              {
+                new: [transfer, follow],
+                raised: [
+                  transfer,
+                  follow,
+                  waiting,
+                  { ...follow, id: 40, title: "已关闭事项", status: "closed" },
+                  {
+                    ...transfer,
+                    id: 41,
+                    title: "他人负责的交接",
+                    currentOwner: follow.currentOwner,
+                  },
+                  {
+                    ...story,
+                    id: 42,
+                    title: "等研发接收",
+                    currentOwner: follow.currentOwner,
+                    progress: { value: "待接收", level: "recorded" },
+                  },
+                ],
+                maintained: [transfer, follow],
+                waiting_ready: [waiting],
+              },
+              {
+                inferences: [
+                  {
+                    field: "story:38:followUp",
+                    level: "recorded",
+                    basis: "测试任务已建，待开测",
+                  },
+                ],
+              },
+            ),
+      );
+      await renderPersonalHome(root, {
+        serverMode: true,
+        readOnly: true,
+        role: { id },
+        account: person.account,
+        navigation: [],
+        call,
+        openStory,
+      });
+      const side = root.descendants((n) => n.className === "ph-side-stack")[0]!;
+      shows(
+        side,
+        "设计交接",
+        "待移交的方案",
+        "等补充材料",
+        "等待 状态维护人",
+        "我在跟进",
+        "同事在跟进",
+        "当前处理人 测试同事",
+        "测试任务已建，待开测",
+        "已逾期",
+        "2026-11-25",
+      );
+      expect(side.textContent).not.toMatch(/已关闭事项|确认移交|测试中/u);
+      expect(side.textContent.match(/同事在跟进/gu)).toHaveLength(1);
+      expect(side.textContent.match(/待移交的方案/gu)).toHaveLength(1);
+      const [mine, theirs] = side.descendants(
+        (n) => n.className === "ph-collaboration",
+      );
+      expect(mine!.textContent).not.toContain("他人负责的交接");
+      expect(theirs!.textContent).toContain("他人负责的交接");
+      expect(theirs!.textContent).toMatch(
+        /同事在跟进.*等研发接收.*他人负责的交接/su,
+      );
+      expect(theirs!.textContent).not.toContain("准备移交研发");
+      find(side, "button", transfer.title).click();
+      expect(openStory).toHaveBeenCalledWith(37);
+      expect(call).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("CR-020 首页明确提示正文维护人覆盖范围，只提供本职责已授权的核对入口", async () => {
+    const root = new ElementStub("div");
+    const openRoleTool = vi.fn();
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      openRoleTool,
+      call: async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "priorities"
+          ? data({})
+          : data(
+              {},
+              {
+                hints: ["所选月有 12 条未关闭需求尚未核对正文角色标签。"],
+                inferences: [
+                  {
+                    field: "maintained",
+                    level: "inferred",
+                    basis: "未核实正文标签",
+                  },
+                ],
+              },
+            ),
+    };
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [
+        {
+          tool: "query_stories",
+          kind: "read",
+          roleId: "DS",
+          label: "需求查询",
+        },
+      ],
+    });
+    expect(root.textContent).toContain("12 条未关闭需求尚未核对正文角色标签");
+    find(root, "button", "核对我维护的需求").click();
+    expect(openRoleTool).toHaveBeenCalledWith("DS", "query_stories", {
+      role: "maintainer",
+    });
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [
+        {
+          tool: "query_stories",
+          kind: "read",
+          roleId: "FB",
+          label: "需求查询",
+        },
+      ],
+    });
+    expect(root.textContent).not.toContain("核对我维护的需求");
+    await renderPersonalHome(root, {
+      ...ctx,
+      navigation: [],
+      call: async () => data({}),
+    });
+    expect(root.textContent).not.toContain("正文角色标签");
+  });
+
+  it("CR-020 设计跟进仅使用本轮结果，不把部分数据或无证据阶段说成已移交", async () => {
+    const root = new ElementStub("div");
+    await renderPersonalHome(root, {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      call: async (_tool: string, input: { homeView: string }) =>
+        input.homeView === "priorities"
+          ? data({ raised: [{ ...story, title: "已撤权" }] })
+          : data(
+              {
+                raised: [
+                  {
+                    ...story,
+                    category: "design",
+                    progress: { value: "无法判断", level: "inferred" },
+                  },
+                ],
+              },
+              {
+                completeness: "partial",
+                gaps: [{ source: "story", reason: "无法核实原生关联" }],
+              },
+            ),
+    });
+    expect(root.textContent).not.toMatch(/已撤权|已移交|待移交|确认移交/u);
+    shows(root, "无法核实原生关联", "仅显示已核实的事项");
+  });
+
   it.each(["替换", "撤权", "部分"])(
     "AC-60c 集中首页先出已核实任务，完整查询%s后不残留旧内容",
     async (outcome) => {
@@ -216,7 +507,7 @@ describe("M2 集中模式个人待办", () => {
       });
       const call = vi.fn(
         async (_tool: string, input: { homeView?: string }) => {
-          if (input.homeView === "tasks")
+          if (input.homeView === "priorities")
             return data({ action: { dueToday: [task] } });
           await gate;
           if (outcome === "撤权") throw new Error("没有权限");
@@ -245,7 +536,7 @@ describe("M2 集中模式个人待办", () => {
       expect(first).toContain("正在核对交接");
       expect(ready).toBe("true");
       expect(call.mock.calls.map(([, input]) => input)).toEqual([
-        { homeView: "tasks", markSeen: false },
+        { homeView: "priorities", markSeen: false },
         { homeView: "full", markSeen: false },
       ]);
       expect(root.textContent).not.toContain(task.name);
@@ -262,6 +553,54 @@ describe("M2 集中模式个人待办", () => {
         if (outcome === "部分")
           expect(root.textContent).toContain("未能核对来源");
       }
+    },
+  );
+
+  it.each(["DS", "PM"])(
+    "AC-60c %s 没有任务时可以直接打开已核实的待评审需求，复核失败立即移除",
+    async (id) => {
+      const root = new ElementStub("div");
+      const openStory = vi.fn();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const call = vi.fn(async (_tool: string, input: { homeView: string }) => {
+        if (input.homeView === "priorities")
+          return data({ action: { toReview: [story] } });
+        await gate;
+        throw new Error("没有权限");
+      });
+      const pending = renderPersonalHome(root, {
+        serverMode: true,
+        role: { id },
+        navigation: [],
+        openStory,
+        call,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      try {
+        shows(root, story.title, "待评审", "正在核对");
+        expect(root.children[0]?.attributes.get("data-home-ready")).toBe(
+          "true",
+        );
+        expect(
+          root.children[0]?.attributes.get("data-home-complete"),
+        ).toBeUndefined();
+        find(root, "button", story.title).click();
+        expect(openStory).toHaveBeenCalledWith(story.id);
+      } finally {
+        release();
+        await pending;
+      }
+      expect(root.textContent).not.toContain(story.title);
+      expect(
+        root.children[0]?.attributes.get("data-home-ready"),
+      ).toBeUndefined();
+      expect(call.mock.calls.map(([, i]) => i.homeView)).toEqual([
+        "priorities",
+        "full",
+      ]);
     },
   );
 

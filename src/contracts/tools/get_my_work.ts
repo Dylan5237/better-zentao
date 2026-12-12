@@ -14,7 +14,7 @@ export const myWorkGroupSchema = z.enum([
 export const getMyWorkInputSchema = z
   .object({
     groups: z.array(myWorkGroupSchema).optional(),
-    homeView: z.enum(["tasks", "full"]).optional(),
+    homeView: z.enum(["tasks", "priorities", "full"]).optional(),
     horizonDays: z.int().nonnegative().optional(),
     since: z
       .union([

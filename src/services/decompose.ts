@@ -345,6 +345,7 @@ export class DecomposeService {
         throw new BztError(
           "RULE_VIOLATION",
           `需求 #${story.id} 尚未激活，请先通过 handoff_story 激活移交。`,
+          { reasonCode: "INACTIVE_STORY" },
         );
       const product = config.products[story.product];
       if (product?.enabled === false || product?.probeOnly)
@@ -575,6 +576,7 @@ export class DecomposeService {
           throw new BztError(
             "RULE_VIOLATION",
             `需求 #${id} 的 ${stage} 排期超出执行 #${execution.id} 的日期范围或起止顺序不合法，请指定计划日期。`,
+            { reasonCode: "EXECUTION_DATES" },
           );
         const explicit = input.assignees?.[stage];
         const suggested =
@@ -656,6 +658,7 @@ export class DecomposeService {
     }
     if (!steps.length)
       throw new BztError("RULE_VIOLATION", "这些需求没有需要补建的阶段任务。", {
+        reasonCode: "NO_MISSING_STAGE",
         warnings,
       });
     const prepared = await executor.prepare({

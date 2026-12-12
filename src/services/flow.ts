@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
+import { assertStoryCreateFields } from "./story-create-fields.ts";
 import { listProductBugs } from "../api/bug.ts";
 import { getCapability } from "../api/capabilities.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
@@ -6,6 +8,7 @@ import { listExecutionsIncludingClosed } from "../api/execution.ts";
 import { getCurrentUser } from "../api/org.ts";
 import { listProductPlans } from "../api/plan.ts";
 import { getStoryDetail } from "../api/story.ts";
+import { nativeStoryLinks } from "./story-relations.ts";
 import { getTaskDetail, listExecutionTasks } from "../api/task.ts";
 import {
   operationPlanSchema,
@@ -372,6 +375,52 @@ async function loadStoryTasks(
   return rows;
 }
 
+// docs/07 §4.4。预览后重新打开评审、修改设计或新增关联，都需要重新核对。
+export async function designHandoffEvidence(
+  client: ZentaoReadClient,
+  story: StoryDetail,
+  naming?: TeamConfig["naming"],
+) {
+  const tasks = selectLeafTasks(await loadStoryTasks(client, story));
+  const stage = (task: FlowTask, expected: "review" | "handoff") => {
+    const result = detectStage(task, { prefixes: naming?.taskPrefix });
+    return result.stage === expected && result.confidence === "confirmed";
+  };
+  const reviews = tasks.filter(
+    (task) => stage(task, "review") && !isCancelledTask(task),
+  );
+  const handoff = tasks.filter(
+    (task) => stage(task, "handoff") && !isCancelledTask(task),
+  );
+  const reviewed =
+    reviews.length > 0 &&
+    reviews.every(({ status }) => status === "done" || status === "closed");
+  const links = reviewed ? await nativeStoryLinks(client, story) : [];
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        story.category,
+        story.status,
+        story.module,
+        story.branch,
+        story.title,
+        story.spec,
+        story.verify,
+        story.assignedTo,
+        reviews.map(({ id, status }) => [id, status]).sort(),
+        handoff.map(({ id, status }) => [id, status]).sort(),
+        links.sort((a, b) => a - b),
+      ]),
+    )
+    .digest("hex");
+  return {
+    reviewed,
+    handoff,
+    linked: links.length > 0,
+    source: { id: story.id, product: story.product, digest },
+  };
+}
+
 const stageLabels: Record<Stage, string> = {
   design: "设计",
   review: "评审",
@@ -549,7 +598,15 @@ export async function verifyStoryCloseGate(options: {
     const inbound = store?.sourceLinks.listTo("story", String(story.id)) ?? [];
     const outbound =
       store?.sourceLinks.listFrom("story", String(story.id)) ?? [];
+    const native =
+      summary.stages.handoff?.status === "completed"
+        ? await nativeStoryLinks(client, story).catch((error: unknown) => {
+            if (!(error instanceof BztError)) throw error;
+            throw readGap("related", error.code);
+          })
+        : [];
     const relatedIds = numericStoryIds([
+      ...native,
       ...(story.linkStories ?? []),
       ...(story.fromStory ? [story.fromStory] : []),
       ...inbound
@@ -788,7 +845,9 @@ export class FlowService {
         : story.category !== "feature" ||
           !["draft", "active"].includes(story.status)
     )
-      throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。");
+      throw new BztError("RULE_VIOLATION", "需求类别或状态不符合移交条件。", {
+        reasonCode: "HANDOFF_STATE",
+      });
     const sections = specSections(story.spec ?? "");
     const feature = fromDesign ? input.feature : undefined;
     const scope =
@@ -797,35 +856,39 @@ export class FlowService {
       throw new BztError(
         "RULE_VIOLATION",
         "缺少本次实现范围，请先补齐需求正文。",
+        { reasonCode: "HANDOFF_SCOPE" },
       );
 
     const warnings: Warnings = [];
     const steps: OperationStep[] = [];
     const summary = `移交需求 #${story.id} 给研发主管。`;
     const storyUrl = this.link("story-view", story.id);
-    if (fromDesign) {
-      const tasks = selectLeafTasks(await this.storyTasks(story));
-      const stage = (task: FlowTask, expected: "review" | "handoff") => {
-        const result = detectStage(task, {
-          prefixes: config.naming?.taskPrefix,
-        });
-        return result.stage === expected && result.confidence === "confirmed";
-      };
-      const reviews = tasks.filter(
-        (task) => stage(task, "review") && !isCancelledTask(task),
-      );
-      if (
-        !reviews.length ||
-        reviews.some(({ status }) => status !== "done" && status !== "closed")
-      )
+    const evidence = fromDesign
+      ? await designHandoffEvidence(client, story, config.naming)
+      : undefined;
+    if (evidence) {
+      if (!evidence.reviewed)
         throw new BztError(
           "RULE_VIOLATION",
           "设计需求的【评审】任务尚未完成，无法移交。",
+          { reasonCode: "HANDOFF_REVIEW" },
         );
-      const handoff = tasks.filter((task) => stage(task, "handoff"));
+      const { handoff } = evidence;
+      if (evidence.linked)
+        warnings.push({
+          code: "CHECK_RELATED_STORIES",
+          message:
+            "原设计已有相关需求。请核对目标产品、本次范围和已有移交，避免重复创建。",
+        });
+      const pending = handoff.filter(
+        ({ status }) => status !== "done" && status !== "closed",
+      );
       warnings.push({
         code: "MANUAL_DESIGN_CLOSE",
-        message: `【移交后请人工收尾】请核对并完成【传递】任务${handoff.length ? ` ${handoff.map(({ id }) => this.link("task-view", id)).join("、")}` : "（未找到任务，请打开原需求核对）"}，再关闭原设计需求 ${storyUrl}。`,
+        message:
+          handoff.length && !pending.length
+            ? `传递任务已完成。移交后请核对接收情况，再人工关闭原设计需求 ${storyUrl}。`
+            : `【移交后请人工收尾】请核对并完成【传递】任务${pending.length ? ` ${pending.map(({ id }) => this.link("task-view", id)).join("、")}` : "（未找到任务，请打开原需求核对）"}，再关闭原设计需求 ${storyUrl}。`,
       });
       warnings.push({
         code: "UNTRUSTED_TEXT",
@@ -871,8 +934,15 @@ export class FlowService {
       );
     const person = await this.readPerson(account);
     if (!person) throw new BztError("NOT_FOUND", "未找到移交接收人。");
-    if (fromDesign && module) {
+    if (evidence && module) {
       const { account: maintainer } = await this.currentUser();
+      const verify = specText(story.verify ?? "").trim();
+      if (!verify)
+        throw new BztError(
+          "MISSING_REQUIRED",
+          "原设计缺少验收标准，请先补齐再移交。",
+          { missing: ["verify"] },
+        );
       const ref = feature?.designRef;
       const design = ref
         ? [
@@ -886,10 +956,11 @@ export class FlowService {
         { maintainer, receiver: person.account },
         "visible",
       );
-      steps.push({
+      const create: OperationStep = {
         action: "story.create",
         type: "story",
         product,
+        designSource: evidence.source,
         fields: {
           product: field(product, feature?.product ? "user" : "derived"),
           module: field(module, feature?.module ? "user" : "derived"),
@@ -903,16 +974,12 @@ export class FlowService {
           reviewer: field([], "default"),
           assignedTo: field(maintainer),
           spec: field(spec),
-          verify: field(
-            specText(story.verify ?? "")
-              .trim()
-              .replaceAll("<", "&lt;")
-              .replaceAll(">", "&gt;") ||
-              `按原设计需求 #${story.id} 的评审范围核对。`,
-          ),
+          verify: field(verify.replaceAll("<", "&lt;").replaceAll(">", "&gt;")),
         },
         cacheKeys: [`stories:${product}`],
-      });
+      };
+      await assertStoryCreateFields(client, product, create.fields);
+      steps.push(create);
       steps.push({
         action: "story.linkStory",
         type: "story",

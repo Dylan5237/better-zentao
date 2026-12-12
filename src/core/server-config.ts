@@ -21,6 +21,7 @@ import { wecomIdentityMappingsSchema } from "./wecom-identity.ts";
 
 const text = z.string().trim().min(1);
 const positiveInt = z.int().positive();
+const tokensPerSession = positiveInt.max(4);
 const instanceIdKey = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
 
 const wecomAppSchema = z
@@ -199,7 +200,7 @@ export const serverConfigSchema = z
         perInstanceConcurrency: positiveInt.default(16),
         perUserConcurrency: positiveInt.default(4),
         authReserve: positiveInt.default(2),
-        tokensPerSession: positiveInt.max(4).default(1),
+        tokensPerSession: tokensPerSession.default(1),
       })
       .prefault({}),
     notify: serverNotifySchema.prefault({}),
@@ -297,7 +298,22 @@ export async function loadServerConfig(
     });
   }
   rejectDuplicateKeys(contents, "serverConfig");
-  assertNoConfigCredentials(raw, env);
+  // 只从扫描副本移除这个已验证的并发计数。原始输入仍完整走严格 schema。
+  let scan = raw;
+  if (
+    raw &&
+    typeof raw === "object" &&
+    "http" in raw &&
+    raw.http &&
+    typeof raw.http === "object" &&
+    "tokensPerSession" in raw.http &&
+    tokensPerSession.safeParse(raw.http.tokensPerSession).success
+  ) {
+    const http = { ...raw.http };
+    Reflect.deleteProperty(http, "tokensPerSession");
+    scan = { ...raw, http };
+  }
+  assertNoConfigCredentials(scan, env);
   const parsed = serverConfigSchema.safeParse(raw);
   if (!parsed.success) {
     const issue = parsed.error.issues.find(

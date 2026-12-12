@@ -56,30 +56,11 @@ import {
 import type { Task, TaskDetail } from "../core/dto/task.ts";
 import { BztError } from "../core/errors.ts";
 import { readGapReason } from "./read-gap.ts";
+import { nativeStoryLinks } from "./story-relations.ts";
 import type { LocalStore } from "../core/store/index.ts";
 import { htmlFragments } from "../domain/html-fragments.ts";
 import { planOverlapDays } from "../domain/month.ts";
 
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (!items.length) return [];
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const current = nextIndex++;
-        const item = items[current];
-        if (item !== undefined) results[current] = await fn(item);
-      }
-    }),
-  );
-  return results;
-}
 import { designProgress, featureProgress } from "../domain/progress.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { detectStage, summarizeStages, type Stage } from "../domain/stage.ts";
@@ -93,12 +74,17 @@ import {
   type RuleInput,
 } from "../rules/index.ts";
 import { DirectoryService } from "./directory.ts";
+import { mapWithConcurrency } from "./read-concurrency.ts";
 import { storyCachePrefixes, storyCacheState } from "./story-cache.ts";
 import {
   cachedWaiverEntries,
   foldRuleWaivers,
   foldStageRequirements,
 } from "./structured-notes.ts";
+
+// 详情串行阶段只有单层读取。多来源或嵌套查询预留一半位置，避免挤满共享队列。
+const trackingReadConcurrency = 8;
+const detailReadConcurrency = 16;
 
 interface TrackingOptions {
   readonly fresh?: boolean;
@@ -630,10 +616,18 @@ class TrackingRead {
     return pending;
   }
 
-  private loadBugs(product: number) {
-    return this.page(`bugs:${product}`, () =>
+  private async loadBugs(product: number) {
+    const page = await this.page(`bugs:${product}`, () =>
       listProductBugs(this.options.client, product),
     );
+    if (!page) return undefined;
+    return {
+      truncated: page.truncated,
+      byStory: groupBy(
+        page.items.filter((bug) => !bug.deleted && bug.product === product),
+        (bug) => bug.story,
+      ),
+    };
   }
 
   async stories(
@@ -705,6 +699,21 @@ class TrackingRead {
       );
     this.storyDetails.set(id, pending);
     return pending;
+  }
+
+  linkedDetail(id: number) {
+    if (this.options.fresh) return this.detail(id);
+    // 本地 Agent 的常规详情可能命中缓存。关联对象单独核权，缺口不泄露目标编号。
+    return this.read("related", async () => {
+      const row = await getStoryDetail(this.options.client, id);
+      if (
+        row.id !== id ||
+        row.deleted ||
+        !(await this.products(row.product)).length
+      )
+        throw new BztError("PERMISSION_DENIED", "无法核实关联需求归属。");
+      return row;
+    });
   }
 
   private readonly requirementDetails = new Map<
@@ -875,8 +884,10 @@ class TrackingRead {
   }
 
   private async loadTasks(executions: number[]) {
-    return Promise.all(
-      [...new Set(executions)].map((id) => {
+    return mapWithConcurrency(
+      [...new Set(executions)],
+      trackingReadConcurrency,
+      (id) => {
         const pending =
           this.executionTasks.get(id) ??
           this.page(`tasks:${id}`, async () => {
@@ -901,7 +912,7 @@ class TrackingRead {
           });
         this.executionTasks.set(id, pending);
         return pending;
-      }),
+      },
     );
   }
 
@@ -1032,8 +1043,30 @@ class TrackingRead {
       );
       if (!pending.length) return;
       for (const { id } of pending) checked.add(id);
-      await Promise.all(pending.map(({ id }) => this.taskDetail(id)));
+      await mapWithConcurrency(pending, trackingReadConcurrency, ({ id }) =>
+        this.taskDetail(id),
+      );
     }
+  }
+
+  // 无本人任务时没有预先扫描执行。仅合并本次确实要展示、且通过归属和
+  // 本人可见性核验的引用。下方 storyTasks 复用同一页并照常检查完整性。
+  async loadRelatedTasks(stories: StoryDetail[]) {
+    if (
+      !this.options.fresh ||
+      !stories.some((story) => story.executions.length)
+    )
+      return;
+    await this.allExecutions();
+    const pending = new Set<number>();
+    for (const story of stories)
+      for (const ref of story.executions)
+        if (
+          !this.executionTasks.has(ref.id) &&
+          this.visibleExecution(story.product, ref)
+        )
+          pending.add(ref.id);
+    if (pending.size) await this.loadTasks([...pending]);
   }
 
   async storyTasks(story: StoryDetail) {
@@ -1400,6 +1433,7 @@ class TrackingRead {
       ),
       nextStage: next?.stage,
       nextDeadline: next?.deadline,
+      nextTimeState: next?.timeState,
       riskCodes,
     };
   }
@@ -1609,6 +1643,7 @@ async function visibleRelated(
   if (!state.options.fresh) return related;
   const ids = numericIds([
     ...(related.pairs ?? []),
+    ...(related.features ?? []),
     ...(related.derivesFrom ? [related.derivesFrom] : []),
   ]);
   const requirementIds = related.requirements ?? [];
@@ -1657,6 +1692,7 @@ async function visibleRelated(
     requirement: requirements[0],
     pairs,
     pair: pairs[0],
+    features: related.features?.filter((id) => visible.has(id)),
     derivesFrom:
       related.derivesFrom && visible.has(related.derivesFrom)
         ? related.derivesFrom
@@ -1714,6 +1750,7 @@ async function storyEvidence(
   story: StoryDetail,
   people: Awaited<ReturnType<TrackingRead["roles"]>>,
   plan?: ProductPlan,
+  detailView = false,
 ) {
   const [tasks, relations, bugPage] = await Promise.all([
     state.storyTasks(story),
@@ -1721,32 +1758,33 @@ async function storyEvidence(
     state.bugs(story.product),
   ]);
   const { config } = state.options;
+  const stageInputs = state.stageInputs(tasks.rows);
+  const stageSummary = summarizeStages(stageInputs);
+  // 只有阶段完成时关联才影响清单进展。打开设计详情则始终提供直接跟进的入口。
+  const needLinks =
+    story.category === "design" &&
+    (detailView || stageSummary.stages.handoff?.status === "completed");
+  const native = needLinks
+    ? await state.read("related", () =>
+        nativeStoryLinks(state.options.client, story),
+      )
+    : [];
   const linkedFeatures =
     story.category === "design"
       ? await Promise.all(
           numericIds([
+            ...(native ?? []),
             ...relations.pairs,
             ...relations.derived,
             ...(relations.derivesFrom ? [relations.derivesFrom] : []),
-          ]).map((id) => state.detail(id)),
+          ]).map((id) => state.linkedDetail(id)),
         )
       : [];
-  const bugs = [
-    ...indexById(
-      (bugPage?.items ?? []).filter(
-        (bug) =>
-          !bug.deleted &&
-          bug.product === story.product &&
-          bug.story === story.id,
-      ),
-    ).values(),
-  ];
-  const stageInputs = state.stageInputs(tasks.rows);
+  const bugs = [...indexById(bugPage?.byStory.get(story.id) ?? []).values()];
   const stageIndex = indexById(stageInputs);
   const taskItems = tasks.rows.map((task) =>
     state.taskItem(task, task.assignedTo, stageIndex),
   );
-  const stageSummary = summarizeStages(stageInputs);
   const metadata = await evidenceConfig(state, story, people.roles);
   const releaseDate = config.releaseCalendar.find(
     ({ product, version }) =>
@@ -1757,7 +1795,10 @@ async function storyEvidence(
       ? designProgress({
           ...story,
           ...stageSummary,
-          tasksComplete: tasks.complete && linkedFeatures.every(Boolean),
+          tasksComplete:
+            tasks.complete &&
+            native !== undefined &&
+            linkedFeatures.every(Boolean),
           hasRelatedFeature: linkedFeatures.some(
             (row) => row?.category === "feature",
           ),
@@ -1890,6 +1931,11 @@ async function storyEvidence(
       requirements: relations.requirements,
       pair: relations.pair,
       pairs: relations.pairs,
+      features: needLinks
+        ? linkedFeatures.flatMap((row) =>
+            row?.category === "feature" ? [row.id] : [],
+          )
+        : undefined,
       derivesFrom: relations.derivesFrom,
       bugs: bugs.map(
         ({ id, title, severity, status }) =>
@@ -2243,10 +2289,11 @@ export class TrackingService {
 
   async getMyWork(raw: unknown, month?: string): Promise<GetMyWorkOutput> {
     const input = parseInput(getMyWorkInputSchema, raw);
-    const preview = input.homeView === "tasks";
+    const firstPage =
+      input.homeView === "tasks" || input.homeView === "priorities";
     const whole = input.homeView === "full";
     const {
-      groups = preview
+      groups = firstPage
         ? (["action", "new"] as const)
         : myWorkGroupSchema.options,
       horizonDays,
@@ -2353,6 +2400,14 @@ export class TrackingService {
     }
     const fastTasks = assigned !== undefined;
     const fastStories = fastTasks && tasksOnly;
+    // docs/07 §3.2 没有本人任务时，优先让员工看见需要自己评审或接收的需求。
+    const inbox =
+      input.homeView === "priorities" &&
+      assigned?.usable === 0 &&
+      !assigned.truncated &&
+      !assigned.unverified &&
+      !state.gaps.length;
+    const preview = firstPage && !inbox;
     const [pages, allStories, review, contributions, assignedStories] =
       await Promise.all([
         fastTasks ? [assigned] : needsTasks ? state.allTasks(range) : [],
@@ -2429,6 +2484,7 @@ export class TrackingService {
     const ownStoryIds = new Set(
       work.leaves.flatMap(({ item }) => (item.story ? [item.story.id] : [])),
     );
+    const monthlyPlans = new Map<number, Set<number>>();
     const stories = month
       ? (
           await Promise.all(
@@ -2440,10 +2496,16 @@ export class TrackingService {
                 return story;
               if (!story.plan?.length) return undefined;
               const plans = await state.plans(story.product);
-              return plans.some(
-                (plan) =>
-                  story.plan?.includes(plan.id) && overlapsPlan(plan, month),
-              )
+              let linked = monthlyPlans.get(story.product);
+              if (!linked) {
+                linked = new Set(
+                  plans
+                    .filter((plan) => overlapsPlan(plan, month))
+                    .map(({ id }) => id),
+                );
+                monthlyPlans.set(story.product, linked);
+              }
+              return story.plan.some((id) => linked.has(id))
                 ? story
                 : undefined;
             }),
@@ -2473,7 +2535,7 @@ export class TrackingService {
         )
         .map(({ id }) => id),
     );
-    const candidates = new Set<number>();
+    const candidates = new Set<number>(inbox ? reviewIds : []);
     for (const story of stories) {
       const raised =
         selected.has("raised") &&
@@ -2551,16 +2613,23 @@ export class TrackingService {
           expectedStories.set(row.id, row);
       }
     }
+    const ids = [...candidates];
+    if (inbox) {
+      hints.push("首批只核对本人评审与指派清单，全部事项请查看完整工作。");
+      if (ids.length > 6) {
+        ids.length = 6;
+        state.gap("myWork:inbox", "首批仅核对 6 条需求，其余请查看完整工作。");
+      }
+    }
     const [details] = await Promise.all([
-      Promise.all(
-        [...candidates].map(async (id) => ({
-          id,
-          story: await state.detail(id, expectedStories.get(id)),
-        })),
-      ),
+      mapWithConcurrency(ids, detailReadConcurrency, async (id) => ({
+        id,
+        story: await state.detail(id, expectedStories.get(id)),
+      })),
       // 指派清单跳过产品扫描，只补原生名称字典。
       fastStories && candidates.size > 0 ? state.products() : undefined,
     ]);
+    const eligible = [];
     for (const { id, story } of details) {
       if (state.rejectedStories.has(id)) continue;
       const fresh = freshStories.get(id);
@@ -2571,14 +2640,14 @@ export class TrackingService {
             `story:${id}:progress`,
             "仅已确认指派，需求进展待确认。",
           );
-          data.new.push(
-            state.storyItem(
+          eligible.push({
+            unverified: state.storyItem(
               fresh,
               people,
               { value: "无法判断", level: "inferred" },
               [],
             ),
-          );
+          });
         }
         continue;
       }
@@ -2622,6 +2691,40 @@ export class TrackingService {
         (waiting && selected.has("waiting_ready"))
       ))
         continue;
+      eligible.push({
+        id,
+        story,
+        people,
+        assigned,
+        waiting,
+        maintained,
+        raised,
+        action,
+        canStart,
+        fresh,
+      });
+    }
+    await state.loadRelatedTasks(
+      eligible.flatMap((row) => (row.story ? [row.story] : [])),
+    );
+    for (const row of eligible) {
+      if (!row.story) {
+        data.new.push(row.unverified);
+        continue;
+      }
+      const {
+        id,
+        story,
+        people,
+        assigned,
+        waiting,
+        maintained,
+        raised,
+        action,
+        canStart,
+        fresh,
+      } = row;
+      const { roles } = people;
       const evidence = await storyEvidence(state, story, people);
       const { item } = evidence;
       if (fresh || freshAssignedIds.has(id))
@@ -3092,7 +3195,9 @@ export class TrackingService {
       throw new BztError("NOT_FOUND", "没有找到相关的研发需求。");
     let details =
       storyId === undefined
-        ? await Promise.all(ids.map((id) => state.detail(id)))
+        ? await mapWithConcurrency(ids, trackingReadConcurrency, (id) =>
+            state.detail(id),
+          )
         : [await state.requiredDetail(storyId)];
     // CR-002：反馈者按编号或受理回执打开详情时，也沿用「我提出或反馈」的范围。
     if (raisedByMe) {
@@ -3154,6 +3259,7 @@ export class TrackingService {
       story,
       people,
       selectedPlan(plans, story),
+      true,
     );
     const { item, progress, risks, stages, nextStage } = evidence;
     const related = await visibleRelated(

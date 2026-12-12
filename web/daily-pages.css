@@ -393,6 +393,34 @@
   flex: 1 1 100%;
 }
 
+.preview-field-pill {
+  max-width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.preview-field-pill:has(.preview-spec) {
+  flex-basis: 100%;
+  align-items: flex-start;
+}
+.preview-spec {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-line;
+}
+.preview-spec summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.preview-spec pre {
+  white-space: pre-wrap;
+  font-size: 12px;
+  max-height: 12rem;
+  overflow: auto;
+}
+
 .daily-write-dialog .preview-field-pill {
   flex-wrap: wrap;
   min-width: 0;

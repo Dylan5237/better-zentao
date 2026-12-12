@@ -9,7 +9,7 @@ import {
 } from "../api/capabilities.ts";
 import type { ZentaoReadClient } from "../api/client.ts";
 import { getPlanDetail } from "../api/plan.ts";
-import { getStoryCreateMetadata } from "../api/story.ts";
+import { assertStoryCreateFields } from "./story-create-fields.ts";
 import {
   operationPlanSchema,
   type OperationResult,
@@ -592,23 +592,7 @@ export class IntakeService {
         message: `已解析${input.plan ? "" : "本月默认"} L3 计划 #${plan.id}，请在创建后手工挂入该计划。`,
       });
 
-    const metadata = await getStoryCreateMetadata(client, product.id);
-    const absent = Object.entries(metadata.fields)
-      .filter(
-        ([name, setting]) =>
-          setting?.required &&
-          (fields[name]?.value === undefined || fields[name]?.value === ""),
-      )
-      .map(([name]) => name);
-    if (absent.length) missing(absent);
-    if (
-      (source && !metadata.fields.source.options.includes(source)) ||
-      !metadata.fields.category.options.includes(String(category.value))
-    )
-      throw new BztError(
-        "INVALID_INPUT",
-        "来源或类别不在目标产品的可选范围内。",
-      );
+    await assertStoryCreateFields(client, product.id, fields);
     const affects = [assignTo];
     if (input.states?.activate && receiver) {
       if (this.verified("story.activate"))

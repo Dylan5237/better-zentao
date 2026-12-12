@@ -462,24 +462,35 @@ async function requestJson(
   if (launch) headers["X-Bzt-Launch"] = launch;
   if (csrfToken) headers["X-Bzt-Csrf"] = csrfToken;
   if (body !== undefined || json) headers["Content-Type"] = "application/json";
-  const response = await send(url, {
+  // 确认和改期可能已经在禅道生效。断网或网关返回非 JSON 时不能建议再次提交。
+  const lostResponse =
+    body?.tool === "confirm_operation"
+      ? "未收到执行结果。请先按原操作编号查询回执，不要重复提交。"
+      : url === "/api/tasks/deadline-adjust"
+        ? "未收到改期结果。请先核对原任务的截止日期和调整记录，不要重复提交。"
+        : "未能连接工作台，请检查网络连接后重试。";
+  const options = {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     cache: "no-store",
     headers,
     signal,
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  };
+  let response;
+  try {
+    response = await send(url, options);
+  } catch (error) {
+    if (signal?.aborted || !(error instanceof TypeError)) throw error;
+    throw new Error(lostResponse);
+  }
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) {
-    throw Object.assign(
-      new Error(data?.message || "本地服务未返回可用结果，请重试。"),
-      {
-        status: response.status,
-        code: data?.code,
-        details: data?.details,
-      },
-    );
+    throw Object.assign(new Error(data?.message || lostResponse), {
+      status: response.status,
+      code: data?.code,
+      details: data?.details,
+    });
   }
   return data;
 }
@@ -530,6 +541,15 @@ export function clearDeadlineLocation(location, history) {
     history.replaceState(history.state, "", url.href);
   }
   return changed;
+}
+
+export function clearNotificationPreviewLocation(location, history) {
+  const url = new URL(location.href);
+  if (url.hash === "#notifications-preview") url.hash = "";
+  if (url.searchParams.get("view") === "notifications-preview")
+    url.searchParams.delete("view");
+  if (url.href !== location.href && history?.replaceState)
+    history.replaceState(history.state, "", url.href);
 }
 
 export function aboutModeText(identity) {
@@ -1050,7 +1070,6 @@ function mountPortal(
   const toolbarDataGroup = byId("toolbar-data-group");
   const notificationPreview = byId("notification-preview-button");
   const notificationAdmin = byId("notification-admin-button");
-  if (notificationPreview) notificationPreview.textContent = "我的通知预览";
   const reportPeriod = byId("report-period");
   const reportMonth = byId("report-month");
   const reportMonthReset = byId("report-month-reset");
@@ -1384,7 +1403,6 @@ function mountPortal(
       periodAccount = nextPeriodKey;
     }
     if (!identity) {
-      openedPreviewLocation = undefined;
       closeAccountMenu();
       accountDisplay.textContent = "";
       if (aboutMode) aboutMode.textContent = "禅道协作工作台";
@@ -1441,25 +1459,22 @@ function mountPortal(
     openPreviewFromLocation();
   }
 
-  let openedPreviewLocation;
   function openPreviewFromLocation() {
     const location = new URL(window.location.href);
     if (
       location.hash !== "#notifications-preview" &&
       location.searchParams.get("view") !== "notifications-preview"
     ) {
-      openedPreviewLocation = undefined;
       return;
     }
-    const identity = session.identity;
-    if (!identity?.notificationPreview) return;
-    const marker = JSON.stringify([
-      identity.instanceId,
-      identity.account,
-      location.href,
-    ]);
-    if (openedPreviewLocation === marker) return;
-    openedPreviewLocation = marker;
+    clearNotificationPreviewLocation(location, window.history);
+    if (!session.identity?.notificationPreview) {
+      shell.toast(
+        "当前工作台未启用通知预览，可在个人待办核对任务。",
+        "warning",
+      );
+      return;
+    }
     openNotificationPreview();
   }
 
@@ -1472,7 +1487,13 @@ function mountPortal(
         content.classList.add("notification-preview-body");
         const { renderNotificationPreview } =
           await import("./notification-preview.js");
-        if (scope.current()) await renderNotificationPreview(content, scope);
+        if (scope.current())
+          await renderNotificationPreview(content, {
+            ...scope,
+            openDeadline: session.identity?.taskDeadlineAdjust
+              ? openDeadlineAdjust
+              : undefined,
+          });
       },
       { createContext: session.notificationPreviewScope },
     );
@@ -2013,6 +2034,7 @@ function mountPortal(
     }
     let reload;
     let syncing;
+    let storyChanged;
     const call = async (name, input, mode) => {
       const revision = ++readRevision;
       const batch = Object.hasOwn(reads, name) ? syncing : undefined;
@@ -2024,6 +2046,14 @@ function mountPortal(
           Object.hasOwn(reads, name) ? month : undefined,
         );
         if (scope.current()) {
+          if (
+            !pageView &&
+            name === "get_story_progress" &&
+            currentSection === "home" &&
+            (mode === "sync" ||
+              currentView?.changedSinceHome?.(input.storyId, result))
+          )
+            needsSectionRefresh = true;
           if (pageView && result.snapshot?.savedAt !== undefined) {
             viewSavedAt = Math.min(
               viewSavedAt ?? Infinity,
@@ -2043,6 +2073,13 @@ function mountPortal(
         return result;
       } catch (error) {
         if (batch) batch.failed = true;
+        if (
+          !pageView &&
+          scope.current() &&
+          name === "get_story_progress" &&
+          currentSection === "home"
+        )
+          needsSectionRefresh = true;
         if (scope.current() && error.status === 403) {
           try {
             if (await scope.refreshIfRevoked())
@@ -2098,10 +2135,13 @@ function mountPortal(
       current: scope.current,
       signal,
       call,
-      onSync(callback) {
+      onSync(callback, compareStory) {
         reload = callback;
+        storyChanged = compareStory;
         if (pageView) showDataStatus();
       },
+      changedSinceHome: (id, result) =>
+        scope.current() && storyChanged?.(id, result),
       canSync: () => Boolean(reload),
       isSyncing: () => Boolean(syncing),
       async sync() {
@@ -2147,7 +2187,21 @@ function mountPortal(
           role.id,
           session.identity.account,
           initial,
-          { ...options, signal },
+          {
+            ...options,
+            signal,
+            writeNotification: session.identity.serverMode
+              ? Boolean(
+                  session.identity.writeNotificationEvents?.includes(
+                    {
+                      handoff_story: "handoff",
+                      decompose_stories: "decompose",
+                      assign_story: "assign_other",
+                    }[tool],
+                  ),
+                )
+              : undefined,
+          },
         ),
     };
   }

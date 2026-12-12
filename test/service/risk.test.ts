@@ -111,6 +111,12 @@ function setup(
   };
   const { client, fetch } = mockReadClient((url) => {
     const body = bodies[url.pathname.replace(/^\/zentao/u, "")];
+    if (url.pathname.endsWith("/v2/story/view") && !body) {
+      const row =
+        bodies["/api.php/v1/stories/" + url.searchParams.get("storyID")];
+      if (row && typeof row === "object" && "actions" in row)
+        return Response.json({ story: row, actions: row.actions });
+    }
     if (body instanceof Response) return body;
     return body === undefined
       ? new Response(null, { status: 404 })

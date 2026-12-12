@@ -200,6 +200,7 @@ async function setup(
       } else if (
         (method === "GET" &&
           (path === "/api.php/v2/executions" ||
+            path === "/api.php/v2/task/view" ||
             /^\/api\.php\/v1\/(?:executions\/\d+\/tasks|tasks\/\d+)$/u.test(
               path,
             ))) ||

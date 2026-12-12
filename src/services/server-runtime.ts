@@ -15,6 +15,8 @@ import { sampleMyActivity } from "../api/my.ts";
 import { createWecomApplicationChannel } from "../api/wecom-application.ts";
 import { getCurrentUser, getInstanceWebRoute, listUsers } from "../api/org.ts";
 import { getTaskDetail } from "../api/task.ts";
+import { assertTaskDeadlineEditable } from "../api/task-deadline-write.ts";
+import { getCapability } from "../api/capabilities.ts";
 import { listExecutions } from "../api/execution.ts";
 import { resolveTaskDetailProduct } from "./task-product.ts";
 import { allTools } from "../contracts/tools/index.ts";
@@ -32,7 +34,10 @@ import type { TaskDetail } from "../core/dto/task.ts";
 import { BztError, type ErrorCode } from "../core/errors.ts";
 import { createPartitionedReadPool } from "../core/http-policy.ts";
 import { writeServerEvent, type ServerEvent } from "../core/logger.ts";
-import { taskRiskGapSchema } from "../core/notification-contract.ts";
+import {
+  buildVerifiedWorkbenchLink,
+  taskRiskGapSchema,
+} from "../core/notification-contract.ts";
 import { isWecomOnlyPrincipalKey } from "../core/principal.ts";
 import { loadServerConfig, type ServerConfig } from "../core/server-config.ts";
 import { openBugLifecycleStore } from "../core/store/bug-lifecycle-store.ts";
@@ -341,11 +346,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
   };
   const readPool = createPartitionedReadPool({
     perInstanceLimit: config.http.perInstanceConcurrency,
-    // 同一 Token 的实际发送在 HTTP 层始终串行；读取池只限制单账号同时在途的 Token 数。
-    perUserLimit: Math.max(
-      config.http.perUserConcurrency,
-      config.http.tokensPerSession,
-    ),
+    // 额外登录令牌不能扩大管理员给单个账号设定的并发预算。
+    perUserLimit: config.http.perUserConcurrency,
     authReserve: config.http.authReserve,
   });
   const collectorReadPool = createPartitionedReadPool({
@@ -1032,6 +1034,46 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
     );
   }
 
+  const cardBase = config.notify.wecomApp?.verifiedWorkbenchUrl;
+  const allowHttpCard =
+    config.notify.wecomApp?.allowInsecureWorkbenchHttp === true;
+  const notificationPreviewLink = buildVerifiedWorkbenchLink(
+    cardBase,
+    { view: "notifications-preview" },
+    allowHttpCard,
+  );
+
+  function canOpenDeadline(scope: TaskDeadlineScope, task: TaskDetail) {
+    if (
+      getCapability("task.deadline.update").state !== "verified" ||
+      !deadlineTaskAllowed(scope.instanceId, scope.account, task.product)
+    )
+      return false;
+    try {
+      assertTaskDeadlineEditable(task, scope.account);
+      return true;
+    } catch (error) {
+      if (error instanceof BztError) return false;
+      throw error;
+    }
+  }
+
+  function withTaskCardLinks(scope: TaskDeadlineScope): TaskDeadlineScope {
+    return {
+      ...scope,
+      // 只决定卡片入口。打开后始终要登录，再按当前本人权限和任务状态核验。
+      deadlineLinkFor(task) {
+        if (!notificationPreviewLink || !canOpenDeadline(scope, task))
+          return undefined;
+        return buildVerifiedWorkbenchLink(
+          cardBase,
+          { view: "task-deadline", taskId: task.id },
+          allowHttpCard,
+        );
+      },
+    };
+  }
+
   function sessionReadScope(session: ServerSession) {
     const expires = Math.min(
       session.createdAt + absoluteTimeoutMs,
@@ -1661,9 +1703,9 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       if (closed) return;
       try {
         const result = await runTaskDeadlineNotifications(
-          scope,
+          withTaskCardLinks(scope),
           notification.hub,
-          config.notify.wecomApp?.verifiedWorkbenchUrl,
+          notificationPreviewLink,
         );
         if (!isManaged(scope.instanceId))
           legacyRoundGaps.set(
@@ -2250,7 +2292,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             readWecomDirectory: channel.configured()
               ? () => channel.readVisibleDirectory(scope.signal)
               : undefined,
-            workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+            workbenchUrl: notificationPreviewLink,
             readDirectory: async () => {
               const { directory, departments } =
                 await loadNotificationDirectory(adminScanScope(await reader()));
@@ -2367,6 +2409,10 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
       serverMode: true,
       ...(peopleAdmins.includes(session.account) ? { peopleAdmin: true } : {}),
       readOnly: config.readOnly,
+      // 原有写后企微群提醒和 CR-015 应用消息的授权、接收渠道各自独立。
+      ...(baseEnv.BZT_WECOM_WEBHOOK?.trim() && !config.readOnly
+        ? { writeNotificationEvents: teamConfig.notify.events }
+        : {}),
       ...(config.notify.enabled ? { notificationPreview: true } : {}),
       ...(admins.includes(session.account) ? { notificationAdmin: true } : {}),
       ...(deadlineAllowed(session.instanceId, session.account)
@@ -2507,7 +2553,11 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           });
         const { token } = await exchange();
         // ADR-27（提议）：登录时额外换取读取池 Token；任何一次失败只缩小池，不影响登录。
-        const poolSize = config.http.tokensPerSession;
+        const poolSize = Math.min(
+          config.http.tokensPerSession,
+          config.http.perUserConcurrency,
+          config.http.perInstanceConcurrency,
+        );
         const extraTokens =
           poolSize > 1
             ? await Promise.allSettled(
@@ -2527,30 +2577,54 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
 
         const team = await loadInstanceTeamConfig(input.instanceId);
         const bound: { session?: ServerSession } = {};
-        const client = createZentaoReadClient({
-          baseUrl: instance.baseUrl,
-          account,
-          token,
-          tokens,
-          clock,
-          timezone: team.config.timezone,
-          env: baseEnv,
-          logSink,
-          readPool,
-          instanceHash,
-          sessionTraceId,
-          onAuthFailed: () => {
-            if (bound.session) {
-              bound.session.userContext.snapshots.invalidate();
-              revokeSession(bound.session, "auth_rejected");
-            }
-          },
-          isRevoked: () => bound.session?.revoked === true,
-        });
-        // 登录必须先回读并核对禅道身份，核对通过前不创建会话也不打开 state.db。
-        const viewer = await getCurrentUser(client);
-        if (viewer.account !== account)
+        const connect = (token: string, tokens?: readonly string[]) =>
+          createZentaoReadClient({
+            baseUrl: instance.baseUrl,
+            account,
+            token,
+            ...(tokens && { tokens }),
+            clock,
+            timezone: team.config.timezone,
+            env: baseEnv,
+            logSink,
+            readPool,
+            instanceHash,
+            sessionTraceId,
+            onAuthFailed: () => {
+              if (bound.session) {
+                bound.session.userContext.snapshots.invalidate();
+                revokeSession(bound.session, "auth_rejected");
+              }
+            },
+            isRevoked: () => bound.session?.revoked === true,
+          });
+        // 同一路径在读取池中固定走同一通道。建池前逐一验证，避免只核对到一个令牌。
+        const primary = connect(token);
+        const viewer = await getCurrentUser(primary);
+        if (viewer.account !== account) {
+          revokeZentaoReadClient(primary);
           throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
+        }
+        let client = primary;
+        if (tokens.length > 1) {
+          revokeZentaoReadClient(primary);
+          await Promise.all(
+            tokens.slice(1).map(async (extra) => {
+              const candidate = connect(extra);
+              try {
+                const identity = await getCurrentUser(candidate);
+                if (identity.account !== account || identity.id !== viewer.id)
+                  throw new BztError(
+                    "AUTH_FAILED",
+                    "登录账号与禅道返回的身份不一致。",
+                  );
+              } finally {
+                revokeZentaoReadClient(candidate);
+              }
+            }),
+          );
+          client = connect(token, tokens);
+        }
         verifiedAccount = viewer.account;
         team.assertUnchanged();
 
@@ -2728,7 +2802,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.instanceId,
           session.account,
         );
-        const grantVersion = JSON.stringify(initialGrant);
+        const previewAuthorization = (grant: typeof initialGrant) =>
+          JSON.stringify([
+            grant,
+            pilotScope(session.instanceId),
+            requiresRecipientGrant(session.instanceId),
+          ]);
+        const grantVersion = previewAuthorization(initialGrant);
         const version = `${team.version}\n${hashText(grantVersion ?? "")}`;
         const now = clock();
         for (const [key, entry] of previewScans)
@@ -2746,9 +2826,17 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             : { ...scope, inventorySource: "assigned" as const }
           : { ...scope, inventorySource: "assigned" as const };
         const { personalPolicy, ...preview } = await buildNotificationPreview(
-          previewScope,
+          withTaskCardLinks(previewScope),
           {
             admin,
+            pilotAccount: pilotAllowsAccount(
+              session.instanceId,
+              session.account,
+            ),
+            taskDiscoveryAllowed: taskDiscoveryAllowed(
+              session.instanceId,
+              session.account,
+            ),
             grant: initialGrant,
             collectorState:
               collectors.get(session.instanceId)?.status().state ??
@@ -2756,7 +2844,8 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
             bug: bugSettings,
             identities,
             adjustEnabled: deadlineAllowed(session.instanceId, session.account),
-            workbenchUrl: config.notify.wecomApp?.verifiedWorkbenchUrl,
+            canAdjust: (task) => canOpenDeadline(scope, task),
+            workbenchUrl: notificationPreviewLink,
             managerScopes: managerRules(session.instanceId),
             onScan: (scan) =>
               previewScans.set(cacheKey, {
@@ -2770,7 +2859,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
         team.assertUnchanged();
         const grant = stores?.grants.get(session.instanceId, session.account);
-        if (JSON.stringify(grant) !== grantVersion)
+        if (previewAuthorization(grant) !== grantVersion)
           throw new BztError(
             "PERMISSION_DENIED",
             "接收授权已更新，请刷新预览。",

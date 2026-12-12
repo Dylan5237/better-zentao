@@ -1,0 +1,30 @@
+[
+  {
+    "id": 137,
+    "action": "commented",
+    "date": "2026-12-12 17:54:16",
+    "actor": "acct_001",
+    "comment": "示例文本"
+  },
+  {
+    "id": 137,
+    "action": "commented",
+    "date": "2026-12-12 17:54:16",
+    "actor": "acct_002",
+    "comment": "示例文本"
+  },
+  {
+    "id": 127,
+    "action": "finished",
+    "date": "2026-12-12 17:53:56",
+    "actor": "acct_001",
+    "comment": "示例文本"
+  },
+  {
+    "id": 127,
+    "action": "finished",
+    "date": "2026-12-12 17:53:56",
+    "actor": "acct_002",
+    "comment": "示例文本"
+  }
+]

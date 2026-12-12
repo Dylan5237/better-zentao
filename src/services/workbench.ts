@@ -69,7 +69,7 @@ const utcTimestamp = new Intl.DateTimeFormat("sv-SE", {
 
 async function assemble(
   runtime: WorkbenchRuntime | undefined,
-  verifyIdentity = false,
+  freshReads: boolean,
   optionalTeamConfig = false,
 ) {
   const missing = findMissingEnv(runtime?.env ?? {});
@@ -90,9 +90,9 @@ async function assemble(
     env,
     timezone: config.timezone,
   });
-  // Web 登录必须回读本人身份，不能用已有目录缓存接受新提交的密码。
-  const viewer = verifyIdentity ? await getCurrentUser(client) : undefined;
-  if (viewer && viewer.account !== account.trim())
+  // 本地 MCP 和 Web 都要先核对原生身份，再打开对应账号的状态库。
+  const viewer = await getCurrentUser(client);
+  if (viewer.account !== account.trim())
     throw new BztError("AUTH_FAILED", "登录账号与禅道返回的身份不一致。");
   const store = openLocalStore({
     baseUrl,
@@ -108,6 +108,11 @@ async function assemble(
   return assembleFromParts({
     client,
     viewer,
+    freshReads,
+    assertViewer(current) {
+      if (current.account !== viewer.account || current.id !== viewer.id)
+        throw new BztError("AUTH_FAILED", "禅道登录身份已变化，请重新登录。");
+    },
     config,
     reloadConfig: async () =>
       (await loadFileConfig({ ...runtime, optionalTeamConfig })).config,
@@ -201,6 +206,7 @@ function assembleFromParts({
       config: activeConfig,
       gateway: createZentaoGateway({
         client,
+        config: activeConfig,
         account: store.location.account,
         instanceVersion,
         storyRoles: store.storyRoles,
@@ -342,6 +348,9 @@ function assembleFromParts({
 
   return {
     viewer,
+    async revalidateViewer() {
+      if (assertViewer) assertViewer(await getCurrentUser(client));
+    },
     portalReadSources: {
       cache: store.cache,
       currentMonth: () => formatLocalDate(clock(), config.timezone).slice(0, 7),
@@ -494,14 +503,20 @@ export function openAuthenticatedWorkbench(
   runtime: WorkbenchRuntime,
   optionalTeamConfig = false,
 ) {
-  return assemble(runtime, true, optionalTeamConfig);
+  return assemble(runtime, false, optionalTeamConfig);
 }
 
 export function createWorkbench(runtime?: WorkbenchRuntime) {
   let pending: Promise<Workbench> | undefined;
   return {
-    get() {
-      pending ??= assemble(runtime).catch((error: unknown) => {
+    async get() {
+      // stdio 可能跨多轮操作。每次使用已连接的宿主前确认还是同一本人。
+      if (pending) {
+        const existing = await pending;
+        await existing.revalidateViewer();
+        return existing;
+      }
+      pending = assemble(runtime, true).catch((error: unknown) => {
         pending = undefined;
         throw error;
       });
@@ -531,6 +546,7 @@ const candidateSchema = z.union([
   }),
 ]);
 const detailSchema = z.object({
+  reasonCode: z.string().optional(),
   fields: z.array(z.string()).optional(),
   missing: z.array(z.string()).optional(),
   candidates: z.array(candidateSchema).optional(),
@@ -544,6 +560,31 @@ const detailSchema = z.object({
 });
 const publicBusinessSentence =
   /^(?:(?:需求)?标题(?:已存在|不能为空|过长)|(?:该)?需求不存在|缺少必填(?:字段|项)|参数不合法|没有(?:创建|查看)需求的权限)$/u;
+
+// 只投影固定指引，不拼接禅道正文、未知异常、对象或人员字段。
+const ruleGuidance = new Map([
+  [
+    "HANDOFF_STATE",
+    "请先核对需求类别和原生状态。设计移交需要已激活的设计需求，激活移交需要草稿或已激活的研发需求。",
+  ],
+  ["HANDOFF_SCOPE", "还缺本次实现范围。请先补齐范围，再生成移交预览。"],
+  [
+    "HANDOFF_REVIEW",
+    "尚未核实设计评审已完成。请检查评审任务，完成实际评审并在禅道记录后再移交。",
+  ],
+  [
+    "INACTIVE_STORY",
+    "需求尚未激活，不能拆解任务。请先按评审与移交流程核对原生状态。",
+  ],
+  [
+    "EXECUTION_DATES",
+    "预计开始和截止日期应落在所属执行的起止日期内，且开始不能晚于截止。请核对排期。",
+  ],
+  [
+    "NO_MISSING_STAGE",
+    "没有需要补建的适用阶段任务。请查看现有任务及其状态，避免重复创建。",
+  ],
+]);
 
 export function projectToolError(
   error: unknown,
@@ -599,7 +640,10 @@ export function projectToolError(
   }
   const manual = parsed?.manual;
   const root = normalizeZentaoBaseUrl(env.ZENTAO_BASE_URL ?? "");
-  let guidance: string | undefined;
+  let guidance =
+    code === "RULE_VIOLATION" && parsed?.reasonCode
+      ? ruleGuidance.get(parsed.reasonCode)
+      : undefined;
   if (
     manual &&
     root &&

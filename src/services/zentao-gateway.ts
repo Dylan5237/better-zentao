@@ -23,9 +23,13 @@ import { BztError } from "../core/errors.ts";
 import { resolveStoryRoles } from "../domain/roles.ts";
 import { parseStoryRoleTag } from "../domain/story-html-spec.ts";
 import type { OperationGateway, OperationTargetSnapshot } from "./operation.ts";
+import type { TeamConfig } from "../core/config.ts";
+import { designHandoffEvidence } from "./flow.ts";
+import { assertStoryCreateFields } from "./story-create-fields.ts";
 
 interface GatewayOptions {
   client: ZentaoReadClient;
+  config?: Pick<TeamConfig, "naming">;
   account: string;
   instanceVersion: string | undefined;
   readStepId?: (opId: string, seq: number) => number | null | undefined;
@@ -197,6 +201,23 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
       return storySnapshot(await readStory(id, product), type);
     },
     async assertStepReady({ step, id }) {
+      if (step.action === "story.create") {
+        const source = step.designSource;
+        if (source) {
+          const design = await readStory(source.id, source.product);
+          const current = await designHandoffEvidence(
+            client,
+            design,
+            options.config?.naming,
+          );
+          if (!current.reviewed || current.source.digest !== source.digest)
+            throw new BztError(
+              "PLAN_STALE",
+              "原设计、评审状态或关联需求已变化，请重新核对移交预览。",
+            );
+        }
+        await assertStoryCreateFields(client, step.product, step.fields);
+      }
       if (step.type !== "story" || id === undefined) return;
       if (
         step.action === "story.close" &&
@@ -401,16 +422,16 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
         case "story.comment": {
           const comment = step.fields.comment?.value;
           if (typeof comment !== "string") return { verified: false };
-          let actions = story.actions;
-          if (actions === undefined) {
-            const detail = await getStoryDetailV2(client, zentaoId);
-            if (
-              detail.story.id !== zentaoId ||
-              detail.story.product !== step.product
-            )
-              return { verified: false };
-            actions = detail.actions;
-          }
+          // v1 的 actor 是显示名。即使同名或与账号碰巧一致，也只采信 v2 的作者账号。
+          const detail = await getStoryDetailV2(client, zentaoId);
+          if (
+            detail.story.id !== zentaoId ||
+            detail.story.deleted ||
+            detail.story.product !== step.product ||
+            (story.branch !== undefined && detail.story.branch !== story.branch)
+          )
+            return { verified: false };
+          const { actions } = detail;
           const commentSince =
             attemptedAt === undefined
               ? undefined
@@ -418,6 +439,7 @@ export function createZentaoGateway(options: GatewayOptions): OperationGateway {
           verified =
             actions.filter(
               (action) =>
+                action.action.toLowerCase() === "commented" &&
                 action.actor === account &&
                 (actionId === undefined
                   ? action.date !== null &&

@@ -1,16 +1,16 @@
 # better-zentao 1.0 试用版 · 本地 Agent（Skill + MCP）接入指南
 
-> 本文适用于历史本地 Agent。CR-018 集中只读包请使用[隔离候选指南](rollout-candidate.md)。固定集中包没有本地写入口，不应在集中请求失败时改用本地注册。
+> 本文面向经批准接入本人禅道的完整本地 Agent，含 19 个工具与 Skill。用合成数据体验时，请用[隔离接入方法](tiangong-delivery.md)，不要把演示包安装到日常账号。已有集中只读接入请用[集中候选指南](rollout-candidate.md)。集中请求失败时不能自动切换到本地注册。
 
 > 适用对象：参与 1.0 试用的设计人员（DS）与研发/产品同事。  
-> 分工模式：**外部本地 Agent（Skill + MCP）**负责需求理解、主动澄清、草稿提报与合规任务拆解；**集中 Web 工作台**专注需求/任务进度与状态跟踪（默认只读）。
+> 用浏览器即可查看待办、协作和进度。移交、拆解与改期等操作按本人权限和已开通范围展示。使用本地 Agent 可从材料起草需求、辅助排期和办理协作。
 
-## 同事接入三步
+## 同事接入与更新
 
-1. 在 AI 应用广场的禅道条目点「接入我的 Agent」，在 WorkBuddy 中执行接入提示。需要 Node 24.x（最低 24.11.0）。安装方式以公司 IT 为准，可从 nodejs.org 的 Previous Releases 获取 24.x。请勿安装 Node 26。
+1. 从试点负责人取得已批准的个人接入包，或在已开通的 AI 应用广场禅道条目点「接入我的 Agent」。需要 Node 24.x（最低 24.11.0）。安装方式以公司 IT 为准。
 2. Agent 先运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy --dry-run --json` 预检接入计划（确认目标配置、是否需要初始化凭据以及是否存在旧版 `zentao-mcp` 共存提醒）；若返回需要打开登录页，应先提醒用户浏览器将打开本机页面并将等待超时期适当延长，再正式运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy`。在「登录 better-zentao」页面输入禅道登录名和密码，保存后回到 WorkBuddy 查看安装与只读自检结果。
 3. 若日后修改了禅道登录密码，可运行 `node "<包>/agent/bzt.mjs" setup --agent workbuddy --relogin` 重新打开本机登录页更新凭据；若接入报告返回 `LEGACY_MCP_DETECTED` 警告，请按提示路径核对宿主配置并移除旧版 `zentao-mcp` 条目，避免工具重名冲突。
-4. 新开一个会话说：帮我梳理本月绩效，先不要提交。可在原 Web 工作台入口查看进度。
+4. 重启宿主或新开会话，先试「按本人账号查本周设计待办，不推进已读」，再试「核对指定设计需求能否移交，只生成预览」。核对人员、范围与动作后再确认。升级时用新版目录重复预检与安装，保持原宿主和实例。Codex 把 `--agent workbuddy` 换成 `--agent codex`，Claude Code 使用 `--agent claude --project "<项目目录>"`。
 
 ## 1. 从源码接入的环境准备
 
