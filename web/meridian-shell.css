@@ -511,6 +511,40 @@ select {
   color-scheme: inherit;
 }
 
+@media (max-width: 760px) {
+  .bzt-topbar .role-switcher {
+    order: 0;
+    margin-inline-start: auto;
+  }
+  .bzt-topbar .bzt-topbar-actions {
+    width: 100%;
+  }
+  .bzt-topbar .toolbar-data-group:not([hidden]) {
+    margin-inline-end: auto;
+    gap: 4px;
+    padding-inline: 4px;
+  }
+}
+@media (max-width: 480px) {
+  .bzt-topbar .bzt-brand {
+    min-width: 0;
+    flex: 1 1 125px;
+  }
+  .bzt-topbar .bzt-brand-text {
+    min-width: 0;
+  }
+  .bzt-topbar .bzt-brand-sub {
+    white-space: normal;
+  }
+  .bzt-topbar .report-period label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
 .data-update {
   color: var(--ink-secondary);
   font-size: 12px;

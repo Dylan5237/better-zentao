@@ -165,12 +165,21 @@ button.pm-follow-title:hover,
   }
 }
 @media (max-width: 780px) {
+  .workbench-home .vp-card:has(.pm-follow) .panel-head .row-actions {
+    min-width: 0;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .workbench-home .vp-card:has(.pm-follow) .row-actions .bzt-badge {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .pm-follow-head {
     display: none;
   }
   .pm-follow-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    padding: 12px 0;
+    padding: 12px 2px 12px 11px;
     gap: 8px;
   }
   .pm-follow-row > :first-child {
@@ -187,8 +196,33 @@ button.pm-follow-title:hover,
   .pm-follow-search {
     width: 100%;
   }
+  .pm-module {
+    max-width: 50%;
+  }
   .pm-plan-detail {
     flex-basis: auto;
+  }
+}
+@media (max-width: 500px) {
+  .pm-follow-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 5px;
+  }
+  .pm-follow-row > .pm-follow-main {
+    grid-column: 1 / -1;
+  }
+  .pm-follow-row > :first-child {
+    grid-column: 1;
+  }
+  .pm-follow-row > .pm-original {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .pm-follow-row > .pm-follow-main:nth-child(2) {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 3px 10px;
   }
 }
 .management-tab-body {
