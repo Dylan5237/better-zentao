@@ -1688,22 +1688,42 @@ export async function renderPersonalHome(container, ctx) {
       result.snapshot?.retained
     )
       return true;
-    const { story, progress, stages } = result.data;
+    const { story, progress, stages, related, people } = result.data;
     if (story?.id !== id) return false;
-    const previous = [
+    const known = [
       ...data.maintained,
       ...data.raised,
       ...data.action.toReceive,
       ...data.action.toReview,
       ...data.waiting_ready,
       ...data.new.filter(storyOf),
-    ].find((item) => item.id === id);
+    ];
+    const previous = known.find((item) => item.id === id);
+    // 从快速检索打开移交后才生成的需求，旧首页可能只包含原设计。
+    // 仅在详情与本人或已有设计相关时刷新，不由客户端推断它应归入哪组。
+    if (!previous) {
+      if (known.some((item) => item.id === related?.derivesFrom)) return true;
+      if (
+        ctx.account &&
+        ([story.maintainer, story.currentOwner, story.receiver].some(
+          (p) => p?.account === ctx.account,
+        ) ||
+          people?.raisedBy === ctx.account ||
+          stages?.some(({ tasks }) =>
+            tasks.some((t) => t.assignedTo?.account === ctx.account),
+          ))
+      )
+        return true;
+    }
     if (
       previous &&
       (previous.status !== story.status ||
         previous.title !== story.title ||
         previous.currentOwner?.account !== story.currentOwner?.account ||
+        previous.maintainer?.account !== story.maintainer?.account ||
+        previous.receiver?.account !== story.receiver?.account ||
         previous.progress?.value !== (progress ?? story.progress)?.value ||
+        previous.nextStage !== story.nextStage ||
         previous.nextDeadline !== story.nextDeadline)
     )
       return true;

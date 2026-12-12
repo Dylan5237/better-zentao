@@ -233,6 +233,14 @@ describe("M2 集中模式个人待办", () => {
       stages: [{ tasks: [task] }],
     };
     expect(check(37, data(detail))).toBe(false);
+    for (const update of [
+      { maintainer: person },
+      { receiver: story.maintainer },
+      { nextStage: "acceptance" },
+    ])
+      expect(
+        check(37, data({ ...detail, story: { ...source, ...update } })),
+      ).toBe(true);
     expect(check(37, data({ ...detail, progress: { value: "已移交" } }))).toBe(
       true,
     );
@@ -256,6 +264,39 @@ describe("M2 集中模式个人待办", () => {
     ).toBe(true);
     expect(check(37, data(detail, { completeness: "partial" }))).toBe(true);
     expect(check(37, undefined)).toBe(true);
+  });
+
+  it("CR-020 直接搜索 Agent 新建的研发需求后重取本人待办，其他人的无关详情不触发", async () => {
+    const ctx = {
+      serverMode: true,
+      role: { id: "DS" },
+      account: person.account,
+      navigation: [],
+      onSync: vi.fn(),
+      call: async () => data({ raised: [{ ...story, category: "design" }] }),
+    };
+    await renderPersonalHome(new ElementStub("div"), ctx);
+    const check = ctx.onSync.mock.calls[0]![1] as (
+      id: number,
+      detail: unknown,
+    ) => boolean;
+    const feature = {
+      ...story,
+      id: 202,
+      currentOwner: story.maintainer,
+      receiver: story.maintainer,
+    };
+    const changed = (detail: object) =>
+      check(202, data({ story: feature, stages: [], ...detail }));
+    expect(changed({ related: { derivesFrom: 37 } })).toBe(true);
+    expect(changed({ story: { ...feature, maintainer: person } })).toBe(true);
+    expect(changed({ story: { ...feature, currentOwner: person } })).toBe(true);
+    expect(changed({ people: { raisedBy: person.account } })).toBe(true);
+    expect(
+      changed({ stages: [{ tasks: [{ ...task, assignedTo: person }] }] }),
+    ).toBe(true);
+    expect(changed({ related: { derivesFrom: 55 } })).toBe(false);
+    expect(changed({})).toBe(false);
   });
 
   it.each(["DS", "DM"])(
