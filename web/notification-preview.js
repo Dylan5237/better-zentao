@@ -244,6 +244,8 @@ function personalSummary(summary) {
 }
 
 function taskPreview(value) {
+  if (value.statusNote)
+    return section("我的任务到期提醒", el("p", muted, value.statusNote));
   const { summary, items } = value;
   const digestMessage = value.digest?.message ?? value.digest?.previewMessage;
   return section(

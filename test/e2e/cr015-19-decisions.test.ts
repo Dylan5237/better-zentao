@@ -830,6 +830,55 @@ it("设计组试点预览只读取并展示试点范围内的产品 Bug", async 
   ).toBe(false);
 });
 
+it("CR-020 移出试点的员工不再看到任务或 Bug 卡片，重新入选后仍按场景授权", async () => {
+  const f = await setup();
+  const pilot = {
+    enabled: true,
+    accounts: ["alice"],
+    products: [29],
+    includeParentTasks: false,
+  };
+  f.configurePilot(pilot);
+  f.bugs.set(101, f.makeBug(101, "alice"));
+  const session = await f.login("alice");
+  expect((await f.preview(session)).taskDeadline.items.length).toBeGreaterThan(
+    0,
+  );
+  f.configurePilot({ ...pilot, accounts: ["bob"] });
+  const start = f.calls.length;
+  const excluded = await f.preview(session);
+  expect(excluded.taskDeadline.items).toEqual([]);
+  expect(excluded.taskDeadline.digest).toBeUndefined();
+  expect(excluded.taskDeadline.statusNote).toContain("不在本轮通知试点");
+  expect(excluded.bugLifecycle).toMatchObject({
+    items: [],
+    statusNote: expect.stringContaining("不在本轮通知试点"),
+  });
+  expect(
+    f.calls
+      .slice(start)
+      .filter(({ path }) => /\/(tasks|bugs)(\/|$)/u.test(path)),
+  ).toEqual([]);
+  f.configurePilot(pilot);
+  f.setGrant("alice", {
+    taskNotifyAuthorized: false,
+    bugNotifyAuthorized: false,
+  });
+  const revoked = await f.preview(session);
+  expect(revoked.taskDeadline.items).toEqual([]);
+  expect(revoked.taskDeadline.statusNote).toContain("授权");
+  expect(revoked.bugLifecycle).toMatchObject({
+    items: [],
+    statusNote: expect.stringContaining("授权"),
+  });
+  f.setGrant("alice", { taskNotifyAuthorized: true, allowedProducts: [29] });
+  const restored = await f.preview(session);
+  expect(restored.taskDeadline.items.map(({ id }) => id)).toEqual([31]);
+  expect(restored.bugLifecycle).toMatchObject({
+    items: [expect.objectContaining({ bugId: 101 })],
+  });
+});
+
 it("设计组试点个人任务预览与派发同按接收授权的产品范围", async () => {
   const f = await setup();
   f.configurePilot({

@@ -2772,7 +2772,13 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           session.instanceId,
           session.account,
         );
-        const grantVersion = JSON.stringify(initialGrant);
+        const previewAuthorization = (grant: typeof initialGrant) =>
+          JSON.stringify([
+            grant,
+            pilotScope(session.instanceId),
+            requiresRecipientGrant(session.instanceId),
+          ]);
+        const grantVersion = previewAuthorization(initialGrant);
         const version = `${team.version}\n${hashText(grantVersion ?? "")}`;
         const now = clock();
         for (const [key, entry] of previewScans)
@@ -2793,6 +2799,14 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           withTaskCardLinks(previewScope),
           {
             admin,
+            pilotAccount: pilotAllowsAccount(
+              session.instanceId,
+              session.account,
+            ),
+            taskDiscoveryAllowed: taskDiscoveryAllowed(
+              session.instanceId,
+              session.account,
+            ),
             grant: initialGrant,
             collectorState:
               collectors.get(session.instanceId)?.status().state ??
@@ -2814,7 +2828,7 @@ export function createServerRuntime(options: ServerRuntimeOptions) {
           throw new BztError("AUTH_FAILED", "本次会话已结束。");
         team.assertUnchanged();
         const grant = stores?.grants.get(session.instanceId, session.account);
-        if (JSON.stringify(grant) !== grantVersion)
+        if (previewAuthorization(grant) !== grantVersion)
           throw new BztError(
             "PERMISSION_DENIED",
             "接收授权已更新，请刷新预览。",

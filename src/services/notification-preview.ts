@@ -39,6 +39,8 @@ import {
 interface PreviewOptions {
   readonly bug: BugLifecycleNotifyConfig;
   readonly admin: boolean;
+  readonly pilotAccount: boolean;
+  readonly taskDiscoveryAllowed: boolean;
   readonly grant?: RecipientGrant;
   readonly collectorState?: string;
   readonly identities: WecomIdentityResolver;
@@ -49,15 +51,24 @@ interface PreviewOptions {
 }
 
 async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
-  // 缓存命中时 scope.inventory 已存在；只有真实扫描才刷新缓存时间。
-  const cachedScan = scope.inventory !== undefined;
-  const scan = await scanResponsibleTasks(scope);
-  if (!cachedScan) options.onScan?.(scan);
-  // 预览与正式派发同一边界：无本人映射、撤权、未授权或产品越权时不展示提醒。
   const grant = options.grant;
   const identityApproved =
     options.identities.resolve(scope.instanceId, scope.account).status ===
     "approved";
+  const statusNote = options.admin
+    ? undefined
+    : !options.pilotAccount
+      ? "当前账号不在本轮通知试点内。"
+      : !options.taskDiscoveryAllowed ||
+          !identityApproved ||
+          (grant && grant.matchState !== "matched")
+        ? "当前没有适用于本轮产品的任务提醒接收授权。"
+        : undefined;
+  // 试点外不扫描、不复用上次清单，也不把无权预览显示为零风险。
+  const scan: TaskScan = statusNote
+    ? { tasks: [], gaps: [], completeness: "complete" }
+    : await scanResponsibleTasks(scope);
+  if (!statusNote && !scope.inventory) options.onScan?.(scan);
   const deliverableTask = (task: TaskDetail) =>
     options.admin ||
     (identityApproved &&
@@ -153,6 +164,7 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
   const mode = scope.settings?.mode ?? "off";
   return {
     mode,
+    statusNote,
     adjustEnabled: options.adjustEnabled,
     writeAvailable:
       options.adjustEnabled &&
@@ -163,9 +175,10 @@ async function previewTasks(scope: TaskDeadlineScope, options: PreviewOptions) {
     gaps: scan.gaps,
     summary,
     items,
-    digest: personalPolicy?.conflicted
-      ? undefined
-      : previewTaskDigest(scope, tasks, options.workbenchUrl),
+    digest:
+      statusNote || personalPolicy?.conflicted
+        ? undefined
+        : previewTaskDigest(scope, tasks, options.workbenchUrl),
     personalPolicy,
   };
 }
@@ -387,6 +400,7 @@ async function previewPersonalBugs(
   );
   if (
     bug.mode === "off" ||
+    !options.pilotAccount ||
     mappingStatus !== "approved" ||
     grant?.matchState !== "matched" ||
     identities.resolve(scope.instanceId, scope.account).status !== "approved" ||
@@ -404,9 +418,11 @@ async function previewPersonalBugs(
           ? "当前未启用 Bug 受理通知。"
           : mappingStatus === "revoked"
             ? "你的接收授权已撤销。"
-            : grantedProducts.length > 0
-              ? "当前产品范围不在本轮通知试点内。"
-              : "当前没有可用于个人预览的 Bug 通知授权。",
+            : !options.pilotAccount
+              ? "当前账号不在本轮通知试点内。"
+              : grantedProducts.length > 0 && !products.length
+                ? "当前产品范围不在本轮通知试点内。"
+                : "当前没有可用于个人预览的 Bug 通知授权。",
     };
   const boundary = {
     signal: scope.signal,

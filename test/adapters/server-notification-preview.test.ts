@@ -314,6 +314,24 @@ it("通知预览只用本人会话，脱敏展示任务、手工线索和发布�
   expect(root.text).not.toMatch(/\*\*|<\/?font\b/u);
 });
 
+it("CR-020 试点外的通知预览说明范围，不能显示空的到期统计", async () => {
+  const root = deadlineDocument();
+  await renderNotificationPreview(root, {
+    current: () => true,
+    preview: async () => ({
+      sessionBoundaryNote: "离线样例",
+      taskDeadline: {
+        statusNote: "当前账号不在本轮通知试点内。",
+        summary: {},
+        items: [],
+      },
+      bugLifecycle: { mode: "off", statusNote: "未启用" },
+    }),
+  });
+  expect(root.text).toContain("当前账号不在本轮通知试点内。");
+  expect(root.text).not.toMatch(/今日到期|当前没有可预览的本人任务/u);
+});
+
 it("通知预览使用 textContent 保留未知标签文字并换行显示白卡片", async () => {
   const root = deadlineDocument();
   await renderNotificationPreview(root, {
